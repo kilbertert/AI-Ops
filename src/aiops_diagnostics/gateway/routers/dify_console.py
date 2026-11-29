@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Any
+import secrets
+from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Request, status
+from fastapi import Depends, FastAPI, Header, Request, status
 
 from aiops_diagnostics.consumer import consumer_intent, consumer_trial
 from aiops_diagnostics.dify import (
@@ -292,11 +293,30 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             raise StandardAPIError(429, "TRIAL_BUSY", "已有预览正在执行", retryable=True)
         return {"trial_id": trial["diagnosis_id"], "status": trial["status"]}
 
+    def managed_trial_read_credential(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> None:
+        """兼容 Dify 试用凭据与零 Dify 原生工作台发布凭据，服务 ``trial/result`` 与 ``trial/cancel``。"""
+        trial_key = context.settings.dify_trial_api_key
+        publish_key = context.settings.dify_publish_api_key if context.settings.operator_profiles_file else ""
+        if not trial_key and not publish_key:
+            raise StandardAPIError(status.HTTP_404_NOT_FOUND, "DIFY_TRIAL_UNAVAILABLE", "route not found")
+        if not authorization or not authorization.startswith("Bearer "):
+            raise StandardAPIError(
+                status.HTTP_401_UNAUTHORIZED, "DIFY_CREDENTIAL_REQUIRED", "bearer credential required"
+            )
+        presented = authorization.removeprefix("Bearer ").strip().encode("utf-8")
+        if (trial_key and secrets.compare_digest(trial_key.encode("utf-8"), presented)) or (
+            publish_key and secrets.compare_digest(publish_key.encode("utf-8"), presented)
+        ):
+            return
+        raise StandardAPIError(status.HTTP_403_FORBIDDEN, "DIFY_CREDENTIAL_REJECTED", "credential rejected")
+
     @app.post("/v1/dify/management/trial/result")
     def read_managed_consumer_trial(
         payload: ManagedTrialResultRequest,
         request: Request,
-        _: None = Depends(deps.dify_trial_credential),  # noqa: B008
+        _: None = Depends(managed_trial_read_credential),  # noqa: B008
         language: str = Depends(request_language),  # noqa: B008
     ) -> dict[str, Any]:
         caller, trial = managed_trial_result(payload, request)
@@ -316,7 +336,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     def cancel_managed_consumer_trial(
         payload: ManagedTrialResultRequest,
         request: Request,
-        _: None = Depends(deps.dify_trial_credential),  # noqa: B008
+        _: None = Depends(managed_trial_read_credential),  # noqa: B008
     ) -> dict[str, Any]:
         caller, _trial = managed_trial_result(payload, request)
         result = context.runtime.cancel_trial(caller, payload.trial_id)

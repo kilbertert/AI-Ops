@@ -33,6 +33,8 @@ def identity(binding) -> str:
     fields = asdict(binding)
     if fields.get("callback_version") == 1:
         fields.pop("callback_version")
+    if fields.get("native_config") is None:
+        fields.pop("native_config", None)
     return hashlib.sha256(
         (json.dumps(fields, sort_keys=True) + digest(binding.content_file)).encode()
     ).hexdigest()

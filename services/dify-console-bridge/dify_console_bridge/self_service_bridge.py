@@ -99,6 +99,13 @@ _ALLOWED_PAYLOAD_KEYS = (
             "prompt",
             "tools",
             "conversation_id",
+            "instruction",
+            "opening_statement",
+            "suggested_questions",
+            "maximum_iterations",
+            "knowledge_base_ids",
+            "live_order_status",
+            "live_billing_record",
         }
     )
     | _ENV_TASK_ONLY_KEYS
@@ -155,6 +162,9 @@ _ACTION_ROUTES: dict[str, tuple[str, str]] = {
     "operator-preview": ("POST", "/operator/preview"),
     "operator-preview-result": ("POST", "/operator/preview/result"),
     "operator-preview-cancel": ("POST", "/operator/preview/cancel"),
+    "consumer-studio": ("POST", "/consumer/studio"),
+    "consumer-studio-publish": ("POST", "/consumer/publish"),
+    "consumer-studio-preview": ("POST", "/consumer/preview"),
 }
 
 _DIRECTORY_ACTIONS = frozenset(
@@ -188,6 +198,8 @@ _APP_SCOPED_ACTIONS = frozenset(
         "operator-preview",
         "operator-preview-result",
         "operator-preview-cancel",
+        "consumer-studio-publish",
+        "consumer-studio-preview",
     }
 )
 
@@ -448,7 +460,10 @@ def _validate_run_logs(action: str, payload: dict, rejected) -> None:
 
 def _validate_trial(action: str, payload: dict, settings, rejected) -> None:
     expected = {"app_id", "question", "order_no"} if action == "trial" else {"app_id", "trial_id"}
-    if set(payload) - expected or not settings.trial_key:
+    has_key = (
+        bool(settings.trial_key) if action == "trial" else bool(settings.trial_key or settings.publish_key)
+    )
+    if set(payload) - expected or not has_key:
         raise rejected(400, "无效预览参数")
     if action == "trial":
         if not isinstance(payload.get("question"), str) or not 0 < len(payload["question"]) <= 4000:
@@ -540,6 +555,121 @@ def _validate_operator_preview(action: str, payload: dict, rejected) -> None:
         raise rejected(400, "无效预览编号")
 
 
+def _is_valid_kb_id_list(values: object) -> bool:
+    return (
+        isinstance(values, list)
+        and len(values) <= 20
+        and all(_matches(_KB_ID, item) for item in values)
+        and len(set(values)) == len(values)
+    )
+
+
+def _validate_consumer_studio(payload: dict, rejected) -> None:
+    if set(payload) - {"app_id", "environment", "tenant_id"}:
+        raise rejected(400, "无效客服工作台参数")
+    app_id = payload.get("app_id")
+    if app_id is not None and (not isinstance(app_id, str) or (app_id and not _matches(_APP_ID, app_id))):
+        raise rejected(400, "无效应用")
+    env = payload.get("environment")
+    if env is not None and (not isinstance(env, str) or (env and not _matches(_ENV_ID, env))):
+        raise rejected(400, "无效环境标识")
+    tenant = payload.get("tenant_id")
+    if tenant is not None and (not isinstance(tenant, str) or (tenant and not _matches(_TENANT_REF, tenant))):
+        raise rejected(400, "无效租户标识")
+
+
+def _validate_consumer_studio_publish(payload: dict, rejected) -> None:
+    required = {
+        "app_id",
+        "revision",
+        "instruction",
+        "maximum_iterations",
+        "knowledge_base_ids",
+        "live_order_status",
+        "live_billing_record",
+    }
+    allowed = required | {"opening_statement", "suggested_questions"}
+    if not required <= set(payload) or set(payload) - allowed:
+        raise rejected(400, "无效客服发布参数")
+    if not _matches(_APP_ID, payload.get("app_id")):
+        raise rejected(400, "无效应用")
+    revision = payload.get("revision")
+    if type(revision) is not int or revision < 0:
+        raise rejected(400, "无效路由版本")
+    instruction = payload.get("instruction")
+    if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 16000:
+        raise rejected(400, "请填写有效客服指令（不超过16000字）")
+    opening = payload.get("opening_statement", "")
+    if not isinstance(opening, str) or len(opening) > 2000:
+        raise rejected(400, "无效开场白")
+    suggested = payload.get("suggested_questions", [])
+    if (
+        not isinstance(suggested, list)
+        or len(suggested) > 10
+        or any(not isinstance(q, str) or len(q) > 200 for q in suggested)
+    ):
+        raise rejected(400, "无效预设问题")
+    max_iter = payload.get("maximum_iterations")
+    if type(max_iter) is not int or not 1 <= max_iter <= 8:
+        raise rejected(400, "最大迭代次数需为1至8的整数")
+    if not _is_valid_kb_id_list(payload.get("knowledge_base_ids")):
+        raise rejected(400, "无效知识库选择")
+    if (
+        type(payload.get("live_order_status")) is not bool
+        or type(payload.get("live_billing_record")) is not bool
+    ):
+        raise rejected(400, "无效能力开关")
+
+
+def _validate_consumer_studio_preview(payload: dict, rejected) -> None:
+    required = {
+        "app_id",
+        "instruction",
+        "maximum_iterations",
+        "knowledge_base_ids",
+        "live_order_status",
+        "live_billing_record",
+        "question",
+    }
+    allowed = required | {"order_no"}
+    if not required <= set(payload) or set(payload) - allowed:
+        raise rejected(400, "无效客服预览参数")
+    if not _matches(_APP_ID, payload.get("app_id")):
+        raise rejected(400, "无效应用")
+    instruction = payload.get("instruction")
+    if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 16000:
+        raise rejected(400, "请填写有效客服指令（不超过16000字）")
+    max_iter = payload.get("maximum_iterations")
+    if type(max_iter) is not int or not 1 <= max_iter <= 8:
+        raise rejected(400, "最大迭代次数需为1至8的整数")
+    if not _is_valid_kb_id_list(payload.get("knowledge_base_ids")):
+        raise rejected(400, "无效知识库选择")
+    if (
+        type(payload.get("live_order_status")) is not bool
+        or type(payload.get("live_billing_record")) is not bool
+    ):
+        raise rejected(400, "无效能力开关")
+    question = payload.get("question")
+    if not isinstance(question, str) or not question.strip() or len(question) > 4000:
+        raise rejected(400, "请填写预览问题")
+    raw_order = payload.get("order_no", "")
+    if not isinstance(raw_order, str) or (raw_order and not is_order_identifier(raw_order)):
+        raise rejected(400, "无效订单号")
+
+
+_CONSUMER_STUDIO_ONLY_KEYS = frozenset(
+    {
+        "instruction",
+        "opening_statement",
+        "suggested_questions",
+        "maximum_iterations",
+        "knowledge_base_ids",
+        "live_order_status",
+        "live_billing_record",
+    }
+)
+
+
 def _validate_payload(action: str, payload: dict, settings, rejected) -> None:
     """按固定动作契约逐字段校验形状，并拦截不属于本动作的跨动作字段。"""
     if action == "environment-task":
@@ -573,18 +703,29 @@ def _validate_payload(action: str, payload: dict, settings, rejected) -> None:
         _validate_operator_studio_publish(payload, rejected)
     elif action.startswith("operator-preview"):
         _validate_operator_preview(action, payload, rejected)
+    elif action == "consumer-studio":
+        _validate_consumer_studio(payload, rejected)
+    elif action == "consumer-studio-publish":
+        _validate_consumer_studio_publish(payload, rejected)
+    elif action == "consumer-studio-preview":
+        _validate_consumer_studio_preview(payload, rejected)
 
     if action not in {"operator-studio-publish", "operator-preview"} and set(payload) & {"prompt", "tools"}:
         raise rejected(400, "无效参数")
     if action != "operator-preview" and "conversation_id" in payload:
         raise rejected(400, "无效参数")
+    if action not in {"consumer-studio-publish", "consumer-studio-preview"} and (
+        set(payload) & _CONSUMER_STUDIO_ONLY_KEYS
+    ):
+        raise rejected(400, "无效参数")
 
     if action == "environment-update":
         _validate_environment_update(payload, rejected)
     elif (
-        action not in {"environment-plan", "environment-task", "studio-apps", "operator-studio"}
+        action
+        not in {"environment-plan", "environment-task", "studio-apps", "operator-studio", "consumer-studio"}
         and set(payload) & {"environment", "enabled"}
-    ) or (action in {"studio-apps", "operator-studio"} and "enabled" in payload):
+    ) or (action in {"studio-apps", "operator-studio", "consumer-studio"} and "enabled" in payload):
         raise rejected(400, "无效参数")
 
     if action in {"run-logs", "run-log"}:
@@ -601,7 +742,7 @@ def _validate_payload(action: str, payload: dict, settings, rejected) -> None:
             or not _matches(_KB_ID, payload["knowledge_base_id"])
         ):
             raise rejected(400, "无效知识授权参数")
-    elif action.startswith("operator-preview"):
+    elif action.startswith("operator-preview") or action == "consumer-studio-preview":
         if set(payload) & {"knowledge_base_id", "allowed"}:
             raise rejected(400, "无效参数")
     elif set(payload) & {"question", "order_no", "trial_id", "knowledge_base_id", "allowed"}:
@@ -694,10 +835,15 @@ def handle(handler):
 
     if action in _APP_SCOPED_ACTIONS:
         _verify_app_access(handler, session, payload.get("app_id", ""))
-    elif action == "operator-studio" and payload.get("app_id"):
+    elif action in {"operator-studio", "consumer-studio"} and payload.get("app_id"):
         _verify_app_access(handler, session, payload["app_id"])
 
-    key = handler.settings.trial_key if action.startswith("trial") else handler.settings.publish_key
+    if action == "trial":
+        key = handler.settings.trial_key
+    elif action in {"trial-result", "trial-cancel"}:
+        key = handler.settings.trial_key or handler.settings.publish_key
+    else:
+        key = handler.settings.publish_key
     req_timeout = 180 if path == "/environment-wizard" else 30
     code, result = bridge._request(
         handler.settings.gateway_base_url + "/v1/dify/management" + path,

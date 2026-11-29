@@ -174,11 +174,6 @@ class DifyIntegrationConfig:
             )
         if self.dify_console_base_url:
             require_secure_endpoint(self.dify_console_base_url, what="AIOPS_GATEWAY_DIFY_CONSOLE_BASE_URL")
-        if self.dify_publish_api_key and not (self.dify_console_base_url and self.dify_console_api_key):
-            raise ValueError(
-                "AIOPS_GATEWAY_DIFY_CONSOLE_BASE_URL/API_KEY are required when the Dify publish "
-                "route is enabled (the route pulls from that console)"
-            )
         for other_name, other in (
             ("AIOPS_GATEWAY_DIFY_KNOWLEDGE_API_KEY", self.dify_knowledge_api_key),
             ("AIOPS_GATEWAY_DIFY_DEBUG_API_KEY", self.dify_debug_api_key),
@@ -338,10 +333,8 @@ class OnboardingConfig:
             raise ValueError("agent run delegation requires charging status settings")
         if self.execution_manifest_file and not self.agent_run_config_file:
             raise ValueError("execution manifest requires agent run delegation")
-        if self.consumer_chatflow_enabled and not (
-            settings.dify_chat_base_url and self.execution_environment
-        ):
-            raise ValueError("consumer chatflow requires Dify and execution environment")
+        if self.consumer_chatflow_enabled and not self.execution_environment:
+            raise ValueError("consumer chatflow requires an execution environment")
         if self.chat_execution_bindings_file:
             from aiops_diagnostics.execution import chat_execution
 

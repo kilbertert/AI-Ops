@@ -48,7 +48,12 @@ from aiops_diagnostics.dify import (
     ensure_workspace,
 )
 from aiops_diagnostics.execution import execution_manifest
-from aiops_diagnostics.execution.chat_route_bindings import ENGINE_DIFY, ENGINE_NODE, ChatRouteBindingStore
+from aiops_diagnostics.execution.chat_route_bindings import (
+    ENGINE_DIFY,
+    ENGINE_NATIVE,
+    ENGINE_NODE,
+    ChatRouteBindingStore,
+)
 from aiops_diagnostics.gateway import gateway_schema
 from aiops_diagnostics.knowledge import knowledge_delegation
 from aiops_diagnostics.knowledge.kb_onboarding import (
@@ -379,12 +384,37 @@ def prepare_native_operator_defaults(
     )
 
 
+def prepare_native_consumer_defaults(
+    database_file: Path,
+    *,
+    environment: str,
+    tenant_id: str,
+    actor: str,
+    workspace_id: str = "",
+    knowledge_base_ids: list[str] | None = None,
+    live_order_status: bool = True,
+    live_billing_record: bool = True,
+) -> dict[str, Any]:
+    """零 Dify 依赖初始化新租户客户端客服默认配置（ADR-0378）。"""
+    return consumer_prep.prepare_native_consumer(
+        database_file,
+        environment=environment,
+        tenant_id=tenant_id,
+        actor=actor,
+        workspace_id=workspace_id,
+        knowledge_base_ids=knowledge_base_ids,
+        live_order_status=live_order_status,
+        live_billing_record=live_billing_record,
+    )
+
+
 def prepare_control_plane_bundle(
     context: Any,
     registry_path: str | Path,
     payload: dict[str, Any],
     *,
     native_operator: bool = False,
+    native_consumer: bool = False,
 ) -> dict[str, Any]:
     """在 41 进程内幂等装配 Dify 工作区、双知识库、双应用、keys 与客户机运行制品包。"""
     settings = context.settings
@@ -599,21 +629,33 @@ def prepare_control_plane_bundle(
 
     from aiops_diagnostics.consumer.consumer_publication import flags_of
 
-    consumer_source = _select_consumer_source(settings, context)
-    con_doc = consumer_prep.document(consumer_source, consumer_kb_id)
-    con_model = consumer_prep.profile(settings, consumer_source)["model"]
-    con_flags = flags_of(consumer_source["workflow"])
-    con_app_name = f"aiops-consumer-{env}"
-    con_app = next(
-        (a for a in existing_apps if a.get("name") == con_app_name and a.get("mode") == "advanced-chat"),
-        None,
-    )
-    con_req_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"wiz-con:{env}:{tenant_id}"))
-    con_app_id = (
-        str(con_app["id"])
-        if con_app is not None
-        else self_service_prepare.consumer_app_id(workspace_id, con_req_id)
-    )
+    use_native_consumer = bool(native_consumer or payload.get("native_consumer"))
+    if use_native_consumer:
+        con_model = op_model
+        con_flags = {"live_order_status": True, "live_billing_record": True}
+        con_app_id = consumer_prep.native_consumer_app_id(env, tenant_id)
+        con_workflow_id = ""
+        consumer_source = None
+        con_doc = None
+        con_app = None
+        con_req_id = ""
+        con_app_name = f"aiops-consumer-{env}"
+    else:
+        consumer_source = _select_consumer_source(settings, context)
+        con_doc = consumer_prep.document(consumer_source, consumer_kb_id)
+        con_model = consumer_prep.profile(settings, consumer_source)["model"]
+        con_flags = flags_of(consumer_source["workflow"])
+        con_app_name = f"aiops-consumer-{env}"
+        con_app = next(
+            (a for a in existing_apps if a.get("name") == con_app_name and a.get("mode") == "advanced-chat"),
+            None,
+        )
+        con_req_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"wiz-con:{env}:{tenant_id}"))
+        con_app_id = (
+            str(con_app["id"])
+            if con_app is not None
+            else self_service_prepare.consumer_app_id(workspace_id, con_req_id)
+        )
     consumer_target_entry = {
         "environment": env,
         "tenant_id": tenant_id,
@@ -646,31 +688,43 @@ def prepare_control_plane_bundle(
         targets={"knowledge_base_ids": [consumer_kb_id], **con_flags},
     )
     delegated = knowledge_delegation.issue(settings, env, tenant_id, con_app_id, consumer_kb_id)
-    self_service_prepare.consumer_models(console, workspace_id, con_doc, {"model": con_model})
-    console.install_plugins(workspace_id, self_service_prepare.consumer_plugins(con_doc))
-    self_service_prepare.consumer_plugin(
-        console,
-        workspace_id,
-        SimpleNamespace(public_base_url=settings.public_base_url),
-        delegated["token"],
-        con_doc,
-    )
-    if con_app is None:
-        con_app_id = self_service_prepare.copy_consumer_app(
+    if not use_native_consumer:
+        assert con_doc is not None and consumer_source is not None
+        self_service_prepare.consumer_models(console, workspace_id, con_doc, {"model": con_model})
+        console.install_plugins(workspace_id, self_service_prepare.consumer_plugins(con_doc))
+        self_service_prepare.consumer_plugin(
             console,
-            consumer_source,
             workspace_id,
-            con_req_id,
-            {"name": con_app_name},
+            SimpleNamespace(public_base_url=settings.public_base_url),
+            delegated["token"],
             con_doc,
-            candidate=False,
         )
-    with suppress(ConsoleApiError):
-        console._call(
-            workspace_id, f"/console/api/apps/{con_app_id}/workflows/publish", method="POST", body={}
-        )
-    dify_app_ids = (con_app_id,) if use_native_operator else (op_app_id, con_app_id)
-    for app_id in dify_app_ids:
+        if con_app is None:
+            con_app_id = self_service_prepare.copy_consumer_app(
+                console,
+                consumer_source,
+                workspace_id,
+                con_req_id,
+                {"name": con_app_name},
+                con_doc,
+                candidate=False,
+            )
+        with suppress(ConsoleApiError):
+            console._call(
+                workspace_id, f"/console/api/apps/{con_app_id}/workflows/publish", method="POST", body={}
+            )
+        con_app_detail = console._call(workspace_id, f"/console/api/apps/{con_app_id}")
+        con_workflow_id = str((con_app_detail.get("workflow") or {}).get("id") or "")
+        if not con_workflow_id:
+            draft_wf = console._call(workspace_id, f"/console/api/apps/{con_app_id}/workflows/draft")
+            con_workflow_id = str((draft_wf or {}).get("id") or "")
+
+    dify_apps_to_enable: list[str] = []
+    if not use_native_operator:
+        dify_apps_to_enable.append(op_app_id)
+    if not use_native_consumer:
+        dify_apps_to_enable.append(con_app_id)
+    for app_id in dify_apps_to_enable:
         app_info = console._call(workspace_id, f"/console/api/apps/{app_id}")
         if isinstance(app_info, dict) and app_info.get("enable_api") is not True:
             console._call(
@@ -679,11 +733,6 @@ def prepare_control_plane_bundle(
                 method="POST",
                 body={"enable_api": True},
             )
-    con_app_detail = console._call(workspace_id, f"/console/api/apps/{con_app_id}")
-    con_workflow_id = str((con_app_detail.get("workflow") or {}).get("id") or "")
-    if not con_workflow_id:
-        draft_wf = console._call(workspace_id, f"/console/api/apps/{con_app_id}/workflows/draft")
-        con_workflow_id = str((draft_wf or {}).get("id") or "")
 
     # 3. Dify Service API Keys 落盘（控制面密钥目录 + 本次打包 staging 目录）
     staging_keys = wdir / "dify-keys"
@@ -691,16 +740,18 @@ def prepare_control_plane_bundle(
     ctrl_key_dir = Path(str(getattr(settings, "chat_dify_key_dir", "") or staging_keys))
     ensure_private_directory(ctrl_key_dir)
 
-    con_key_file = Path(
-        ensure_service_key(console, ctrl_key_dir, workspace_id, con_app_id, database=dify_db_path)
-    )
-    keys_to_stage: list[tuple[str, Path]] = [(con_app_id, con_key_file)]
+    dify_key_targets: list[tuple[str, Path]] = []
     if not use_native_operator:
         op_key_file = Path(
             ensure_service_key(console, ctrl_key_dir, workspace_id, op_app_id, database=dify_db_path)
         )
-        keys_to_stage.insert(0, (op_app_id, op_key_file))
-    for app_id, src_key in keys_to_stage:
+        dify_key_targets.append((op_app_id, op_key_file))
+    if not use_native_consumer:
+        con_key_file = Path(
+            ensure_service_key(console, ctrl_key_dir, workspace_id, con_app_id, database=dify_db_path)
+        )
+        dify_key_targets.append((con_app_id, con_key_file))
+    for app_id, src_key in dify_key_targets:
         dst_key = staging_keys / f"{app_id}.key"
         if src_key.resolve() != dst_key.resolve():
             shutil.copyfile(src_key, dst_key)
@@ -804,6 +855,7 @@ def prepare_control_plane_bundle(
         "workspace_id": workspace_id,
         "operator_app_id": op_app_id,
         "consumer_app_id": con_app_id,
+        "consumer_engine": ENGINE_NATIVE if use_native_consumer else ENGINE_DIFY,
         "consumer_workflow_id": con_workflow_id,
         "consumer_kb_id": consumer_kb_id,
         "operator_kb_id": operator_kb_id,
@@ -829,10 +881,9 @@ def prepare_control_plane_bundle(
         "runtime/knowledge-delegation.json": (json.dumps(delegation_doc, sort_keys=True).encode() + b"\n"),
         "runtime/gateway-seed.json": (json.dumps(seed_doc, sort_keys=True).encode() + b"\n"),
         "registry/environment.json": (json.dumps(env_registry_doc, sort_keys=True).encode() + b"\n"),
-        f"dify-keys/{con_app_id}.key": (staging_keys / f"{con_app_id}.key").read_bytes(),
     }
-    if not use_native_operator:
-        files_to_pack[f"dify-keys/{op_app_id}.key"] = (staging_keys / f"{op_app_id}.key").read_bytes()
+    for app_id, _src_key in dify_key_targets:
+        files_to_pack[f"dify-keys/{app_id}.key"] = (staging_keys / f"{app_id}.key").read_bytes()
     with runtime_tar.open("wb") as raw_fh, tarfile.open(fileobj=raw_fh, mode="w") as tf:
         for arc_name, raw_bytes in sorted(files_to_pack.items()):
             info = tarfile.TarInfo(arc_name)
@@ -995,7 +1046,10 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
                 updated_by="wizard-worker",
             )
 
-    # 2. C 端（Dify Chatflow 执行引擎）
+    # 2. C 端（支持 Dify Chatflow 与 P3 原生引擎双轨初始化）
+    con_engine = str(seed_doc.get("consumer_engine") or ENGINE_DIFY)
+    if con_engine not in {ENGINE_DIFY, ENGINE_NATIVE}:
+        con_engine = ENGINE_DIFY
     expected_content = {
         "schema": consumer_documents.SCHEMA,
         "tenant_id": tenant_id,
@@ -1003,18 +1057,45 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
         "state": "published",
         "mode": "documents",
     }
-    consumer_snapshot = {
-        "app_id": con_app_id,
-        "workflow_id": con_workflow_id,
-        "consumer_service": {
-            "callback_version": 6,
-            "photo_enabled": bool(con_flags.get("photo_enabled", False)),
-            "content": expected_content,
-            "knowledge_base_ids": [consumer_kb_id],
-            "live_order_status": bool(con_flags.get("live_order_status", True)),
-            "live_billing_record": bool(con_flags.get("live_billing_record", True)),
-        },
-    }
+    if con_engine == ENGINE_NATIVE:
+        consumer_snapshot = {
+            "app_id": con_app_id,
+            "workspace_id": workspace_id,
+            "workflow_id": "",
+            "engine": ENGINE_NATIVE,
+            "model": str(seed_doc.get("consumer_model") or "deepseek-v4-1-flash-261017"),
+            "consumer_service": {
+                "engine": ENGINE_NATIVE,
+                "callback_version": 6,
+                "photo_enabled": False,
+                "content": expected_content,
+                "knowledge_base_ids": [consumer_kb_id],
+                "live_order_status": bool(con_flags.get("live_order_status", True)),
+                "live_billing_record": bool(con_flags.get("live_billing_record", True)),
+                "instruction": str(seed_doc.get("consumer_instruction") or flow.INSTRUCTION),
+                "opening_statement": "",
+                "suggested_questions": [],
+                "maximum_iterations": consumer_prep.DEFAULT_NATIVE_CONSUMER_ITERATIONS,
+                "model": str(seed_doc.get("consumer_model") or "deepseek-v4-1-flash-261017"),
+            },
+        }
+        con_route_wf_id = ""
+        con_route_key_ref = ""
+    else:
+        consumer_snapshot = {
+            "app_id": con_app_id,
+            "workflow_id": con_workflow_id,
+            "consumer_service": {
+                "callback_version": 6,
+                "photo_enabled": bool(con_flags.get("photo_enabled", False)),
+                "content": expected_content,
+                "knowledge_base_ids": [consumer_kb_id],
+                "live_order_status": bool(con_flags.get("live_order_status", True)),
+                "live_billing_record": bool(con_flags.get("live_billing_record", True)),
+            },
+        }
+        con_route_wf_id = con_workflow_id
+        con_route_key_ref = f"{key_dir}/{con_app_id}.key"
     con_existing = bindings.get(env, tenant_id, "consumer", "consumer_service")
     if con_existing is None:
         con_agt = agent_store.create(
@@ -1023,7 +1104,9 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
             "V2.1 self-service onboarded consumer agent",
             AgentConfig(
                 agent_type="customer",
-                prompt="",
+                prompt=str(seed_doc.get("consumer_instruction") or "")[:8000]
+                if con_engine == ENGINE_NATIVE
+                else "",
                 knowledge_base_ids=(consumer_kb_id,),
                 model="deepseek-v4-1-flash-261017",
                 output_contract="blocks-v1",
@@ -1042,12 +1125,12 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
             tenant_id=tenant_id,
             entry="consumer",
             scenario="consumer_service",
-            engine=ENGINE_DIFY,
+            engine=con_engine,
             agent_id=con_agt.agent_id,
             agent_version_no=con_ver.version_no,
             app_id=con_app_id,
-            workflow_id=con_workflow_id,
-            workflow_key_ref=f"{key_dir}/{con_app_id}.key",
+            workflow_id=con_route_wf_id,
+            workflow_key_ref=con_route_key_ref,
             expected_revision=0,
             updated_by="wizard-worker",
         )
@@ -1076,12 +1159,12 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
                 tenant_id=tenant_id,
                 entry="consumer",
                 scenario="consumer_service",
-                engine=ENGINE_DIFY,
+                engine=con_engine,
                 agent_id=con_agt.agent_id,
                 agent_version_no=con_ver.version_no,
                 app_id=con_app_id,
-                workflow_id=con_workflow_id,
-                workflow_key_ref=f"{key_dir}/{con_app_id}.key",
+                workflow_id=con_route_wf_id,
+                workflow_key_ref=con_route_key_ref,
                 expected_revision=con_existing.revision,
                 updated_by="wizard-worker",
             )

@@ -106,8 +106,9 @@ def start(
         runtime.consumer_photos.finish(photo_id)
         raise
     token = ""
+    is_native = binding.engine == chat_execution.ENGINE_NATIVE
     try:
-        if binding.content_file or binding.content_snapshot is not None:
+        if not is_native and (binding.content_file or binding.content_snapshot is not None):
             from aiops_diagnostics.execution.chat_data_grant import DataGrantStore
 
             token, grant = DataGrantStore(runtime.store.path).issue(
@@ -129,8 +130,8 @@ def start(
                 environment=binding.environment,
                 tenant_id=caller.effective_tenant_id,
                 app_id=binding.app_id,
-                workflow_id=binding.workflow_id,
-                grant_id=grant.grant_id if token else "",
+                workflow_id="" if is_native else binding.workflow_id,
+                grant_id="native" if is_native else (grant.grant_id if token else ""),
                 agent_version_no=binding.agent_version_no,
                 kind="service",
                 route_revision=binding.route_revision,
@@ -183,8 +184,17 @@ def execute(runtime, caller, qa, question, binding, upstream, registration, lang
             DataGrantStore(runtime.store.path).revoke_for_qa(qa["qa_id"])
         runtime._release_conversation_turn(registration.conversation_turn)
         return
+    if binding.engine == chat_execution.ENGINE_NATIVE:
+        from aiops_diagnostics.consumer import consumer_native_runtime
+
+        consumer_native_runtime.execute_service(
+            runtime, caller, qa, question, binding, registration, language, run_id=run_id
+        )
+        return
     try:
         require_pinned(runtime, caller, binding)
+        if not runtime.gateway_settings.dify_chat_base_url:
+            raise chat_execution.ChatRunUnavailable("CHATFLOW_UNAVAILABLE", "dify chat base url unset")
         key = load_workflow_key(binding.workflow_key_file)
         client = DifyChatflowClient(runtime.gateway_settings.dify_chat_base_url, timeout_seconds=90)
         # 同用户不同App/发布版本也不共用Dify用户上下文；上游只收到不可逆标识。

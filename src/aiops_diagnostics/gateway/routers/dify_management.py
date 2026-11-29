@@ -23,6 +23,9 @@ from aiops_diagnostics.gateway.dependencies import request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.schemas import (
     MANAGED_APP_ID_PATTERN,
+    ConsumerStudioPreviewRequest,
+    ConsumerStudioPublishRequest,
+    ConsumerStudioRequest,
     OperatorPreviewRequest,
     OperatorPreviewResultRequest,
     OperatorStudioPublishRequest,
@@ -83,6 +86,8 @@ def register(app, context, api=None):
             _operator_conversation=conversation_helpers._operator_conversation,
             _begin_conversation_turn=conversation_helpers._begin_conversation_turn,
             _release_conversation_turn=conversation_helpers._release_conversation_turn,
+            _require_visible_order=conversation_helpers._require_visible_order,
+            authenticated_operator_console=lambda ctx, sess: ctx.self_service_operator_identity(sess),
             _qa_user_message=response_views._qa_user_message,
         )
 
@@ -484,6 +489,134 @@ def register(app, context, api=None):
         context.operator_cpms.progress(caller, payload.trial_id, qa)
         return {"trial_id": payload.trial_id, "status": qa["status"]}
 
+    @app.post("/v1/dify/management/consumer/studio")
+    def consumer_studio(payload: ConsumerStudioRequest, session=Depends(session)):  # noqa: B008
+        caller = auth.identity(context, session)
+        return service.consumer_studio(
+            caller,
+            app_id=payload.app_id,
+            environment=payload.environment,
+            tenant_id=payload.tenant_id,
+        )
+
+    @app.post("/v1/dify/management/consumer/publish")
+    def consumer_studio_publish(
+        payload: ConsumerStudioPublishRequest,
+        session=Depends(session),  # noqa: B008
+    ):
+        caller = auth.identity(context, session)
+        return service.publish_consumer_studio(
+            caller,
+            app_id=payload.app_id,
+            revision=payload.revision,
+            instruction=payload.instruction,
+            opening_statement=payload.opening_statement,
+            suggested_questions=payload.suggested_questions,
+            maximum_iterations=payload.maximum_iterations,
+            knowledge_base_ids=payload.knowledge_base_ids,
+            live_order_status=payload.live_order_status,
+            live_billing_record=payload.live_billing_record,
+        )
+
+    @app.post("/v1/dify/management/consumer/preview", status_code=202)
+    def consumer_studio_preview(
+        payload: ConsumerStudioPreviewRequest,
+        session=Depends(session),  # noqa: B008
+        language: str = Depends(request_language),  # noqa: B008
+    ):
+        from aiops_diagnostics.consumer import consumer_documents, consumer_native_runtime
+        from aiops_diagnostics.consumer.consumer_knowledge import owned_libraries
+        from aiops_diagnostics.consumer.knowledge_access import publication_libraries, require_owned
+
+        gw_api = _api()
+        manager = auth.identity(context, session)
+        row = service.authorize_app(manager, payload.app_id)
+        if row["entry"] != "consumer":
+            raise StandardAPIError(403, "TRIAL_SCOPE_MISMATCH", "当前应用不是客户端客服")
+        if service.is_remote_app(row):
+            raise StandardAPIError(
+                409,
+                "CONSUMER_PREVIEW_REMOTE_UNSUPPORTED",
+                "当前智能体运行于独立客户节点，请前往对应客户环境预览验证",
+            )
+        caller, _ = gw_api.authenticated_operator_console(context, session)
+        if row["environment"] != context.settings.execution_environment or not gw_api._tenant_in_scope(
+            row["tenant_id"], caller.effective_tenant_id
+        ):
+            raise StandardAPIError(403, "TRIAL_SCOPE_MISMATCH", "请使用客户公司账号预览当前客户端")
+
+        dedup_kbs = list(dict.fromkeys(payload.knowledge_base_ids))
+        if dedup_kbs:
+            try:
+                owned = owned_libraries(context.runtime, row["tenant_id"], row["app_id"])
+            except ValueError as exc:
+                raise StandardAPIError(403, "CONSUMER_KNOWLEDGE_INVALID", "无法核验租户知识库归属") from exc
+            owned_ids = {r["knowledge_base_id"] for r in owned}
+            if any(kb not in owned_ids for kb in dedup_kbs):
+                raise StandardAPIError(403, "CONSUMER_KNOWLEDGE_INVALID", "所选知识库不属于当前租户")
+            try:
+                require_owned(dedup_kbs, publication_libraries(owned))
+            except ValueError as exc:
+                raise StandardAPIError(
+                    403, "CONSUMER_KNOWLEDGE_NOT_ALLOWED", "所选知识库未授权给客户端使用"
+                ) from exc
+
+        if payload.order_no:
+            gw_api._require_visible_order(context, caller, payload.order_no)
+
+        def authorize():
+            current_caller, _ = gw_api.authenticated_operator_console(context, session)
+            if current_caller.scope_fingerprint != caller.scope_fingerprint:
+                raise StandardAPIError(403, "TRIAL_SCOPE_MISMATCH", "预览期间登录或授权已变化")
+
+        current_route = service.route_for(row["tenant_id"], "consumer")
+        route_ref = SimpleNamespace(
+            app_id=row["app_id"],
+            tenant_id=row["tenant_id"],
+            environment=row["environment"],
+            agent_id=current_route.agent_id
+            if current_route and current_route.app_id == row["app_id"]
+            else "",
+            agent_version_no=(
+                current_route.agent_version_no
+                if current_route and current_route.app_id == row["app_id"]
+                else 0
+            ),
+            revision=current_route.revision if current_route else 0,
+            key=f"consumer_service:{row['environment']}:{row['tenant_id']}",
+        )
+        draft = consumer_native_runtime.NativeConsumerTrial(
+            route=route_ref,
+            content={
+                "content": {
+                    "schema": consumer_documents.SCHEMA,
+                    "tenant_id": row["tenant_id"],
+                    "environment": row["environment"],
+                    "state": "published",
+                    "mode": "documents",
+                },
+                "knowledge_base_ids": dedup_kbs,
+                "live_order_status": bool(payload.live_order_status),
+                "live_billing_record": bool(payload.live_billing_record),
+                "callback_version": 6,
+                "instruction": payload.instruction,
+                "maximum_iterations": payload.maximum_iterations,
+                "opening_statement": "",
+                "suggested_questions": [],
+                "model": "",
+            },
+            question=payload.question,
+            source=SimpleNamespace(app_id=row["app_id"]),
+            draft=True,
+            authorize=authorize,
+        )
+        trial = context.runtime.start_trial(
+            caller.subject.b_user_id, payload.order_no, draft, language, run_context=caller
+        )
+        if trial is None:
+            raise StandardAPIError(429, "TRIAL_BUSY", "已有预览正在执行", retryable=True)
+        return {"trial_id": trial["diagnosis_id"], "status": trial["status"]}
+
     from aiops_diagnostics.gateway.routers.operator_run_logs import register as register_run_logs
 
     register_run_logs(app, context, service, session)
@@ -496,7 +629,7 @@ def _backfill_knowledge_grants(context, service):
     settings = context.settings
     grants = KnowledgeGrants(settings.database_file)
     for route in service.routes.all():
-        if route.entry != "consumer" or not route.active or route.engine != "dify":
+        if route.entry != "consumer" or not route.active or route.engine not in {"dify", "native"}:
             continue
         try:
             snapshot = context.agent_manager.store.version(

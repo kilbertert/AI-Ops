@@ -23,7 +23,12 @@ import yaml
 
 from aiops_diagnostics.common.private_files import write_private_text
 from aiops_diagnostics.consumer import consumer_documents, consumer_publication
-from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants, audience, require_owned
+from aiops_diagnostics.consumer.knowledge_access import (
+    KnowledgeGrants,
+    audience,
+    publication_libraries,
+    require_owned,
+)
 from aiops_diagnostics.dify import (
     DifyDslClient,
     DifyDslSource,
@@ -149,6 +154,7 @@ def remote_app_summary(service: Any, row: dict[str, Any]) -> dict[str, Any]:
     model = ""
     channel = "pending"
     channel_note = ""
+    engine = "node" if entry == "operator" else ("native" if app_id.startswith("native-") else "dify")
     try:
         state = _check_remote_outcome(
             run_remote_app_command(
@@ -159,6 +165,8 @@ def remote_app_summary(service: Any, row: dict[str, Any]) -> dict[str, Any]:
             )
         )
         route = state.get("route") or {}
+        if route and route.get("app_id") == app_id and route.get("engine"):
+            engine = str(route["engine"])
         published = bool(route and route.get("state") == "active" and route.get("app_id") == app_id)
         version_no = int(route["agent_version_no"]) if route and route.get("app_id") == app_id else None
         route_revision = int(route["revision"]) if route else 0
@@ -167,8 +175,15 @@ def remote_app_summary(service: Any, row: dict[str, Any]) -> dict[str, Any]:
             template = state.get("operator_manifest_template") or {}
             if isinstance(template, dict):
                 model = str((template.get("model") or {}).get("model_key") or "")
-        elif not state.get("channel_observed") and published:
-            channel_note = "已发布 · 尚未观察到线上流量（可随时对话验证）"
+        else:
+            snap = state.get("snapshot") or {}
+            if isinstance(snap, dict):
+                frozen = (
+                    snap.get("consumer_service") if isinstance(snap.get("consumer_service"), dict) else {}
+                )
+                model = str(frozen.get("model") or snap.get("model") or "")
+            if not state.get("channel_observed") and published:
+                channel_note = "已发布 · 尚未观察到线上流量（可随时对话验证）"
     except (auth.SetupRefused, SetupConflict):
         channel = "pending"
         channel_note = "远端节点状态暂时不可达"
@@ -179,6 +194,7 @@ def remote_app_summary(service: Any, row: dict[str, Any]) -> dict[str, Any]:
         "tenant_id": tenant_id,
         "tenant_name": tenant_name,
         "entry": entry,
+        "engine": engine,
         "agent_name": str(row.get("agent_name") or ""),
         "published": published,
         "version_no": version_no,
@@ -297,6 +313,252 @@ def remote_publish_operator_studio(
     }
 
 
+def remote_consumer_studio(service: Any, caller: Any, row: dict[str, Any]) -> dict[str, Any]:
+    """读取远端受管客户端客服原生工作台全量视图（ADR-0378，零 Dify 强依赖）。"""
+    from aiops_diagnostics.onboarding import consumer_prep
+
+    _ = caller
+    env = str(row["environment"])
+    tenant_id = str(row["tenant_id"])
+    app_id = str(row["app_id"])
+    env_name, tenant_name = auth.environment_display(service.context, env, tenant_id)
+    state = _check_remote_outcome(
+        run_remote_app_command(
+            service.context,
+            env,
+            "app-state",
+            {"environment": env, "tenant_id": tenant_id, "app_id": app_id, "entry": "consumer"},
+        )
+    )
+    route = state.get("route") or {}
+    snapshot = state.get("snapshot") if isinstance(state.get("snapshot"), dict) else {}
+    published = bool(route and route.get("state") == "active" and route.get("app_id") == app_id)
+    version_no = int(route["agent_version_no"]) if route and route.get("app_id") == app_id else None
+    route_revision = int(route["revision"]) if route else 0
+    engine = (
+        str(route["engine"])
+        if route and route.get("app_id") == app_id and route.get("engine")
+        else ("native" if app_id.startswith("native-") else "dify")
+    )
+    targets = json.loads(row.get("targets_json") or "{}")
+    if isinstance(state.get("app"), dict) and state["app"].get("targets_json"):
+        with contextlib.suppress(ValueError):
+            targets = json.loads(state["app"]["targets_json"])
+
+    workflow: dict[str, Any] = {}
+    if (
+        engine == "dify"
+        and not snapshot.get("workflow")
+        and not app_id.startswith("native-")
+        and service.settings.dify_console_base_url
+        and row.get("workspace_id")
+    ):
+        with contextlib.suppress(Exception):
+            source = DifyDslSource(
+                service.settings.dify_console_base_url,
+                app_id,
+                service.settings.dify_console_api_key,
+                row["workspace_id"],
+            )
+            workflow = workflow_content(DifyDslClient(source).export_dsl())
+
+    defaults = consumer_prep.extract_consumer_studio_defaults(
+        snapshot=snapshot,
+        workflow=workflow,
+        targets=targets,
+    )
+    granted_ids = set(state.get("granted_knowledge_base_ids") or [])
+    available_kbs: list[dict[str, Any]] = []
+    try:
+        owned = _remote_owned_libraries(service.context, tenant_id, env, granted_ids)
+        available_kbs = [
+            {
+                "id": r["knowledge_base_id"],
+                "name": r.get("name") or r["knowledge_base_id"],
+                "allowed": r["audience"] == "customer",
+            }
+            for r in owned
+        ]
+    except auth.SetupRefused:
+        available_kbs = []
+
+    channel_state = "connected" if state.get("channel_observed") else "pending"
+    channel_note = (
+        ""
+        if channel_state == "connected"
+        else ("已发布 · 尚未观察到线上流量（可随时对话验证）" if published else "")
+    )
+    return {
+        "managed": True,
+        "app_id": app_id,
+        "environment": env,
+        "environment_name": env_name,
+        "tenant_id": tenant_id,
+        "tenant_name": tenant_name,
+        "remote_managed": True,
+        "native_managed": app_id.startswith("native-"),
+        "engine": engine,
+        "published": published,
+        "version_no": version_no,
+        "route_revision": route_revision,
+        "instruction": defaults["instruction"],
+        "opening_statement": defaults["opening_statement"],
+        "suggested_questions": defaults["suggested_questions"],
+        "maximum_iterations": defaults["maximum_iterations"],
+        "knowledge_base_ids": defaults["knowledge_base_ids"],
+        "live_order_status": defaults["live_order_status"],
+        "live_billing_record": defaults["live_billing_record"],
+        "available_knowledge_bases": available_kbs,
+        "model": defaults["model"],
+        "channel": channel_state,
+        "channel_note": channel_note,
+    }
+
+
+def remote_publish_consumer_studio(
+    service: Any,
+    caller: Any,
+    row: dict[str, Any],
+    *,
+    revision: int,
+    instruction: str,
+    opening_statement: str,
+    suggested_questions: list[str],
+    maximum_iterations: int,
+    knowledge_base_ids: list[str],
+    live_order_status: bool,
+    live_billing_record: bool,
+) -> dict[str, Any]:
+    """零 Dify 远端原生客服直连发版：核验对客知识库授权后原子切换 ``engine="native"``（ADR-0378）。"""
+    env = str(row["environment"])
+    tenant_id = str(row["tenant_id"])
+    app_id = str(row["app_id"])
+    workspace_id = str(row.get("workspace_id") or "")
+
+    state = _check_remote_outcome(
+        run_remote_app_command(
+            service.context,
+            env,
+            "app-state",
+            {"environment": env, "tenant_id": tenant_id, "app_id": app_id, "entry": "consumer"},
+        )
+    )
+    route = state.get("route") or {}
+    current_rev = int(route["revision"]) if route else 0
+    if current_rev != revision:
+        raise SetupConflict("SETUP_ROUTE_CHANGED")
+
+    granted_ids = set(state.get("granted_knowledge_base_ids") or [])
+    if knowledge_base_ids:
+        owned = _remote_owned_libraries(service.context, tenant_id, env, granted_ids)
+        owned_ids = {r["knowledge_base_id"] for r in owned}
+        if any(kb not in owned_ids for kb in knowledge_base_ids):
+            raise auth.SetupRefused("CONSUMER_KNOWLEDGE_INVALID")
+        try:
+            require_owned(knowledge_base_ids, publication_libraries(owned))
+        except ValueError as exc:
+            raise auth.SetupRefused("CONSUMER_KNOWLEDGE_NOT_ALLOWED") from exc
+
+    prev_snap = state.get("snapshot") if isinstance(state.get("snapshot"), dict) else {}
+    prev_frozen = (
+        prev_snap.get("consumer_service") if isinstance(prev_snap.get("consumer_service"), dict) else {}
+    )
+    model_name = (
+        str(prev_frozen.get("model") or prev_snap.get("model") or "").strip() or "deepseek-v4-1-flash-261017"
+    )
+    targets = {
+        "knowledge_base_ids": list(knowledge_base_ids),
+        "live_order_status": bool(live_order_status),
+        "live_billing_record": bool(live_billing_record),
+        "photo_enabled": False,
+    }
+    consumer_snapshot = {
+        "engine": "native",
+        "model": model_name,
+        "consumer_service": {
+            "engine": "native",
+            "callback_version": 6,
+            "photo_enabled": False,
+            "content": {
+                "schema": consumer_documents.SCHEMA,
+                "tenant_id": tenant_id,
+                "environment": env,
+                "state": "published",
+                "mode": "documents",
+            },
+            "knowledge_base_ids": list(knowledge_base_ids),
+            "live_order_status": bool(live_order_status),
+            "live_billing_record": bool(live_billing_record),
+            "instruction": instruction,
+            "opening_statement": opening_statement,
+            "suggested_questions": list(suggested_questions),
+            "maximum_iterations": maximum_iterations,
+            "model": model_name,
+        },
+    }
+    agent_config = {
+        "agent_type": "customer",
+        "prompt": instruction.strip()[:8000],
+        "knowledge_base_ids": list(knowledge_base_ids),
+        "model": model_name,
+        "output_contract": "blocks-v1",
+        "opening_questions": [],
+        "quick_commands": [],
+        "opening_statement": opening_statement,
+        "suggested_questions": list(suggested_questions),
+        "allowed_tools": [],
+    }
+    outcome = _check_remote_outcome(
+        run_remote_app_command(
+            service.context,
+            env,
+            "app-publish",
+            {
+                "environment": env,
+                "tenant_id": tenant_id,
+                "app_id": app_id,
+                "workspace_id": workspace_id,
+                "entry": "consumer",
+                "engine": "native",
+                "agent_name": row.get("agent_name") or f"consumer-{app_id}",
+                "expected_revision": revision,
+                "actor": caller.user_id,
+                "snapshot": consumer_snapshot,
+                "workflow_id": "",
+                "agent_config": agent_config,
+                "key_content": "",
+                "targets_json": json.dumps(targets, ensure_ascii=False, sort_keys=True),
+            },
+        )
+    )
+    service.context.store.record_publish_audit(
+        app_id=app_id,
+        action="published",
+        reason_code="",
+        tenant_id=tenant_id,
+        business_entry="consumer",
+        agent_name=row.get("agent_name") or f"consumer-{app_id}",
+        company_user_id=caller.user_id,
+        company_username="",
+        dify_account_id="",
+        version_no=int(outcome["version_no"]),
+    )
+    return {
+        "app_id": app_id,
+        "engine": "native",
+        "version_no": int(outcome["version_no"]),
+        "route_revision": int(outcome["revision"]),
+        "published": True,
+        "instruction": instruction,
+        "opening_statement": opening_statement,
+        "suggested_questions": list(suggested_questions),
+        "maximum_iterations": maximum_iterations,
+        "knowledge_base_ids": list(knowledge_base_ids),
+        "live_order_status": bool(live_order_status),
+        "live_billing_record": bool(live_billing_record),
+    }
+
+
 def remote_status(service: Any, caller: Any, row: dict[str, Any]) -> dict[str, Any]:
     env = str(row["environment"])
     tenant_id = str(row["tenant_id"])
@@ -369,35 +631,47 @@ def remote_status(service: Any, caller: Any, row: dict[str, Any]) -> dict[str, A
     if isinstance(state.get("app"), dict) and state["app"].get("targets_json"):
         with contextlib.suppress(ValueError):
             targets = json.loads(state["app"]["targets_json"])
+    engine = (
+        str(route["engine"])
+        if route and route.get("app_id") == app_id and route.get("engine")
+        else ("native" if app_id.startswith("native-") else "dify")
+    )
     model = ""
     draft_sha256 = ""
-    knowledge_base_ids: list[str] = []
-    try:
-        doc = service.console._call(row["workspace_id"], "/console/api/apps/" + app_id)
-        if isinstance(doc, dict):
-            model = str((doc.get("model_config") or {}).get("model", {}).get("name") or "")
-    except Exception:  # noqa: BLE001
-        model = ""
-    try:
-        from aiops_diagnostics.onboarding import self_service_prepare as prepare
+    knowledge_base_ids: list[str] = list(targets.get("knowledge_base_ids") or [])
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("consumer_service"), dict):
+        frozen_cs = snapshot["consumer_service"]
+        model = str(frozen_cs.get("model") or snapshot.get("model") or "")
+        if isinstance(frozen_cs.get("knowledge_base_ids"), list):
+            knowledge_base_ids = [str(k) for k in frozen_cs["knowledge_base_ids"] if isinstance(k, str)]
+    if engine == "dify" and not app_id.startswith("native-") and service.settings.dify_console_base_url:
+        try:
+            doc = service.console._call(row["workspace_id"], "/console/api/apps/" + app_id)
+            if isinstance(doc, dict):
+                model = str((doc.get("model_config") or {}).get("model", {}).get("name") or "") or model
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from aiops_diagnostics.onboarding import self_service_prepare as prepare
 
-        source = DifyDslSource(
-            service.settings.dify_console_base_url,
-            app_id,
-            service.settings.dify_console_api_key,
-            row["workspace_id"],
-        )
-        workflow = workflow_content(DifyDslClient(source).export_dsl())
-        draft_sha256 = consumer_publication.workflow_of(workflow)
-        knowledge_base_ids = list(prepare.consumer_source_ids({"workflow": workflow}))
-    except Exception:  # noqa: BLE001
-        draft_sha256 = ""
+            source = DifyDslSource(
+                service.settings.dify_console_base_url,
+                app_id,
+                service.settings.dify_console_api_key,
+                row["workspace_id"],
+            )
+            workflow = workflow_content(DifyDslClient(source).export_dsl())
+            draft_sha256 = consumer_publication.workflow_of(workflow)
+            knowledge_base_ids = list(prepare.consumer_source_ids({"workflow": workflow}))
+        except Exception:  # noqa: BLE001
+            draft_sha256 = ""
     channel_obj = {
         "state": channel_state,
         "note": "" if channel_state == "connected" else "已发布 · 尚未观察到线上流量（可随时对话验证）",
     }
     return {
         **common,
+        "engine": engine,
         "published_prompt": "",
         "published_tools": [],
         "model": model,
@@ -742,6 +1016,7 @@ def remote_change_version(
     return {
         "app_id": app_id,
         "entry": entry,
+        **({"engine": str(outcome["engine"])} if outcome.get("engine") else {}),
         "revision": int(outcome["revision"]),
         "state": str(outcome["state"]),
         "version_no": int(outcome["version_no"]),

@@ -44,10 +44,14 @@ from aiops_diagnostics.dify import (
 from aiops_diagnostics.dify import (
     declared_dataset_ids as _declared_dataset_ids,
 )
-from aiops_diagnostics.execution import execution_manifest, node_publication
+from aiops_diagnostics.execution import chat_execution, execution_manifest, node_publication
 from aiops_diagnostics.execution.agent_runs import AgentRunStore
-from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-from aiops_diagnostics.onboarding import operator_prep, remote_app_management
+from aiops_diagnostics.execution.chat_route_bindings import (
+    ENGINE_NATIVE,
+    ChatRouteBindingStore,
+    RouteBindingError,
+)
+from aiops_diagnostics.onboarding import consumer_prep, operator_prep, remote_app_management
 from aiops_diagnostics.onboarding import self_service_config as config
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding import self_service_prepare as prepare
@@ -324,6 +328,11 @@ class SelfService:
         published = bool(route and route.active and route.app_id == app_id)
         version_no = route.agent_version_no if route and route.app_id == app_id else None
         route_revision = route.revision if route else 0
+        engine = (
+            route.engine
+            if route and route.app_id == app_id and route.engine
+            else ("node" if entry == "operator" else ("native" if app_id.startswith("native-") else "dify"))
+        )
         channel = self._channel_state(tenant_id, entry)
         model = ""
         if entry == "operator":
@@ -337,7 +346,10 @@ class SelfService:
                 snap = self.context.agent_manager.store.version(
                     route.agent_id, tenant_id, route.agent_version_no
                 ).snapshot
-                model = str(snap.get("model") or "")
+                frozen = (
+                    snap.get("consumer_service") if isinstance(snap.get("consumer_service"), dict) else {}
+                )
+                model = str(frozen.get("model") or snap.get("model") or "")
         return {
             "app_id": app_id,
             "environment": self.settings.environment,
@@ -345,6 +357,7 @@ class SelfService:
             "tenant_id": tenant_id,
             "tenant_name": tenant_name,
             "entry": entry,
+            "engine": engine,
             "agent_name": row["agent_name"],
             "published": published,
             "version_no": version_no,
@@ -599,6 +612,403 @@ class SelfService:
                 "published_tools": list(tools),
             }
 
+    # ── 客户端客服原生工作台（ADR-0378） ─────────────────────────────────
+
+    def _resolve_or_init_consumer_row(
+        self,
+        caller,
+        *,
+        app_id: str | None = None,
+        environment: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict:
+        req_app_id = (app_id or "").strip()
+        caller_env = str(getattr(caller, "environment", "") or self.settings.environment)
+        req_env = (environment or "").strip()
+        req_tenant = (tenant_id or "").strip()
+
+        if req_app_id:
+            existing = self.managed(req_app_id)
+            if existing is not None:
+                row = self.authorize_app(caller, req_app_id)
+                if row["entry"] != "consumer":
+                    raise auth.SetupRefused("SETUP_SOURCE_NOT_CONSUMER")
+                if req_env and req_env != caller_env:
+                    raise auth.SetupRefused("SETUP_ENVIRONMENT_MISMATCH")
+                if req_tenant and req_tenant != row["tenant_id"]:
+                    raise auth.SetupRefused("SETUP_TENANT_FORBIDDEN")
+                return row
+            if not req_app_id.startswith("native-consumer-"):
+                raise auth.SetupRefused("SETUP_APP_NOT_MANAGED")
+
+        target_env, allowed_tenants = self._authorized_studio_scope(
+            caller, req_env or None, req_tenant or None
+        )
+        if req_tenant:
+            target_tenant = req_tenant
+        elif not caller.platform and caller.tenant_id and caller.tenant_id != "-1":
+            target_tenant = caller.tenant_id
+        elif len(allowed_tenants) == 1:
+            target_tenant = next(iter(allowed_tenants))
+        else:
+            raise auth.SetupRefused("SETUP_TENANT_REQUIRED")
+
+        if req_app_id and req_app_id != consumer_prep.native_consumer_app_id(target_env, target_tenant):
+            raise auth.SetupRefused("SETUP_APP_NOT_MANAGED")
+
+        local_env = str(self.settings.execution_environment)
+        control_env = str(self.settings.environment)
+        storage_env = local_env if target_env == control_env else target_env
+
+        if not req_app_id:
+            if target_env == control_env:
+                active_route = self.route_for(target_tenant, "consumer")
+                if active_route and active_route.app_id:
+                    routed_row = self.managed(active_route.app_id)
+                    if routed_row and routed_row["entry"] == "consumer":
+                        return self.authorize_app(caller, routed_row["app_id"])
+            for row in self.store.apps(entry="consumer"):
+                row_env = str(row.get("environment") or "").strip() or local_env
+                if row_env == storage_env and row["tenant_id"] == target_tenant:
+                    return self.authorize_app(caller, row["app_id"])
+
+        workspace_id = ""
+        with contextlib.suppress(DifyWorkspaceError, ValueError):
+            workspace_id = DifyWorkspaces(self.settings.database_file).resolve(target_tenant, target_env)
+        prepared = consumer_prep.prepare_native_consumer(
+            self.settings.database_file,
+            environment=storage_env,
+            tenant_id=target_tenant,
+            actor=caller.user_id,
+            workspace_id=workspace_id,
+        )
+        return self.authorize_app(caller, prepared["app_id"])
+
+    def _default_native_consumer_model(self, fallback: str = "") -> str:
+        if fallback:
+            return fallback
+        with contextlib.suppress(Exception):
+            from aiops_diagnostics.common.config import Settings
+
+            provider = Settings.from_config(self.settings.server_config_file).agent.select_provider(None)
+            if provider.model:
+                return provider.model
+        return "deepseek-v4-1-flash-261017"
+
+    def consumer_studio(
+        self,
+        caller,
+        *,
+        app_id: str | None = None,
+        environment: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict:
+        """读取或零 Dify 初始化客户端客服原生工作台全量视图（兼容 UUID 与 ``native-consumer-*``）。"""
+        row = self._resolve_or_init_consumer_row(
+            caller, app_id=app_id, environment=environment, tenant_id=tenant_id
+        )
+        if self.is_remote_app(row):
+            return remote_app_management.remote_consumer_studio(self, caller, row)
+
+        tenant_id_val = row["tenant_id"]
+        app_id_val = row["app_id"]
+        env_name, tenant_name = auth.environment_display(
+            self.context, self.settings.environment, tenant_id_val
+        )
+        route = self.route_for(tenant_id_val, "consumer")
+        published = bool(route and route.active and route.app_id == app_id_val)
+        version_no = route.agent_version_no if route and route.app_id == app_id_val else None
+        route_revision = route.revision if route else 0
+        engine = (
+            route.engine
+            if route and route.app_id == app_id_val and route.engine
+            else ("native" if app_id_val.startswith("native-") else "dify")
+        )
+        snapshot: dict = {}
+        if route and route.app_id == app_id_val and route.agent_id and route.agent_version_no:
+            with contextlib.suppress(Exception):
+                snapshot = self.context.agent_manager.store.version(
+                    route.agent_id, tenant_id_val, route.agent_version_no
+                ).snapshot
+
+        workflow: dict = {}
+        if (
+            engine == "dify"
+            and not snapshot.get("workflow")
+            and not app_id_val.startswith("native-")
+            and self.settings.dify_console_base_url
+            and row.get("workspace_id")
+        ):
+            with contextlib.suppress(Exception):
+                source = DifyDslSource(
+                    self.settings.dify_console_base_url,
+                    app_id_val,
+                    self.settings.dify_console_api_key,
+                    row["workspace_id"],
+                )
+                workflow = workflow_content(DifyDslClient(source).export_dsl())
+
+        targets = json.loads(row.get("targets_json") or "{}")
+        defaults = consumer_prep.extract_consumer_studio_defaults(
+            snapshot=snapshot,
+            workflow=workflow,
+            targets=targets,
+        )
+        available_kbs: list[dict] = []
+        with contextlib.suppress(auth.SetupRefused):
+            available_kbs = list(self.knowledge(caller, app_id_val).get("libraries") or [])
+        channel = self._channel_state(tenant_id_val, "consumer")
+        return {
+            "managed": True,
+            "app_id": app_id_val,
+            "environment": self.settings.environment,
+            "environment_name": env_name,
+            "tenant_id": tenant_id_val,
+            "tenant_name": tenant_name,
+            "remote_managed": False,
+            "native_managed": app_id_val.startswith("native-"),
+            "engine": engine,
+            "published": published,
+            "version_no": version_no,
+            "route_revision": route_revision,
+            "instruction": defaults["instruction"],
+            "opening_statement": defaults["opening_statement"],
+            "suggested_questions": defaults["suggested_questions"],
+            "maximum_iterations": defaults["maximum_iterations"],
+            "knowledge_base_ids": defaults["knowledge_base_ids"],
+            "live_order_status": defaults["live_order_status"],
+            "live_billing_record": defaults["live_billing_record"],
+            "available_knowledge_bases": available_kbs,
+            "model": self._default_native_consumer_model(defaults["model"]),
+            "channel": channel["state"],
+            "channel_note": channel.get("note") or "",
+        }
+
+    def publish_consumer_studio(
+        self,
+        caller,
+        *,
+        app_id: str,
+        revision: int,
+        instruction: str,
+        opening_statement: str,
+        suggested_questions: list[str],
+        maximum_iterations: int,
+        knowledge_base_ids: list[str],
+        live_order_status: bool,
+        live_billing_record: bool,
+    ) -> dict:
+        """零 Dify 原生客服直连发版：冻结快照写入 ``agent_versions`` 并原子切换 ``engine="native"``。"""
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise auth.SetupRefused("CONSUMER_INSTRUCTION_REQUIRED")
+        if len(instruction) > 16000:
+            raise auth.SetupRefused("CONSUMER_INSTRUCTION_TOO_LONG")
+        if type(maximum_iterations) is not int or not 1 <= maximum_iterations <= 8:
+            raise auth.SetupRefused("CONSUMER_ITERATIONS_INVALID")
+
+        cleaned_opening = (opening_statement or "").strip()[:2000]
+        cleaned_questions = [q.strip()[:200] for q in (suggested_questions or []) if q.strip()][:10]
+        dedup_kbs = list(dict.fromkeys(knowledge_base_ids or []))
+
+        with self.lock:
+            row = self.authorize_app(caller, app_id)
+            if row["entry"] != "consumer":
+                raise auth.SetupRefused("SETUP_SOURCE_NOT_CONSUMER")
+            if self.is_remote_app(row):
+                return remote_app_management.remote_publish_consumer_studio(
+                    self,
+                    caller,
+                    row,
+                    revision=revision,
+                    instruction=instruction,
+                    opening_statement=cleaned_opening,
+                    suggested_questions=cleaned_questions,
+                    maximum_iterations=maximum_iterations,
+                    knowledge_base_ids=dedup_kbs,
+                    live_order_status=bool(live_order_status),
+                    live_billing_record=bool(live_billing_record),
+                )
+
+            tenant_id = row["tenant_id"]
+            exec_env = self.settings.execution_environment
+            current = self.route_for(tenant_id, "consumer")
+            if (current.revision if current else 0) != revision:
+                raise SetupConflict("SETUP_ROUTE_CHANGED")
+
+            file_bindings = chat_execution.load_bindings(
+                str(getattr(self.settings, "chat_execution_bindings_file", "") or "")
+            )
+            route_key = f"{SCENARIO_CONSUMER}:{exec_env}:{tenant_id}"
+            if any(item.key == route_key for item in file_bindings):
+                raise SetupConflict("CHAT_ROUTE_BINDING_COLLIDES_WITH_FILE")
+
+            if dedup_kbs:
+                from aiops_diagnostics.consumer.consumer_knowledge import owned_libraries
+                from aiops_diagnostics.consumer.knowledge_access import publication_libraries, require_owned
+
+                try:
+                    owned = owned_libraries(self.context.runtime, tenant_id, app_id)
+                except ValueError as exc:
+                    raise auth.SetupRefused("CONSUMER_KNOWLEDGE_INVALID") from exc
+                owned_ids = {r["knowledge_base_id"] for r in owned}
+                if any(kb not in owned_ids for kb in dedup_kbs):
+                    raise auth.SetupRefused("CONSUMER_KNOWLEDGE_INVALID")
+                try:
+                    require_owned(dedup_kbs, publication_libraries(owned))
+                except ValueError as exc:
+                    raise auth.SetupRefused("CONSUMER_KNOWLEDGE_NOT_ALLOWED") from exc
+
+            from aiops_diagnostics.consumer import consumer_documents
+            from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
+
+            agent_store = self.context.agent_manager.store
+            agent = None
+            if current and current.app_id == app_id and current.agent_id:
+                with contextlib.suppress(Exception):
+                    agent = agent_store.get(current.agent_id, tenant_id)
+            if agent is None:
+                agent = next(
+                    (a for a in agent_store.list(tenant_id) if a.name == row["agent_name"]),
+                    None,
+                )
+
+            prev_model = ""
+            if current and current.app_id == app_id and current.agent_id and current.agent_version_no:
+                with contextlib.suppress(Exception):
+                    prev_snap = agent_store.version(
+                        current.agent_id, tenant_id, current.agent_version_no
+                    ).snapshot
+                    prev_cs = prev_snap.get("consumer_service") or {}
+                    prev_model = str(prev_cs.get("model") or prev_snap.get("model") or "")
+            model_name = self._default_native_consumer_model(prev_model)
+
+            agent_cfg = AgentConfig(
+                agent_type="customer",
+                prompt=instruction.strip()[:8000],
+                knowledge_base_ids=tuple(dedup_kbs),
+                model=model_name,
+                output_contract="blocks-v1",
+                opening_statement=cleaned_opening,
+                suggested_questions=tuple(cleaned_questions),
+            )
+            if agent is None:
+                agent = agent_store.create(
+                    tenant_id,
+                    row["agent_name"],
+                    "Native consumer studio agent",
+                    agent_cfg,
+                    caller.user_id,
+                )
+            else:
+                if agent.status == "published":
+                    agent = agent_store.fork_draft(agent.agent_id, tenant_id, agent.revision)
+                agent = agent_store.update(
+                    agent.agent_id,
+                    tenant_id,
+                    agent.revision,
+                    name=agent.name,
+                    description=agent.description or "Native consumer studio agent",
+                    config=agent_cfg,
+                )
+
+            snapshot = {
+                "app_id": app_id,
+                "workspace_id": row.get("workspace_id") or "",
+                "workflow_id": "",
+                "engine": ENGINE_NATIVE,
+                "model": model_name,
+                "consumer_service": {
+                    "engine": ENGINE_NATIVE,
+                    "callback_version": 6,
+                    "photo_enabled": False,
+                    "content": {
+                        "schema": consumer_documents.SCHEMA,
+                        "tenant_id": tenant_id,
+                        "environment": exec_env,
+                        "state": "published",
+                        "mode": "documents",
+                    },
+                    "knowledge_base_ids": dedup_kbs,
+                    "live_order_status": bool(live_order_status),
+                    "live_billing_record": bool(live_billing_record),
+                    "instruction": instruction,
+                    "opening_statement": cleaned_opening,
+                    "suggested_questions": cleaned_questions,
+                    "maximum_iterations": maximum_iterations,
+                    "model": model_name,
+                },
+            }
+            chat_execution.validate_consumer_snapshot(
+                snapshot,
+                app_id=app_id,
+                workflow_id="",
+                tenant_id=tenant_id,
+                environment=exec_env,
+                engine=ENGINE_NATIVE,
+            )
+            version = agent_store.publish(agent.agent_id, tenant_id, agent.revision, snapshot, caller.user_id)
+            try:
+                updated = self.routes.publish(
+                    environment=exec_env,
+                    tenant_id=tenant_id,
+                    entry="consumer",
+                    scenario=SCENARIO_CONSUMER,
+                    engine=ENGINE_NATIVE,
+                    agent_id=agent.agent_id,
+                    agent_version_no=version.version_no,
+                    app_id=app_id,
+                    workflow_id="",
+                    workflow_key_ref="",
+                    expected_revision=revision,
+                    updated_by=caller.user_id,
+                    source_agent_name=row["agent_name"],
+                )
+            except RouteBindingError as exc:
+                raise SetupConflict(exc.code) from exc
+
+            self.store.register(
+                app_id=app_id,
+                tenant_id=tenant_id,
+                workspace_id=row.get("workspace_id") or "",
+                agent_name=row["agent_name"],
+                profile_id="",
+                actor=caller.user_id,
+                entry="consumer",
+                environment=exec_env,
+                targets={
+                    "knowledge_base_ids": dedup_kbs,
+                    "live_order_status": bool(live_order_status),
+                    "live_billing_record": bool(live_billing_record),
+                    "photo_enabled": False,
+                },
+            )
+            self.context.store.record_publish_audit(
+                app_id=app_id,
+                action="published",
+                reason_code="",
+                tenant_id=tenant_id,
+                business_entry="consumer",
+                agent_name=row["agent_name"],
+                company_user_id=caller.user_id,
+                company_username="",
+                dify_account_id="",
+                version_no=version.version_no,
+            )
+            return {
+                "app_id": app_id,
+                "engine": ENGINE_NATIVE,
+                "version_no": version.version_no,
+                "route_revision": updated.revision,
+                "published": True,
+                "instruction": instruction,
+                "opening_statement": cleaned_opening,
+                "suggested_questions": cleaned_questions,
+                "maximum_iterations": maximum_iterations,
+                "knowledge_base_ids": dedup_kbs,
+                "live_order_status": bool(live_order_status),
+                "live_billing_record": bool(live_billing_record),
+            }
+
     # ── 状态 ──────────────────────────────────────────────────────────
 
     def status(self, caller, app_id: str):
@@ -654,34 +1064,58 @@ class SelfService:
     def _consumer_status(self, caller, row):
         targets = json.loads(row.get("targets_json") or "{}")
         route = self.route_for(row["tenant_id"], "consumer")
+        engine = (
+            route.engine
+            if route and route.app_id == row["app_id"] and route.engine
+            else ("native" if row["app_id"].startswith("native-") else "dify")
+        )
         model = ""
         draft_sha256 = ""
-        knowledge_base_ids = []
-        try:
-            doc = self.console._call(row["workspace_id"], "/console/api/apps/" + row["app_id"])
-            if isinstance(doc, dict):
-                model = str((doc.get("model_config") or {}).get("model", {}).get("name") or "")
-        except Exception:  # noqa: BLE001 - 读模型名失败只降级展示
-            model = ""
-        try:
-            from aiops_diagnostics.consumer import consumer_publication
+        knowledge_base_ids = list(targets.get("knowledge_base_ids") or [])
+        if route and route.app_id == row["app_id"] and route.agent_id and route.agent_version_no:
+            with contextlib.suppress(Exception):
+                snap = self.context.agent_manager.store.version(
+                    route.agent_id, row["tenant_id"], route.agent_version_no
+                ).snapshot
+                frozen_cs = (
+                    snap.get("consumer_service") if isinstance(snap.get("consumer_service"), dict) else {}
+                )
+                model = str(frozen_cs.get("model") or snap.get("model") or "")
+                if isinstance(frozen_cs.get("knowledge_base_ids"), list):
+                    knowledge_base_ids = [
+                        str(k) for k in frozen_cs["knowledge_base_ids"] if isinstance(k, str)
+                    ]
+        if (
+            engine == "dify"
+            and not row["app_id"].startswith("native-")
+            and self.settings.dify_console_base_url
+        ):
+            try:
+                doc = self.console._call(row["workspace_id"], "/console/api/apps/" + row["app_id"])
+                if isinstance(doc, dict):
+                    model = str((doc.get("model_config") or {}).get("model", {}).get("name") or "") or model
+            except Exception:  # noqa: BLE001 - 读模型名失败只降级展示
+                pass
+            try:
+                from aiops_diagnostics.consumer import consumer_publication
 
-            source = DifyDslSource(
-                self.settings.dify_console_base_url,
-                row["app_id"],
-                self.settings.dify_console_api_key,
-                row["workspace_id"],
-            )
-            workflow = workflow_content(DifyDslClient(source).export_dsl())
-            draft_sha256 = consumer_publication.workflow_of(workflow)
-            knowledge_base_ids = list(prepare.consumer_source_ids({"workflow": workflow}))
-        except Exception:  # noqa: BLE001 - 读不到草稿摘要只降级展示（发布时会拒绝缺摘要的客户端发布）
-            draft_sha256 = ""
+                source = DifyDslSource(
+                    self.settings.dify_console_base_url,
+                    row["app_id"],
+                    self.settings.dify_console_api_key,
+                    row["workspace_id"],
+                )
+                workflow = workflow_content(DifyDslClient(source).export_dsl())
+                draft_sha256 = consumer_publication.workflow_of(workflow)
+                knowledge_base_ids = list(prepare.consumer_source_ids({"workflow": workflow}))
+            except Exception:  # noqa: BLE001 - 读不到草稿摘要只降级展示（发布时会拒绝缺摘要的客户端发布）
+                draft_sha256 = ""
         channel = self._channel_state(row["tenant_id"], "consumer")
         published = bool(route and route.active and route.app_id == row["app_id"])
         return {
             "managed": True,
             "entry": "consumer",
+            "engine": engine,
             "app_id": row["app_id"],
             "platform": caller.platform,
             "model": model,
@@ -1002,15 +1436,47 @@ class SelfService:
                         self.context, outcome, binding, t, revision, register_source=True
                     )
                 else:
-                    from aiops_diagnostics.publication.route_advancement import advance_route_binding
-
-                    advance_route_binding(
-                        self.context,
-                        outcome,
-                        DifyAppBinding(row["tenant_id"], "consumer", app_id, row["agent_name"]),
-                        initiator=(caller.user_id, "", ""),
-                        expected_revision=revision,
+                    frozen_cs = snapshot.get("consumer_service")
+                    is_native_snap = snapshot.get("engine") == ENGINE_NATIVE or (
+                        isinstance(frozen_cs, dict) and frozen_cs.get("engine") == ENGINE_NATIVE
                     )
+                    if is_native_snap:
+                        chat_execution.validate_consumer_snapshot(
+                            snapshot,
+                            app_id=app_id,
+                            workflow_id="",
+                            tenant_id=current.tenant_id,
+                            environment=current.environment,
+                            engine=ENGINE_NATIVE,
+                        )
+                        try:
+                            self.routes.publish(
+                                environment=current.environment,
+                                tenant_id=current.tenant_id,
+                                entry="consumer",
+                                scenario=current.scenario,
+                                engine=ENGINE_NATIVE,
+                                agent_id=current.agent_id,
+                                agent_version_no=version,
+                                app_id=app_id,
+                                workflow_id="",
+                                workflow_key_ref="",
+                                expected_revision=revision,
+                                updated_by=caller.user_id,
+                                source_agent_name=row["agent_name"],
+                            )
+                        except RouteBindingError as exc:
+                            raise SetupConflict(exc.code) from exc
+                    else:
+                        from aiops_diagnostics.publication.route_advancement import advance_route_binding
+
+                        advance_route_binding(
+                            self.context,
+                            outcome,
+                            DifyAppBinding(row["tenant_id"], "consumer", app_id, row["agent_name"]),
+                            initiator=(caller.user_id, "", ""),
+                            expected_revision=revision,
+                        )
                 retired = self.route_for(row["tenant_id"], row["entry"])
                 action = "restored"
                 version_no = version
@@ -1026,6 +1492,7 @@ class SelfService:
             return {
                 "app_id": app_id,
                 "entry": row["entry"],
+                "engine": retired.engine,
                 "revision": retired.revision,
                 "state": retired.state,
                 "version_no": version_no,

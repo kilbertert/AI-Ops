@@ -490,19 +490,33 @@ def _require_workflow_trial_result(
     ):
         return
     if located is not None and located.kind == "service_trial":
+        trial_ctx = context.dify_run_store.context(located.run_id)
         if located.data_kind == "agent":
-            from aiops_diagnostics.consumer.consumer_agent import order_ids
+            from aiops_diagnostics.consumer.consumer_agent import order_ids, used_knowledge
 
-            for order in order_ids(context.dify_run_store.context(located.run_id)):
+            for order in order_ids(trial_ctx):
                 _require_visible_order(context, caller, order, order_authorization_fn=order_authorization_fn)
+        else:
+            used_knowledge = None
         if trial["order_no"]:
             _require_visible_order(
                 context, caller, trial["order_no"], order_authorization_fn=order_authorization_fn
             )
-        if not located.order_no and report.get("callback_version", 1) >= 3:
+        selected_kbs = report.get("knowledge_base_ids") or []
+        cb_version = report.get("callback_version", 1)
+        need_kb_check = (
+            cb_version >= 3
+            and (not located.order_no or (used_knowledge is not None and used_knowledge(trial_ctx)))
+            and (
+                bool(selected_kbs)
+                or cb_version < 6
+                or (used_knowledge is not None and used_knowledge(trial_ctx))
+            )
+        )
+        if need_kb_check:
             try:
                 consumer_knowledge_selection.require_owned(
-                    report.get("knowledge_base_ids", []),
+                    selected_kbs,
                     consumer_knowledge.owned_libraries(
                         context.runtime, caller.effective_tenant_id, located.app_id
                     ),

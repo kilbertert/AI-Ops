@@ -3,17 +3,209 @@
 import copy
 import hashlib
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urlencode
 
 from aiops_diagnostics.consumer import agent_contract as flow
-from aiops_diagnostics.consumer.consumer_publication import workflow_of
-from aiops_diagnostics.dify import DifyWorkspaces, workflow_content
+from aiops_diagnostics.consumer.consumer_publication import answer_model, answer_prompt, flags_of, workflow_of
+from aiops_diagnostics.dify import DifyWorkspaces, SelfServiceStore, workflow_content
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.onboarding import candidate_knowledge, self_service_config, self_service_prepare
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding.knowledge_connection import binding as connection_binding
+
+DEFAULT_NATIVE_CONSUMER_ITERATIONS = 6
+
+
+def native_consumer_app_id(environment: str, tenant_id: str) -> str:
+    """生成零 Dify 原生客服确定性标识 ``native-consumer-<env>-<tenant>``（ADR-0378）。"""
+    raw = f"{environment}-{tenant_id}".lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "-", raw).strip("-_") or "default"
+    if len(slug) > 64:
+        digest = hashlib.sha256(f"{environment}:{tenant_id}".encode()).hexdigest()[:12]
+        slug = f"{slug[:51].rstrip('-_')}-{digest}"
+    return f"native-consumer-{slug}"
+
+
+def prepare_native_consumer(
+    database_file: Path,
+    *,
+    environment: str,
+    tenant_id: str,
+    actor: str,
+    workspace_id: str = "",
+    knowledge_base_ids: list[str] | None = None,
+    live_order_status: bool = True,
+    live_billing_record: bool = True,
+) -> dict[str, Any]:
+    """零 Dify 依赖初始化新租户客户端客服受管登记（幂等，不覆盖既有 UUID/原生绑定）。"""
+    store = SelfServiceStore(database_file)
+    existing = next(
+        (
+            r
+            for r in store.apps(entry="consumer")
+            if r["tenant_id"] == tenant_id and str(r.get("environment") or "") == environment
+        ),
+        None,
+    )
+    if existing is not None:
+        targets = json.loads(existing.get("targets_json") or "{}")
+        return {
+            "app_id": existing["app_id"],
+            "agent_name": existing["agent_name"],
+            "workspace_id": existing.get("workspace_id") or "",
+            "instruction": flow.INSTRUCTION,
+            "opening_statement": "",
+            "suggested_questions": [],
+            "maximum_iterations": DEFAULT_NATIVE_CONSUMER_ITERATIONS,
+            "knowledge_base_ids": list(targets.get("knowledge_base_ids") or []),
+            "live_order_status": bool(targets.get("live_order_status", True)),
+            "live_billing_record": bool(targets.get("live_billing_record", True)),
+            "native_managed": str(existing["app_id"]).startswith("native-"),
+            "created": False,
+        }
+    app_id = native_consumer_app_id(environment, tenant_id)
+    agent_name = "consumer-" + app_id
+    targets_payload = {
+        "knowledge_base_ids": list(knowledge_base_ids or []),
+        "live_order_status": bool(live_order_status),
+        "live_billing_record": bool(live_billing_record),
+        "photo_enabled": False,
+    }
+    store.register(
+        app_id=app_id,
+        tenant_id=tenant_id,
+        workspace_id=workspace_id,
+        agent_name=agent_name,
+        profile_id="",
+        actor=actor,
+        entry="consumer",
+        environment=environment,
+        targets=targets_payload,
+    )
+    return {
+        "app_id": app_id,
+        "agent_name": agent_name,
+        "workspace_id": workspace_id,
+        "instruction": flow.INSTRUCTION,
+        "opening_statement": "",
+        "suggested_questions": [],
+        "maximum_iterations": DEFAULT_NATIVE_CONSUMER_ITERATIONS,
+        "knowledge_base_ids": targets_payload["knowledge_base_ids"],
+        "live_order_status": targets_payload["live_order_status"],
+        "live_billing_record": targets_payload["live_billing_record"],
+        "native_managed": True,
+        "created": True,
+    }
+
+
+def extract_consumer_studio_defaults(
+    *,
+    snapshot: dict[str, Any] | None = None,
+    workflow: dict[str, Any] | None = None,
+    targets: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """从原生快照、历史 Dify Workflow 或默认模板提取客户端客服工作台表单字段。"""
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    frozen = snap.get("consumer_service") if isinstance(snap.get("consumer_service"), dict) else {}
+    wf = (
+        workflow
+        if isinstance(workflow, dict) and workflow
+        else (snap.get("workflow") if isinstance(snap.get("workflow"), dict) else {})
+    )
+    tgt = targets if isinstance(targets, dict) else {}
+
+    # 1. 已发布原生快照优先
+    if snap.get("engine") == "native" or frozen.get("engine") == "native":
+        raw_iter = frozen.get("maximum_iterations", DEFAULT_NATIVE_CONSUMER_ITERATIONS)
+        max_iter = (
+            raw_iter if type(raw_iter) is int and 1 <= raw_iter <= 8 else DEFAULT_NATIVE_CONSUMER_ITERATIONS
+        )
+        raw_qs = frozen.get("suggested_questions")
+        suggested = (
+            [str(q) for q in raw_qs if isinstance(q, str) and q.strip()][:10]
+            if isinstance(raw_qs, list)
+            else []
+        )
+        return {
+            "instruction": str(frozen.get("instruction") or flow.INSTRUCTION),
+            "opening_statement": str(frozen.get("opening_statement") or ""),
+            "suggested_questions": suggested,
+            "maximum_iterations": max_iter,
+            "knowledge_base_ids": [
+                str(k) for k in (frozen.get("knowledge_base_ids") or []) if isinstance(k, str)
+            ],
+            "live_order_status": bool(frozen.get("live_order_status", True)),
+            "live_billing_record": bool(frozen.get("live_billing_record", True)),
+            "model": str(frozen.get("model") or snap.get("model") or ""),
+        }
+
+    # 2. 兼容历史 Dify Workflow 快照 / 草稿提取
+    instruction = ""
+    max_iter = DEFAULT_NATIVE_CONSUMER_ITERATIONS
+    opening_statement = ""
+    suggested_questions: list[str] = []
+    model = str(snap.get("model") or "")
+    kb_ids: list[str] = [str(k) for k in (frozen.get("knowledge_base_ids") or []) if isinstance(k, str)]
+    live_status = (
+        bool(frozen["live_order_status"])
+        if "live_order_status" in frozen
+        else bool(tgt.get("live_order_status", True))
+    )
+    live_billing = (
+        bool(frozen["live_billing_record"])
+        if "live_billing_record" in frozen
+        else bool(tgt.get("live_billing_record", True))
+    )
+
+    if wf:
+        nodes = (wf.get("graph") or {}).get("nodes") or []
+        for node in nodes:
+            data = node.get("data") or {}
+            if data.get("type") == "agent":
+                params = data.get("agent_parameters") or {}
+                inst = (params.get("instruction") or {}).get("value")
+                if isinstance(inst, str) and inst.strip():
+                    instruction = inst[:16000]
+                it = (params.get("maximum_iterations") or {}).get("value")
+                if type(it) is int and 1 <= it <= 8:
+                    max_iter = it
+                break
+        if not instruction:
+            instruction = answer_prompt({"workflow": wf})
+        if not model:
+            model = answer_model({"workflow": wf})
+        features = wf.get("features") if isinstance(wf.get("features"), dict) else {}
+        if isinstance(features.get("opening_statement"), str):
+            opening_statement = features["opening_statement"][:2000]
+        if isinstance(features.get("suggested_questions"), list):
+            suggested_questions = [
+                str(q)[:200] for q in features["suggested_questions"] if isinstance(q, str) and q.strip()
+            ][:10]
+        if not kb_ids:
+            kb_ids = list(self_service_prepare.consumer_source_ids({"workflow": wf}))
+        if "live_order_status" not in frozen and "live_billing_record" not in frozen:
+            wf_flags = flags_of(wf)
+            if wf.get("environment_variables"):
+                live_status = bool(wf_flags.get("live_order_status"))
+                live_billing = bool(wf_flags.get("live_billing_record"))
+
+    if not kb_ids and isinstance(tgt.get("knowledge_base_ids"), list):
+        kb_ids = [str(k) for k in tgt["knowledge_base_ids"] if isinstance(k, str)]
+
+    return {
+        "instruction": instruction.strip() or flow.INSTRUCTION,
+        "opening_statement": opening_statement,
+        "suggested_questions": suggested_questions,
+        "maximum_iterations": max_iter,
+        "knowledge_base_ids": kb_ids,
+        "live_order_status": live_status,
+        "live_billing_record": live_billing,
+        "model": model,
+    }
 
 
 def sources(context, caller, app_id=None):

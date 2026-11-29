@@ -91,7 +91,8 @@ MAX_BINDINGS_BYTES = 262144
 #: 也不存在"节点失败就试 Dify"（ADR-0079：一次请求只有一个模型循环，无故障自动跨路线回落）。
 ENGINE_NODE = "node"
 ENGINE_DIFY = "dify"
-ENGINES = (ENGINE_NODE, ENGINE_DIFY)
+ENGINE_NATIVE = "native"
+ENGINES = (ENGINE_NODE, ENGINE_DIFY, ENGINE_NATIVE)
 
 
 class ChatBindingError(ValueError):
@@ -157,6 +158,8 @@ class ChatBinding:
     live_billing_record: bool = False
     photo_enabled: bool = False
     callback_version: int = 1
+    #: 仅 ``engine == "native"`` 携带原生客服指令/迭代上限/开场白/预设问题/模型快照。
+    native_config: dict[str, Any] | None = None
 
     @property
     def key(self) -> str:
@@ -211,6 +214,8 @@ def _parse_binding(row: object) -> ChatBinding:
     engine = row.get("engine", ENGINE_NODE)
     if not isinstance(engine, str) or engine not in ENGINES:
         raise ChatBindingError("chat execution binding engine is unsupported")
+    if engine == ENGINE_NATIVE:
+        raise ChatBindingError("native consumer binding must be managed via chat_route_bindings")
     required = ["environment", "tenant_id", "entry", "scenario"]
     if engine == ENGINE_NODE:
         required += ["config_file", "manifest_file"]
@@ -290,11 +295,35 @@ def _parse_binding(row: object) -> ChatBinding:
 
 
 def _validate_binding(binding: ChatBinding) -> None:
-    """这条绑定**此刻**是否真的可执行。按引擎分流，两种引擎的判据互不借用。"""
+    """这条绑定**此刻**是否真的可执行。按引擎分流，三种引擎的判据互不借用。"""
     if binding.engine == ENGINE_DIFY:
         _validate_dify_binding(binding)
         return
+    if binding.engine == ENGINE_NATIVE:
+        _validate_native_binding(binding)
+        return
     _validate_binding_files(binding)
+
+
+def _validate_native_binding(binding: ChatBinding) -> None:
+    """原生客服绑定：零 Dify 密钥文件依赖，严格核对冻结原生指令与迭代上限。"""
+    if binding.entry != ENTRY_CONSUMER or binding.scenario != SCENARIO_CONSUMER_SERVICE:
+        raise ChatBindingError("native chat execution binding requires consumer_service")
+    if binding.callback_version != 6 or not isinstance(binding.content_snapshot, dict):
+        raise ChatBindingError("native consumer binding requires v6 frozen content")
+    cfg = binding.native_config
+    if not isinstance(cfg, dict):
+        raise ChatBindingError("native consumer binding requires native_config")
+    instruction = cfg.get("instruction")
+    max_iter = cfg.get("maximum_iterations")
+    if (
+        not isinstance(instruction, str)
+        or not instruction.strip()
+        or len(instruction) > 16000
+        or type(max_iter) is not int
+        or not 1 <= max_iter <= 8
+    ):
+        raise ChatBindingError("native consumer binding configuration is invalid")
 
 
 def _validate_dify_binding(binding: ChatBinding) -> None:
@@ -341,6 +370,36 @@ def _validate_binding_files(binding: ChatBinding) -> None:
         raise ChatBindingError("chat execution binding requires an execution manifest")
 
 
+def _extract_native_config(frozen: dict[str, Any]) -> dict[str, Any]:
+    instruction = frozen.get("instruction")
+    max_iter = frozen.get("maximum_iterations")
+    opening = frozen.get("opening_statement", "")
+    suggested = frozen.get("suggested_questions", [])
+    model = frozen.get("model", "")
+    if (
+        not isinstance(instruction, str)
+        or not instruction.strip()
+        or len(instruction) > 16000
+        or type(max_iter) is not int
+        or not 1 <= max_iter <= 8
+        or not isinstance(opening, str)
+        or len(opening) > 2000
+        or not isinstance(suggested, list)
+        or len(suggested) > 10
+        or any(not isinstance(item, str) or len(item) > 200 for item in suggested)
+        or not isinstance(model, str)
+        or len(model) > 128
+    ):
+        raise ChatBindingError("native consumer publication config is invalid")
+    return {
+        "instruction": instruction,
+        "opening_statement": opening,
+        "suggested_questions": list(suggested),
+        "maximum_iterations": max_iter,
+        "model": model,
+    }
+
+
 def validate_consumer_snapshot(
     snapshot: Any,
     *,
@@ -348,14 +407,18 @@ def validate_consumer_snapshot(
     workflow_id: str,
     tenant_id: str,
     environment: str,
+    engine: str = ENGINE_DIFY,
 ) -> dict[str, Any]:
     """校验消费者发布快照的冻结内容是否完整且归属当前执行环境。"""
     if not isinstance(snapshot, dict):
         raise ChatBindingError("consumer publication has no frozen content")
     frozen = snapshot.get("consumer_service")
+    is_native = engine == ENGINE_NATIVE
+    snap_wf_id = str(snapshot.get("workflow_id") or "")
+    expected_wf_id = "" if is_native else workflow_id
     if (
         snapshot.get("app_id") != app_id
-        or snapshot.get("workflow_id") != workflow_id
+        or snap_wf_id != expected_wf_id
         or not isinstance(frozen, dict)
         or not isinstance(frozen.get("content"), dict)
         or not isinstance(frozen.get("knowledge_base_ids"), list)
@@ -369,10 +432,12 @@ def validate_consumer_snapshot(
         or type(frozen.get("live_order_status")) is not bool
         or type(frozen.get("live_billing_record")) is not bool
         or type(frozen.get("callback_version", 1)) is not int
-        or frozen.get("callback_version", 1) not in {1, 2, 3, 4, 5, 6}
+        or frozen.get("callback_version", 1) not in ({6} if is_native else {1, 2, 3, 4, 5, 6})
         or type(frozen.get("photo_enabled", False)) is not bool
     ):
         raise ChatBindingError("consumer publication has no frozen content")
+    if is_native:
+        _extract_native_config(frozen)
     return frozen
 
 
@@ -390,6 +455,7 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
     for row in store.all():
         if not row.active:
             continue
+        is_native = row.engine == ENGINE_NATIVE
         binding = ChatBinding(
             environment=row.environment,
             tenant_id=row.tenant_id,
@@ -398,9 +464,12 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
             config_file="",
             manifest_file="",
             engine=row.engine,
-            workflow_id=row.workflow_id,
-            workflow_key_file=row.workflow_key_ref
-            or (key_file_for_app(key_dir, row.app_id) if key_dir else ""),
+            workflow_id="" if is_native else row.workflow_id,
+            workflow_key_file=(
+                ""
+                if is_native or row.engine == ENGINE_NODE
+                else (row.workflow_key_ref or (key_file_for_app(key_dir, row.app_id) if key_dir else ""))
+            ),
             agent_version_no=row.agent_version_no,
             agent_id=row.agent_id,
             app_id=row.app_id,
@@ -423,6 +492,7 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
                 workflow_id=row.workflow_id,
                 tenant_id=row.tenant_id,
                 environment=row.environment,
+                engine=row.engine,
             )
             binding = replace(
                 binding,
@@ -432,6 +502,7 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
                 knowledge_base_ids=tuple(frozen["knowledge_base_ids"]),
                 live_order_status=frozen["live_order_status"],
                 live_billing_record=frozen["live_billing_record"],
+                native_config=_extract_native_config(frozen) if is_native else None,
             )
         if binding.engine == ENGINE_NODE:
             from dataclasses import replace
@@ -474,11 +545,18 @@ def binding_for_version(path: str | Path, row, version_no: int, key_dir: str = "
     frozen = snapshot.get("consumer_service")
     if (
         snapshot.get("app_id") != row.app_id
-        or not isinstance(snapshot.get("workflow_id"), str)
         or not isinstance(frozen, dict)
         or not isinstance(frozen.get("content"), dict)
         or not isinstance(frozen.get("knowledge_base_ids"), list)
     ):
+        raise ChatBindingError("pinned publication version is unavailable")
+    snap_engine = (
+        ENGINE_NATIVE
+        if (snapshot.get("engine") == ENGINE_NATIVE or frozen.get("engine") == ENGINE_NATIVE)
+        else row.engine
+    )
+    is_native = snap_engine == ENGINE_NATIVE
+    if not is_native and not isinstance(snapshot.get("workflow_id"), str):
         raise ChatBindingError("pinned publication version is unavailable")
     binding = ChatBinding(
         environment=row.environment,
@@ -487,9 +565,13 @@ def binding_for_version(path: str | Path, row, version_no: int, key_dir: str = "
         scenario=row.scenario,
         config_file="",
         manifest_file="",
-        engine=row.engine,
-        workflow_id=snapshot["workflow_id"],
-        workflow_key_file=row.workflow_key_ref or (key_file_for_app(key_dir, row.app_id) if key_dir else ""),
+        engine=snap_engine,
+        workflow_id="" if is_native else snapshot["workflow_id"],
+        workflow_key_file=(
+            ""
+            if is_native
+            else (row.workflow_key_ref or (key_file_for_app(key_dir, row.app_id) if key_dir else ""))
+        ),
         agent_version_no=version_no,
         agent_id=row.agent_id,
         app_id=snapshot["app_id"],
@@ -500,6 +582,7 @@ def binding_for_version(path: str | Path, row, version_no: int, key_dir: str = "
         knowledge_base_ids=tuple(frozen["knowledge_base_ids"]),
         live_order_status=frozen["live_order_status"],
         live_billing_record=frozen["live_billing_record"],
+        native_config=_extract_native_config(frozen) if is_native else None,
     )
     _validate_binding(binding)
     return binding

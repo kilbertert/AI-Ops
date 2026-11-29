@@ -146,6 +146,7 @@ class OperationsAnalysisRequest(BaseModel):
 MANAGED_APP_ID_PATTERN = r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$"
 _STUDIO_ENV_PATTERN = r"^[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?$"
 _STUDIO_TENANT_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+_KB_ID_PATTERN = r"[A-Za-z0-9._:-]{1,128}"
 
 
 def _blank_to_none(value: object) -> object:
@@ -240,6 +241,94 @@ class OperatorPreviewResultRequest(BaseModel):
     trial_id: str = Field(pattern=r"^qa_[a-z0-9_-]{1,64}$")
 
 
+def _validate_consumer_kb_ids(values: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for item in values:
+        candidate = item.strip()
+        if not candidate or not re.fullmatch(_KB_ID_PATTERN, candidate):
+            raise ValueError("knowledge_base_ids contains an invalid id")
+        if candidate not in cleaned:
+            cleaned.append(candidate)
+    return cleaned
+
+
+class ConsumerStudioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    app_id: str | None = Field(default=None, pattern=MANAGED_APP_ID_PATTERN)
+    environment: str | None = Field(default=None, pattern=_STUDIO_ENV_PATTERN)
+    tenant_id: str | None = Field(default=None, pattern=_STUDIO_TENANT_PATTERN)
+
+    @field_validator("app_id", "environment", "tenant_id", mode="before")
+    @classmethod
+    def _empty_optional(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+
+class ConsumerStudioPublishRequest(BaseModel):
+    """原生客服直连发版请求体（ADR-0378）。"""
+
+    model_config = ConfigDict(extra="forbid")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
+    revision: int = Field(ge=0)
+    instruction: str = Field(min_length=1, max_length=16000)
+    opening_statement: str = Field(default="", max_length=2000)
+    suggested_questions: list[str] = Field(default_factory=list, max_length=10)
+    maximum_iterations: int = Field(ge=1, le=8)
+    knowledge_base_ids: list[str] = Field(default_factory=list, max_length=20)
+    live_order_status: bool = Field(strict=True)
+    live_billing_record: bool = Field(strict=True)
+
+    @field_validator("instruction")
+    @classmethod
+    def _nonblank_instruction(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("instruction must not be blank")
+        return value
+
+    @field_validator("suggested_questions")
+    @classmethod
+    def _clean_suggested_questions(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in values:
+            text = str(item).strip()
+            if len(text) > 200:
+                raise ValueError("suggested question too long")
+            if text:
+                cleaned.append(text)
+        return cleaned
+
+    @field_validator("knowledge_base_ids")
+    @classmethod
+    def _valid_kb_ids(cls, value: list[str]) -> list[str]:
+        return _validate_consumer_kb_ids(value)
+
+
+class ConsumerStudioPreviewRequest(BaseModel):
+    """原生客服草稿试运行请求体：直跑进程内 ``consumer_native_runtime``（ADR-0378）。"""
+
+    model_config = ConfigDict(extra="forbid")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
+    instruction: str = Field(min_length=1, max_length=16000)
+    maximum_iterations: int = Field(ge=1, le=8)
+    knowledge_base_ids: list[str] = Field(default_factory=list, max_length=20)
+    live_order_status: bool = Field(strict=True)
+    live_billing_record: bool = Field(strict=True)
+    question: str = Field(min_length=1, max_length=4000)
+    order_no: str = Field(default="", max_length=128, pattern=rf"^({ORDER_ID_ATOM})?$")
+
+    @field_validator("instruction", "question")
+    @classmethod
+    def _nonblank_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text must not be blank")
+        return value
+
+    @field_validator("knowledge_base_ids")
+    @classmethod
+    def _valid_kb_ids(cls, value: list[str]) -> list[str]:
+        return _validate_consumer_kb_ids(value)
+
+
 class ManagedTrialRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
@@ -320,7 +409,7 @@ class KnowledgeSourceRequest(BaseModel):
         cleaned: list[str] = []
         for item in value:
             candidate = item.strip()
-            if not candidate or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", candidate):
+            if not candidate or not re.fullmatch(_KB_ID_PATTERN, candidate):
                 raise ValueError("knowledge_base_ids contains an invalid id")
             if candidate not in cleaned:
                 cleaned.append(candidate)

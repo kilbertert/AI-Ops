@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from aiops_diagnostics.common.bounded_http import (
     ErrorMapping,
@@ -174,3 +176,199 @@ def structured_request(
         return json.loads(raw)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("invalid model response") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """受控模型单轮返回的一条函数调用请求。"""
+
+    call_id: str
+    name: str
+    arguments: dict[str, Any]
+    raw_arguments: str = ""
+    arguments_valid: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ToolChatResponse:
+    """受控模型 Function-Calling 单轮响应：文本或待执行工具调用列表。"""
+
+    text: str
+    tool_calls: tuple[ToolCall, ...] = ()
+    finish_reason: str = ""
+
+
+def _parse_tool_arguments(raw: Any) -> tuple[dict[str, Any], str, bool]:
+    if isinstance(raw, dict):
+        return raw, json.dumps(raw, ensure_ascii=False), True
+    if raw is None or raw == "":
+        return {}, "{}", True
+    if not isinstance(raw, str):
+        return {}, str(raw), False
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}, raw, False
+    if not isinstance(parsed, dict):
+        return {}, raw, False
+    return parsed, raw, True
+
+
+def _responses_input_from_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role")
+        if role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": str(msg.get("tool_call_id") or ""),
+                    "output": str(msg.get("content") or ""),
+                }
+            )
+            continue
+        if role == "assistant" and msg.get("tool_calls"):
+            text = str(msg.get("content") or "")
+            if text:
+                items.append({"role": "assistant", "content": text})
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") or {}
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": str(tc.get("id") or ""),
+                        "name": str(fn.get("name") or ""),
+                        "arguments": str(fn.get("arguments") or "{}"),
+                    }
+                )
+            continue
+        items.append({"role": str(role or "user"), "content": str(msg.get("content") or "")})
+    return items
+
+
+def _responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for tool in tools:
+        fn = tool.get("function") if tool.get("type") == "function" else tool
+        if not isinstance(fn, dict):
+            continue
+        converted.append(
+            {
+                "type": "function",
+                "name": str(fn.get("name") or ""),
+                "description": str(fn.get("description") or ""),
+                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+        )
+    return converted
+
+
+def tool_chat_request(
+    *,
+    provider: ProviderConfig,
+    api_key: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    max_output_tokens: int = 2048,
+    timeout: float = 30.0,
+    model_override: str = "",
+) -> ToolChatResponse:
+    """受控模型出口单轮 Function-Calling 请求（支持 OpenAI ``chat`` 与 ``responses`` 协议）。"""
+    effective_model = (model_override or "").strip() or provider.model
+    if not effective_model:
+        raise ModelRequestError("invalid_response", None)
+    bounded_timeout = max(1.0, min(float(timeout), 60.0))
+    if provider.wire_api == "responses":
+        path = "/responses"
+        payload: dict[str, Any] = {
+            "model": effective_model,
+            "input": _responses_input_from_messages(messages),
+            "max_output_tokens": max_output_tokens,
+            "stream": False,
+            "store": False,
+        }
+        if tools:
+            payload["tools"] = _responses_tools(tools)
+            payload["tool_choice"] = "auto"
+    elif provider.wire_api == "chat":
+        path = "/chat/completions"
+        payload = {
+            "model": effective_model,
+            "messages": messages,
+            "max_tokens": max_output_tokens,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+    else:
+        raise ValueError("unsupported model transport")
+
+    body = request_json(
+        RequestSpec(
+            url=join_url(provider.base_url, path),
+            method="POST",
+            headers={"Authorization": bearer_auth_header(api_key), "Content-Type": "application/json"},
+            body=json_body(payload),
+            timeout=bounded_timeout,
+            max_read_bytes=262144,
+            follow_redirects=False,
+        ),
+        mapping=ErrorMapping(_unavailable, _unavailable, _unavailable, _unavailable, _unavailable),
+    )
+
+    try:
+        if path == "/responses":
+            if body.get("status") not in {"completed", "incomplete"}:
+                raise ValueError("incomplete model response")
+            text_parts: list[str] = []
+            calls: list[ToolCall] = []
+            for item in body.get("output") or []:
+                itype = item.get("type")
+                if itype == "message":
+                    for part in item.get("content") or []:
+                        if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                            text_parts.append(part["text"])
+                elif itype == "function_call":
+                    args, raw_args, ok = _parse_tool_arguments(item.get("arguments"))
+                    calls.append(
+                        ToolCall(
+                            call_id=str(item.get("call_id") or item.get("id") or f"call_{len(calls) + 1}"),
+                            name=str(item.get("name") or ""),
+                            arguments=args,
+                            raw_arguments=raw_args,
+                            arguments_valid=ok,
+                        )
+                    )
+            return ToolChatResponse(
+                text="\n".join(text_parts).strip(),
+                tool_calls=tuple(calls),
+                finish_reason=str(body.get("status") or ""),
+            )
+
+        (choice,) = body["choices"]
+        message = choice["message"]
+        if message.get("refusal"):
+            raise ValueError("model refused response")
+        raw_content = message.get("content")
+        text = raw_content.strip() if isinstance(raw_content, str) else ""
+        calls = []
+        for idx, tc in enumerate(message.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            args, raw_args, ok = _parse_tool_arguments(fn.get("arguments"))
+            calls.append(
+                ToolCall(
+                    call_id=str(tc.get("id") or f"call_{idx + 1}"),
+                    name=str(fn.get("name") or ""),
+                    arguments=args,
+                    raw_arguments=raw_args,
+                    arguments_valid=ok,
+                )
+            )
+        return ToolChatResponse(
+            text=text,
+            tool_calls=tuple(calls),
+            finish_reason=str(choice.get("finish_reason") or ""),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ModelRequestError("invalid_response", None) from exc

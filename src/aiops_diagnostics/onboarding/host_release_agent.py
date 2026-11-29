@@ -725,14 +725,26 @@ def cmd_app_publish(payload: dict[str, Any]) -> dict[str, Any]:
     if entry not in _SCENARIO_BY_ENTRY or not _APP_ID_RE.fullmatch(app_id) or not isinstance(snapshot, dict):
         raise RuntimeError("INVALID_APP_PUBLISH")
     scenario = _SCENARIO_BY_ENTRY[entry]
-    engine = "node" if entry == "operator" else "dify"
+    if entry == "operator":
+        engine = "node"
+    else:
+        req_engine = str(payload.get("engine") or "").strip()
+        frozen_cs = snapshot.get("consumer_service")
+        is_native_snap = snapshot.get("engine") == "native" or (
+            isinstance(frozen_cs, dict) and frozen_cs.get("engine") == "native"
+        )
+        engine = req_engine or ("native" if is_native_snap else "dify")
+        if engine not in ("dify", "native"):
+            raise RuntimeError("INVALID_APP_PUBLISH")
     node_config_file = f"/etc/aiops-access-{env}/runtime/agent-runs.json" if entry == "operator" else ""
     key_path = _var_root(env) / "keys" / f"{app_id}.key"
-    workflow_key_ref = str(key_path) if entry == "consumer" else ""
+    workflow_key_ref = str(key_path) if (entry == "consumer" and engine == "dify") else ""
+    if engine == "native":
+        workflow_id = ""
 
     conn = _open_gateway_db(env)
     try:
-        if key_content and entry == "consumer":
+        if key_content and entry == "consumer" and engine == "dify":
             key_path.parent.mkdir(parents=True, exist_ok=True)
             _write_atomic(key_path, key_content.strip() + "\n", 0o600)
 
@@ -891,6 +903,7 @@ def cmd_app_publish(payload: dict[str, Any]) -> dict[str, Any]:
             "action": "published",
             "app_id": app_id,
             "agent_id": agent_id,
+            "engine": engine,
         }
     except Exception:
         with contextlib.suppress(Exception):
@@ -1005,19 +1018,47 @@ def cmd_app_change_version(payload: dict[str, Any]) -> dict[str, Any]:
         ):
             conn.execute("ROLLBACK")
             return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
-        workflow_id = str(snap.get("workflow_id") or route_row["workflow_id"] or "")
+        if entry == "operator":
+            target_engine = "node"
+            workflow_id = ""
+            workflow_key_ref = ""
+        else:
+            frozen_cs = snap.get("consumer_service")
+            is_native_snap = snap.get("engine") == "native" or (
+                isinstance(frozen_cs, dict) and frozen_cs.get("engine") == "native"
+            )
+            target_engine = "native" if is_native_snap else "dify"
+            if target_engine == "native":
+                workflow_id = ""
+                workflow_key_ref = ""
+            else:
+                workflow_id = str(snap.get("workflow_id") or "")
+                workflow_key_ref = str(_var_root(env) / "keys" / f"{app_id}.key")
         conn.execute(
             "UPDATE chat_route_bindings "
-            "SET state = 'active', agent_version_no = ?, workflow_id = ?, revision = ?, "
-            "updated_by = ?, updated_at = ? "
+            "SET state = 'active', engine = ?, agent_version_no = ?, workflow_id = ?, "
+            "workflow_key_ref = ?, revision = ?, updated_by = ?, updated_at = ? "
             "WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?",
-            (target_ver, workflow_id, new_rev, actor, now, env, tenant_id, entry, scenario),
+            (
+                target_engine,
+                target_ver,
+                workflow_id,
+                workflow_key_ref,
+                new_rev,
+                actor,
+                now,
+                env,
+                tenant_id,
+                entry,
+                scenario,
+            ),
         )
         conn.execute("COMMIT")
         return {
             "ok": True,
             "app_id": app_id,
             "entry": entry,
+            "engine": target_engine,
             "revision": new_rev,
             "state": "active",
             "action": "restored",
