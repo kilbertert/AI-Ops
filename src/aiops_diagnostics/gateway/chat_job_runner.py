@@ -511,7 +511,7 @@ def execute_native_agent_qa(
         is_operator = spec.entry == ENTRY_OPERATOR
         run = store.issue_native(
             scope=context,
-            order_no=order_no,
+            order_no="" if is_operator else order_no,
             environment=binding.environment or str(runtime.gateway_settings.execution_environment or ""),
             app_id=binding.app_id,
             agent_id=binding.agent_id or agent_id,

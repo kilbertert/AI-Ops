@@ -289,6 +289,9 @@ def still_authorized(binding, run, *, trial=False) -> bool:
         return binding.route_revision == run.route_revision
     if binding.app_id != run.publication_app_id:
         return False
+    is_native_run = getattr(run, "expected_node_id", "") == "native-inproc"
+    if is_native_run != (getattr(binding, "engine", "") == "native"):
+        return False
     if trial or str(run.chat_binding).startswith("operator-trial:"):
         return binding.route_revision == run.route_revision
     if getattr(binding, "engine", "") == "native":

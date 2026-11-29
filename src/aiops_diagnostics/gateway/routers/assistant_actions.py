@@ -145,8 +145,15 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                     current_qa = qa
                     first_iteration = False
                 batch = await run_in_threadpool(context.qa_events.list_after, qa_id, after_seq=cursor)
+                suppress_body = str(current_qa.get("status") or "") in {
+                    QUESTION.failed,
+                    QUESTION.cancelled,
+                    QUESTION.expired,
+                }
                 for item in batch:
                     cursor = item["seq"]
+                    if suppress_body and item["event"] in {"message_delta", "message_replace", "citations"}:
+                        continue
                     yield qa_events.format_sse_frame(item["event"], item["data"], event_id=item["seq"])
                     if item["event"] in qa_events.TERMINAL_EVENT_TYPES:
                         saw_terminal = True
@@ -162,8 +169,19 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 if str(current_qa["status"]) not in QUESTION.active:
                     # 补发最新落库事件；若已有事件流，短暂等待终局复核帧原子落库
                     tail = await run_in_threadpool(context.qa_events.list_after, qa_id, after_seq=cursor)
+                    suppress_tail = str(current_qa.get("status") or "") in {
+                        QUESTION.failed,
+                        QUESTION.cancelled,
+                        QUESTION.expired,
+                    }
                     for item in tail:
                         cursor = item["seq"]
+                        if suppress_tail and item["event"] in {
+                            "message_delta",
+                            "message_replace",
+                            "citations",
+                        }:
+                            continue
                         yield qa_events.format_sse_frame(item["event"], item["data"], event_id=item["seq"])
                         if item["event"] in qa_events.TERMINAL_EVENT_TYPES:
                             return

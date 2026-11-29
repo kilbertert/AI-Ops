@@ -3,7 +3,7 @@
 import hmac
 import json
 from types import SimpleNamespace
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, Header, Request
 from fastapi.responses import JSONResponse
@@ -57,6 +57,7 @@ class PublishRequest(AppRequest):
 class VersionRequest(AppRequest):
     revision: int = Field(ge=0)
     version_no: int | None = Field(default=None, ge=1)
+    engine: Literal["dify", "node", "native"] | None = None
 
 
 class KnowledgeAccessRequest(AppRequest):
@@ -290,7 +291,11 @@ def register(app, context, api=None):
     @app.post("/v1/dify/management/version")
     def change_version(payload: VersionRequest, session=Depends(session)):  # noqa: B008
         return service.change_version(
-            auth.identity(context, session), payload.app_id, payload.revision, payload.version_no
+            auth.identity(context, session),
+            payload.app_id,
+            payload.revision,
+            payload.version_no,
+            engine=payload.engine,
         )
 
     @app.post("/v1/dify/management/studio/apps")

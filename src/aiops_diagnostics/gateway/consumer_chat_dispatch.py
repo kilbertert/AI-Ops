@@ -731,6 +731,10 @@ def _require_current_native_agent_qa(context, caller, qa, request, *, hooks: Cha
     if run is not None and run.scope_fingerprint == caller.scope_fingerprint and run.language:
         qa["language"] = run.language
     if qa["status"] != "completed":
+        if run is not None and run.operation != "operator_agent":
+            authenticated_chat_order_reader(
+                context, caller, request, authenticate_caller_fn=hooks.authenticate_caller
+            )
         return
     if run is None:
         raise StandardAPIError(503, "CHARGING_STATUS_EVIDENCE_UNAVAILABLE", "evidence unavailable")

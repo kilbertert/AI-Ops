@@ -166,14 +166,17 @@ def _validate_operator_order_reference(
     selected_order: str,
     active_order: str,
     bound_order: str,
+    observed_orders: Sequence[str] = (),
 ) -> str:
-    """ADR-0176 管家候选订单号守卫：只能使用用户原话、附件、页面选中或会话已确认的订单号。"""
-    candidate = (order_no or selected_order or bound_order or active_order).strip()
+    """ADR-0176 管家候选订单号守卫：只能使用用户原话、附件、页面选中、会话已确认或前轮离线唯一观测订单号。"""
+    unique_observed = tuple(dict.fromkeys(str(v).strip() for v in observed_orders if str(v).strip()))
+    single_observed = unique_observed[0] if len(unique_observed) == 1 else ""
+    candidate = (order_no or selected_order or bound_order or active_order or single_observed).strip()
     if not candidate or not is_order_identifier(candidate):
         raise ChatRunUnavailable(
             "OPERATOR_ORDER_REQUIRED", "缺少订单号；请向用户确认要查询的订单后再调用", http_status=400
         )
-    allowed_known = {val for val in (selected_order, active_order, bound_order) if val}
+    allowed_known = {val for val in (selected_order, active_order, bound_order, single_observed) if val}
     if candidate not in allowed_known and not _token_present_in_text(candidate, reference_text):
         raise ChatRunUnavailable(
             "OPERATOR_ORDER_NOT_REFERENCED",
@@ -657,14 +660,16 @@ class ScopedAgentRunner:
         arguments: dict[str, Any],
         exec_ctx: ToolExecutionContext,
         reference_text: str,
+        observed_orders: Sequence[str] = (),
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """工具调用前守卫：``TurnGuard`` + ADR-0176 原提问/候选单号校验 + 对象级鉴权。"""
         tool_name = definition.name
         if self.spec.entry == ENTRY_CONSUMER:
             order_no = str(arguments.get("order_no") or "").strip()
-            refusal = self.guard.validate_tool_request(exec_ctx.run, tool_name, order_no)
-            if refusal is not None:
-                return arguments, refusal
+            if tool_name in {"orders", "status", "billing"}:
+                refusal = self.guard.validate_tool_request(exec_ctx.run, tool_name, order_no)
+                if refusal is not None:
+                    return arguments, refusal
             if tool_name == "knowledge":
                 self.guard.authorize_knowledge(exec_ctx.runtime)
                 query = str(arguments.get("query") or "").strip()
@@ -710,6 +715,7 @@ class ScopedAgentRunner:
                     selected_order=exec_ctx.selected_order,
                     active_order=exec_ctx.active_order,
                     bound_order=exec_ctx.bound_order,
+                    observed_orders=observed_orders,
                 )
                 cleaned = {**cleaned, "order_no": candidate}
         if cleaned.get("order_no"):
@@ -739,6 +745,8 @@ class ScopedAgentRunner:
         turn_no: int | None = None,
         attempt_no: int = 1,
         started_at_iso: str = "",
+        history_runs: Sequence[str] = (),
+        observed_orders: Sequence[str] = (),
     ) -> RunnerResult:
         """执行完整受控工具循环，实时落轨迹与 SSE 事件，并在交付前做全量权限复核。"""
         started_monotonic = time.monotonic()
@@ -792,6 +800,8 @@ class ScopedAgentRunner:
                     agent_run_store.revoke(current_run.run_id, "cancelled_by_caller")
             if qa_events is not None and qa_id:
                 with contextlib.suppress(Exception):
+                    if hasattr(qa_events, "purge_streamed_deltas"):
+                        qa_events.purge_streamed_deltas(qa_id)
                     if not qa_events.has_terminal_event(qa_id):
                         qa_events.append(
                             qa_id, "run_cancelled", {"status": "cancelled", "elapsed_ms": elapsed_ms}
@@ -826,6 +836,8 @@ class ScopedAgentRunner:
                         agent_run_store.refuse(current_run.run_id, code)
             if qa_events is not None and qa_id:
                 with contextlib.suppress(Exception):
+                    if hasattr(qa_events, "purge_streamed_deltas"):
+                        qa_events.purge_streamed_deltas(qa_id)
                     if not qa_events.has_terminal_event(qa_id):
                         qa_events.append(
                             qa_id,
@@ -899,6 +911,9 @@ class ScopedAgentRunner:
             )
             max_tokens = int(self.spec.model_options.get("max_tokens", 2048))
             temperature = self.spec.model_options.get("temperature")
+            top_p = self.spec.model_options.get("top_p")
+            seed = self.spec.model_options.get("seed")
+            stop_sequences = self.spec.model_options.get("stop_sequences")
             reasoning_effort = self.spec.model_options.get("reasoning_effort")
 
             raw_answer = ""
@@ -931,6 +946,13 @@ class ScopedAgentRunner:
                     if (self.spec.entry != ENTRY_CONSUMER or tool_calls_made < max_tool_calls)
                     else []
                 )
+                step_extra: dict[str, Any] = {}
+                if top_p is not None:
+                    step_extra["top_p"] = top_p
+                if seed is not None:
+                    step_extra["seed"] = seed
+                if stop_sequences:
+                    step_extra["stop_sequences"] = stop_sequences
                 turn = self.model_step(
                     provider=self.provider,
                     api_key=self.api_key,
@@ -942,9 +964,18 @@ class ScopedAgentRunner:
                     reasoning_effort=reasoning_effort,
                     on_delta=_on_delta if (qa_events is not None and qa_id) else None,
                     cancel_check=cancel_check,
+                    **step_extra,
                 )
                 for key, val in turn.usage.items():
                     total_usage[key] = total_usage.get(key, 0) + val
+
+                if turn.finish_reason in {"length", "max_output_tokens", "incomplete"}:
+                    raise ChatRunUnavailable(
+                        "MODEL_OUTPUT_TRUNCATED",
+                        "模型输出达到长度上限被截断，已拒绝交付不完整答复",
+                        http_status=502,
+                        retryable=True,
+                    )
 
                 if not turn.tool_calls:
                     raw_answer = turn.content.strip()
@@ -1057,6 +1088,7 @@ class ScopedAgentRunner:
                             arguments=parsed_args,
                             exec_ctx=exec_ctx,
                             reference_text=reference_text,
+                            observed_orders=observed_orders,
                         )
                     except ChatRunUnavailable as exc:
                         if exc.code in {
@@ -1326,6 +1358,7 @@ class ScopedAgentRunner:
                     "budget_exhausted": budget_exhausted,
                     "rendered_result": rendered,
                     "agent_spec_fingerprint": self.spec.fingerprint(),
+                    "history_runs": list(history_runs),
                 }
                 if not agent_run_store.complete(
                     current_run.run_id,

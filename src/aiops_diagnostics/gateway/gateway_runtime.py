@@ -734,17 +734,10 @@ class GatewayRuntime:
     ) -> dict[str, Any]:
         engine = getattr(binding, "engine", "node")
         if engine == chat_execution.ENGINE_NATIVE:
-            return self.start_native_agent_qa(
-                context,
-                question,
-                binding=binding,
-                language=language,
-                order_no=order_no,
-                conversation_turn=(
-                    (conversation["conversation_id"], conversation["scope_fingerprint"], conversation_turn_no)
-                    if conversation is not None and conversation_turn_no is not None
-                    else None
-                ),
+            raise chat_execution.ChatRunUnavailable(
+                "NATIVE_SCENARIO_UNSUPPORTED",
+                "native consumer execution only supports consumer_service scenario",
+                http_status=409,
             )
         qa = self.store.create_assistant_question(
             context.scope_fingerprint,

@@ -250,7 +250,6 @@ def _parse_binding(row: object) -> ChatBinding:
             raise ChatBindingError("native chat execution binding entry must be consumer or operator")
         if values["scenario"] not in {
             SCENARIO_CONSUMER_SERVICE,
-            SCENARIO_OWN_ORDER_STATUS,
             SCENARIO_OPERATOR_DIAGNOSIS,
         }:
             raise ChatBindingError("unsupported chat execution binding scenario")
@@ -350,6 +349,11 @@ def _validate_native_binding(binding: ChatBinding) -> None:
         raise ChatBindingError(f"native chat execution binding agent_spec is invalid: {exc}") from exc
     if spec.entry != binding.entry:
         raise ChatBindingError("native agent_spec entry differs from binding entry")
+    expected_scenario = (
+        SCENARIO_OPERATOR_DIAGNOSIS if binding.entry == "operator" else SCENARIO_CONSUMER_SERVICE
+    )
+    if binding.scenario != expected_scenario:
+        raise ChatBindingError(f"native {binding.entry} binding only supports {expected_scenario} scenario")
 
 
 def _validate_dify_binding(binding: ChatBinding) -> None:
@@ -770,12 +774,30 @@ def binding_for_key(settings: GatewaySettingsLike, key: str | None) -> ChatBindi
 
 
 def trial_binding(settings, app_id):
+    from dataclasses import replace
+
     from aiops_diagnostics.dify import SelfServiceStore
 
-    if not getattr(settings, "operator_profiles_file", ""):
+    db_file = getattr(settings, "database_file", "")
+    if not db_file or not Path(str(db_file)).exists():
         return None
-    row = SelfServiceStore(settings.database_file).app(app_id)
+    row = SelfServiceStore(db_file).app(app_id)
     if not row or row["entry"] != "operator" or row["environment"] != settings.execution_environment:
+        return None
+    try:
+        for binding in _bindings(settings):
+            if (
+                binding.entry == "operator"
+                and binding.scenario == "operator_order_diagnosis"
+                and binding.environment == row["environment"]
+                and binding.tenant_id == row["tenant_id"]
+                and binding.app_id == app_id
+                and binding.engine == ENGINE_NATIVE
+            ):
+                return replace(binding, trial_app_id=app_id)
+    except ChatBindingError:
+        pass
+    if not getattr(settings, "operator_profiles_file", ""):
         return None
     from aiops_diagnostics.execution.operator_profiles import profiles
 

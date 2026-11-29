@@ -484,8 +484,24 @@ def sync_workflow_from_dify(
     same_app = (
         previous.get("app_id") == binding.app_id and previous.get("workspace_id") == source.workspace_id
     )
+    needs_native_spec_backfill = False
+    if consumer_settings is not None and not isinstance(previous.get("agent_spec"), dict):
+        try:
+            model_hint = str(previous.get("model") or "")
+            if not model_hint and bootstrap is not None:
+                model_hint = str(bootstrap({"workflow": candidate}).get("model") or "")
+            compile_consumer_workflow_to_spec(
+                candidate,
+                consumer_settings=consumer_settings,
+                model_override=model_hint,
+                source_digest=hashlib.sha256(dsl_text.encode("utf-8")).hexdigest(),
+            )
+            needs_native_spec_backfill = True
+        except AgentSpecError:
+            needs_native_spec_backfill = False
     if (
         same_app
+        and not needs_native_spec_backfill
         and previous.get("consumer_service") == consumer_settings
         and previous.get("workflow") == candidate
         and previous_workflow

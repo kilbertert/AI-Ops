@@ -369,7 +369,7 @@ def _parse_responses_body(body: Mapping[str, Any]) -> ModelTurnResult:
                     else "{}"
                 )
                 tool_calls.append(ToolCall(id=call_id, name=name, arguments_json=args_json))
-        finish_reason = "tool_calls" if tool_calls else "length" if status == "incomplete" else "stop"
+        finish_reason = "length" if status == "incomplete" else ("tool_calls" if tool_calls else "stop")
         return ModelTurnResult(
             content="".join(text_parts),
             tool_calls=tuple(tool_calls),
@@ -538,11 +538,18 @@ def _stream_responses(
             resp_obj = event.get("response")
             if isinstance(resp_obj, Mapping):
                 usage = _extract_usage(resp_obj.get("usage"))
+                if resp_obj.get("status") == "incomplete":
+                    finish_reason = "length"
                 if not content_parts and not tool_acc and isinstance(resp_obj.get("output"), list):
                     parsed = _parse_responses_body(resp_obj)
                     if parsed.content and on_delta is not None:
                         on_delta(parsed.content)
                     return parsed
+        elif event_type == "response.incomplete":
+            resp_obj = event.get("response")
+            if isinstance(resp_obj, Mapping):
+                usage = _extract_usage(resp_obj.get("usage"))
+            finish_reason = "length"
         elif event_type in {"response.failed", "error"}:
             raise ModelRequestError("upstream_error")
 
@@ -555,7 +562,7 @@ def _stream_responses(
         for idx, key in enumerate(tool_order)
         if tool_acc[key]["name"]
     )
-    if tool_calls:
+    if tool_calls and finish_reason == "stop":
         finish_reason = "tool_calls"
     return ModelTurnResult(
         content="".join(content_parts),
@@ -574,6 +581,9 @@ def chat_tool_step(
     model: str | None = None,
     max_output_tokens: int = 2048,
     temperature: float | None = None,
+    top_p: float | None = None,
+    seed: int | None = None,
+    stop_sequences: Sequence[str] | None = None,
     reasoning_effort: str | None = None,
     timeout: float = 60.0,
     on_delta: Callable[[str], None] | None = None,
@@ -603,6 +613,12 @@ def chat_tool_step(
             payload["tool_choice"] = "auto"
         if temperature is not None:
             payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if seed is not None:
+            payload["seed"] = seed
+        if stop_sequences:
+            payload["stop"] = list(stop_sequences)
         if reasoning_effort is not None:
             payload["reasoning_effort"] = reasoning_effort
     elif provider.wire_api == "responses":
@@ -619,6 +635,8 @@ def chat_tool_step(
             payload["tool_choice"] = "auto"
         if temperature is not None:
             payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
         if reasoning_effort is not None:
             payload["reasoning"] = {"effort": reasoning_effort}
     else:

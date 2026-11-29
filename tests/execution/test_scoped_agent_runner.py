@@ -134,13 +134,19 @@ def _consumer_spec(
     live_billing: bool = True,
     tenant_id: str = "T1",
     environment: str = "test",
+    kb_ids: tuple[str, ...] = ("kb-faq",),
+    tools: tuple[str, ...] | None = None,
 ) -> AgentSpec:
     return AgentSpec(
         entry=ENTRY_CONSUMER,
         system_prompt="你是官方充电客服助手，必须严格依据工具事实回答。",
         model="qwen3-32b",
-        allowed_tools=default_consumer_tools(live_order_status=live_status, live_billing_record=live_billing),
-        knowledge_base_ids=("kb-faq",),
+        allowed_tools=(
+            tools
+            if tools is not None
+            else default_consumer_tools(live_order_status=live_status, live_billing_record=live_billing)
+        ),
+        knowledge_base_ids=kb_ids,
         opening_statement="您好",
         suggested_questions=("查询我的订单",),
         max_steps=max_steps,
@@ -1876,3 +1882,714 @@ def test_native_agent_trial_execute_refuses_non_consumer_spec_fail_closed(tmp_pa
     assert exc_info.value.http_status == 409
     assert fake_runtime._qa_registrations == {}
     assert run_store.by_qa("tr_op_rejected") is None
+
+
+# ============================================================================
+# 9. PR #1854 Codex & Devin Review 缺陷与安全加固回归锁
+# ============================================================================
+
+
+def test_consumer_binding_identity_preserves_pre_upgrade_dify_digest() -> None:
+    """非 native 绑定的 identity 必须保持升级前字段集合（不含 agent_spec），防止旧 Dify 答复失效。"""
+    import hashlib
+    from dataclasses import asdict
+
+    from aiops_diagnostics.consumer import consumer_binding
+
+    dify_binding = ChatBinding(
+        environment="env-a",
+        tenant_id="T1",
+        entry="consumer",
+        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+        engine=chat_execution.ENGINE_DIFY,
+        agent_id="agt_12345678",
+        app_id="11111111-2222-3333-4444-555555555555",
+        workflow_id="22222222-3333-4444-5555-666666666666",
+        workflow_key_file="",
+        callback_version=6,
+    )
+    legacy_fields = asdict(dify_binding)
+    legacy_fields.pop("agent_spec")
+    expected_legacy = hashlib.sha256(json.dumps(legacy_fields, sort_keys=True).encode()).hexdigest()
+    assert consumer_binding.identity(dify_binding) == expected_legacy
+
+    native_binding = ChatBinding(
+        environment="env-a",
+        tenant_id="T1",
+        entry="consumer",
+        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+        engine=chat_execution.ENGINE_NATIVE,
+        agent_id="agt_12345678",
+        app_id="11111111-2222-3333-4444-555555555555",
+        agent_spec=_consumer_spec().to_dict(),
+    )
+    native_fields = asdict(native_binding)
+    expected_native = hashlib.sha256(json.dumps(native_fields, sort_keys=True).encode()).hexdigest()
+    assert consumer_binding.identity(native_binding) == expected_native
+
+
+def test_native_readback_rechecks_frozen_kb_authorization_after_republish(tmp_path: Path) -> None:
+    """路由切至 KB B 且撤权 KB A 后，源自 KB A 的已保存原生答复必须被 410 拒读。"""
+    from aiops_diagnostics.execution.chat_route_bindings import ENGINE_NATIVE, ChatRouteBindingStore
+    from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
+    from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
+
+    db = tmp_path / "gateway.db"
+    gateway_schema.ensure(db)
+    agents = AgentStore(db)
+    routes = ChatRouteBindingStore(db)
+    run_store = AgentRunStore(db)
+
+    app_id = "11111111-2222-3333-4444-555555555555"
+    agent = agents.create(
+        tenant_id="T1",
+        name="WF01",
+        description="c",
+        config=AgentConfig(
+            agent_type="customer",
+            prompt="p",
+            knowledge_base_ids=("kb-a",),
+            model="aiops-api",
+            output_contract="blocks-v1",
+        ),
+        created_by="ops",
+    )
+    spec_a = _consumer_spec(kb_ids=("kb-a",))
+    v1 = agents.publish(
+        agent.agent_id,
+        "T1",
+        agent.revision,
+        {"app_id": app_id, "workspace_id": "ws-1", "agent_spec": spec_a.to_dict()},
+        published_by="ops",
+    )
+    cur = agents.get(agent.agent_id, "T1")
+    assert cur is not None
+    draft = agents.fork_draft(agent.agent_id, "T1", cur.revision)
+    spec_b = _consumer_spec(kb_ids=("kb-b",))
+    v2 = agents.publish(
+        agent.agent_id,
+        "T1",
+        draft.revision,
+        {"app_id": app_id, "workspace_id": "ws-1", "agent_spec": spec_b.to_dict()},
+        published_by="ops",
+    )
+    # 路由先在 v1 (kb-a) 签发并完成一条答复，随后升级至 v2 (kb-b)
+    r1 = routes.publish(
+        environment="test",
+        tenant_id="T1",
+        entry="consumer",
+        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+        engine=ENGINE_NATIVE,
+        agent_id=agent.agent_id,
+        agent_version_no=v1.version_no,
+        app_id=app_id,
+        workflow_id="",
+    )
+    scope = _consumer_scope("T1")
+    binding_key = f"{chat_execution.SCENARIO_CONSUMER_SERVICE}:test:T1"
+    run = run_store.issue_native(
+        scope=scope,
+        order_no="",
+        environment="test",
+        app_id=app_id,
+        agent_id=agent.agent_id,
+        gateway_version="1.0",
+        expected_agent_version=spec_a.fingerprint(),
+        chat_binding=binding_key,
+        execution_manifest=spec_a.canonical_json(),
+        route_revision=r1.revision,
+        publication_app_id=app_id,
+        operation="consumer_native_agent",
+        language="zh",
+    )
+    run_store.bind_qa(run.run_id, "qa_kb_a")
+    rendered = {"blocks": [{"kind": "text", "text": "来自 KB A 的答案"}], "citations": []}
+    run_store.complete(
+        run.run_id,
+        snapshot={
+            "answer": "来自 KB A 的答案",
+            "rendered_result": rendered,
+            "calls": [{"tool": "knowledge", "result": {"status": "found"}}],
+        },
+        actual_node_id="native-inproc",
+        node_build="native",
+    )
+    run_store.complete_loop(
+        run.run_id, observed_agent_version=spec_a.fingerprint(), actual_node_id="native-inproc"
+    )
+    # 路由切到 v2 (仅含 kb-b)
+    routes.publish(
+        environment="test",
+        tenant_id="T1",
+        entry="consumer",
+        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+        engine=ENGINE_NATIVE,
+        agent_id=agent.agent_id,
+        agent_version_no=v2.version_no,
+        app_id=app_id,
+        workflow_id="",
+        expected_revision=r1.revision,
+    )
+    settings = GatewayServerSettings(
+        data_home=tmp_path,
+        database_file=db,
+        execution_environment="test",
+        chat_route_bindings_file=str(db),
+        consumer_order_chat_enabled=True,
+        consumer_chatflow_enabled=True,
+    )
+    fake_runtime = SimpleNamespace(agent_run_store=run_store, gateway_settings=settings)
+    with pytest.raises(ChatRunUnavailable) as exc_info:
+        native_agent_runtime.native_run_readback_allowed(
+            fake_runtime, scope, {"qa_id": "qa_kb_a", "result": rendered}
+        )
+    assert exc_info.value.code == "CHATFLOW_BINDING_CHANGED"
+    assert exc_info.value.http_status == 410
+
+
+def test_studio_trial_guard_allows_knowledge_and_support_without_selected_order() -> None:
+    """StudioTrialTurnGuard 仅对订单类工具施加选单约束，不应拦截 knowledge 与 support。"""
+    from aiops_diagnostics.execution.turn_guard import StudioTrialTurnGuard
+
+    spec = _consumer_spec(tools=("knowledge", "support", "orders", "status"), kb_ids=("kb-1",))
+    scope = _consumer_scope("T1")
+    binding = ChatBinding(
+        environment="test",
+        tenant_id="T1",
+        entry="consumer",
+        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+        engine=chat_execution.ENGINE_NATIVE,
+        agent_id="agt_1",
+        app_id="11111111-2222-3333-4444-555555555555",
+        knowledge_base_ids=("kb-1",),
+        agent_spec=spec.to_dict(),
+    )
+    guard = StudioTrialTurnGuard(
+        route=SimpleNamespace(revision=1),
+        caller=scope,
+        binding=binding,
+        draft=True,
+        authorize_callback=lambda *a, **kw: None,
+        knowledge_verifier=lambda *a, **kw: None,
+    )
+    runner = ScopedAgentRunner(
+        spec=spec,
+        provider=ProviderConfig(name="p", base_url="http://127.0.0.1:1", model="m", wire_api="chat"),
+        api_key="k",
+        guard=guard,
+        tool_executor=SimpleNamespace(),
+        model_step=lambda **kw: ModelTurnResult(content="ok", tool_calls=(), finish_reason="stop", usage={}),
+    )
+    exec_ctx = ToolExecutionContext(
+        caller=scope,
+        spec=spec,
+        run_id="r1",
+        qa_id="q1",
+        environment="test",
+        question="怎么充电",
+        language="zh",
+        selected_order="",
+        active_order="",
+        bound_order="",
+        runtime=SimpleNamespace(gateway_settings=SimpleNamespace(environment_registry_file="")),
+        guard=guard,
+        run=SimpleNamespace(order_no=""),
+    )
+    tools = {t.name: t for t in resolve_tools_for_spec(spec)}
+    cleaned_kb, refusal_kb = runner._validate_and_authorize_tool_call(
+        definition=tools["knowledge"],
+        arguments={"query": "怎么充电"},
+        exec_ctx=exec_ctx,
+        reference_text="怎么充电",
+    )
+    assert refusal_kb is None and cleaned_kb == {"query": "怎么充电"}
+    cleaned_sup, refusal_sup = runner._validate_and_authorize_tool_call(
+        definition=tools["support"],
+        arguments={},
+        exec_ctx=exec_ctx,
+        reference_text="联系客服",
+    )
+    assert refusal_sup is None and cleaned_sup == {}
+    _, refusal_orders = runner._validate_and_authorize_tool_call(
+        definition=tools["orders"],
+        arguments={},
+        exec_ctx=exec_ctx,
+        reference_text="我的订单",
+    )
+    assert refusal_orders is not None and refusal_orders["status"] == "refused"
+    with pytest.raises(ChatRunUnavailable) as status_exc:
+        runner._validate_and_authorize_tool_call(
+            definition=tools["status"],
+            arguments={"order_no": "ORD-999"},
+            exec_ctx=exec_ctx,
+            reference_text="查 ORD-999",
+        )
+    assert status_exc.value.code == "CONSUMER_ORDER_REQUIRED"
+
+
+def test_native_binding_rejects_own_order_status_scenario() -> None:
+    """engine='native' 仅支持 consumer_service / operator_order_diagnosis，拒绝 own_order_status。"""
+    spec = _consumer_spec()
+    with pytest.raises(chat_execution.ChatBindingError, match="scenario"):
+        chat_execution._parse_binding(
+            {
+                "engine": "native",
+                "environment": "test",
+                "tenant_id": "T1",
+                "entry": "consumer",
+                "scenario": chat_execution.SCENARIO_OWN_ORDER_STATUS,
+                "agent_spec": spec.to_dict(),
+            }
+        )
+
+
+def test_truncated_model_turn_rejected_and_model_options_forwarded(tmp_path: Path) -> None:
+    """模型输出截断（length/response.incomplete）必须失败，同时 top_p/seed/stop_sequences 须透传。"""
+    from aiops_diagnostics.common.model_request import _stream_responses
+
+    # 1. Responses 流式 response.incomplete 归并为 finish_reason='length'
+    incomplete_stream = [
+        b'data: {"type":"response.output_text.delta","delta":"\xe5\x8d\x8a\xe6\x88\xaa"}\n',
+        (
+            b'data: {"type":"response.incomplete",'
+            b'"response":{"status":"incomplete","usage":{"total_tokens":10}}}\n'
+        ),
+    ]
+    parsed = _stream_responses(incomplete_stream, on_delta=None, cancel_check=None)
+    assert parsed.finish_reason == "length"
+
+    # 2. ScopedAgentRunner 拒绝截断回复且透传 top_p/seed/stop_sequences，并清除流式 delta
+    from aiops_diagnostics.operator.qa_events import QAEventStore
+
+    db = tmp_path / "gateway.db"
+    gateway_schema.ensure(db)
+    qa_events = QAEventStore(db)
+    spec = AgentSpec(
+        entry="consumer",
+        system_prompt="help",
+        model="m",
+        allowed_tools=("knowledge",),
+        knowledge_base_ids=("kb-1",),
+        model_options={
+            "max_tokens": 512,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "seed": 42,
+            "stop_sequences": ["END"],
+        },
+    )
+    captured_kwargs: list[dict[str, Any]] = []
+
+    def truncated_model_step(**kwargs: Any) -> ModelTurnResult:
+        captured_kwargs.append(dict(kwargs))
+        if kwargs.get("on_delta"):
+            kwargs["on_delta"]("半截敏感订单事实")
+        return ModelTurnResult(content="半截敏感订单事实", tool_calls=(), finish_reason="length", usage={})
+
+    class _PassGuard(LiveTurnGuard):
+        def verify_active(self, runtime: Any) -> None:
+            del runtime
+
+        def authorize_evidence(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+    pass_guard = _PassGuard(
+        caller=_consumer_scope("T1"),
+        binding=ChatBinding(
+            environment="test",
+            tenant_id="T1",
+            entry="consumer",
+            scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+            engine=chat_execution.ENGINE_NATIVE,
+            agent_id="agt_1",
+            app_id="11111111-2222-3333-4444-555555555555",
+            agent_spec=spec.to_dict(),
+        ),
+    )
+    runner = ScopedAgentRunner(
+        spec=spec,
+        provider=ProviderConfig(name="p", base_url="http://127.0.0.1:1", model="m", wire_api="chat"),
+        api_key="k",
+        guard=pass_guard,
+        tool_executor=SimpleNamespace(),
+        model_step=truncated_model_step,
+    )
+    res = runner.run(
+        runtime=SimpleNamespace(),
+        caller=_consumer_scope("T1"),
+        run=None,
+        qa_id="qa_trunc",
+        question="查状态",
+        language="zh",
+        qa_events=qa_events,
+    )
+    assert res.status == "failed"
+    assert res.error_code == "MODEL_OUTPUT_TRUNCATED"
+    assert captured_kwargs[0]["top_p"] == 0.9
+    assert captured_kwargs[0]["seed"] == 42
+    assert list(captured_kwargs[0]["stop_sequences"]) == ["END"]
+    # 失败后已流出的 message_delta 必须被清除，不得重放泄漏
+    events = qa_events.list_after("qa_trunc", 0)
+    assert all(e["event"] != "message_delta" for e in events)
+    assert any(e["event"] == "run_failed" for e in events)
+
+    # 3. history_runs 依赖链持久化进 run.snapshot，供 authorize_readback 逐轮复核
+    run_store = AgentRunStore(db)
+    op_spec = _operator_spec(tools=("cpms_order_detail",))
+    op_run = run_store.issue_native(
+        scope=_operator_scope("T1"),
+        order_no="",
+        environment="test",
+        app_id="op-app-1",
+        agent_id="op-agent-1",
+        gateway_version="1.0",
+        expected_agent_version=op_spec.fingerprint(),
+        chat_binding="test:T1:operator:operator_order_diagnosis",
+        execution_manifest=op_spec.canonical_json(),
+        route_revision=1,
+        publication_app_id="op-app-1",
+        operation="operator_agent",
+        language="zh",
+    )
+    ok_runner = ScopedAgentRunner(
+        spec=op_spec,
+        provider=ProviderConfig(name="p", base_url="http://127.0.0.1:1", model="m", wire_api="chat"),
+        api_key="k",
+        guard=pass_guard,
+        tool_executor=SimpleNamespace(),
+        model_step=lambda **kw: ModelTurnResult(
+            content="基于历史轮次的说明", tool_calls=(), finish_reason="stop", usage={}
+        ),
+    )
+    ok_res = ok_runner.run(
+        runtime=SimpleNamespace(),
+        caller=_operator_scope("T1"),
+        run=op_run,
+        qa_id="qa_op_hist",
+        question="上一轮什么意思",
+        language="zh",
+        agent_run_store=run_store,
+        history_runs=("run_prev_1",),
+    )
+    assert ok_res.status == "completed"
+    persisted = run_store.get(op_run.run_id)
+    assert persisted is not None and persisted.snapshot is not None
+    assert persisted.snapshot.get("history_runs") == ["run_prev_1"]
+
+
+def test_operator_order_reference_accepts_single_observed_offline_order() -> None:
+    """前轮离线取证仅观测到 1 笔订单时允许追问引用；多笔仍须用户明确确认。"""
+    from aiops_diagnostics.execution.scoped_agent_runner import _validate_operator_order_reference
+
+    assert (
+        _validate_operator_order_reference(
+            "ORD-9001",
+            reference_text="为什么那笔订单停了",
+            selected_order="",
+            active_order="",
+            bound_order="",
+            observed_orders=("ORD-9001",),
+        )
+        == "ORD-9001"
+    )
+    with pytest.raises(ChatRunUnavailable) as exc_info:
+        _validate_operator_order_reference(
+            "ORD-9001",
+            reference_text="为什么那笔订单停了",
+            selected_order="",
+            active_order="",
+            bound_order="",
+            observed_orders=("ORD-9001", "ORD-9002"),
+        )
+    assert exc_info.value.code == "OPERATOR_ORDER_NOT_REFERENCED"
+
+
+def test_node_publication_backfills_agent_spec_on_unchanged_pre_upgrade_version(tmp_path: Path) -> None:
+    """升级前已发布版本缺 agent_spec 时，无改动重发须补发含 agent_spec 的新不可变版本。"""
+    from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
+    from aiops_diagnostics.execution import execution_manifest, node_publication
+    from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentManager, AgentStore
+
+    db = tmp_path / "gateway.db"
+    gateway_schema.ensure(db)
+    store = AgentStore(db)
+    manager = AgentManager(store, allowed_models=("qwen3-32b",))
+    manifest_text = json.dumps(
+        {
+            "schema": "operator-agent/1",
+            "name": "OP01",
+            "history_policy": execution_manifest.AGENT_HISTORY,
+            "model": {
+                "model_key": "qwen3-32b",
+                "provider_key": "qwen",
+                "adapter_key": "openai",
+                "endpoint": "http://127.0.0.1:9999/v1",
+            },
+            "model_options": {},
+            "system_messages": ["你是管家助手"],
+            "tools": [
+                {
+                    "name": "cpms_order_detail",
+                    "description": "query order detail",
+                    "input_schema": json.dumps(
+                        {"type": "object", "properties": {"order_no": {"type": "string"}}}
+                    ),
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    app_id = "11111111-2222-3333-4444-555555555555"
+    binding = DifyAppBinding("T1", "operator", app_id, "OP01")
+    cfg = AgentConfig(
+        agent_type="operations",
+        prompt="你是管家助手",
+        knowledge_base_ids=(),
+        model="qwen3-32b",
+        output_contract="diagnosis-v1",
+    )
+    from aiops_diagnostics.publication.agent_manifest import admin_context
+
+    admin = admin_context("T1")
+    agent = manager.create(admin, name="OP01", description="", config=cfg)
+    # 模拟升级前旧版本：含 node_manifest 但缺少 agent_spec
+    store.publish(
+        agent.agent_id,
+        "T1",
+        agent.revision,
+        {
+            "kind": "node-sop",
+            "node_manifest": manifest_text,
+            "app_id": app_id,
+            "workspace_id": "ws-1",
+            "name": "OP01",
+            "description": "",
+            **cfg.to_dict(),
+        },
+        published_by="pre-upgrade",
+    )
+    outcome1 = node_publication.publish_frozen(manager, admin, binding, "ws-1", manifest_text, cfg)
+    assert outcome1.action == "synced"
+    assert outcome1.version_no == 2
+    v2_snap = store.version(agent.agent_id, "T1", 2).snapshot
+    assert isinstance(v2_snap.get("agent_spec"), dict)
+    # 二次无改动重发已有 agent_spec，返回 unchanged
+    outcome2 = node_publication.publish_frozen(manager, admin, binding, "ws-1", manifest_text, cfg)
+    assert outcome2.action == "unchanged"
+    assert outcome2.version_no == 2
+
+
+def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_back(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """经真实 HTTP POST /v1/dify/management/version 可在双格式版本上显式切至 native 并秒级回滚。"""
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+    from aiops_diagnostics.onboarding import self_service_identity as auth
+    from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
+    from aiops_diagnostics.publication.agent_manifest import admin_context
+    from execution.test_app_runtime_dify_entry import dify_chat
+
+    app_id = "11111111-2222-3333-4444-555555555555"
+    with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
+        context = env["app"].state.gateway
+        settings = env["settings"]
+        settings.chat_execution_bindings_file = ""
+        settings.chat_route_bindings_file = str(env["db"])
+        settings.chat_dify_key_dir = str(tmp_path / "keys")
+        settings.operator_profiles_file = str(tmp_path / "profiles.json")
+        settings.dify_publish_api_key = "pub-key"
+        key = tmp_path / "keys" / (app_id + ".key")
+        key.parent.mkdir(parents=True, exist_ok=True)
+        key.write_text("app-key")
+        key.chmod(0o600)
+
+        agent = context.agent_manager.create(
+            admin_context("TENANT-A"),
+            name="WF01",
+            description="consumer",
+            config=AgentConfig(
+                agent_type="customer",
+                prompt="base",
+                knowledge_base_ids=("kb-own",),
+                model="aiops-api",
+                output_contract="blocks-v1",
+            ),
+        )
+        spec = _consumer_spec(kb_ids=("kb-own",))
+        v1 = context.agent_manager.store.publish(
+            agent.agent_id,
+            "TENANT-A",
+            agent.revision,
+            {
+                "app_id": app_id,
+                "workspace_id": "workspace-a",
+                "workflow_id": "22222222-3333-4444-5555-666666666666",
+                "consumer_service": {
+                    "callback_version": 6,
+                    "live_order_status": True,
+                    "live_billing_record": True,
+                    "photo_enabled": True,
+                    "knowledge_base_ids": ["kb-own"],
+                    "content": {
+                        "schema": "aiops-consumer-live/1",
+                        "state": "published",
+                        "tenant_id": "TENANT-A",
+                        "environment": "env-a",
+                    },
+                },
+                "agent_spec": spec.to_dict(),
+            },
+            published_by="fixture",
+        )
+        routes = ChatRouteBindingStore(env["db"])
+        r1 = routes.publish(
+            environment="env-a",
+            tenant_id="TENANT-A",
+            entry="consumer",
+            scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+            engine="dify",
+            agent_id=agent.agent_id,
+            agent_version_no=v1.version_no,
+            app_id=app_id,
+            workflow_id="22222222-3333-4444-5555-666666666666",
+            workflow_key_ref=app_id,
+        )
+        context.self_service.store.register(
+            app_id=app_id,
+            tenant_id="TENANT-A",
+            workspace_id="workspace-a",
+            agent_name="WF01",
+            profile_id="",
+            actor="manager",
+            entry="consumer",
+            environment="env-a",
+        )
+        caller = auth.ManagerIdentity("manager", "TENANT-A", False, "tok")
+        monkeypatch.setattr(auth, "identity", lambda *a: caller)
+        headers = {"Authorization": "Bearer pub-key", "X-AIOps-Console-Session": "sess"}
+
+        # 1. 非法引擎（consumer 传 node）拒绝 409 INVALID_ROUTE_ENGINE
+        bad = env["client"].post(
+            "/v1/dify/management/version",
+            headers=headers,
+            json={"app_id": app_id, "revision": r1.revision, "version_no": v1.version_no, "engine": "node"},
+        )
+        assert bad.status_code == 409 and bad.json()["error"]["code"] == "INVALID_ROUTE_ENGINE"
+
+        # 2. 双格式版本显式切至 native
+        to_native = env["client"].post(
+            "/v1/dify/management/version",
+            headers=headers,
+            json={"app_id": app_id, "revision": r1.revision, "version_no": v1.version_no, "engine": "native"},
+        )
+        assert to_native.status_code == 200, to_native.text
+        r_native = routes.get("env-a", "TENANT-A", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
+        assert r_native is not None and r_native.engine == "native"
+
+        # 3. 原生客服路径带 photo_id 显式返回 400 NATIVE_PHOTO_UNSUPPORTED（不静默丢图）
+        settings.consumer_chatflow_enabled = True
+        photo_resp = env["client"].post(
+            "/v1/assistant/questions",
+            headers={"Authorization": "Bearer token-a", "X-Business-Entry": "consumer"},
+            json={"question": "看图排查", "photo_id": "photo_" + "a" * 32},
+        )
+        assert photo_resp.status_code == 400, photo_resp.text
+        assert photo_resp.json()["error"]["code"] == "NATIVE_PHOTO_UNSUPPORTED"
+
+        # 4. 经同一 HTTP 端点秒级回滚回 dify
+        to_dify = env["client"].post(
+            "/v1/dify/management/version",
+            headers=headers,
+            json={
+                "app_id": app_id,
+                "revision": r_native.revision,
+                "version_no": v1.version_no,
+                "engine": "dify",
+            },
+        )
+        assert to_dify.status_code == 200, to_dify.text
+        r_dify = routes.get("env-a", "TENANT-A", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
+        assert r_dify is not None and r_dify.engine == "dify"
+
+
+def test_trial_binding_prefers_active_native_operator_route_over_legacy_node_profile(tmp_path: Path) -> None:
+    """管家应用切至 native 后，trial_binding 须优先返回 native 试运行绑定而非回退到 Java node profile。"""
+    from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
+
+    db = tmp_path / "gateway.db"
+    gateway_schema.ensure(db)
+    profiles_file = tmp_path / "profiles.json"
+    profiles_file.write_text(
+        json.dumps(
+            {
+                "default": {
+                    "target": {
+                        "environment": "env-a",
+                        "config_file": str(tmp_path / "node.json"),
+                        "manifest_file": str(tmp_path / "manifest.json"),
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    profiles_file.chmod(0o600)
+    app_id = "33333333-4444-5555-6666-777777777777"
+    SelfServiceStore(db).register(
+        app_id=app_id,
+        tenant_id="TENANT-A",
+        workspace_id="ws-1",
+        agent_name="OP-NATIVE",
+        profile_id="default",
+        actor="manager",
+        entry="operator",
+        environment="env-a",
+    )
+    agents = AgentStore(db)
+    op_spec = _operator_spec(tools=("cpms_order_detail",))
+    agent = agents.create(
+        tenant_id="TENANT-A",
+        name="OP-NATIVE",
+        description="op",
+        config=AgentConfig(
+            agent_type="operations",
+            prompt=op_spec.system_prompt,
+            knowledge_base_ids=(),
+            model=op_spec.model,
+            output_contract="blocks-v1",
+        ),
+        created_by="ops",
+    )
+    v1 = agents.publish(
+        agent.agent_id,
+        "TENANT-A",
+        agent.revision,
+        {"app_id": app_id, "workspace_id": "ws-1", "agent_spec": op_spec.to_dict()},
+        published_by="ops",
+    )
+    routes = ChatRouteBindingStore(db)
+    r1 = routes.publish(
+        environment="env-a",
+        tenant_id="TENANT-A",
+        entry="operator",
+        scenario=operator_cpms.SCENARIO,
+        engine=ENGINE_NATIVE,
+        agent_id=agent.agent_id,
+        agent_version_no=v1.version_no,
+        app_id=app_id,
+        workflow_id="",
+    )
+    settings = GatewayServerSettings(
+        data_home=tmp_path,
+        database_file=db,
+        execution_environment="env-a",
+        chat_route_bindings_file=str(db),
+        operator_profiles_file=str(profiles_file),
+    )
+    tb = chat_execution.trial_binding(settings, app_id)
+    assert tb is not None
+    assert tb.engine == ENGINE_NATIVE
+    assert tb.key == f"operator-trial:{app_id}"
+    assert tb.route_revision == r1.revision
+    assert tb.agent_spec is not None
+    assert chat_execution.binding_for_key(settings, tb.key) == tb

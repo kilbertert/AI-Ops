@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -617,6 +618,12 @@ def run_operator_native_turn(
             built = cpms_task_store.build_messages(service, task)
             # 历史消息位于最后一条 user payload 之前
             history_messages = built[:-1]
+        observed_orders: tuple[str, ...] = ()
+        with contextlib.suppress(Exception):
+            from aiops_diagnostics.operator import offline_tool
+
+            _, _, prior_orders = offline_tool.selectors(offline_tool.prior_data(service, task))
+            observed_orders = tuple(sorted(prior_orders))
 
         executor = (
             tool_executor
@@ -656,6 +663,8 @@ def run_operator_native_turn(
             conversation_id=conversation_turn[0] if conversation_turn else None,
             turn_no=conversation_turn[2] if conversation_turn else None,
             attempt_no=attempt_no,
+            history_runs=tuple(task.history_runs),
+            observed_orders=observed_orders,
         )
     finally:
         with service.lock:
@@ -852,7 +861,50 @@ def native_run_readback_allowed(
             "CHATFLOW_EVIDENCE_UNAVAILABLE", "native run evidence differs", http_status=503
         )
 
-    guard = consumer_agent.live_turn_guard(caller, binding)
+    from dataclasses import replace as _replace
+
+    from aiops_diagnostics.publication.agent_spec import AgentSpecError
+
+    try:
+        frozen_raw = json.loads(latest.execution_manifest or "")
+        frozen_spec = AgentSpec.from_dict(frozen_raw)
+    except (ValueError, TypeError, AgentSpecError) as exc:
+        raise ChatRunUnavailable(
+            "CHATFLOW_BINDING_CHANGED", "native run frozen spec unavailable", http_status=410
+        ) from exc
+    if frozen_spec.fingerprint() != latest.expected_agent_version:
+        raise ChatRunUnavailable("CHATFLOW_BINDING_CHANGED", "native run spec mismatch", http_status=410)
+    try:
+        current_spec = AgentSpec.from_dict(binding.agent_spec)
+    except AgentSpecError as exc:
+        raise ChatRunUnavailable(
+            "CHATFLOW_BINDING_CHANGED", "current native spec invalid", http_status=410
+        ) from exc
+
+    pinned = _replace(
+        binding,
+        agent_spec=frozen_spec.to_dict(),
+        knowledge_base_ids=frozen_spec.knowledge_base_ids,
+        live_order_status=frozen_spec.live_order_status,
+        live_billing_record=frozen_spec.live_billing_record,
+        content_snapshot=frozen_spec.content_snapshot,
+        route_revision=latest.route_revision,
+    )
+    if (
+        not set(pinned.knowledge_base_ids) <= set(binding.knowledge_base_ids)
+        or (pinned.live_order_status and not binding.live_order_status)
+        or (pinned.live_billing_record and not binding.live_billing_record)
+        or binding.route_revision < latest.route_revision
+        or (
+            binding.route_revision == latest.route_revision
+            and current_spec.fingerprint() != frozen_spec.fingerprint()
+        )
+    ):
+        raise ChatRunUnavailable(
+            "CHATFLOW_BINDING_CHANGED", "publication authorization changed", http_status=410
+        )
+
+    guard = consumer_agent.live_turn_guard(caller, pinned)
     guard.verify_active(runtime)
     calls = snapshot.get("calls") or []
     referenced_orders: set[str] = set()

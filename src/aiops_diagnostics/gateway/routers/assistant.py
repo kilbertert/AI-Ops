@@ -245,6 +245,12 @@ def _try_consumer_chatflow_route(
             return None
 
         is_native = service_binding.engine == chat_execution.ENGINE_NATIVE
+        if payload.photo_id and is_native:
+            raise StandardAPIError(
+                400,
+                "NATIVE_PHOTO_UNSUPPORTED",
+                "photo input is not yet supported on native consumer runtime",
+            )
         if payload.photo_id and (not service_binding.photo_enabled or payload.order_no):
             raise StandardAPIError(400, "PHOTO_NOT_ALLOWED", "photo input is unavailable for this request")
         api._require_consumer_self_order(caller, "consumer", "pending")

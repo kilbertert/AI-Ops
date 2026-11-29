@@ -350,8 +350,22 @@ def publish_frozen(manager, admin, binding, workspace_id, text, config):
         if agent.published_version
         else {"name": agent.name, "description": agent.description, **agent.config.to_dict()}
     )
+    compiled_spec_dict: dict[str, Any] | None = None
+    try:
+        from aiops_diagnostics.publication.agent_spec import (
+            AgentSpecError,
+            compile_operator_manifest_to_spec,
+        )
+
+        compiled_spec_dict = compile_operator_manifest_to_spec(text).to_dict()
+    except AgentSpecError:
+        compiled_spec_dict = None
+    needs_native_spec_backfill = compiled_spec_dict is not None and not isinstance(
+        previous.get("agent_spec"), dict
+    )
     if (
-        previous.get("node_manifest") == text
+        not needs_native_spec_backfill
+        and previous.get("node_manifest") == text
         and previous.get("app_id") == binding.app_id
         and previous.get("workspace_id") == workspace_id
     ):
@@ -371,15 +385,8 @@ def publish_frozen(manager, admin, binding, workspace_id, text, config):
         "app_id": binding.app_id,
         "workspace_id": workspace_id,
     }
-    try:
-        from aiops_diagnostics.publication.agent_spec import (
-            AgentSpecError,
-            compile_operator_manifest_to_spec,
-        )
-
-        snapshot["agent_spec"] = compile_operator_manifest_to_spec(text).to_dict()
-    except AgentSpecError:
-        pass
+    if compiled_spec_dict is not None:
+        snapshot["agent_spec"] = compiled_spec_dict
     # 既有 AgentConfig 继续服务其他入口；节点 SOP 与统一 AgentSpec 独立保存在同一不可变版本中。
     config_from_snapshot(snapshot)
     draft = (
