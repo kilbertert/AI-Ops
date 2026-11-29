@@ -780,8 +780,7 @@ def test_node_all_targets_ignores_remote_environment_operator_apps(
 ) -> None:
     """控制面启动加载本机节点目标时，必须忽略远端客户环境的 operator_apps 行。"""
     from aiops_diagnostics.dify.self_service_store import SelfServiceStore
-    from aiops_diagnostics.execution import node_publication
-    from aiops_diagnostics.onboarding import self_service_config
+    from aiops_diagnostics.execution import node_publication, operator_profiles
 
     db_file = tmp_path / "control.db"
     store = SelfServiceStore(db_file)
@@ -807,7 +806,7 @@ def test_node_all_targets_ignores_remote_environment_operator_apps(
     )
 
     monkeypatch.setattr(
-        self_service_config,
+        operator_profiles,
         "profiles",
         lambda _s: {
             "operator-41": {

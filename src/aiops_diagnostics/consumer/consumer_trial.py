@@ -1,6 +1,8 @@
 """在临时 Chatflow 执行草稿，沿用源路由与试用身份，不推进正式版本。
 
 按 ADR-0383 仅支持 ``callback_version == 6`` 官方 Agent 试运行；旧版 v1–5 试运行路径已退役。
+按 ADR-0384 统一经 ``TurnGuard`` 协议驱动权限核验、临时应用创建与资源释放，
+Studio 预览默认使用 ``StudioTrialTurnGuard``，停用候选由 ``onboarding`` 注入 ``CandidateTurnGuard``。
 """
 
 from __future__ import annotations
@@ -11,16 +13,14 @@ import secrets
 from dataclasses import dataclass, replace
 
 from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
-from aiops_diagnostics.consumer import consumer_agent
+from aiops_diagnostics.consumer import consumer_agent, consumer_knowledge
 from aiops_diagnostics.consumer.consumer_knowledge import _binding_identity
 from aiops_diagnostics.dify import (
-    IMPORT_NAMESPACE,
     ConsoleApiSettings,
     DifyChatflowClient,
     DifyConsoleAdmin,
     DifyDslClient,
     DifyRunSpec,
-    SelfServiceStore,
     TrialResult,
     still_valid,
     workflow_content,
@@ -28,7 +28,7 @@ from aiops_diagnostics.dify import (
 from aiops_diagnostics.execution.agent_runs import scope_to_json
 from aiops_diagnostics.execution.chat_data_grant import DataGrantStore
 from aiops_diagnostics.execution.chat_execution import ChatBinding, ChatRunUnavailable
-from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+from aiops_diagnostics.execution.turn_guard import StudioTrialTurnGuard, TurnGuard
 
 
 @dataclass
@@ -41,7 +41,7 @@ class ConsumerTrial:
     binding: ChatBinding | None = None
     draft: bool = False
     authorize: object = None
-    candidate: object = None
+    guard: TurnGuard | None = None
     published: object = None
 
     def fingerprint(self):
@@ -52,42 +52,34 @@ class ConsumerTrial:
             ).encode()
         ).hexdigest()
 
-    def require_current(self, settings):
-        if self.candidate is not None:
-            self.candidate.authorize()
-            return
-        if self.authorize:
-            self.authorize()
-        if self.draft:
-            # already imported via public dify facade
+    def turn_guard(self, caller=None) -> TurnGuard:
+        """返回本轮试运行守卫：优先复用外部注入的 ``TurnGuard``，否则构造 ``StudioTrialTurnGuard``。"""
+        if self.guard is not None:
+            if caller is not None and self.guard.caller is None:
+                self.guard.caller = caller
+            if self.binding is not None:
+                self.guard.binding = self.binding
+            return self.guard
+        return StudioTrialTurnGuard(
+            route=self.route,
+            caller=caller,
+            binding=self.binding,
+            draft=self.draft,
+            authorize_callback=self.authorize if callable(self.authorize) else None,
+            knowledge_verifier=consumer_knowledge.require_available,
+            knowledge_reader=consumer_knowledge.select_context,
+        )
 
-            row = SelfServiceStore(settings.database_file).app(self.route.app_id)
-            if (
-                row is None
-                or row["tenant_id"] != self.route.tenant_id
-                or row["entry"] != "consumer"
-                or row["environment"] != self.route.environment
-            ):
-                raise ValueError("trial draft is no longer managed")
-            return
-        row = ChatRouteBindingStore(settings.chat_route_bindings_file).by_key(self.route.key)
-        if (
-            row is None
-            or not row.active
-            or row.revision != self.route.revision
-            or row.app_id != self.route.app_id
-        ):
-            raise ValueError("trial source route changed")
+    def require_current(self, settings):
+        self.turn_guard().verify_current(settings)
 
     def require_order(self, runtime, scope, order):
-        if self.candidate is not None:
-            self.candidate.require_order(order)
-        else:
-            runtime._require_chat_order_visible(scope, order)
+        self.turn_guard(scope).authorize_order(runtime, order)
 
     def execute(self, runtime, trial_id, scope, order, language):
         from aiops_diagnostics.gateway.gateway_runtime import JobRegistration
 
+        guard = self.turn_guard(scope)
         admin = (
             DifyConsoleAdmin(ConsoleApiSettings(self.source.base_url, self.source.api_key))
             if self.published is None
@@ -100,43 +92,22 @@ class ConsumerTrial:
         registration = JobRegistration(route_type="trial")
         runtime._qa_registrations[trial_id] = registration
         try:
-            self.require_current(runtime.gateway_settings)
+            guard.verify_current(runtime.gateway_settings)
             if self.published is not None:
                 app_id, workflow_id, key = self.published()
             else:
-                if self.candidate is not None:
-                    from uuid import UUID, uuid5
 
-                    # IMPORT_NAMESPACE imported via public dify facade
+                def _record_app_id(allocated: str) -> None:
+                    nonlocal app_id
+                    app_id = allocated
 
-                    request_id = str(UUID(trial_id.removeprefix("tr_")))
-                    app_id = str(uuid5(UUID(IMPORT_NAMESPACE), self.source.workspace_id + ":" + request_id))
-                    created = admin._call(
-                        self.source.workspace_id,
-                        "/console/api/apps/imports",
-                        method="POST",
-                        body={
-                            "mode": "yaml-content",
-                            "yaml_content": self.dsl,
-                            "name": "WF01 trial " + trial_id,
-                            "request_id": request_id,
-                        },
-                    )
-                    if created.get("app_id") != app_id or created.get("status") not in {
-                        "completed",
-                        "completed-with-warnings",
-                    }:
-                        raise ValueError("candidate temporary application unconfirmed")
-                    admin._call(
-                        self.source.workspace_id,
-                        "/console/api/apps/" + app_id + "/site-enable",
-                        method="POST",
-                        body={"enable_site": False},
-                    )
-                else:
-                    app_id = admin.import_app_dsl(
-                        self.source.workspace_id, yaml_content=self.dsl, name="WF01 trial " + trial_id
-                    )
+                app_id = guard.prepare_temp_app(
+                    admin,
+                    self.source.workspace_id,
+                    trial_id,
+                    self.dsl,
+                    on_app_id=_record_app_id,
+                )
                 client = DifyDslClient(replace(self.source, app_id=app_id))
                 if not client.publish_workflow():
                     raise ValueError("temporary Chatflow publish failed")
@@ -169,11 +140,12 @@ class ConsumerTrial:
                 live_order_status=self.content["live_order_status"],
                 live_billing_record=self.content["live_billing_record"],
             )
+            guard.binding = self.binding
             kind, live = "agent", bool(order)
             if order:
-                self.require_order(runtime, scope, order)
-            self.require_current(runtime.gateway_settings)
-            current_trial = runtime.store.get_standard_diagnosis(trial_id, scope.scope_fingerprint)
+                guard.authorize_order(runtime, order)
+            guard.verify_current(runtime.gateway_settings)
+            current_trial = guard.read_job(runtime, trial_id)
             if registration.cancelled or not current_trial or current_trial["status"] != "running":
                 raise ValueError("trial cancelled")
             token, grant = grants.issue(
@@ -241,8 +213,8 @@ class ConsumerTrial:
                 on_started=started,
             )
             if order:
-                self.require_order(runtime, scope, order)
-            self.require_current(runtime.gateway_settings)
+                guard.authorize_order(runtime, order)
+            guard.verify_current(runtime.gateway_settings)
             latest = runs.get(run_id)
             if (
                 latest is None
@@ -252,7 +224,7 @@ class ConsumerTrial:
             ):
                 raise ValueError("trial ended")
             context = runs.context(run_id)
-            consumer_agent.require_evidence(runtime, scope, self.binding, context, trial=self)
+            consumer_agent.require_evidence(runtime, scope, self.binding, context, guard=guard)
             answer = consumer_agent.final_answer(
                 reply.answer, context, language=language, question=self.question
             )
@@ -287,5 +259,4 @@ class ConsumerTrial:
                 if app_id and self.published is None:
                     admin.delete_app(self.source.workspace_id, app_id)
             finally:
-                if self.candidate is not None:
-                    self.candidate.close()
+                guard.close()

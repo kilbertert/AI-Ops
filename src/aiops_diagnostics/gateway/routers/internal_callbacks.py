@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Protocol
 
 from fastapi import FastAPI, Header, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -52,9 +52,68 @@ from aiops_diagnostics.gateway.schemas import (
 from aiops_diagnostics.identity.query_scope import resolve_query_scope
 from aiops_diagnostics.knowledge import knowledge_delegation
 from aiops_diagnostics.knowledge.knowledge_retrieval import KnowledgeSearchUnavailable
-from aiops_diagnostics.onboarding import candidate_knowledge, candidate_trial
 
 _OPERATOR_OPERATIONS = frozenset({"operator_order_diagnosis", "operator_conversation", "operator_agent"})
+
+
+class CatalogueTokenDispatcher(Protocol):
+    """按凭据前缀注册的内部知识目录分发协议（ADR-0384）。"""
+
+    def __call__(self, context: Any, token: str) -> dict[str, Any]: ...
+
+
+class ConsumerCallbackDispatcher(Protocol):
+    """按凭据前缀注册的 C 端内部取数回调分发协议（ADR-0384）。"""
+
+    async def __call__(self, context: Any, request: Request, capability: str | None, token: str) -> Any: ...
+
+
+def _context_dispatcher_map(context: Any, attr: str) -> dict[str, Any] | None:
+    try:
+        inst_dict = object.__getattribute__(context, "__dict__")
+    except AttributeError:
+        return None
+    mapping = inst_dict.get(attr) if isinstance(inst_dict, dict) else None
+    return mapping if isinstance(mapping, dict) else None
+
+
+def register_catalogue_token_dispatcher(
+    context: Any,
+    prefix: str,
+    handler: CatalogueTokenDispatcher,
+) -> None:
+    """向 Gateway 上下文注册知识目录凭据前缀处理器（如 ``onboarding`` 注册 ``ckx_``）。"""
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("catalogue token prefix must be a non-empty string")
+    dispatchers = _context_dispatcher_map(context, "catalogue_token_dispatchers")
+    if dispatchers is None:
+        dispatchers = {}
+        context.catalogue_token_dispatchers = dispatchers
+    dispatchers[prefix] = handler
+
+
+def register_consumer_callback_dispatcher(
+    context: Any,
+    prefix: str,
+    handler: ConsumerCallbackDispatcher,
+) -> None:
+    """向 Gateway 上下文注册 C 端内部回调凭据前缀处理器（如 ``onboarding`` 注册 ``ect_``）。"""
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("consumer callback token prefix must be a non-empty string")
+    dispatchers = _context_dispatcher_map(context, "consumer_callback_dispatchers")
+    if dispatchers is None:
+        dispatchers = {}
+        context.consumer_callback_dispatchers = dispatchers
+    dispatchers[prefix] = handler
+
+
+def _match_prefix_dispatcher(dispatchers: Any, token: str) -> Any | None:
+    if not isinstance(dispatchers, dict):
+        return None
+    for prefix in sorted(dispatchers, key=len, reverse=True):
+        if token.startswith(prefix):
+            return dispatchers[prefix]
+    return None
 
 
 def _is_releasable_run(record: AgentRun | None) -> bool:
@@ -86,6 +145,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 return {"accepted": True}
         raise StandardAPIError(403, "NODE_NOT_AUTHORIZED", "node not authorized")
 
+    @app.post("/v1/internal/runs/{run_id}/claims")
     @app.post("/v1/internal/charging-status/claims/{run_id}")
     def claim_charging_status(
         run_id: str,
@@ -262,6 +322,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             )
         return api._claim_payload(release_candidate(run_id))
 
+    @app.post("/v1/internal/runs/{run_id}/execution-config")
     @app.post("/v1/internal/charging-status/execution-config/{run_id}")
     def node_execution_config(
         run_id: str,
@@ -315,6 +376,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             request.headers.get("Authorization", "").removeprefix("Bearer "), tool
         )
 
+    @app.post("/v1/internal/runs/{run_id}/tools/{tool}/authorization")
     @app.post("/v1/internal/operator-runs/{run_id}/tools/{tool}/authorization")
     def operator_tool_authorization(
         run_id: str,
@@ -338,6 +400,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             payload.arguments,
         )
 
+    @app.post("/v1/internal/runs/{run_id}/tools/{tool}/evidence")
     @app.post("/v1/internal/operator-runs/{run_id}/tools/{tool}/evidence")
     async def operator_tool_evidence(run_id: str, tool: str, request: Request) -> JSONResponse:
         body = await api._operator_json(request)
@@ -356,6 +419,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         )
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
+    @app.get("/v1/internal/runs/{run_id}/consumer-tools/{path:path}")
     @app.get("/v1/internal/consumer-tools/{run_id}/{path:path}")
     def consumer_tool_proxy(run_id: str, path: str, request: Request, response: Response) -> Any:
         response.headers["Cache-Control"] = "no-store"
@@ -366,6 +430,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             request.url.query,
         )
 
+    @app.get("/v1/internal/runs/{run_id}/cpms/{path:path}")
     @app.get("/v1/internal/operator-runs/{run_id}/cpms/{path:path}")
     def operator_cpms_proxy(run_id: str, path: str, request: Request, response: Response) -> Any:
         response.headers["Cache-Control"] = "no-store"
@@ -376,6 +441,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             request.url.query,
         )
 
+    @app.post("/v1/internal/runs/{run_id}/stream-chunks")
     @app.post("/v1/internal/operator-runs/{run_id}/stream-chunks")
     def operator_stream_chunk(
         run_id: str,
@@ -393,6 +459,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             chunk_index=payload.chunk_index,
         )
 
+    @app.post("/v1/internal/runs/{run_id}/completions")
     @app.post("/v1/internal/operator-runs/{run_id}/completions")
     async def operator_completion(run_id: str, request: Request) -> JSONResponse:
         body = await api._operator_json(request)
@@ -412,15 +479,11 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
         presented = (authorization or "").removeprefix("Bearer ")
-        if presented.startswith(candidate_knowledge.PREFIX):
-            try:
-                scope = candidate_knowledge.parse_token(context.settings.internal_token_secret, presented)
-                result = candidate_knowledge.catalogue(context, scope)
-            except (ValueError, candidate_knowledge.CandidateKnowledgeError) as exc:
-                raise StandardAPIError(403, "KNOWLEDGE_CATALOGUE_FORBIDDEN", "知识目录凭据无效") from exc
-            return {
-                "libraries": [{"knowledge_base_id": scope[3], "name": result["knowledge_items"][0]["name"]}]
-            }
+        catalogue_dispatcher = _match_prefix_dispatcher(
+            getattr(context, "catalogue_token_dispatchers", None), presented
+        )
+        if catalogue_dispatcher is not None:
+            return catalogue_dispatcher(context, presented)
         if presented.startswith(knowledge_delegation.PREFIX):
             try:
                 scope = knowledge_delegation.authorize(context.settings, presented)
@@ -469,10 +532,12 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             raise StandardAPIError(404, "CONSUMER_CAPABILITY_UNKNOWN", "未知取数能力")
         if not authorization or not authorization.startswith("Bearer "):
             raise StandardAPIError(401, "GRANT_REQUIRED", "knowledge grant required")
-        if authorization[7:].startswith(candidate_trial.PREFIX):
-            if capability != "agent":
-                raise StandardAPIError(403, "GRANT_CAPABILITY_MISMATCH", "candidate callback refused")
-            return await candidate_trial.callback(context, request, authorization[7:])
+        bearer_token = authorization[7:]
+        callback_dispatcher = _match_prefix_dispatcher(
+            getattr(context, "consumer_callback_dispatchers", None), bearer_token
+        )
+        if callback_dispatcher is not None:
+            return await callback_dispatcher(context, request, capability, bearer_token)
         try:
             raw = bytearray()
             async for part in request.stream():
@@ -572,6 +637,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         runs.store_snapshot(run.run_id, snapshot)
         return snapshot
 
+    @app.post("/v1/internal/runs/{run_id}/loop-completions")
     @app.post("/v1/internal/charging-status/completions/{run_id}")
     def complete_charging_status_loop(
         run_id: str,

@@ -27,12 +27,29 @@ from aiops_diagnostics.operator.operator_cpms import OperatorRefused
 
 
 def register(app, context):
+    from aiops_diagnostics.gateway.errors import StandardAPIError
+    from aiops_diagnostics.gateway.routers.internal_callbacks import (
+        register_catalogue_token_dispatcher,
+        register_consumer_callback_dispatcher,
+    )
+    from aiops_diagnostics.onboarding import candidate_knowledge, candidate_trial
     from aiops_diagnostics.onboarding.candidate_trial import CandidateLeases
     from aiops_diagnostics.onboarding.consumer_trial import CandidateTrials
 
     context.consumer_candidate_leases = CandidateLeases(context)
     context.consumer_candidate_trials = CandidateTrials(context)
     context.runtime.consumer_candidate_trials = context.consumer_candidate_trials
+    candidate_knowledge.register_media_handler(context.runtime)
+    register_catalogue_token_dispatcher(
+        context, candidate_knowledge.PREFIX, candidate_knowledge.dispatch_catalogue_token
+    )
+
+    async def _dispatch_candidate_callback(ctx, request, capability, token):
+        if capability != "agent":
+            raise StandardAPIError(403, "GRANT_CAPABILITY_MISMATCH", "candidate callback refused")
+        return await candidate_trial.callback(ctx, request, token)
+
+    register_consumer_callback_dispatcher(context, candidate_trial.PREFIX, _dispatch_candidate_callback)
 
     @app.post("/v1/internal/environment-trial")
     async def manage_trial(request: Request):

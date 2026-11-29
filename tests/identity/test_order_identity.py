@@ -230,7 +230,7 @@ _ALLOWED_ALPHABET_LITERALS = {
     "gateway/schemas.py": 11,  # 拒绝码 / conv_ / code / agent_id / knowledge / tenant ×2 /
     #                          kb_ids / agt_ ×2 / code（ADR-0375/0377 退役旧发布与试运行模型）
     "gateway/user_ingress_manifest.py": 1,  # signed_id 签名媒体 URI 形状正则（order_no 已复用 ORDER_ID_ATOM）
-    "onboarding/registry.py": 3,  # 租户、管理员主体编号及审计操作人，非订单
+    "common/environment_registry.py": 1,  # 审计操作人 ACTOR_PATTERN，非订单（租户复用 REFERENCE_PATTERN）
     "onboarding/business.py": 4,  # case_ref/设备id/run证据id/节点id；订单字段调用is_order_identifier
     "onboarding/artifacts.py": 1,  # 冷安装运行工件的租户id，与环境目录合同一致
     "onboarding/container_registry.py": 4,  # OCI 镜像引用/Registry/仓库路径/slug 白名单，非订单号

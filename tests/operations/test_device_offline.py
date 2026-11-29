@@ -205,7 +205,10 @@ def test_card_with_zero_new_incidents_keeps_details_and_private_refs_off_wire(mo
     assert result["device_offline"]["open_incident_list"]["total"] == 1
     assert result["incidents"] is None  # 原空摘要合同未改
     job = {"result": result}
-    runtime.store = SimpleNamespace(get_standard_diagnosis=lambda *_: job)
+    runtime.store = SimpleNamespace(
+        get_ops_analysis_job=lambda *_: job,
+        get_standard_diagnosis=lambda *_: job,
+    )
     from contextlib import contextmanager
 
     from aiops_diagnostics.data import sources

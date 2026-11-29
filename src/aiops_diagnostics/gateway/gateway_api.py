@@ -371,7 +371,7 @@ def create_gateway_app(
 
         load(selected_settings.knowledge_delegation_file, selected_settings.execution_environment)
     if selected_settings.operator_profiles_file:
-        from aiops_diagnostics.onboarding.self_service_config import profiles
+        from aiops_diagnostics.execution.operator_profiles import profiles
 
         profiles(selected_settings)
     if selected_settings.chat_node_targets_file:
@@ -407,8 +407,8 @@ def create_gateway_app(
     _inject_runtime_hook(selected_runtime, "set_trial_operator_scope", trial_scope)
     selected_resolver = caller_resolver or _caller_resolver(selected_settings)
     if selected_settings.environment_registry_file:
+        from aiops_diagnostics.common.environment_registry import for_settings
         from aiops_diagnostics.identity.caller_auth import RegisteredCallerResolver
-        from aiops_diagnostics.onboarding.registry import for_settings
 
         registry = for_settings(selected_settings)
         selected_runtime.environment_registry = registry

@@ -8,6 +8,7 @@ from aiops_diagnostics.common.bounded_http import ErrorMapping, RequestSpec, req
 from aiops_diagnostics.consumer.consumer_publication import frozen_settings, workflow_of
 from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
 from aiops_diagnostics.dify import (
+    IMPORT_NAMESPACE,
     ConsoleApiError,
     ConsoleApiSettings,
     DifyConsoleAdmin,
@@ -16,8 +17,14 @@ from aiops_diagnostics.dify import (
     workflow_content,
 )
 from aiops_diagnostics.execution.agent_runs import scope_from_json
+from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.chat_route_bindings import RouteBinding
 from aiops_diagnostics.execution.run_deliverability import deliverable
+from aiops_diagnostics.execution.turn_guard import (
+    read_trial_job,
+    validate_trial_tool_request,
+    verify_callback_turn_active,
+)
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import candidate_knowledge, drafts, plans, tasks
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
@@ -201,6 +208,117 @@ class RemoteCandidate:
         self.call("close")
 
 
+class CandidateTurnGuard:
+    """停用候选环境的 ``TurnGuard`` 实现（留在 ``onboarding/`` 并经构造注入下游，ADR-0384）。
+
+    封装 ``RemoteCandidate`` / ``LocalConsumer`` 候选租约，满足 ``execution.turn_guard.TurnGuard``
+    协议：跳过本机 ``require_registered``、按候选租约远程/本地复核身份与安装快照、要求候选执行必须
+    产生工具调用证据、以确定性 ``uuid5`` 创建临时应用并禁用公开站点，结束时无条件关闭租约。
+    """
+
+    def __init__(self, adapter, *, caller=None, binding=None):
+        self.adapter = adapter
+        self.caller = caller if caller is not None else getattr(adapter, "caller", None)
+        self.binding = binding
+        self.is_trial = True
+
+    def verify_tenant_admission(self, runtime) -> None:
+        # 停用候选租户在运行登记表中刻意处于 disabled 状态，准入由候选租约自身核验。
+        del runtime
+
+    def verify_current(self, settings) -> None:
+        del settings
+        self.adapter.authorize()
+
+    def verify_binding_current(self, runtime) -> None:
+        del runtime
+        self.adapter.authorize()
+
+    def verify_active(self, runtime) -> None:
+        self.verify_tenant_admission(runtime)
+        self.verify_binding_current(runtime)
+
+    def verify_callback_active(self, runtime, *, run, grant, grants, binding_identity) -> None:
+        verify_callback_turn_active(
+            self,
+            runtime,
+            run=run,
+            grant=grant,
+            grants=grants,
+            binding_identity=binding_identity,
+        )
+
+    def authorize_order(self, runtime, order_no: str) -> None:
+        del runtime
+        self.adapter.require_order(order_no)
+
+    def authorize_knowledge(self, runtime) -> None:
+        del runtime
+        self.adapter.require_knowledge()
+
+    def authorize_evidence(self, runtime, context, *, referenced_orders, used_knowledge: bool) -> None:
+        self.adapter.authorize()
+        if not (context or {}).get("calls"):
+            raise ChatRunUnavailable("CHATFLOW_EVIDENCE_UNAVAILABLE", "候选试运行缺少工具执行证据")
+        for order_no in referenced_orders:
+            self.authorize_order(runtime, order_no)
+        if used_knowledge:
+            self.authorize_knowledge(runtime)
+
+    def validate_tool_request(self, run, resource: str, order_no: str):
+        return validate_trial_tool_request(run, resource, order_no)
+
+    def read_job(self, runtime, job_id: str):
+        assert self.caller is not None
+        return read_trial_job(runtime, job_id, self.caller.scope_fingerprint)
+
+    def read_knowledge(self, runtime, query: str, qa_id: str, language: str):
+        del runtime, language
+        return self.adapter.knowledge(query, qa_id)
+
+    def read_order_data(self, runtime, resource: str, order_no: str, *, read_snapshot):
+        del runtime, read_snapshot
+        assert self.binding is not None
+        if not (self.binding.live_order_status if resource == "status" else self.binding.live_billing_record):
+            raise ChatRunUnavailable("CHATFLOW_LIVE_DISABLED", "候选未启用此查询")
+        return self.adapter.read(resource, order_no)
+
+    def prepare_temp_app(self, admin, workspace_id: str, trial_id: str, dsl: str, *, on_app_id=None) -> str:
+        from uuid import UUID, uuid5
+
+        request_id = str(UUID(trial_id.removeprefix("tr_")))
+        app_id = str(uuid5(UUID(IMPORT_NAMESPACE), workspace_id + ":" + request_id))
+        # 先回传确定性 app_id 再发起远端导入：即使导入响应丢失，finally 仍可定点回收临时应用。
+        if on_app_id is not None:
+            on_app_id(app_id)
+        created = admin._call(
+            workspace_id,
+            "/console/api/apps/imports",
+            method="POST",
+            body={
+                "mode": "yaml-content",
+                "yaml_content": dsl,
+                "name": "WF01 trial " + trial_id,
+                "request_id": request_id,
+            },
+        )
+        if created.get("app_id") != app_id or created.get("status") not in {
+            "completed",
+            "completed-with-warnings",
+        }:
+            raise ValueError("candidate temporary application unconfirmed")
+        admin._call(
+            workspace_id,
+            "/console/api/apps/" + app_id + "/site-enable",
+            method="POST",
+            body={"enable_site": False},
+        )
+        return app_id
+
+    def close(self) -> None:
+        self.adapter.close()
+
+
 class CandidateTrials:
     def __init__(self, context):
         self.context, self.leases, self.lock = context, {}, threading.RLock()
@@ -269,7 +387,13 @@ class CandidateTrials:
                 state="draft",
             )
             draft = ConsumerTrial(
-                dsl, source, route, content, payload["question"], draft=True, candidate=adapter
+                dsl,
+                source,
+                route,
+                content,
+                payload["question"],
+                draft=True,
+                guard=CandidateTurnGuard(adapter),
             )
             trial = self.context.runtime.start_trial(
                 adapter.caller.subject.b_user_id, scope["order_no"], draft, "zh", run_context=adapter.caller

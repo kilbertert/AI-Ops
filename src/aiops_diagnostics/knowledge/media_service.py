@@ -4,13 +4,15 @@
 活性校验与按租户拉取函数，明确区分四类签名来源：
 - `knowledge_delegation` 委派检索媒体
 - `consumer:` C 端正式服务运行产物媒体
-- `candidate_knowledge` 候选草稿试运行媒体
+- 经 ``MediaGrantHandler`` 协议按前缀注册的扩展媒体
+  （如 ``onboarding`` 注册的 ``dify-candidate:`` 候选草稿媒体，ADR-0384）
 - 已发布 Agent 版本 / `dify:` 知识检索媒体
 """
 
 from __future__ import annotations
 
-from typing import Any
+import threading
+from typing import Any, Protocol
 
 from aiops_diagnostics.execution.agent_runs import scope_from_json
 from aiops_diagnostics.identity.order_visibility import tenant_matches
@@ -23,6 +25,82 @@ from aiops_diagnostics.knowledge.knowledge_retrieval import (
     MediaResponse,
 )
 from aiops_diagnostics.publication.agent_serviceability import live_version
+
+
+class MediaGrantHandler(Protocol):
+    """按 ``grant.agent_version`` 前缀注册的扩展媒体活性复核与拉取协议（ADR-0384）。"""
+
+    def is_active(self, runtime: Any, grant: MediaGrant) -> bool: ...
+
+    def fetch(
+        self,
+        runtime: Any,
+        grant: MediaGrant,
+        *,
+        range_header: str | None = None,
+    ) -> bytes | MediaResponse: ...
+
+
+_MEDIA_HANDLER_LOCK = threading.RLock()
+_MEDIA_GRANT_HANDLERS: dict[str, MediaGrantHandler] = {}
+
+
+def _runtime_handler_map(runtime: Any) -> dict[str, MediaGrantHandler] | None:
+    """仅读取实例自有 ``__dict__`` 中的注册表，避免触发测试替身 ``__getattr__``。"""
+    if runtime is None:
+        return None
+    try:
+        inst_dict = object.__getattribute__(runtime, "__dict__")
+    except AttributeError:
+        return None
+    handlers = inst_dict.get("media_grant_handlers") if isinstance(inst_dict, dict) else None
+    return handlers if isinstance(handlers, dict) else None
+
+
+def register_media_grant_handler(
+    prefix: str,
+    handler: MediaGrantHandler,
+    *,
+    runtime: Any | None = None,
+) -> None:
+    """按前缀注册签名媒体处理器；传 ``runtime`` 时优先绑定在该运行时实例。"""
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("media grant handler prefix must be a non-empty string")
+    if runtime is not None:
+        handlers = _runtime_handler_map(runtime)
+        if handlers is None:
+            handlers = {}
+            runtime.media_grant_handlers = handlers
+        handlers[prefix] = handler
+        return
+    with _MEDIA_HANDLER_LOCK:
+        _MEDIA_GRANT_HANDLERS[prefix] = handler
+
+
+def unregister_media_grant_handler(prefix: str, *, runtime: Any | None = None) -> None:
+    """注销已注册的媒体前缀处理器（用于装配清理与单测隔离）。"""
+    if runtime is not None:
+        handlers = _runtime_handler_map(runtime)
+        if handlers is not None:
+            handlers.pop(prefix, None)
+        return
+    with _MEDIA_HANDLER_LOCK:
+        _MEDIA_GRANT_HANDLERS.pop(prefix, None)
+
+
+def _find_media_grant_handler(runtime: Any, agent_version: str) -> MediaGrantHandler | None:
+    """优先匹配运行时级注册表，其次匹配进程级注册表（最长前缀优先）。"""
+    runtime_handlers = _runtime_handler_map(runtime)
+    if runtime_handlers is not None:
+        for prefix in sorted(runtime_handlers, key=len, reverse=True):
+            if agent_version.startswith(prefix):
+                return runtime_handlers[prefix]
+    with _MEDIA_HANDLER_LOCK:
+        snapshot = list(_MEDIA_GRANT_HANDLERS.items())
+    for prefix, handler in sorted(snapshot, key=lambda item: len(item[0]), reverse=True):
+        if agent_version.startswith(prefix):
+            return handler
+    return None
 
 
 def _is_delegation_media_active(runtime: Any, grant: MediaGrant) -> bool:
@@ -61,24 +139,6 @@ def _is_consumer_media_active(runtime: Any, grant: MediaGrant) -> bool:
         return False
 
 
-def _is_candidate_media_active(runtime: Any, grant: MediaGrant) -> bool:
-    from aiops_diagnostics.onboarding import candidate_knowledge
-
-    try:
-        scope = candidate_knowledge.parse_id(
-            grant.agent_version.removeprefix(candidate_knowledge.MEDIA_PREFIX)
-        )
-        candidate_knowledge.active(runtime.gateway_settings, scope)
-        if grant.session_id is not None:
-            runtime.consumer_candidate_trials.authorize_media(grant, scope)
-        return (
-            tenant_matches(grant.tenant_id, candidate_knowledge.namespace(scope))
-            and grant.knowledge_base_id == scope[3]
-        )
-    except (ValueError, OSError, RuntimeError, AttributeError, KeyError, TypeError):
-        return False
-
-
 def _is_published_agent_media_active(runtime: Any, grant: MediaGrant) -> bool:
     if runtime.agent_store is None:
         return False
@@ -101,14 +161,14 @@ def _is_published_agent_media_active(runtime: Any, grant: MediaGrant) -> bool:
 def is_media_grant_active(runtime: Any, grant: MediaGrant) -> bool:
     """复核签发媒体链接的代理/委派/试运行在读取时刻是否仍然有效。"""
     from aiops_diagnostics.knowledge import knowledge_delegation
-    from aiops_diagnostics.onboarding import candidate_knowledge
 
     if grant.agent_version.startswith(knowledge_delegation.MEDIA_PREFIX):
         return _is_delegation_media_active(runtime, grant)
     if grant.agent_version.startswith("consumer:"):
         return _is_consumer_media_active(runtime, grant)
-    if grant.agent_version.startswith(candidate_knowledge.MEDIA_PREFIX):
-        return _is_candidate_media_active(runtime, grant)
+    handler = _find_media_grant_handler(runtime, grant.agent_version)
+    if handler is not None:
+        return handler.is_active(runtime, grant)
     return _is_published_agent_media_active(runtime, grant)
 
 
@@ -120,7 +180,6 @@ def fetch_media_for_tenant(
 ) -> bytes | MediaResponse:
     """按 grant 所属租户与来源路径拉取媒体字节，并在拉取后复核活性。"""
     from aiops_diagnostics.knowledge import knowledge_delegation
-    from aiops_diagnostics.onboarding.candidate_knowledge import MEDIA_PREFIX
 
     if getattr(runtime.gateway_settings, "knowledge_delegation_file", ""):
         from aiops_diagnostics.knowledge.delegated_knowledge_client import for_application
@@ -148,15 +207,12 @@ def fetch_media_for_tenant(
         except knowledge_delegation.DelegationRefused as exc:
             raise MediaAccessDenied("knowledge delegation revoked") from exc
 
+    handler = _find_media_grant_handler(runtime, grant.agent_version)
+    if handler is not None:
+        return handler.fetch(runtime, grant, range_header=range_header)
+
     client = runtime.kb_search_client
-    if grant.agent_version.startswith(MEDIA_PREFIX):
-        bound: Any = KbServiceClient(
-            runtime.gateway_settings.kb_service_base_url,
-            tenant_id=grant.tenant_id,
-            timeout=runtime.gateway_settings.kb_service_timeout_seconds,
-        )
-    else:
-        bound = client.for_tenant(grant.tenant_id) if hasattr(client, "for_tenant") else client
+    bound: Any = client.for_tenant(grant.tenant_id) if hasattr(client, "for_tenant") else client
 
     body = (
         bound.fetch_media(grant, range_header=range_header, include_response=True)
@@ -166,9 +222,7 @@ def fetch_media_for_tenant(
         else bound.fetch_media(grant, range_header=range_header)
     )
     # WF01 素材取回期间可能撤回或过期，读取前的检查不能覆盖这段等待。
-    if grant.agent_version.startswith(("consumer:", MEDIA_PREFIX)) and not is_media_grant_active(
-        runtime, grant
-    ):
+    if grant.agent_version.startswith("consumer:") and not is_media_grant_active(runtime, grant):
         raise MediaAccessDenied("consumer media is no longer active")
     return body
 

@@ -89,7 +89,7 @@ def validate_target(row):
 
 
 def managed_target(settings, profile_id, app_id, tenant_id):
-    from aiops_diagnostics.onboarding.self_service_config import profiles
+    from aiops_diagnostics.execution.operator_profiles import profiles
 
     row = NodeTarget(app_id=app_id, tenant_id=tenant_id, **profiles(settings)[profile_id]["target"])
     validate_target(row)
@@ -101,7 +101,7 @@ def all_targets(settings):
     if not getattr(settings, "operator_profiles_file", ""):
         return legacy
     from aiops_diagnostics.dify import SelfServiceStore
-    from aiops_diagnostics.onboarding.self_service_config import profiles
+    from aiops_diagnostics.execution.operator_profiles import profiles
 
     configured = profiles(settings)
     for profile in configured.values():
@@ -144,7 +144,7 @@ def target_for(settings: Any, binding: Any) -> NodeTarget | None:
     )
 
     if target is not None and getattr(settings, "environment_registry_file", ""):
-        from aiops_diagnostics.onboarding.registry import for_settings
+        from aiops_diagnostics.common.environment_registry import for_settings
 
         row = for_settings(settings).require(target.tenant_id)
         if target.environment != settings.environment or (

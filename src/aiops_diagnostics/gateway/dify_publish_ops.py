@@ -228,6 +228,6 @@ def _publish_allowlist(configured: tuple[str, ...], settings: Any) -> tuple[str,
     profiles_file = getattr(settings, "operator_profiles_file", "")
     if not profiles_file:
         return configured
-    from aiops_diagnostics.onboarding.self_service_config import approved_model_names
+    from aiops_diagnostics.execution.operator_profiles import approved_model_names
 
     return tuple(dict.fromkeys([*configured, *approved_model_names(settings)]))

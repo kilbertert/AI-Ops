@@ -190,6 +190,7 @@ def test_remote_adapter_rechecks_candidate_and_closes_without_moving_session(lea
 
 def test_candidate_evidence_uses_target_authorization_but_normal_stays_disabled(leases):
     from aiops_diagnostics.consumer import consumer_agent
+    from aiops_diagnostics.onboarding.consumer_trial import CandidateTurnGuard
 
     manager, _, _ = leases
     token = open_lease(manager)
@@ -207,7 +208,11 @@ def test_candidate_evidence_uses_target_authorization_but_normal_stays_disabled(
         "calls": [{"tool": "status", "result": {"status": "found", "order_ids": [ORDER]}}],
     }
     consumer_agent.require_evidence(
-        runtime, caller(), binding, evidence, trial=SimpleNamespace(candidate=adapter)
+        runtime,
+        caller(),
+        binding,
+        evidence,
+        guard=CandidateTurnGuard(adapter, caller=caller(), binding=binding),
     )
     with pytest.raises(consumer_agent.ChatRunUnavailable):
         consumer_agent.require_evidence(runtime, caller(), binding, evidence)

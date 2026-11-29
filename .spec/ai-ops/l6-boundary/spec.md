@@ -13,6 +13,9 @@ related:
   - src/aiops_diagnostics/admin_cli.py
   - src/aiops_diagnostics/tdengine_proxy.py
   - src/aiops_diagnostics/execution/execution_manifest.py
+  - src/aiops_diagnostics/execution/operator_profiles.py
+  - src/aiops_diagnostics/common/environment_registry.py
+  - src/aiops_diagnostics/common/business_environments.py
 ---
 # l6-boundary
 

@@ -94,8 +94,9 @@ consumer/ 下的 `environment_*` 模块均已改名迁入，旧路径不再存�
   （`GET /v1/dify/management/environment-overview`，ADR-0335）：节点事实区分 `heartbeat`
   （实时，120s）与 `task_receipt`（受管任务时点回执）两个来源；`accuracy_confirmed` 恒
   false——技术验证通过绝不意味着业务准确性已被接受。
-- **候选试运行**：控制端 `consumer_trial` 构造 `ConsumerTrial(draft, candidate=adapter)`；
-  目标端 `candidate_trial` 发 `ect_` 租约——300s、≤20 并发、open→claimed→closed、
+- **候选试运行**：控制端 `consumer_trial` 构造 `ConsumerTrial(..., guard=CandidateTurnGuard(adapter))`
+  （经 `execution/turn_guard.py` 统一 `TurnGuard` 协议注入，ADR-0384）；
+  目标端 `candidate_trial` 发 `ect_` 租约（由 `onboarding/trial.py:register` 注册到内部回调前缀分发器）——300s、≤20 并发、open→claimed→closed、
   `installed()` 每次调用重核安装血统（环境行/租户停用态/构建版本/production.env+
   environment.json+两 manifest 的 sha256 快照），公司会话只存目标进程内存，`close` 不依赖
   正向授权。`ect_` 只在 `POST /v1/internal/consumer-data/agent` 放通（capability 必须

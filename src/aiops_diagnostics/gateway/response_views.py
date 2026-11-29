@@ -58,6 +58,7 @@ NO_STORE_PATH_PREFIXES = (
     "/v1/assistant/questions",
     "/v1/dify/ops/",
     "/v1/orders/",
+    "/v1/internal/runs/",
     "/v1/internal/charging-status/",
     "/v1/internal/operator-runs/",
     "/v1/operator-tools/",

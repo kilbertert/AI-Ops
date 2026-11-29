@@ -116,12 +116,12 @@ class RegisteredCallerResolver:
         self.registry = registry
 
     def resolve(self, token: str, **kwargs) -> ScopeContext:
-        from aiops_diagnostics.onboarding.registry import RegistryError
+        from aiops_diagnostics.common.environment_registry import EnvironmentRegistryError
 
         context = self.resolver.resolve(token, **kwargs)
         try:
             self.registry.require(context.effective_tenant_id)
-        except RegistryError as exc:
+        except EnvironmentRegistryError as exc:
             unavailable = str(exc) == "ENVIRONMENT_REGISTRY_UNAVAILABLE"
             raise CallerAuthError(
                 "business environment admission refused",

@@ -657,12 +657,18 @@ class GatewayStore:
             )
         return updated.rowcount == 1
 
-    def get_standard_diagnosis(
+    def get_async_job(
         self,
-        diagnosis_id: str,
+        job_id: str,
         scope_fingerprint: str,
+        *,
+        allowed_prefixes: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
-        if not diagnosis_id.startswith(("dx_", ANALYSIS_ID_PREFIX, TRIAL_ID_PREFIX)):
+        """按作业 ID 与作用域指纹读取 ``async_jobs`` 行，并收敛超时未完成作业（ADR-0384）。"""
+        prefixes = (
+            allowed_prefixes if allowed_prefixes is not None else ("dx_", ANALYSIS_ID_PREFIX, TRIAL_ID_PREFIX)
+        )
+        if not job_id.startswith(prefixes):
             return None
         with self._connection(write=True) as connection:
             self._expire_diagnoses(connection, now_utc())
@@ -671,9 +677,36 @@ class GatewayStore:
                 SELECT * FROM async_jobs
                 WHERE diagnosis_id = ? AND scope_fingerprint = ?
                 """,
-                (diagnosis_id, scope_fingerprint),
+                (job_id, scope_fingerprint),
             ).fetchone()
         return _standard_diagnosis_from_row(row) if row is not None else None
+
+    def get_ops_analysis_job(
+        self,
+        analysis_id: str,
+        scope_fingerprint: str,
+    ) -> dict[str, Any] | None:
+        """读取运维分析作业（仅接受 ``an_`` 前缀，ADR-0384）。"""
+        return self.get_async_job(analysis_id, scope_fingerprint, allowed_prefixes=(ANALYSIS_ID_PREFIX,))
+
+    def get_studio_trial_job(
+        self,
+        trial_id: str,
+        scope_fingerprint: str,
+    ) -> dict[str, Any] | None:
+        """读取管理台/候选试运行作业（仅接受 ``tr_`` 前缀，ADR-0384）。"""
+        return self.get_async_job(trial_id, scope_fingerprint, allowed_prefixes=(TRIAL_ID_PREFIX,))
+
+    def get_standard_diagnosis(
+        self,
+        diagnosis_id: str,
+        scope_fingerprint: str,
+    ) -> dict[str, Any] | None:
+        """兼容别名（仅用于存量测试与混合期兼容）。
+
+        新业务代码请使用 ``get_async_job`` / ``get_ops_analysis_job`` / ``get_studio_trial_job``。
+        """
+        return self.get_async_job(diagnosis_id, scope_fingerprint)
 
     # ------------------------------------------------------------------
     # assistant_questions (general-question jobs, T3/#153)
@@ -1241,7 +1274,7 @@ def _order_no(value: str, name: str) -> str:
 #: 运维分析作业的 id 前缀（#697）。与 ``dx_`` 并列在诊断作业表上，靠它区分种类。
 ANALYSIS_ID_PREFIX = "an_"
 #: 试运行作业的 id 前缀（#781）。与 ``an_`` / ``dx_`` 一样带前缀，是为了让
-#: ``get_standard_diagnosis`` 能在不查库的前提下把明显不是本表的 id 判掉。
+#: ``get_async_job`` / ``get_studio_trial_job`` 能在不查库的前提下把明显不是本表的 id 判掉。
 TRIAL_ID_PREFIX = "tr_"
 
 QUESTION_MAX_LEN = 4000

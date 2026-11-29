@@ -1,4 +1,9 @@
-"""客服 Agent 的受控工具与会话上下文；自然语言决策由 Dify 执行。"""
+"""客服 Agent 的受控工具与会话上下文；自然语言决策由 Dify 执行。
+
+线上正式轮次、Studio 预览与停用候选试运行统一经 ``execution/turn_guard.py`` 的
+``TurnGuard`` 协议完成三点守卫（入口准入、工具前后双向核验、交付与回读复核），
+本模块不含任何 ``onboarding`` 依赖或 ``trial.candidate`` 特判（ADR-0384）。
+"""
 
 from __future__ import annotations
 
@@ -9,13 +14,35 @@ from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK
 from aiops_diagnostics.consumer import consumer_knowledge
 from aiops_diagnostics.consumer.consumer_binding import deliverable_binding, identity, require_pinned
 from aiops_diagnostics.consumer.consumer_knowledge import require_available
-from aiops_diagnostics.dify import DifyRunError, still_valid
+from aiops_diagnostics.dify import DifyRunError
 from aiops_diagnostics.execution.agent_runs import scope_from_json
 from aiops_diagnostics.execution.chat_data_grant import DataGrantStore, usable
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.run_deliverability import deliverable
+from aiops_diagnostics.execution.turn_guard import LiveTurnGuard, TurnGuard
 
 RESOURCES = {"knowledge", "orders", "status", "billing", "support"}
+
+
+def live_turn_guard(caller, binding) -> LiveTurnGuard:
+    """构造线上正式 C 端轮次守卫，注入本层绑定钉死与知识可用性校验原语。"""
+    return LiveTurnGuard(
+        caller=caller,
+        binding=binding,
+        binding_verifier=require_pinned,
+        knowledge_verifier=require_available,
+        knowledge_reader=consumer_knowledge.select_context,
+    )
+
+
+def _resolve_guard(caller, binding, *, trial=None, guard: TurnGuard | None = None) -> TurnGuard:
+    if guard is not None:
+        if binding is not None and getattr(guard, "binding", None) is None:
+            guard.binding = binding
+        return guard
+    if trial is not None:
+        return trial.turn_guard(caller)
+    return live_turn_guard(caller, binding)
 
 
 def order_ids(context):
@@ -38,29 +65,20 @@ def used_knowledge(context):
     ) or any(t.get("used_knowledge") for t in (context or {}).get("conversation", {}).get("history", []))
 
 
-def require_evidence(runtime, caller, binding, context, *, trial=None):
-    """历史和交付都重新核权，读取历史不重新冒充实时取数。"""
-    candidate = trial.candidate if trial else None
-    if candidate is not None:
-        candidate.authorize()
-        if not (context or {}).get("calls"):
-            raise ChatRunUnavailable("CHATFLOW_EVIDENCE_UNAVAILABLE", "候选试运行缺少工具执行证据")
-    elif not runtime.gateway_settings.consumer_chatflow_enabled:
-        raise ChatRunUnavailable("CHATFLOW_DISABLED", "客服未启用", http_status=404)
-    for order in order_ids(context):
-        if candidate is not None:
-            candidate.require_order(order)
-        else:
-            runtime._require_chat_order_visible(caller, order)
-    if used_knowledge(context):
-        require_knowledge(runtime, caller, binding, trial)
+def require_evidence(runtime, caller, binding, context, *, trial=None, guard: TurnGuard | None = None):
+    """历史和交付都经 ``TurnGuard`` 重新核权，读取历史不重新冒充实时取数。"""
+    resolved = _resolve_guard(caller, binding, trial=trial, guard=guard)
+    resolved.authorize_evidence(
+        runtime,
+        context,
+        referenced_orders=order_ids(context),
+        used_knowledge=used_knowledge(context),
+    )
 
 
-def require_knowledge(runtime, caller, binding, trial=None):
-    if trial is not None and trial.candidate is not None:
-        trial.candidate.require_knowledge()
-    else:
-        require_available(runtime, caller, binding)
+def require_knowledge(runtime, caller, binding, trial=None, *, guard: TurnGuard | None = None):
+    resolved = _resolve_guard(caller, binding, trial=trial, guard=guard)
+    resolved.authorize_knowledge(runtime)
 
 
 def conversation_context(runtime, caller, conversation, before, selected_order=""):
@@ -73,11 +91,12 @@ def conversation_context(runtime, caller, conversation, before, selected_order="
         if run is None or not deliverable(run) or qa["status"] != "completed":
             continue
         binding = deliverable_binding(runtime, caller, run)
-        require_pinned(runtime, caller, binding)
+        guard = live_turn_guard(caller, binding)
+        guard.verify_active(runtime)
         evidence = runtime.dify_run_store.context(run.run_id) or {}
-        require_evidence(runtime, caller, binding, evidence)
+        require_evidence(runtime, caller, binding, evidence, guard=guard)
         if run.order_no:
-            runtime._require_chat_order_visible(caller, run.order_no)
+            guard.authorize_order(runtime, run.order_no)
         if runtime.dify_run_store.snapshot(run.run_id) != qa.get("result"):
             raise ChatRunUnavailable("CHATFLOW_EVIDENCE_UNAVAILABLE", "历史答案证据不一致")
         answer = "\n".join(b["text"] for b in qa["result"].get("blocks", []) if b.get("kind") == "text")
@@ -144,37 +163,8 @@ def callback(runtime, token, body, *, read_snapshot, list_orders):
     if binding is None or binding.callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
         raise ChatRunUnavailable("CHATFLOW_BINDING_CHANGED", "客服发布版本已失效", http_status=403)
 
-    def valid():
-        from aiops_diagnostics.onboarding.registry import RegistryError, require_registered
-
-        if trial is None or trial.candidate is None:
-            try:
-                require_registered(runtime, caller.effective_tenant_id)
-            except RegistryError as exc:
-                raise ChatRunUnavailable(
-                    "TENANT_ENVIRONMENT_NOT_ENABLED", "当前租户接入已停用或变化", http_status=403
-                ) from exc
-        usable(grants.by_id(grant.grant_id))
-        latest = runs.get(run.run_id)
-        qa = (runtime.store.get_standard_diagnosis if trial else runtime.store.get_assistant_question)(
-            run.qa_id, caller.scope_fingerprint
-        )
-        if (
-            latest is None
-            or latest.state != "running"
-            or not still_valid(latest)
-            or not qa
-            or qa["status"] != "running"
-        ):
-            raise ChatRunUnavailable("CHATFLOW_NOT_ACTIVE", "客服执行已结束", http_status=403)
-        if trial:
-            trial.require_current(runtime.gateway_settings)
-        else:
-            require_pinned(runtime, caller, binding)
-        if identity(binding) != run.binding_digest:
-            raise ChatRunUnavailable("CHATFLOW_BINDING_CHANGED", "客服授权已改变", http_status=403)
-
-    valid()
+    guard = _resolve_guard(caller, binding, trial=trial)
+    guard.verify_callback_active(runtime, run=run, grant=grant, grants=grants, binding_identity=identity)
     if not isinstance(body, dict) or set(body) - {"resource", "query", "order_no", "knowledge_base_ids"}:
         raise ValueError("invalid consumer tool arguments")
     resource = body.get("resource")
@@ -208,7 +198,7 @@ def callback(runtime, token, body, *, read_snapshot, list_orders):
             body.get("knowledge_base_ids"),
             read_snapshot,
             list_orders,
-            trial,
+            guard=guard,
         )
     except ChargingStatusError:
         result = {
@@ -225,31 +215,39 @@ def callback(runtime, token, body, *, read_snapshot, list_orders):
         }:
             raise
         result = {"status": "refused", "code": exc.code, "message": str(exc)}
-    valid()
-    for order in result.get("order_ids", []):
-        if trial is not None and trial.candidate is not None:
-            trial.candidate.require_order(order)
-        else:
-            runtime._require_chat_order_visible(caller, order)
+    guard.verify_callback_active(runtime, run=run, grant=grant, grants=grants, binding_identity=identity)
+    for order_id in result.get("order_ids", []):
+        guard.authorize_order(runtime, order_id)
     if resource == "knowledge" and result.get("status") != "refused":
-        require_knowledge(runtime, caller, binding, trial)
+        guard.authorize_knowledge(runtime)
     if not runs.finish_consumer_tool(run.run_id, index, result):
         raise ChatRunUnavailable("CHATFLOW_NOT_ACTIVE", "客服执行已结束", http_status=403)
     return result
 
 
 def _query(
-    runtime, caller, binding, run, resource, query, order, libraries, read_snapshot, list_orders, trial=None
+    runtime,
+    caller,
+    binding,
+    run,
+    resource,
+    query,
+    order,
+    libraries,
+    read_snapshot,
+    list_orders,
+    trial=None,
+    *,
+    guard: TurnGuard | None = None,
 ):
+    resolved_guard = _resolve_guard(caller, binding, trial=trial, guard=guard)
     if resource == "knowledge":
         if libraries != list(binding.knowledge_base_ids):
             raise ChatRunUnavailable("KNOWLEDGE_SELECTION_UNAVAILABLE", "知识库选择与发布版不一致")
-        require_knowledge(runtime, caller, binding, trial)
+        resolved_guard.authorize_knowledge(runtime)
         if not query.strip():
             return {"status": "refused", "message": "请提供需要检索的具体问题"}
-        if trial is not None and trial.candidate is not None:
-            return trial.candidate.knowledge(query, run.qa_id)
-        return consumer_knowledge.select_context(runtime, caller, binding, query, run.language, run.qa_id)
+        return resolved_guard.read_knowledge(runtime, query, run.qa_id, run.language)
     if resource == "support":
         content = consumer_knowledge.binding_content(binding, caller)
         return {
@@ -257,29 +255,17 @@ def _query(
             "support": content.get("support", {}),
             "limitation": "仅提供联系指引，不代表已转接人工",
         }
-    if run is not None and run.kind == "service_trial":
-        if resource == "orders":
-            return {"status": "refused", "message": "运营预览请在页面选择订单，不列出消费者订单"}
-        if not run.order_no or order != run.order_no:
-            raise ChatRunUnavailable("CONSUMER_ORDER_REQUIRED", "只能查询预览中明确选定的订单")
-    if trial is not None and trial.candidate is not None:
-        if not (binding.live_order_status if resource == "status" else binding.live_billing_record):
-            raise ChatRunUnavailable("CHATFLOW_LIVE_DISABLED", "候选未启用此查询")
-        return trial.candidate.read(resource, order)
-    if not (
-        binding.live_order_status
-        if resource == "status"
-        else binding.live_billing_record
-        if resource == "billing"
-        else binding.live_order_status or binding.live_billing_record
-    ):
-        raise ChatRunUnavailable("CHATFLOW_LIVE_DISABLED", "当前客服未启用这项查询")
+    refusal = resolved_guard.validate_tool_request(run, resource, order)
+    if refusal is not None:
+        return refusal
     if resource == "orders":
+        if not (binding.live_order_status or binding.live_billing_record):
+            raise ChatRunUnavailable("CHATFLOW_LIVE_DISABLED", "当前客服未启用这项查询")
         rows = list_orders(caller)
         orders = []
         for row in rows[:5]:
             number = str(row["order_no"])
-            runtime._require_chat_order_visible(caller, number)
+            resolved_guard.authorize_order(runtime, number)
             orders.append(
                 {
                     k: row[k].isoformat() if isinstance(row[k], (date, datetime)) else row[k]
@@ -295,24 +281,7 @@ def _query(
             "source": "cpms.own_orders",
             "ordering": "newest_first",
         }
-    if not order:
-        raise ChatRunUnavailable("CONSUMER_ORDER_REQUIRED", "请先确认订单或查询本人最近订单")
-    from aiops_diagnostics.identity.order_identity import is_order_identifier
-
-    if not is_order_identifier(order):
-        raise ChatRunUnavailable("CONSUMER_ORDER_REQUIRED", "订单号格式不正确")
-    runtime._require_chat_order_visible(caller, order)
-    snapshot = read_snapshot(caller, order, resource)
-    if snapshot.get("order_no") != order:
-        raise ChatRunUnavailable("CHATFLOW_EVIDENCE_UNAVAILABLE", "订单证据不匹配")
-    return {
-        "status": "found",
-        "snapshot": snapshot,
-        "order_ids": [order],
-        "limitation": "账务记录不等于支付渠道扣款或到账回执；没有币种时不得猜测币种。"
-        if resource == "billing"
-        else "仅代表本次读取时的业务状态，不代表故障诊断。",
-    }
+    return resolved_guard.read_order_data(runtime, resource, order, read_snapshot=read_snapshot)
 
 
 def final_answer(raw, context, *, language="zh", question=""):
@@ -335,9 +304,9 @@ def final_answer(raw, context, *, language="zh", question=""):
         if result.get("status") != "found":
             continue
         for source in result.get("sources", []):
-            identity = source["retrieved_reference_id"]
-            if identity not in seen:
-                seen.add(identity)
+            source_id = source["retrieved_reference_id"]
+            if source_id not in seen:
+                seen.add(source_id)
                 sources.append(source)
         if call["tool"] == "support":
             line = consumer_knowledge._support_line(language, result)

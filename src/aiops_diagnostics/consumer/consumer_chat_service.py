@@ -12,7 +12,7 @@ from typing import Any
 
 from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
 from aiops_diagnostics.consumer import consumer_agent
-from aiops_diagnostics.consumer.consumer_binding import deliverable_binding, require_pinned
+from aiops_diagnostics.consumer.consumer_binding import deliverable_binding
 from aiops_diagnostics.conversation.conversation_store import TurnCompletionMetadata
 from aiops_diagnostics.dify import (
     DifyChatflowClient,
@@ -182,8 +182,9 @@ def execute(runtime, caller, qa, question, binding, upstream, registration, lang
             DataGrantStore(runtime.store.path).revoke_for_qa(qa["qa_id"])
         runtime._release_conversation_turn(registration.conversation_turn)
         return
+    guard = consumer_agent.live_turn_guard(caller, binding)
     try:
-        require_pinned(runtime, caller, binding)
+        guard.verify_active(runtime)
         key = load_workflow_key(binding.workflow_key_file)
         client = DifyChatflowClient(runtime.gateway_settings.dify_chat_base_url, timeout_seconds=90)
         # 同用户不同App/发布版本也不共用Dify用户上下文；上游只收到不可逆标识。
@@ -203,7 +204,7 @@ def execute(runtime, caller, qa, question, binding, upstream, registration, lang
 
         uploaded = client.upload_photo(key=key, user=user, image=image) if image else ""
         image = b""
-        require_pinned(runtime, caller, binding)
+        guard.verify_active(runtime)
         latest = store.get(run_id)
         if (
             registration.cancelled
@@ -214,7 +215,7 @@ def execute(runtime, caller, qa, question, binding, upstream, registration, lang
         ):
             raise ValueError("run ended during upload")
         _require_serviceable_callback(binding)
-        consumer_agent.require_evidence(runtime, caller, binding, store.context(run_id))
+        consumer_agent.require_evidence(runtime, caller, binding, store.context(run_id), guard=guard)
         inputs = {
             "language": language,
             "data_grant": token,
@@ -231,7 +232,7 @@ def execute(runtime, caller, qa, question, binding, upstream, registration, lang
             conversation_id=upstream,
             on_started=started,
         )
-        require_pinned(runtime, caller, binding)
+        guard.verify_active(runtime)
         run = store.get(run_id)
         if (
             registration.cancelled
@@ -242,7 +243,7 @@ def execute(runtime, caller, qa, question, binding, upstream, registration, lang
         ):
             raise ValueError("run is no longer active")
         context = store.context(run_id)
-        consumer_agent.require_evidence(runtime, caller, binding, context)
+        consumer_agent.require_evidence(runtime, caller, binding, context, guard=guard)
         run = store.get(run_id)
         if (
             registration.cancelled
@@ -255,7 +256,7 @@ def execute(runtime, caller, qa, question, binding, upstream, registration, lang
         answer = consumer_agent.final_answer(reply.answer, context, language=language, question=question)
         if not store.store_snapshot(run_id, answer) or not store.succeed(run_id):
             raise ValueError("result could not be committed")
-        require_pinned(runtime, caller, binding)
+        guard.verify_active(runtime)
         # **先撤销取数能力，再公布终态。** 反过来会留下一个窗口：`status=completed` 已经
         # 可读，而这次请求的数据凭据还没失效 —— 读到的观察者（回读接口、验收脚本、
         # 任何按状态轮询的客户端）会看到"结果已交付但凭据仍然可用"。
@@ -308,8 +309,11 @@ def require_result(runtime, caller, qa):
             "CHATFLOW_BINDING_CHANGED", "chatflow binding changed", http_status=410
         )
     _require_serviceable_callback(binding)
-    require_pinned(runtime, caller, binding)
-    consumer_agent.require_evidence(runtime, caller, binding, runtime.dify_run_store.context(run.run_id))
+    guard = consumer_agent.live_turn_guard(caller, binding)
+    guard.verify_active(runtime)
+    consumer_agent.require_evidence(
+        runtime, caller, binding, runtime.dify_run_store.context(run.run_id), guard=guard
+    )
     if not deliverable(run):
         raise chat_execution.ChatRunUnavailable(
             "CHATFLOW_RESULT_EXPIRED", "chatflow result expired", http_status=410

@@ -193,3 +193,61 @@ def retrieve(context, scope, request):
             chunks, score_threshold=request.score_threshold, public_base_url=context.settings.public_base_url
         )
     }
+
+
+class CandidateMediaGrantHandler:
+    """``dify-candidate:`` 候选知识媒体处理器（ADR-0384）。
+
+    实现 ``MediaGrantHandler`` 协议并在装配期注册至 ``knowledge.media_service``。
+    """
+
+    def is_active(self, runtime, grant) -> bool:
+        from aiops_diagnostics.identity.order_visibility import tenant_matches
+
+        try:
+            scope = parse_id(grant.agent_version.removeprefix(MEDIA_PREFIX))
+            active(runtime.gateway_settings, scope)
+            if grant.session_id is not None:
+                runtime.consumer_candidate_trials.authorize_media(grant, scope)
+            return tenant_matches(grant.tenant_id, namespace(scope)) and grant.knowledge_base_id == scope[3]
+        except (ValueError, OSError, RuntimeError, AttributeError, KeyError, TypeError):
+            return False
+
+    def fetch(self, runtime, grant, *, range_header=None):
+        from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, MediaAccessDenied
+
+        bound = KbServiceClient(
+            runtime.gateway_settings.kb_service_base_url,
+            tenant_id=grant.tenant_id,
+            timeout=runtime.gateway_settings.kb_service_timeout_seconds,
+        )
+        body = bound.fetch_media(grant, range_header=range_header, include_response=True)
+        # 候选素材取回期间可能取消或过期，拉取后必须再次核验活性，防止 TOCTOU 撤权窗口。
+        if not self.is_active(runtime, grant):
+            raise MediaAccessDenied("candidate media is no longer active")
+        return body
+
+
+CANDIDATE_MEDIA_GRANT_HANDLER = CandidateMediaGrantHandler()
+
+
+def register_media_handler(runtime=None) -> None:
+    """向 ``knowledge.media_service`` 注册 ``dify-candidate:`` 媒体处理器。"""
+    from aiops_diagnostics.knowledge.media_service import register_media_grant_handler
+
+    register_media_grant_handler(MEDIA_PREFIX, CANDIDATE_MEDIA_GRANT_HANDLER, runtime=runtime)
+
+
+def dispatch_catalogue_token(context, presented: str) -> dict:
+    """处理 ``ckx_`` 候选目录凭据并投影为内部知识库目录响应。"""
+    from aiops_diagnostics.gateway.errors import StandardAPIError
+
+    try:
+        scope = parse_token(context.settings.internal_token_secret, presented)
+        result = catalogue(context, scope)
+    except (ValueError, CandidateKnowledgeError) as exc:
+        raise StandardAPIError(403, "KNOWLEDGE_CATALOGUE_FORBIDDEN", "知识目录凭据无效") from exc
+    return {"libraries": [{"knowledge_base_id": scope[3], "name": result["knowledge_items"][0]["name"]}]}
+
+
+register_media_handler()
