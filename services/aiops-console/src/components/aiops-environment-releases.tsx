@@ -391,16 +391,17 @@ export default function EnvironmentReleasesPanel({
   const [notice, setNotice] = useState('')
 
   const pollTokenRef = useRef(0)
-  const activeTimersRef = useRef<Set<number>>(new Set())
+  const activeWaitersRef = useRef<Map<number, () => void>>(new Map())
   const busyRef = useRef(false)
   busyRef.current = busy
 
   function cancelAllPendingPolls() {
     pollTokenRef.current += 1
-    for (const tid of activeTimersRef.current) {
+    for (const [tid, settle] of activeWaitersRef.current.entries()) {
       window.clearTimeout(tid)
+      settle()
     }
-    activeTimersRef.current.clear()
+    activeWaitersRef.current.clear()
   }
 
   function waitWithToken(ms: number, token: number): Promise<boolean> {
@@ -410,10 +411,10 @@ export default function EnvironmentReleasesPanel({
         return
       }
       const tid = window.setTimeout(() => {
-        activeTimersRef.current.delete(tid)
+        activeWaitersRef.current.delete(tid)
         resolve(pollTokenRef.current === token)
       }, ms)
-      activeTimersRef.current.add(tid)
+      activeWaitersRef.current.set(tid, () => resolve(false))
     })
   }
 
@@ -513,6 +514,7 @@ export default function EnvironmentReleasesPanel({
 
   useEffect(() => {
     cancelAllPendingPolls()
+    setBusy(false)
     setConfirmUpgrade(false)
     setForceDrain(false)
     setConfirmRollback(false)
@@ -572,8 +574,11 @@ export default function EnvironmentReleasesPanel({
         wizard_action: 'release_probe',
         wizard_payload: { environment },
       })) as ReleaseJob
+      if (pollTokenRef.current !== token) return
       const done = await pollReleaseJob('release_probe', initial, token)
+      if (pollTokenRef.current !== token) return
       await loadOverview(environment, { autoAttach: false })
+      if (pollTokenRef.current !== token) return
       if (done?.passed) {
         setNotice(`已同步 ${environmentName || environment} 最新线上运行版本与入口状态`)
       } else if (done?.state === 'running' || done?.state === 'queued') {
@@ -582,9 +587,11 @@ export default function EnvironmentReleasesPanel({
         setError(`实时版本探测失败：${done?.error_code || '请检查目标主机连通性'}`)
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '发起实时版本探测失败')
+      if (pollTokenRef.current === token) {
+        setError(e instanceof Error ? e.message : '发起实时版本探测失败')
+      }
     } finally {
-      setBusy(false)
+      if (pollTokenRef.current === token) setBusy(false)
     }
   }
 
@@ -607,8 +614,11 @@ export default function EnvironmentReleasesPanel({
           ...(forceDrain ? { force_drain: true } : {}),
         },
       })) as ReleaseJob
+      if (pollTokenRef.current !== token) return
       const done = await pollReleaseJob('environment_upgrade', initial, token)
+      if (pollTokenRef.current !== token) return
       await loadOverview(environment, { autoAttach: false })
+      if (pollTokenRef.current !== token) return
       if (done?.passed) {
         setForceDrain(false)
         setNotice(
@@ -625,9 +635,11 @@ export default function EnvironmentReleasesPanel({
         setError(`升级阻断（${done?.failed_step || done?.error_code || '未知错误'}）${rbTip}`)
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '提交无损滚动升级失败')
+      if (pollTokenRef.current === token) {
+        setError(e instanceof Error ? e.message : '提交无损滚动升级失败')
+      }
     } finally {
-      setBusy(false)
+      if (pollTokenRef.current === token) setBusy(false)
     }
   }
 
@@ -642,8 +654,11 @@ export default function EnvironmentReleasesPanel({
         wizard_action: 'environment_rollback',
         wizard_payload: { environment, confirm_rollback: true },
       })) as ReleaseJob
+      if (pollTokenRef.current !== token) return
       const done = await pollReleaseJob('environment_rollback', initial, token)
+      if (pollTokenRef.current !== token) return
       await loadOverview(environment, { autoAttach: false })
+      if (pollTokenRef.current !== token) return
       if (done?.passed) {
         setNotice(`已安全回滚至上一版本 ${done.to_version || ''} 并完成健康与公网冒烟校验`)
       } else if (done?.state === 'running' || done?.state === 'queued') {
@@ -652,9 +667,11 @@ export default function EnvironmentReleasesPanel({
         setError(`回滚失败：${done?.failed_step || done?.error_code || '请检查主机状态'}`)
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '发起回退失败')
+      if (pollTokenRef.current === token) {
+        setError(e instanceof Error ? e.message : '发起回退失败')
+      }
     } finally {
-      setBusy(false)
+      if (pollTokenRef.current === token) setBusy(false)
     }
   }
 
@@ -1378,7 +1395,7 @@ export default function EnvironmentReleasesPanel({
                       {!sameAsCurrent && !selectedRelease?.image_ready && (
                         <span className="flex items-center gap-1 text-xs text-text-tertiary">
                           <span aria-hidden="true" className="i-ri-information-line size-3.5" />
-                          <span>新版本定版后镜像约需数分钟推送至镜像仓，完成后自动解锁</span>
+                          <span>新版本定版后镜像约需数分钟推送至镜像仓，推送完成后刷新页面即可升级</span>
                         </span>
                       )}
                     </div>

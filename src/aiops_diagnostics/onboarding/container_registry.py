@@ -384,8 +384,11 @@ def _load_disk_image_cache() -> dict[str, dict[str, Any]]:
             return {}
         out: dict[str, dict[str, Any]] = {}
         for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
             parsed = sanitize_image_descriptor(v)
-            if isinstance(k, str) and parsed is not None:
+            if parsed is not None:
+                parsed["asset_stamp"] = str(v.get("asset_stamp") or "")
                 out[k] = parsed
         return out
     except Exception:
@@ -403,8 +406,8 @@ def _save_disk_image_cache(entries: dict[str, dict[str, Any]]) -> None:
         return
 
 
-def _batch_list_release_asset_urls(repo_root: Path, slug: str) -> dict[str, str] | None:
-    """单次调用 GitHub Releases API 批量映射 tag -> gateway-image.json 附件地址。"""
+def _batch_list_release_assets(repo_root: Path, slug: str) -> tuple[dict[str, tuple[str, str]], bool] | None:
+    """单次调用 GitHub Releases API 批量映射 tag -> (gateway-image.json 附件地址, 附件版本戳)。"""
     try:
         proc = subprocess.run(
             ["gh", "api", f"repos/{slug}/releases?per_page=30"],
@@ -420,7 +423,7 @@ def _batch_list_release_asset_urls(repo_root: Path, slug: str) -> dict[str, str]
             return None
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
         return None
-    urls: dict[str, str] = {}
+    assets_by_tag: dict[str, tuple[str, str]] = {}
     for rel in items:
         if not isinstance(rel, dict) or rel.get("draft"):
             continue
@@ -433,17 +436,18 @@ def _batch_list_release_asset_urls(repo_root: Path, slug: str) -> dict[str, str]
         for asset in assets:
             if isinstance(asset, dict) and asset.get("name") == "gateway-image.json":
                 url = str(asset.get("url") or "").strip()
+                stamp = f"{asset.get('id') or ''}:{asset.get('updated_at') or ''}"
                 if url:
-                    urls[tag_name] = url
+                    assets_by_tag[tag_name] = (url, stamp)
                 break
-    return urls
+    return assets_by_tag, len(items) >= 30
 
 
 def discover_release_images_from_github(
     repo_root: Path,
     releases: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """从 GitHub Releases 附件 `gateway-image.json` 发现正式版本的不可变镜像摘要（带缓存、失败静默降级）。"""
+    """从 GitHub Releases 附件 `gateway-image.json` 发现正式版本的不可变镜像摘要（带附件版本戳重校验）。"""
     slug = _resolve_github_repo_slug(repo_root)
     if not slug:
         return {}
@@ -452,7 +456,7 @@ def discover_release_images_from_github(
     disk_cache = _load_disk_image_cache()
     disk_dirty = False
     discovered: dict[str, dict[str, Any]] = {}
-    pending: list[tuple[str, str, str]] = []
+    candidates: list[tuple[str, str, str]] = []
 
     for item in releases:
         tag = str(item.get("tag") or "").strip()
@@ -465,45 +469,65 @@ def discover_release_images_from_github(
             if cached[1] is not None:
                 discovered[rev] = cached[1]
             continue
-        disk_hit = disk_cache.get(cache_key)
-        if disk_hit is not None and (not disk_hit.get("revision") or disk_hit["revision"] == rev):
-            normalized = dict(disk_hit)
-            normalized["revision"] = rev
-            normalized["tag"] = tag
-            _GITHUB_IMAGE_CACHE[cache_key] = (now, normalized)
-            discovered[rev] = normalized
-            continue
-        pending.append((tag, rev, cache_key))
+        candidates.append((tag, rev, cache_key))
 
-    if not pending:
+    if not candidates:
         return discovered
 
-    batch_urls = _batch_list_release_asset_urls(repo_root, slug)
-    for tag, rev, cache_key in pending:
-        desc: dict[str, Any] | None = None
-        try:
-            if batch_urls is not None:
-                asset_url = batch_urls.get(tag, "")
-            else:
+    batch_res = _batch_list_release_assets(repo_root, slug)
+    batch_assets = batch_res[0] if batch_res is not None else None
+    batch_has_more = batch_res[1] if batch_res is not None else True
+
+    for tag, rev, cache_key in candidates:
+        asset_url = ""
+        asset_stamp = ""
+        if batch_assets is not None and tag in batch_assets:
+            asset_url, asset_stamp = batch_assets[tag]
+        elif batch_assets is None or batch_has_more:
+            try:
                 rel_proc = subprocess.run(
                     [
                         "gh",
                         "api",
                         f"repos/{slug}/releases/tags/{tag}",
                         "--jq",
-                        '.assets[] | select(.name == "gateway-image.json") | .url',
+                        (
+                            '.assets[] | select(.name == "gateway-image.json") '
+                            '| [.url, (.id|tostring), (.updated_at // "")] | @tsv'
+                        ),
                     ],
                     cwd=str(repo_root),
                     capture_output=True,
                     text=True,
                     timeout=15,
                 )
-                asset_url = (
-                    rel_proc.stdout.strip().splitlines()[0]
-                    if rel_proc.returncode == 0 and rel_proc.stdout.strip()
-                    else ""
-                )
-            if asset_url:
+                if rel_proc.returncode == 0 and rel_proc.stdout.strip():
+                    parts = rel_proc.stdout.strip().splitlines()[0].split("\t")
+                    asset_url = parts[0].strip() if parts else ""
+                    if len(parts) >= 3:
+                        asset_stamp = f"{parts[1].strip()}:{parts[2].strip()}"
+            except (OSError, subprocess.SubprocessError):
+                asset_url = ""
+
+        # 命中磁盘缓存需同时核验附件版本戳一致，防止 backfill 替换附件后继续返回旧仓库镜像
+        disk_hit = disk_cache.get(cache_key)
+        if (
+            disk_hit is not None
+            and asset_url
+            and asset_stamp
+            and disk_hit.get("asset_stamp") == asset_stamp
+            and (not disk_hit.get("revision") or disk_hit["revision"] == rev)
+        ):
+            normalized = {k: v for k, v in disk_hit.items() if k != "asset_stamp"}
+            normalized["revision"] = rev
+            normalized["tag"] = tag
+            _GITHUB_IMAGE_CACHE[cache_key] = (now, normalized)
+            discovered[rev] = normalized
+            continue
+
+        desc: dict[str, Any] | None = None
+        if asset_url:
+            try:
                 dl_proc = subprocess.run(
                     ["gh", "api", asset_url, "-H", "Accept: application/octet-stream"],
                     cwd=str(repo_root),
@@ -518,14 +542,15 @@ def discover_release_images_from_github(
                         parsed["revision"] = rev
                         parsed["tag"] = tag
                         desc = parsed
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
-            desc = None
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+                desc = None
 
         _GITHUB_IMAGE_CACHE[cache_key] = (now, desc)
         if desc is not None:
             discovered[rev] = desc
-            disk_cache[cache_key] = desc
-            disk_dirty = True
+            if asset_stamp:
+                disk_cache[cache_key] = {**desc, "asset_stamp": asset_stamp}
+                disk_dirty = True
 
     if disk_dirty:
         _save_disk_image_cache(disk_cache)

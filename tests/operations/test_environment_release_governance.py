@@ -824,16 +824,19 @@ def test_release_notes_parsing_replaces_chore_release_commit_subject(tmp_path: P
 def test_github_image_batch_discovery_and_priority_job_claim(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证批量 GitHub Releases 发现 + 本地不可变缓存以及待执行任务优先于空闲目录同步认领。"""
+    """验证批量 GitHub Releases 发现 + 附件版本戳缓存重校验，以及待执行任务优先认领。"""
     rev = "d" * 40
     digest = f"sha256:{'e' * 64}"
     img_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest}"
+    digest_v2 = f"sha256:{'f' * 64}"
+    img_ref_v2 = f"acr-new.example.com/release/aiops-gateway@{digest_v2}"
     cache_file = tmp_path / "cache" / "release-image-descriptors.json"
 
     monkeypatch.setattr(container_registry, "_release_image_cache_path", lambda: cache_file)
     monkeypatch.setattr(container_registry, "_resolve_github_repo_slug", lambda _r: "org/AI-Ops")
     container_registry._GITHUB_IMAGE_CACHE.clear()
 
+    asset_state = {"id": 123, "updated_at": "2026-11-29T16:30:00Z", "image_ref": img_ref, "digest": digest}
     gh_calls: list[list[str]] = []
 
     def fake_run(cmd: list[str], **_kw):
@@ -845,20 +848,22 @@ def test_github_image_batch_discovery_and_priority_job_claim(
                     "draft": False,
                     "assets": [
                         {
+                            "id": asset_state["id"],
+                            "updated_at": asset_state["updated_at"],
                             "name": "gateway-image.json",
-                            "url": "https://api.github.com/repos/org/AI-Ops/releases/assets/123",
+                            "url": f"https://api.github.com/repos/org/AI-Ops/releases/assets/{asset_state['id']}",
                         }
                     ],
                 }
             ]
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
-        if cmd[:3] == ["gh", "api", "https://api.github.com/repos/org/AI-Ops/releases/assets/123"]:
+        if cmd[:2] == ["gh", "api"] and "/releases/assets/" in cmd[2]:
             asset_body = {
                 "schema": "aiops-gateway-image/1",
                 "tag": "v1.46.0",
                 "revision": rev,
-                "image_ref": img_ref,
-                "image_digest": digest,
+                "image_ref": asset_state["image_ref"],
+                "image_digest": asset_state["digest"],
             }
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(asset_body), stderr="")
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
@@ -871,13 +876,24 @@ def test_github_image_batch_discovery_and_priority_job_claim(
     assert len(gh_calls) == 2
     assert cache_file.is_file()
 
-    # 模拟 oneshot 新进程（清空内存缓存），应直接命中磁盘不可变缓存，零 gh 调用
+    # 模拟 oneshot 新进程（清空内存缓存）：仅 1 次批量列表校验附件版本戳，跳过附件下载
     container_registry._GITHUB_IMAGE_CACHE.clear()
     second = container_registry.discover_release_images_from_github(
         tmp_path, [{"tag": "v1.46.0", "revision": rev}]
     )
     assert second[rev]["image_ref"] == img_ref
-    assert len(gh_calls) == 2
+    assert len(gh_calls) == 3
+
+    # 模拟补发/迁移替换同 tag 附件（asset id / updated_at 变更）：必须失效旧缓存并重新拉取新镜像摘要
+    container_registry._GITHUB_IMAGE_CACHE.clear()
+    asset_state.update(
+        {"id": 456, "updated_at": "2026-11-29T18:00:00Z", "image_ref": img_ref_v2, "digest": digest_v2}
+    )
+    third = container_registry.discover_release_images_from_github(
+        tmp_path, [{"tag": "v1.46.0", "revision": rev}]
+    )
+    assert third[rev]["image_ref"] == img_ref_v2
+    assert len(gh_calls) == 5
 
     # run_pending_wizard_jobs 存在排队任务时必须优先认领执行，不得被空闲 sync_release_catalog 阻塞
     order: list[str] = []
