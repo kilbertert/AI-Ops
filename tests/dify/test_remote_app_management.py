@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -329,20 +330,48 @@ def test_app_bundle_lifecycle_commands(tmp_path: Path) -> None:
     assert st_after["granted_knowledge_base_ids"] == []
 
 
-def test_host_release_agent_has_no_sqlite_or_app_commands() -> None:
-    """host_release_agent.py 回归纯宿主机容器/Nginx 执行器，严禁导入 sqlite3 或包含 cmd_app_*（ADR-0380）。"""
+def test_host_release_agent_has_no_sqlite_writes_or_app_commands() -> None:
+    """host_release_agent.py 严禁 cmd_app_* 与 SQLite 写操作，仅允许只读 ?mode=ro 排空查询。"""
     source = AGENT_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source)
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module)
-    assert "sqlite3" not in imported
+
     assert "cmd_app_" not in source
     assert "_open_gateway_db" not in source
     assert "_drop_to_owner" not in source
+    assert ".commit(" not in source
+    for forbidden_fn in ("setuid", "setgid", "seteuid", "setegid"):
+        assert forbidden_fn not in source
+
+    write_sql_re = re.compile(
+        r"\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|BEGIN\s+IMMEDIATE|"
+        r"REPLACE\s+INTO|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE)\b",
+        re.IGNORECASE,
+    )
+    assert not write_sql_re.search(source)
+
+    # 校验全部 sqlite3.connect 调用仅位于 _count_in_flight_jobs，且强制 uri=True + ?mode=ro
+    connect_call_funcs: list[str] = []
+    for func in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+        for node in ast.walk(func):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "sqlite3"
+                and node.func.attr == "connect"
+            ):
+                connect_call_funcs.append(func.name)
+                uri_kw = next((kw for kw in node.keywords if kw.arg == "uri"), None)
+                assert uri_kw is not None
+                assert isinstance(uri_kw.value, ast.Constant) and uri_kw.value.value is True
+    assert connect_call_funcs == ["_count_in_flight_jobs"]
+
+    count_fn = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_count_in_flight_jobs"
+    )
+    count_src = ast.get_source_segment(source, count_fn) or ""
+    assert "?mode=ro" in count_src
+
     agent = _load_host_agent()
     assert set(agent._COMMANDS) == {
         "probe",

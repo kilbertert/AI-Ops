@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 #
-# deploy-41.sh — 把本仓 src/ 部署到 41（AI-Ops Gateway 生产环境）。
+# deploy-41.sh — 把本仓 src/ 或不可变 OCI 镜像部署到 41（AI-Ops Gateway 生产环境）。
 #
 # USAGE:
-#   deploy/deploy-41.sh --commit <sha> [--dry-run]
-#   deploy/deploy-41.sh --rollback-to <sha> [--dry-run]
+#   deploy/deploy-41.sh --commit <sha> [--force-drain] [--oci-image <repo>@sha256:<64hex>] [--dry-run]
+#   deploy/deploy-41.sh --rollback-to <sha> [--oci-image <repo>@sha256:<64hex>] [--dry-run]
 #
 #   --commit <sha>       部署该 commit 的 src/（由 cd.yml 传显式选定的完整 SHA）
-#   --rollback-to <sha>  用同一套流程重部署一个已知良好的 commit
-#   --dry-run            打包并打印将要执行的远端命令；**不碰 41**
+#   --rollback-to <sha>  用同一套流程重部署一个已知良好的 commit（应急回滚默认跳过在飞排空）
+#   --force-drain        显式跳过重启前的在飞任务排空等待（亦可用 FORCE_DRAIN=1）
+#   --oci-image <ref>    受控 OCI 容器镜像切换模式（须为 <registry>/<repo>@sha256:<64hex>，
+#                        仅与 --commit / --rollback-to 配合使用，不上传 src/ tarball）
+#   --dry-run            打包（或校验 OCI 引用）并打印将要执行的远端命令；**不碰 41**
+#
+# 环境变量：
+#   FORCE_DRAIN=1        等价于 --force-drain
+#   DRAIN_TIMEOUT_SEC    在飞任务排空轮询上限秒数（默认 45）
 #
 # Why this script exists: the deploy was runbook prose (§2 of
 # docs/agents/env-41-runbook.md) executed by hand. It is now a script so that
@@ -40,10 +47,27 @@ HEALTH=http://$HEALTH_HOST:8788/health
 # 公网入口是 api.mall.qushiyun.com，但那只用于业务验收（§5），不放这里做。
 
 usage() {
-  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+validate_oci_image() {
+  local img=$1
+  local LC_ALL=C
+  [ -n "$img" ] || return 1
+  case $img in
+    *[[:space:]]*) return 1 ;;
+  esac
+  local re='^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
+  [[ "$img" =~ $re ]] || return 1
+  local repo_part=${img#*/}
+  repo_part=${repo_part%@sha256:*}
+  case $repo_part in
+    /*|*/|*//*|*..*) return 1 ;;
+  esac
+  return 0
+}
 # 暂存目录：同时承载 CD registry 视图与打包内容。尽早创建，因为身份准备在
 # 取源码之前就要用到它。
 STAGE=$(mktemp -d)
@@ -56,10 +80,16 @@ info() { printf '   %s\n' "$*"; }
 COMMIT=""
 ROLLBACK_TO=""
 DRY_RUN=0
+FORCE_DRAIN=${FORCE_DRAIN:-0}
+DRAIN_TIMEOUT_SEC=${DRAIN_TIMEOUT_SEC:-45}
+OCI_IMAGE=""
+OCI_IMAGE_SET=0
 while [ $# -gt 0 ]; do
   case $1 in
     --commit) [ $# -ge 2 ] || die "--commit 需要参数"; COMMIT=$2; shift 2 ;;
     --rollback-to) [ $# -ge 2 ] || die "--rollback-to 需要参数"; ROLLBACK_TO=$2; shift 2 ;;
+    --force-drain) FORCE_DRAIN=1; shift ;;
+    --oci-image) [ $# -ge 2 ] || die "--oci-image 需要参数"; OCI_IMAGE=$2; OCI_IMAGE_SET=1; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "未知参数：$1（-h 看用法）" ;;
@@ -71,6 +101,18 @@ if [ -n "$COMMIT" ] && [ -n "$ROLLBACK_TO" ]; then
 fi
 TARGET_COMMIT=${COMMIT:-$ROLLBACK_TO}
 [ -n "$TARGET_COMMIT" ] || die "必须给 --commit <sha> 或 --rollback-to <sha>"
+
+case $FORCE_DRAIN in
+  0|1) ;;
+  *) die "FORCE_DRAIN 必须是 0 或 1，得到：$FORCE_DRAIN" ;;
+esac
+case $DRAIN_TIMEOUT_SEC in
+  ''|*[!0-9]*) die "DRAIN_TIMEOUT_SEC 必须是非负整数秒数，得到：$DRAIN_TIMEOUT_SEC" ;;
+esac
+if [ "$OCI_IMAGE_SET" = "1" ]; then
+  validate_oci_image "$OCI_IMAGE" \
+    || die "非法的 --oci-image 引用：$OCI_IMAGE（必须匹配 <registry>/<repo>@sha256:<64hex>，拒绝 :latest、空白与 shell 元字符）"
+fi
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO_ROOT"
@@ -223,10 +265,14 @@ info "subject=$(git log -1 --format=%s "$FULL_SHA" | cut -c1-70)"
 
 WORK="$STAGE/src"
 
-# 用 git archive 取该 commit 的 src/，而不是用工作树 —— 交付物必须是 commit 的
-# 内容，不是某人 checkout 到哪。落地即：src/aiops_diagnostics/...
-git archive "$FULL_SHA" src/aiops_diagnostics | tar -x -C "$STAGE"
-[ -d "$WORK/aiops_diagnostics" ] || die "该 commit 没有 src/aiops_diagnostics"
+if [ -z "$OCI_IMAGE" ]; then
+  # 用 git archive 取该 commit 的 src/，而不是用工作树 —— 交付物必须是 commit 的
+  # 内容，不是某人 checkout 到哪。落地即：src/aiops_diagnostics/...
+  git archive "$FULL_SHA" src/aiops_diagnostics | tar -x -C "$STAGE"
+  [ -d "$WORK/aiops_diagnostics" ] || die "该 commit 没有 src/aiops_diagnostics"
+else
+  info "OCI 模式：跳过 src/ 源码导出（不生成/不上传 tarball），OCI_IMAGE=$OCI_IMAGE"
+fi
 
 # ---- 1a. 过期审批门禁（只对 --commit；--rollback-to 是有意的回退）--------------
 # 场景：commit A 与 B 依次合并，两个 CD run 都停在审批门。审核者先批 B（生产变成 B），
@@ -298,16 +344,17 @@ fi
 # 让它们保持一致。这里仍从 `__init__.py` 取要改写的那一行（因为要精确替换它），
 # 但先断言它等于 `VERSION` —— 不一致就让部署停下，而不是把一个过期版本打上部署。
 step "注入 commit 标识"
-INIT="$WORK/aiops_diagnostics/__init__.py"
-[ -f "$INIT" ] || die "缺少 $INIT"
-BASE_VERSION=$(sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' "$INIT" | head -1)
-[ -n "$BASE_VERSION" ] || die "无法从 __init__.py 读出 __version__"
 FILE_VERSION=$(git show "$FULL_SHA:VERSION" | tr -d '[:space:]')
 [ -n "$FILE_VERSION" ] || die "缺少仓库根 VERSION 文件"
-[ "$BASE_VERSION" = "$FILE_VERSION" ] \
-  || die "__version__ ($BASE_VERSION) 与 VERSION ($FILE_VERSION) 不一致 —— 先同步，否则 /health 会自报一个过期版本"
-STAMPED="${BASE_VERSION}+${SHORT_SHA}"
-python3 - "$INIT" "$BASE_VERSION" "$STAMPED" <<'PY'
+if [ -z "$OCI_IMAGE" ]; then
+  INIT="$WORK/aiops_diagnostics/__init__.py"
+  [ -f "$INIT" ] || die "缺少 $INIT"
+  BASE_VERSION=$(sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' "$INIT" | sed -n '1p')
+  [ -n "$BASE_VERSION" ] || die "无法从 __init__.py 读出 __version__"
+  [ "$BASE_VERSION" = "$FILE_VERSION" ] \
+    || die "__version__ ($BASE_VERSION) 与 VERSION ($FILE_VERSION) 不一致 —— 先同步，否则 /health 会自报一个过期版本"
+  STAMPED="${BASE_VERSION}+${SHORT_SHA}"
+  python3 - "$INIT" "$BASE_VERSION" "$STAMPED" <<'PY'
 import re, sys, pathlib
 path, base, stamped = sys.argv[1], sys.argv[2], sys.argv[3]
 p = pathlib.Path(path)
@@ -319,11 +366,22 @@ if n != 1:
     sys.exit(f"expected exactly one __version__ line to rewrite, got {n}")
 p.write_text(new, encoding="utf-8")
 PY
-info "__version__ → $STAMPED"
+  info "__version__ → $STAMPED"
 
-# 文件数：部署后用它探测 sync-check 残留污染（--delete 只管目标侧，见 §2）
-EXPECTED_FILES=$(find "$WORK/aiops_diagnostics" -type f -not -path '*__pycache__*' | wc -l | tr -d ' ')
-info "文件数（预期）= $EXPECTED_FILES"
+  # 文件数：部署后用它探测 sync-check 残留污染（--delete 只管目标侧，见 §2）
+  EXPECTED_FILES=$(find "$WORK/aiops_diagnostics" -type f -not -path '*__pycache__*' | wc -l | tr -d ' ')
+  info "文件数（预期）= $EXPECTED_FILES"
+else
+  INIT_CONTENT=$(git show "$FULL_SHA:src/aiops_diagnostics/__init__.py" 2>/dev/null || true)
+  [ -n "$INIT_CONTENT" ] || die "该 commit 缺少 src/aiops_diagnostics/__init__.py"
+  BASE_VERSION=$(printf '%s\n' "$INIT_CONTENT" | sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' | sed -n '1p')
+  [ -n "$BASE_VERSION" ] || die "无法从 __init__.py 读出 __version__"
+  [ "$BASE_VERSION" = "$FILE_VERSION" ] \
+    || die "__version__ ($BASE_VERSION) 与 VERSION ($FILE_VERSION) 不一致 —— 先同步，否则镜像版本核对会失败"
+  STAMPED="${BASE_VERSION}+${SHORT_SHA}"
+  EXPECTED_FILES=""
+  info "OCI 预期版本 → $STAMPED（镜像：$OCI_IMAGE）"
+fi
 
 # ---- 3a. 节点制品闸门 ------------------------------------------------------
 # 网关不能跑在比它更旧的节点上。
@@ -363,53 +421,6 @@ else
   fi
 fi
 
-# ---- 3. 打包 + 首层断言 ----------------------------------------------------
-step "打包"
-TARBALL="$STAGE/aiops-sync.tar.gz"
-tar -czf "$TARBALL" -C "$WORK" aiops_diagnostics
-# 先把清单读进变量，再取首行。**不要**写 `tar tzf ... | head -1`：head 读一行即退出，
-# 关掉管道，tar 收到 SIGPIPE 而死；在 `set -o pipefail` 下 141 会被当成脚本失败
-# （实测）。断言本身没错，是取首行的手法会自杀。
-TAR_LIST=$(tar tzf "$TARBALL")
-FIRST=$(printf '%s\n' "$TAR_LIST" | sed -n '1p')
-[ "$FIRST" = "aiops_diagnostics/" ] \
-  || die "包内首层是 $FIRST，期望 aiops_diagnostics/（rsync 源会随之错位，停下）"
-ARTIFACT_SHA=$(sha256sum "$TARBALL" | cut -d' ' -f1)
-info "首层=$FIRST"
-info "大小=$(du -h "$TARBALL" | cut -f1)  产物 sha256=${ARTIFACT_SHA:0:16}…"
-
-# SHORT_SHA 已断言为纯 hex，因此这个路径不含空格或 shell 元字符；它在远端命令里
-# 以未加引号的形式出现（远端块本来就是一段 shell 文本），这条断言是该做法成立的前提。
-REMOTE_TARBALL="/tmp/aiops-sync-${SHORT_SHA}.tar.gz"
-
-# ---- 3b. 依赖漂移检查 ------------------------------------------------------
-# 产物只含 src/，41 上的依赖环境（/opt/aiops-41/.venv）在机上有它自己的 pyproject/uv.lock。
-# 两者不一致时，restart 会以 ModuleNotFoundError 起不来 —— 服务从 active 掉到 failed。
-#
-# 这一版**检测并拒绝**，不自动在 41 上装依赖：那是一台承载生产、没有 uv 的公司主机，
-# 装依赖属于「改运行环境」，不是「传一次源码」，需要独立决定与独立验证（见本 PR 说明的
-# 「依赖漂移」一节）。宁可停止部署并说清楚，也不把生产交给一个可能起不来的进程。
-#
-# 版本发布按显式选择的目标提交读取 pyproject/uv.lock；下面检查其运行依赖与 41 保持兼容。
-step "依赖漂移检查"
-# **读的是 TARGET_COMMIT 的 manifest，不是当前 checkout。** 回滚场景下两者可能不同：
-# 若拿当前 checkout 去比，只能证明「操作者的工作区与主机一致」，证明不了「要部署的那个
-# commit 与主机环境兼容」—— 于是旧源码会被放进新依赖环境里跑。
-# 从 git 取目标 commit 的这两份文件，与 41 上的比。
-# `pyproject.toml` is compared by its **dependency declarations**, not its bytes.
-#
-# Measured 2026-10-23: a commit that only edited comments and `addopts` in the
-# dev group produced a different sha256 and stopped the deploy — while every
-# dependency list was byte-for-byte identical, on both pyproject and uv.lock.
-# The byte comparison answers "is this the same file", but the question that
-# matters is "will the restart fail to import something", and a comment cannot
-# cause that. Left as it was, every comment edit would wedge CD until someone
-# hand-ran the dependency-update procedure on a production host.
-#
-# `uv.lock` keeps the byte comparison: it is machine-generated, so a differing
-# byte really does mean a different resolved environment.
-# `uv.lock` 的记录里包含本项目的版本号，所以发版会改写它。判据取「解析出的包与版本
-# 集合」并排除本项目 —— 本项目的版本不是任何东西的依赖。
 lock_packages() {
   python3 -c '
 import sys, tomllib, json
@@ -422,22 +433,73 @@ print(json.dumps(sorted(
 ' 2>/dev/null || true
 }
 
-for spec in "pyproject.toml" "uv.lock"; do
-  local_sha=$(git show "$FULL_SHA:$spec" 2>/dev/null | sha256sum | cut -d' ' -f1 || true)
-  if [ -z "$local_sha" ]; then
-    info "$spec：目标 commit 里没有该文件 —— 跳过（无法比较）"
-    continue
-  fi
-  remote_sha=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
-    "sha256sum /opt/aiops-41/$spec 2>/dev/null | cut -d' ' -f1" | tail -1 | tr -d '[:space:]')
-  if [ -z "$remote_sha" ]; then
-    info "$spec：41 上没有该文件 —— 无法验证依赖一致性（记为已知缺口）"
-    continue
-  fi
-  if [ "$local_sha" != "$remote_sha" ]; then
-    if [ "$spec" = "pyproject.toml" ]; then
-      # Same question, answered on the declarations instead of the bytes.
-      local_deps=$(git show "$FULL_SHA:$spec" 2>/dev/null | python3 -c '
+TARBALL=""
+ARTIFACT_SHA=""
+REMOTE_TARBALL=""
+if [ -z "$OCI_IMAGE" ]; then
+  # ---- 3. 打包 + 首层断言 ----------------------------------------------------
+  step "打包"
+  TARBALL="$STAGE/aiops-sync.tar.gz"
+  tar -czf "$TARBALL" -C "$WORK" aiops_diagnostics
+  # 先把清单读进变量，再取首行。**不要**写 `tar tzf ... | head -1`：head 读一行即退出，
+  # 关掉管道，tar 收到 SIGPIPE 而死；在 `set -o pipefail` 下 141 会被当成脚本失败
+  # （实测）。断言本身没错，是取首行的手法会自杀。
+  TAR_LIST=$(tar tzf "$TARBALL")
+  FIRST=$(printf '%s\n' "$TAR_LIST" | sed -n '1p')
+  [ "$FIRST" = "aiops_diagnostics/" ] \
+    || die "包内首层是 $FIRST，期望 aiops_diagnostics/（rsync 源会随之错位，停下）"
+  ARTIFACT_SHA=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+  info "首层=$FIRST"
+  info "大小=$(du -h "$TARBALL" | cut -f1)  产物 sha256=${ARTIFACT_SHA:0:16}…"
+
+  # SHORT_SHA 已断言为纯 hex，因此这个路径不含空格或 shell 元字符；它在远端命令里
+  # 以未加引号的形式出现（远端块本来就是一段 shell 文本），这条断言是该做法成立的前提。
+  REMOTE_TARBALL="/tmp/aiops-sync-${SHORT_SHA}.tar.gz"
+
+  # ---- 3b. 依赖漂移检查 ------------------------------------------------------
+  # 产物只含 src/，41 上的依赖环境（/opt/aiops-41/.venv）在机上有它自己的 pyproject/uv.lock。
+  # 两者不一致时，restart 会以 ModuleNotFoundError 起不来 —— 服务从 active 掉到 failed。
+  #
+  # 这一版**检测并拒绝**，不自动在 41 上装依赖：那是一台承载生产、没有 uv 的公司主机，
+  # 装依赖属于「改运行环境」，不是「传一次源码」，需要独立决定与独立验证（见本 PR 说明的
+  # 「依赖漂移」一节）。宁可停止部署并说清楚，也不把生产交给一个可能起不来的进程。
+  #
+  # 版本发布按显式选择的目标提交读取 pyproject/uv.lock；下面检查其运行依赖与 41 保持兼容。
+  step "依赖漂移检查"
+  # **读的是 TARGET_COMMIT 的 manifest，不是当前 checkout。** 回滚场景下两者可能不同：
+  # 若拿当前 checkout 去比，只能证明「操作者的工作区与主机一致」，证明不了「要部署的那个
+  # commit 与主机环境兼容」—— 于是旧源码会被放进新依赖环境里跑。
+  # 从 git 取目标 commit 的这两份文件，与 41 上的比。
+  # `pyproject.toml` is compared by its **dependency declarations**, not its bytes.
+  #
+  # Measured 2026-10-23: a commit that only edited comments and `addopts` in the
+  # dev group produced a different sha256 and stopped the deploy — while every
+  # dependency list was byte-for-byte identical, on both pyproject and uv.lock.
+  # The byte comparison answers "is this the same file", but the question that
+  # matters is "will the restart fail to import something", and a comment cannot
+  # cause that. Left as it was, every comment edit would wedge CD until someone
+  # hand-ran the dependency-update procedure on a production host.
+  #
+  # `uv.lock` keeps the byte comparison: it is machine-generated, so a differing
+  # byte really does mean a different resolved environment.
+  # `uv.lock` 的记录里包含本项目的版本号，所以发版会改写它。判据取「解析出的包与版本
+  # 集合」并排除本项目 —— 本项目的版本不是任何东西的依赖。
+  for spec in "pyproject.toml" "uv.lock"; do
+    local_sha=$(git show "$FULL_SHA:$spec" 2>/dev/null | sha256sum | cut -d' ' -f1 || true)
+    if [ -z "$local_sha" ]; then
+      info "$spec：目标 commit 里没有该文件 —— 跳过（无法比较）"
+      continue
+    fi
+    remote_sha=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
+      "sha256sum /opt/aiops-41/$spec 2>/dev/null | cut -d' ' -f1" | tail -1 | tr -d '[:space:]')
+    if [ -z "$remote_sha" ]; then
+      info "$spec：41 上没有该文件 —— 无法验证依赖一致性（记为已知缺口）"
+      continue
+    fi
+    if [ "$local_sha" != "$remote_sha" ]; then
+      if [ "$spec" = "pyproject.toml" ]; then
+        # Same question, answered on the declarations instead of the bytes.
+        local_deps=$(git show "$FULL_SHA:$spec" 2>/dev/null | python3 -c '
 import sys, tomllib, json
 d = tomllib.loads(sys.stdin.read())
 print(json.dumps({
@@ -447,31 +509,31 @@ print(json.dumps({
     "requires_python": d.get("project", {}).get("requires-python"),
 }, sort_keys=True))
 ' 2>/dev/null || true)
-      remote_deps=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
-        "python3 -c 'import sys,tomllib,json;d=tomllib.load(open(\"/opt/aiops-41/pyproject.toml\",\"rb\"));print(json.dumps({\"dependencies\":d.get(\"project\",{}).get(\"dependencies\",[]),\"optional\":d.get(\"project\",{}).get(\"optional-dependencies\",{}),\"groups\":d.get(\"dependency-groups\",{}),\"requires_python\":d.get(\"project\",{}).get(\"requires-python\")},sort_keys=True))'" \
-        2>/dev/null | grep -v Pseudo-terminal | tail -1)
-      if [ -n "$local_deps" ] && [ -n "$remote_deps" ] && [ "$local_deps" = "$remote_deps" ]; then
-        info "pyproject.toml 字节不同，但依赖声明逐项相同（注释/工具配置变更）—— 不构成依赖漂移"
-        continue
+        remote_deps=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
+          "python3 -c 'import sys,tomllib,json;d=tomllib.load(open(\"/opt/aiops-41/pyproject.toml\",\"rb\"));print(json.dumps({\"dependencies\":d.get(\"project\",{}).get(\"dependencies\",[]),\"optional\":d.get(\"project\",{}).get(\"optional-dependencies\",{}),\"groups\":d.get(\"dependency-groups\",{}),\"requires_python\":d.get(\"project\",{}).get(\"requires-python\")},sort_keys=True))'" \
+          2>/dev/null | grep -v Pseudo-terminal | tail -1)
+        if [ -n "$local_deps" ] && [ -n "$remote_deps" ] && [ "$local_deps" = "$remote_deps" ]; then
+          info "pyproject.toml 字节不同，但依赖声明逐项相同（注释/工具配置变更）—— 不构成依赖漂移"
+          continue
+        fi
       fi
-    fi
-    if [ "$spec" = "uv.lock" ]; then
-      # `uv.lock` records the project's own version, so cutting a release rewrites
-      # it — and a byte comparison would call that "dependency drift" and stop the
-      # deploy of the very release that bumped it. Measured 2026-10-23 on 0.1.0 →
-      # 0.2.0: the only changed line was `version = "0.1.0"` → `"0.2.0"`.
-      #
-      # Compare the resolved package set instead. The version of THIS project is
-      # not a dependency of anything here; every other package's version is.
-      local_pkgs=$(git show "$FULL_SHA:$spec" 2>/dev/null | lock_packages)
-      remote_pkgs=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
-        "cat /opt/aiops-41/$spec" 2>/dev/null | grep -v Pseudo-terminal | lock_packages)
-      if [ -n "$local_pkgs" ] && [ -n "$remote_pkgs" ] && [ "$local_pkgs" = "$remote_pkgs" ]; then
-        info "uv.lock 字节不同，但依赖的包与版本逐项相同（本项目版本号变更）—— 不构成依赖漂移"
-        continue
+      if [ "$spec" = "uv.lock" ]; then
+        # `uv.lock` records the project's own version, so cutting a release rewrites
+        # it — and a byte comparison would call that "dependency drift" and stop the
+        # deploy of the very release that bumped it. Measured 2026-10-23 on 0.1.0 →
+        # 0.2.0: the only changed line was `version = "0.1.0"` → `"0.2.0"`.
+        #
+        # Compare the resolved package set instead. The version of THIS project is
+        # not a dependency of anything here; every other package's version is.
+        local_pkgs=$(git show "$FULL_SHA:$spec" 2>/dev/null | lock_packages)
+        remote_pkgs=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
+          "cat /opt/aiops-41/$spec" 2>/dev/null | grep -v Pseudo-terminal | lock_packages)
+        if [ -n "$local_pkgs" ] && [ -n "$remote_pkgs" ] && [ "$local_pkgs" = "$remote_pkgs" ]; then
+          info "uv.lock 字节不同，但依赖的包与版本逐项相同（本项目版本号变更）—— 不构成依赖漂移"
+          continue
+        fi
       fi
-    fi
-    cat >&2 <<EOF
+      cat >&2 <<EOF
 依赖漂移：目标 commit 的 $spec 与 41 上的不一致
   目标 commit ($SHORT_SHA) $local_sha
   41                       $remote_sha
@@ -485,10 +547,15 @@ print(json.dumps({
   uv sync 会把 editable 安装换成实体目录，之后 src/ 同步会静默失效
   （import 仍成功，但拿的是旧代码，而 /health 还报新 commit）。
 EOF
-    exit 1
-  fi
-  info "$spec 与目标 commit 一致 ✓"
-done
+      exit 1
+    fi
+    info "$spec 与目标 commit 一致 ✓"
+  done
+else
+  step "OCI 镜像模式检查"
+  info "OCI_IMAGE=$OCI_IMAGE"
+  info "跳过 src/ 打包与宿主机 .venv 依赖漂移检查（依赖固化在不可变 OCI 镜像中）"
+fi
 
 # 备份保留份数（本机侧决定，插值进远端命令）。用环境变量可覆盖，用于验证修剪分支。
 KEEP_BACKUPS=${KEEP_BACKUPS:-20}
@@ -497,12 +564,204 @@ case $KEEP_BACKUPS in
   0) die "KEEP_BACKUPS=0 会把本次刚建的备份也删掉 —— 重启失败就没有恢复点了" ;;
 esac
 
+# ---- 3c. 构造重启前在飞任务排空块（仅标准 --commit 且非 --force-drain 时启用）---
+SKIP_DRAIN=0
+DRAIN_SKIP_REASON=""
+if [ -n "$ROLLBACK_TO" ]; then
+  SKIP_DRAIN=1
+  DRAIN_SKIP_REASON="rollback-to"
+elif [ "$FORCE_DRAIN" = "1" ]; then
+  SKIP_DRAIN=1
+  DRAIN_SKIP_REASON="force-drain"
+fi
+
+read -r -d '' DRAIN_PY_SCRIPT <<'PYDRAIN_BODY' || true
+from __future__ import annotations
+
+import os
+import sqlite3
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import quote
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        if k:
+            values[k] = v
+    return values
+
+
+def _resolve_db_path() -> Path:
+    env_file = Path(os.environ.get("AIOPS_GATEWAY_ENV_FILE", "/etc/aiops-41/gateway.env"))
+    env_map = _read_env_file(env_file)
+    db_file = (
+        os.environ.get("AIOPS_GATEWAY_DATABASE_FILE")
+        or env_map.get("AIOPS_GATEWAY_DATABASE_FILE")
+        or ""
+    ).strip()
+    if db_file:
+        return Path(db_file)
+    gw_data_home = (
+        os.environ.get("AIOPS_GATEWAY_DATA_HOME")
+        or env_map.get("AIOPS_GATEWAY_DATA_HOME")
+        or ""
+    ).strip()
+    if gw_data_home:
+        return Path(gw_data_home) / "gateway.db"
+    data_home = (
+        os.environ.get("AIOPS_DATA_HOME")
+        or env_map.get("AIOPS_DATA_HOME")
+        or "/var/lib/aiops-41"
+    ).strip()
+    return Path(data_home) / "gateway" / "gateway.db"
+
+
+QUERIES = (
+    ("agent_runs", "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued', 'running')"),
+    ("async_jobs", "SELECT COUNT(*) FROM async_jobs WHERE status IN ('queued', 'running')"),
+    ("assistant_questions", "SELECT COUNT(*) FROM assistant_questions WHERE status IN ('queued', 'running')"),
+    ("health_report_jobs", "SELECT COUNT(*) FROM health_report_jobs WHERE status IN ('queued', 'running')"),
+)
+
+
+def _count_in_flight(db_path: Path) -> tuple[dict[str, int], list[str]]:
+    uri = f"file:{quote(str(db_path.resolve()), safe='/')}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=3.0)) as conn:
+        existing = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        counts: dict[str, int] = {}
+        missing: list[str] = []
+        for table, sql in QUERIES:
+            if table not in existing:
+                missing.append(table)
+                counts[table] = 0
+            else:
+                counts[table] = int(conn.execute(sql).fetchone()[0])
+        return counts, missing
+
+
+def main() -> int:
+    timeout_sec = float(sys.argv[1]) if len(sys.argv) > 1 else 45.0
+    poll_interval = max(0.05, float(os.environ.get("AIOPS_DRAIN_POLL_INTERVAL", "1.0")))
+    db_path = _resolve_db_path()
+    if not db_path.is_file() or not os.access(db_path, os.R_OK):
+        print(f"in-flight-drain=skipped reason=db-unreadable path={db_path}")
+        return 0
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        try:
+            counts, missing = _count_in_flight(db_path)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "unable to open" in msg:
+                print(f"in-flight-drain=skipped reason=db-open-unreadable path={db_path}")
+                return 0
+            if "locked" in msg or "busy" in msg:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    print(f"in-flight-drain=timeout reason=db-locked path={db_path}")
+                    return 1
+                time.sleep(min(poll_interval, remaining))
+                continue
+            raise
+        total = sum(counts.values())
+        if total == 0:
+            suffix = f" missing={','.join(missing)}" if missing else ""
+            print(
+                f"in-flight-drain=ready agent_runs={counts['agent_runs']} "
+                f"async_jobs={counts['async_jobs']} "
+                f"assistant_questions={counts['assistant_questions']} "
+                f"health_report_jobs={counts['health_report_jobs']}{suffix}"
+            )
+            return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(
+                f"in-flight-drain=timeout agent_runs={counts['agent_runs']} "
+                f"async_jobs={counts['async_jobs']} "
+                f"assistant_questions={counts['assistant_questions']} "
+                f"health_report_jobs={counts['health_report_jobs']} "
+                f"timeout_sec={timeout_sec:g}"
+            )
+            return 1
+        time.sleep(min(poll_interval, remaining))
+
+
+raise SystemExit(main())
+PYDRAIN_BODY
+DRAIN_PY_SCRIPT=${DRAIN_PY_SCRIPT%$'\n'}
+
+if [ "$SKIP_DRAIN" = "1" ]; then
+  DRAIN_MODE_DESC="跳过：${DRAIN_SKIP_REASON}"
+  IN_FLIGHT_DRAIN_BLOCK="echo \"in-flight-drain=skipped reason=${DRAIN_SKIP_REASON}\""
+elif [ -n "$OCI_IMAGE" ]; then
+  DRAIN_MODE_DESC="超时 ${DRAIN_TIMEOUT_SEC}s"
+  read -r -d '' IN_FLIGHT_DRAIN_BLOCK <<DRAIN_EOF || true
+# 重启前在飞任务排空检查（只读 URI 查询 gateway.db）；超时仍有活跃任务则干净中止，不改 container.env 也不重启旧服务。
+if [ "\$mutate_rc" = 0 ]; then
+  DRAIN_PY=/opt/aiops-41/.venv/bin/python
+  [ -x "\$DRAIN_PY" ] || DRAIN_PY=/usr/bin/python3
+  if runuser -u aiops41 -- "\$DRAIN_PY" - ${DRAIN_TIMEOUT_SEC} <<'PYDRAIN'
+${DRAIN_PY_SCRIPT}
+PYDRAIN
+  then
+    echo "in-flight-drain=passed"
+  else
+    echo "in-flight-drain=refused"
+    exit 1
+  fi
+fi
+DRAIN_EOF
+  IN_FLIGHT_DRAIN_BLOCK=${IN_FLIGHT_DRAIN_BLOCK%$'\n'}
+else
+  DRAIN_MODE_DESC="超时 ${DRAIN_TIMEOUT_SEC}s"
+  read -r -d '' IN_FLIGHT_DRAIN_BLOCK <<DRAIN_EOF || true
+# 重启前在飞任务排空检查（只读 URI 查询 gateway.db）；超时仍有活跃任务则干净中止，不替换源码也不重启旧服务。
+if [ "\$mutate_rc" = 0 ]; then
+  if runuser -u aiops41 -- /opt/aiops-41/.venv/bin/python - ${DRAIN_TIMEOUT_SEC} <<'PYDRAIN'
+${DRAIN_PY_SCRIPT}
+PYDRAIN
+  then
+    echo "in-flight-drain=passed"
+  else
+    echo "in-flight-drain=refused"
+    rm -rf /tmp/sync-check ${REMOTE_TARBALL} || true
+    exit 1
+  fi
+fi
+DRAIN_EOF
+  IN_FLIGHT_DRAIN_BLOCK=${IN_FLIGHT_DRAIN_BLOCK%$'\n'}
+fi
+
 # 远端块的构造：把它写成一条已引用好的命令交给 dev-host exec（它按 ssh argv 语义
 # 转发，需要 shell 语法时必须整体引用）。
 #
 # 关键：解包前 `rm -rf /tmp/sync-check`。rsync --delete 只删目标侧多出的文件，
 # 不管源侧 —— 残留目录会被当成本次内容同步到生产。这是真实踩过的坑（#386）。
-read -r -d '' REMOTE_CMD <<EOF || true
+if [ -z "$OCI_IMAGE" ]; then
+  read -r -d '' REMOTE_CMD <<EOF || true
 set -eu
 TS=\$(date +%Y%m%d-%H%M%S)
 B=/var/backups/aiops-41/backup-\$TS
@@ -635,6 +894,7 @@ PYMIGRATE
     exit 1
   fi
 fi
+${IN_FLIGHT_DRAIN_BLOCK:-}
 rsync -a --delete /tmp/sync-check/aiops_diagnostics/ $REMOTE_SRC/aiops_diagnostics/ || step_failed "rsync-src"
 
 chown -R aiops41:aiops41 $REMOTE_SRC || step_failed "chown"
@@ -717,9 +977,217 @@ systemctl is-active $SERVICE
 curl -s --max-time 6 $HEALTH
 rm -rf /tmp/sync-check $REMOTE_TARBALL
 EOF
+else
+  # 受控 OCI 容器镜像切换远端块（不上传 src/ tarball）：
+  # 拉取不可变 @sha256 镜像 → 非 root 只读验证 __version__ → 只读在飞排空 →
+  # 原子替换 /opt/aiops-41/container.env → systemctl restart + /health 自检 →
+  # 失败自动从 $B/container.env.bak 回滚。
+  read -r -d '' REMOTE_CMD <<EOF || true
+set -eu
+TS=\$(date +%Y%m%d-%H%M%S)
+B=/var/backups/aiops-41/backup-\$TS
+mkdir -p "\$B/refs"
+chgrp aiops41 "\$B"
+chmod 0710 "\$B"
+CONTAINER_ENV=/opt/aiops-41/container.env
+CONTAINER_PASSWD=/etc/aiops-41/container.passwd
+if [ -f "\$CONTAINER_ENV" ]; then
+  cp -a "\$CONTAINER_ENV" "\$B/container.env.bak"
+fi
+if [ -f "\$CONTAINER_PASSWD" ]; then
+  cp -a "\$CONTAINER_PASSWD" "\$B/container.passwd.bak"
+fi
+
+health_version() {
+  curl -s --max-time 6 $HEALTH \
+    | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("version",""))
+except Exception:
+    print("")' 2>/dev/null
+}
+PRE_VERSION=\$(health_version)
+[ -n "\$PRE_VERSION" ] || PRE_VERSION='(部署前未能读到版本)'
+echo "pre-version=\$PRE_VERSION"
+
+if [ -f /etc/aiops-41/docker-config/config.json ]; then
+  export DOCKER_CONFIG=/etc/aiops-41/docker-config
+fi
+
+OCI_IMAGE='$OCI_IMAGE'
+EXPECT_VERSION='${STAMPED}'
+
+# 1) 拉取不可变 @sha256 镜像（未触碰正在运行的服务与 container.env）
+if docker pull "\$OCI_IMAGE"; then
+  echo "oci-pull=passed"
+else
+  echo "oci-pull=refused"
+  exit 1
+fi
+
+# 2) 非 root 只读隔离容器验证镜像内 __version__、OpenSSH 二进制及实际 RUN_UID passwd 映射（ssh -G 离线实测）
+RUN_UID=\$(id -u aiops41)
+RUN_GID=\$(id -g aiops41)
+TMP_PASSWD="/tmp/aiops-41-passwd-\$\$"
+trap 'rm -f "\$TMP_PASSWD"' EXIT
+cat >"\$TMP_PASSWD" <<PASSWD_EOF
+root:x:0:0:root:/root:/usr/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+aiops41:x:\${RUN_UID}:\${RUN_GID}:AI-Ops Control Plane:/var/lib/aiops-41:/usr/sbin/nologin
+PASSWD_EOF
+chmod 0644 "\$TMP_PASSWD"
+if SMOKED_RAW=\$(docker run --rm --network none --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+  --user "\${RUN_UID}:\${RUN_GID}" \
+  --security-opt no-new-privileges:true \
+  --cap-drop ALL \
+  -v "\$TMP_PASSWD":/etc/passwd:ro \
+  --entrypoint /opt/aiops/venv/bin/python \
+  "\$OCI_IMAGE" \
+  -c 'import os, pwd, shutil, subprocess, sys, aiops_diagnostics; missing = [b for b in ("ssh", "scp", "ssh-keygen", "ssh-keyscan") if not shutil.which(b)]; sys.exit("missing-bins:" + ",".join(missing)) if missing else None; pw = pwd.getpwuid(os.getuid()); chk = subprocess.run(["ssh", "-F", "/dev/null", "-G", "127.0.0.1"], capture_output=True, text=True); sys.exit("ssh-uid-check-failed:" + (chk.stderr or chk.stdout).strip()) if (chk.returncode != 0 or not pw.pw_name) else print(aiops_diagnostics.__version__)'); then
+  SMOKED_VERSION=\$(printf '%s\n' "\$SMOKED_RAW" | tail -1 | tr -d '[:space:]')
+else
+  SMOKED_VERSION=""
+fi
+if [ "\$SMOKED_VERSION" = "\$EXPECT_VERSION" ]; then
+  echo "oci-version-check=passed version=\$SMOKED_VERSION"
+  echo "oci-runtime-deps=passed"
+else
+  echo "oci-version-check=refused expected=\$EXPECT_VERSION actual=\$SMOKED_VERSION"
+  echo "oci-runtime-deps=refused"
+  exit 1
+fi
+
+# 3) 只读在飞任务排空检查与 container.env 原子替换
+mutate_rc=0
+step_failed() { echo "mutate-failed=\$1"; mutate_rc=1; }
+${IN_FLIGHT_DRAIN_BLOCK:-}
+
+if [ "\$mutate_rc" = 0 ]; then
+  python3 - "\$CONTAINER_ENV" "\$OCI_IMAGE" "\$RUN_UID" "\$RUN_GID" <<'PYCTR' || step_failed "write-container-env"
+import os
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+image_ref = sys.argv[2]
+run_uid = sys.argv[3]
+run_gid = sys.argv[4]
+
+lines = []
+found_image = False
+existing_keys = set()
+if env_path.is_file():
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        if raw.startswith("IMAGE_REF="):
+            if not found_image:
+                lines.append(f"IMAGE_REF={image_ref}")
+                found_image = True
+                existing_keys.add("IMAGE_REF")
+        else:
+            lines.append(raw)
+            if "=" in raw and not raw.lstrip().startswith("#"):
+                existing_keys.add(raw.split("=", 1)[0].strip())
+
+defaults = [
+    ("ENV_NAME", "41"),
+    ("IMAGE_REF", image_ref),
+    ("LOCAL_PORT", "8788"),
+    ("RUN_UID", run_uid),
+    ("RUN_GID", run_gid),
+]
+for key, value in defaults:
+    if key == "IMAGE_REF" and found_image:
+        continue
+    if key not in existing_keys:
+        lines.append(f"{key}={value}")
+
+env_path.parent.mkdir(parents=True, exist_ok=True)
+tmp_path = env_path.with_name(f".{env_path.name}.next")
+tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+os.chmod(tmp_path, 0o644)
+os.replace(tmp_path, env_path)
+PYCTR
+  if [ "\$mutate_rc" = 0 ]; then
+    mkdir -p /etc/aiops-41 \
+      && cp -f "\$TMP_PASSWD" "\${CONTAINER_PASSWD}.next" \
+      && chmod 0644 "\${CONTAINER_PASSWD}.next" \
+      && mv -f "\${CONTAINER_PASSWD}.next" "\$CONTAINER_PASSWD" || step_failed "write-container-passwd"
+  fi
+fi
+
+if systemctl restart $SERVICE; then :; else echo "deploy-restart-rc=nonzero"; fi
+sleep 5
+echo "backup=\$B"
+
+# 4) /health 自检与失败自动回滚 container.env.bak
+check_ok() {
+  [ "\$mutate_rc" = "0" ] || return 1
+  [ "\$(systemctl is-active $SERVICE)" = "active" ] || return 1
+  [ "\$(health_version)" = "\$EXPECT_VERSION" ] || return 1
+  return 0
+}
+if check_ok; then
+  echo "selfcheck=passed"
+  LATEST_PATTERN='backup-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]'
+  own=\$(ls -1d /var/backups/aiops-41/\$LATEST_PATTERN 2>/dev/null | wc -l)
+  others=\$(( \$(ls -1d /var/backups/aiops-41/backup-* 2>/dev/null | wc -l) - own ))
+  if [ "\$own" -gt "${KEEP_BACKUPS}" ]; then
+    ls -1d /var/backups/aiops-41/\$LATEST_PATTERN 2>/dev/null | sort \
+      | head -n "\$((own - ${KEEP_BACKUPS}))" \
+      | while read -r old; do rm -rf "\$old"; echo "pruned-backup=\${old##*/}"; done || true
+  fi
+  [ "\$others" -gt 0 ] && echo "note: \$others non-CD backup(s) present, not pruned"
+else
+  echo "selfcheck=failed" >&2
+  echo "rolling back container.env from \$B/container.env.bak ..." >&2
+  restore_rc=0
+  if [ -f "\$B/container.env.bak" ]; then
+    cp -a "\$B/container.env.bak" "\${CONTAINER_ENV}.restore" \
+      && mv -f "\${CONTAINER_ENV}.restore" "\$CONTAINER_ENV" || restore_rc=1
+  else
+    echo "rollback-missing-backup=container.env.bak"
+    restore_rc=1
+  fi
+  if [ -f "\$B/container.passwd.bak" ]; then
+    cp -a "\$B/container.passwd.bak" "\${CONTAINER_PASSWD}.restore" \
+      && mv -f "\${CONTAINER_PASSWD}.restore" "\$CONTAINER_PASSWD" || restore_rc=1
+  fi
+  [ "\$restore_rc" = "0" ] || echo "rollback-restore-rc=nonzero"
+  if systemctl restart $SERVICE; then :; else echo "rollback-restart-rc=nonzero"; fi
+  sleep 5
+  if [ "\$restore_rc" = "0" ] \
+     && [ "\$(systemctl is-active $SERVICE)" = "active" ] \
+     && [ "\$(health_version)" = "\$PRE_VERSION" ]; then
+    echo "rollback=restored version=\$PRE_VERSION"
+  else
+    echo "rollback=also-failed"
+    echo "rollback-health=\$(curl -s --max-time 6 $HEALTH || echo '(no response)')"
+    echo "rollback-active=\$(systemctl is-active $SERVICE || true)"
+  fi
+  exit 1
+fi
+
+systemctl is-active $SERVICE
+curl -s --max-time 6 $HEALTH
+EOF
+fi
 
 # ---- 4. 干跑出口 -----------------------------------------------------------
 if [ "$DRY_RUN" = "1" ]; then
+  if [ -n "$OCI_IMAGE" ]; then
+    step "dry run（OCI 模式）：以下是将要执行的远端操作，未连接 41"
+    info "模式=OCI 不可变镜像切换（不上传 src/ tarball）"
+    info "OCI_IMAGE=$OCI_IMAGE"
+    info "预期版本=$STAMPED"
+    info "预览步骤：1) docker pull 拉取不可变镜像 → 2) 非 root 只读验证 __version__ → 3) 只读在飞任务排空（${DRAIN_MODE_DESC}）→ 4) container.env 原子替换与 systemctl restart → 5) /health 自检与失败自动回滚 container.env.bak"
+    cat <<EOF
+dev-host exec $HOST_TARGET --allow-service-exec -- '<下面这段>'
+$REMOTE_CMD
+EOF
+    info "dry run 结束：未拉取、未写入、未重启"
+    exit 0
+  fi
   step "dry run：以下是将要执行的远端操作，未连接 41"
   cat <<EOF
 dev-host cp $HOST_TARGET <tarball> --dest $REMOTE_TARBALL --artifact-sha256 $ARTIFACT_SHA
@@ -731,12 +1199,14 @@ EOF
   exit 0
 fi
 
-# ---- 5. 上传（产物身份在此强制）--------------------------------------------
-step "上传产物"
-# --artifact-sha256 让策略门在**这一步**生效：dev-host 会核对载荷 sha，不符即拒
-# （退出 77）。不是靠本脚本自觉声明。
-dev-host cp "$HOST_TARGET" "$TARBALL" --dest "$REMOTE_TARBALL" --artifact-sha256 "$ARTIFACT_SHA"
-info "已上传 $REMOTE_TARBALL（产物身份 $ARTIFACT_SHA 已核对）"
+# ---- 5. 上传（产物身份在此强制；OCI 模式不上传 src/ tarball）---------------
+if [ -z "$OCI_IMAGE" ]; then
+  step "上传产物"
+  # --artifact-sha256 让策略门在**这一步**生效：dev-host 会核对载荷 sha，不符即拒
+  # （退出 77）。不是靠本脚本自觉声明。
+  dev-host cp "$HOST_TARGET" "$TARBALL" --dest "$REMOTE_TARBALL" --artifact-sha256 "$ARTIFACT_SHA"
+  info "已上传 $REMOTE_TARBALL（产物身份 $ARTIFACT_SHA 已核对）"
+fi
 
 # ---- 6. 远端部署 -----------------------------------------------------------
 step "远端部署"
@@ -757,6 +1227,21 @@ BACKUP=$(printf '%s\n' "$REMOTE_OUT" | sed -n 's/^backup=//p' | head -1)
 info "备份=$BACKUP"
 
 if [ "$REMOTE_RC" -ne 0 ]; then
+  if printf '%s\n' "$REMOTE_OUT" | grep -c '^in-flight-drain=refused$' >/dev/null; then
+    cat >&2 <<EOF
+部署前在飞任务排空超时被拒（in-flight-drain=refused）：仍有活跃诊断/任务未结束，未替换生产源码或容器配置、未重启服务。
+请等待在飞任务结束后重试，或确认业务窗口后显式传入 --force-drain 跳过排空等待。
+EOF
+    exit 1
+  fi
+  if printf '%s\n' "$REMOTE_OUT" | grep -c '^oci-pull=refused$' >/dev/null; then
+    printf 'OCI 镜像拉取失败（oci-pull=refused）：未修改 container.env、未重启服务。\n' >&2
+    exit 1
+  fi
+  if printf '%s\n' "$REMOTE_OUT" | grep -c '^oci-version-check=refused' >/dev/null; then
+    printf 'OCI 镜像 __version__ 核对不匹配（oci-version-check=refused）：未修改 container.env、未重启服务。\n' >&2
+    exit 1
+  fi
   # 分类逻辑抽在 deploy/classify-remote-result.sh，因为它有三个容易错的判断
   # （远端 set -e、标记写 stderr、只看 active 不看 /health），而那些错法只在
   # 特定分支显现。抽出来才能对每个分支做测试（见 test-rollback-classifier.sh）。
@@ -786,25 +1271,43 @@ printf '%s' "$LIVE_HEALTH" | grep -c "$SHORT_SHA" >/dev/null \
   || die "/health 的 version 不含本次 commit（$SHORT_SHA）。实际：$LIVE_HEALTH"
 info "/health version 含 $SHORT_SHA ✓"
 
-REMOTE_FILES=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
-  "find $REMOTE_SRC/aiops_diagnostics -type f -not -path '*__pycache__*' | wc -l" | tail -1 | tr -d ' ')
-[ "$REMOTE_FILES" = "$EXPECTED_FILES" ] \
-  || die "文件数不一致：远端 $REMOTE_FILES vs 预期 $EXPECTED_FILES（疑似 sync-check 残留污染）"
-info "文件数 $REMOTE_FILES == 预期 ✓"
-
-LOCAL_SHAS=$(cd "$WORK" && find aiops_diagnostics -type f -not -path '*__pycache__*' | sort | xargs sha256sum | awk '{print $1}' | sort)
-REMOTE_SHAS=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
-  "cd $REMOTE_SRC && find aiops_diagnostics -type f -not -path '*__pycache__*' | sort | xargs sha256sum | awk '{print \$1}' | sort" | sort)
-if [ "$LOCAL_SHAS" = "$REMOTE_SHAS" ]; then
-  info "逐文件 sha 一致 ✓"
+if [ -n "$OCI_IMAGE" ]; then
+  LIVE_IMAGE_REF=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
+    "grep -E '^IMAGE_REF=' /opt/aiops-41/container.env 2>/dev/null | tail -1 | cut -d= -f2-" \
+    | tail -1 | tr -d '[:space:]')
+  [ "$LIVE_IMAGE_REF" = "$OCI_IMAGE" ] \
+    || die "container.env 的 IMAGE_REF 不一致：远端 ${LIVE_IMAGE_REF:-<空>} vs 预期 $OCI_IMAGE"
+  info "container.env IMAGE_REF 一致 ✓"
 else
-  die "逐文件 sha 不一致 —— 远端内容与产物不同"
+  REMOTE_FILES=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
+    "find $REMOTE_SRC/aiops_diagnostics -type f -not -path '*__pycache__*' | wc -l" | tail -1 | tr -d ' ')
+  [ "$REMOTE_FILES" = "$EXPECTED_FILES" ] \
+    || die "文件数不一致：远端 $REMOTE_FILES vs 预期 $EXPECTED_FILES（疑似 sync-check 残留污染）"
+  info "文件数 $REMOTE_FILES == 预期 ✓"
+
+  LOCAL_SHAS=$(cd "$WORK" && find aiops_diagnostics -type f -not -path '*__pycache__*' | sort | xargs sha256sum | awk '{print $1}' | sort)
+  REMOTE_SHAS=$(dev-host exec "$HOST_TARGET" --allow-service-exec -- \
+    "cd $REMOTE_SRC && find aiops_diagnostics -type f -not -path '*__pycache__*' | sort | xargs sha256sum | awk '{print \$1}' | sort" | sort)
+  if [ "$LOCAL_SHAS" = "$REMOTE_SHAS" ]; then
+    info "逐文件 sha 一致 ✓"
+  else
+    die "逐文件 sha 不一致 —— 远端内容与产物不同"
+  fi
 fi
 
-
-
 step "完成"
-cat <<EOF
+if [ -n "$OCI_IMAGE" ]; then
+  cat <<EOF
+   commit   $FULL_SHA ($SHORT_SHA)
+   version  $STAMPED
+   OCI镜像  $OCI_IMAGE
+   备份     $BACKUP
+
+   41 已切换至本 commit 对应的不可变 OCI 镜像。**这不等于业务验收**：§5 的真实端到端仍需业务方
+   签发的 thirdSession，按 runbook §5 由人执行。可报告状态：merged_waiting_deploy。
+EOF
+else
+  cat <<EOF
    commit   $FULL_SHA ($SHORT_SHA)
    version  $STAMPED
    备份     $BACKUP
@@ -813,3 +1316,4 @@ cat <<EOF
    41 已跑本 commit 的 src/。**这不等于业务验收**：§5 的真实端到端仍需业务方
    签发的 thirdSession，按 runbook §5 由人执行。可报告状态：merged_waiting_deploy。
 EOF
+fi

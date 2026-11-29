@@ -16,6 +16,7 @@
 | `content/check_translation_batch.py` | 译文批次的结构校验 | 入库前 |
 | `content/apply_path_map.py` | 把译好的界面路径映射套回答案 | 路径单独译时 |
 | `content/migrate_shortcut_i18n.py` | 生产已发布快捷动作的语言迁移 | 上线新语言后（**有写风险，见下**） |
+| `content/prepare_release.py --version X.Y.Z [--check \| --write]` | 单命令版本批次准备与一致性检查（[ADR-0382](../docs/adr/0382-in-flight-graceful-drain-control-plane-oci-mode-and-release-prep.md)）：原子同步 4 处版本号、核验 `RELEASE-NOTES.md` 章节与 `user_ingress_manifest` 对齐 | 准备发版批次 PR 或核验当前版本元数据一致性时 |
 | `verification/verify_consumer_charging_status_http.py` | A 片自己的 HTTP 面证据：真 `aiops-gateway serve` 在一次性数据根上验证默认关闭、鉴权、拒绝与 no-store；成功读取用同一 app 工厂 + 回环合成授权源 | 改过直读路由的鉴权/缓存/读取行为，或要复跑 A 的 HTTP 证据时 |
 | `verification/verify_banner_car_lookup.py` | 活口检查：横幅个性化依赖的三条**公司端点**是否真成立（#590） | 改过车图/个性化链路，或要复跑那次验收时 |
 | `verification/check_dify_exposure.py` | Dify 暴露面的段 2/段 3 探测（#583）：真网关上的鉴权/只读语义，以及从 **Dify 自己的容器里**探「登记集合之外一律不可达」 | 改动面向 Dify 的暴露面，或要复跑 #583 的验收时 |
@@ -117,3 +118,20 @@ RAGFlow 就在那台机器上）、**两个容器里全 `BLOCKED`**。拿宿主�
 external knowledge endpoint 就该填它（`deploy/dify-36/README.md` 把这条写成白名单的**正确**填法）。
 判据要问的是"那一跳必须落在我们的适配路由上"（路径级，段 1/2），不是"这个域名不可达"。
 第一版把它误列进禁止集，跑出两条"REACHABLE ⇒ 失败"—— **错的是登记，不是生产**。
+
+## `content/prepare_release.py`：单命令版本批次准备与一致性检查（ADR-0382）
+
+在提交版本准备 PR（见 [ADR-0348](../docs/adr/0348-release-on-main-sha-dispatch.md) 与 [ADR-0382](../docs/adr/0382-in-flight-graceful-drain-control-plane-oci-mode-and-release-prep.md)）前，用本脚本替代手工逐文件修改，收口 4 处版本号同步、`RELEASE-NOTES.md` 章节门禁与用户入口清单校验：
+
+```bash
+# 只读核验当前仓库 4 处版本号、RELEASE-NOTES.md 目标章节与 user_ingress_manifest 是否完全对齐（默认 --check）
+uv run python tools/content/prepare_release.py --version "$(cat VERSION)" --check
+
+# 准备新版本前，先在 RELEASE-NOTES.md 手工撰写 ## [X.Y.Z] - YYYY-MM-DD 章节，再执行原子写入同步
+uv run python tools/content/prepare_release.py --version X.Y.Z --write
+```
+
+- **严格 SemVer 校验**：`--version` 必须为裸 `MAJOR.MINOR.PATCH`（拒绝 `v` 前缀与前导零）；`--check` 与 `--write` 互斥（默认 `--check`）；支持 `--root <repo_root>` 用于目录隔离测试，以及可选 `--skip-ingress-check` 跳过用户入口对齐检查（默认不跳过）。
+- **`--write` 同步范围**：原子同步 ① `VERSION`、② `pyproject.toml` 中 `[project]` 段的 `version`、③ `src/aiops_diagnostics/__init__.py` 中的 `__version__`、④ `uv.lock` 中仅 `name = "aiops-diagnostics"` 对应 `[[package]]` 块的 `version`（绝不误改第三方依赖版本）。
+- **绝不自动编造发布说明**：无论 `--check` 还是 `--write`，均校验 `RELEASE-NOTES.md` 是否已包含 `## [X.Y.Z]` 章节；缺失时直接报错非零退出，提醒按既定规则在同 PR 由人撰写面向用户的发布说明。
+- **用户入口对齐检查**：未传 `--skip-ingress-check` 时，核验 `ops/nginx/environment-user-ingress.conf` 与 `ops/nginx/environment-user-ingress-routes.txt` 与 `src/aiops_diagnostics/gateway/user_ingress_manifest.py` 渲染结果一致，任一不符返回非零退出码。

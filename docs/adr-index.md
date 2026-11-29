@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 135 份核心架构决策**（其中 134 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 136 份核心架构决策**（其中 135 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -148,7 +148,7 @@
 | [ADR-0252](adr/0252-answer-review-observe-only.md) | 管家答复语义复核处于观察记录模式，不阻断诊断交付 | Accepted |
 | [ADR-0374](adr/0374-operator-mall-settlement-verification.md) | 管家端商城结算金额只读取证、6 大清分规则确定性核验与诚实待验证边界 | 已采纳 |
 
-## 六、多环境开通、版本发布与容器分发（21 份）
+## 六、多环境开通、版本发布与容器分发（22 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -173,6 +173,7 @@
 | [ADR-0379](adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md) | 退役控制面离线 wheelhouse 制品池与 4 个孤立网关脚本，按 Tab 拆解独立管理台 `aiops-environments.tsx` 并校准发布术语与 V2.1/V1 文档边界 | 已采纳 |
 | [ADR-0380](adr/0380-unify-remote-app-publication-via-container-store-bundle.md) | 消除 `host_release_agent.py` 跨进程裸 SQLite 双写，统一经容器内 `aiops-admin environment-app-bundle`（`aiops-app-bundle/1`）复用标准 Store 契约完成远端受管应用发布与回滚 | 已采纳 |
 | [ADR-0381](adr/0381-automate-tool-ingress-sync-and-declare-tool-schema-probes.md) | 回调 Nginx 通过 `include .../lua-*.conf;` 物理隔离宿主私有 Lua，Day-2 升级自动同步并原子回滚逐工具精确白名单 `aiops-tool-ingress.conf`，并在零改动 `operator_tools.json` 字节下声明全量 13 工具 `TOOL_SCHEMA_PROBES` 与只读 `toolpack_preflight` 动作 | 已采纳 |
+| [ADR-0382](adr/0382-in-flight-graceful-drain-control-plane-oci-mode-and-release-prep.md) | 客户机升级与 `41` 部署默认增加只读在飞任务优雅排空门（超时 fail-closed 不中断旧容器，支持显式 `force_drain` 与紧急回滚直通），新增 `41` 控制面受控 OCI 容器同构单元与 `deploy-41.sh --oci-image`（永久禁止网页自升级），并收口单命令版本准备工具 `prepare_release.py` | 已采纳 |
 
 ## 七、仓库治理、测试分层、CI 与归档规则（15 份）
 
@@ -198,7 +199,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0381`**（`0378` 已由并行 PR 预留占用）。新增 ADR **必须从 `0382` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0382`**（`0378` 已由并行 PR 预留占用）。新增 ADR **必须从 `0383` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。
