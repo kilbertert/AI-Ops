@@ -1,5 +1,5 @@
 ---
-description: "自助开通面：dual_entry 词表 entry/scenario/channel（声明优先+观测兜底）、operator_apps 双入口遗留命名、self_service 幂等作业 UNIQUE(actor,request_key)、service_keys 快照→创建→对账且只发路径不发密钥、knowledge_connection、开通装配清单、bridge 同源闸、consumer 选库按当前草稿投影+recoverable_consumer_draft 接管身份、SETUP_* 码命名失败步骤+下一步"
+description: "自助开通面：dual_entry 词表 entry/scenario/channel（声明优先+观测兜底）、operator_apps 双入口遗留命名、环境向导取代旧异步开通队列、受管应用生命周期、service_keys 快照→创建→对账且只发路径不发密钥、knowledge_connection、开通装配清单、bridge 同源闸、consumer 选库按当前草稿投影+recoverable_consumer_draft 接管身份、SETUP_* 码命名失败步骤+下一步"
 kind: architecture
 relations:
   requires:
@@ -12,19 +12,19 @@ relations:
 code:
   paths:
     - src/aiops_diagnostics/dify/dual_entry.py
-    - src/aiops_diagnostics/dify/self_service.py
-    - src/aiops_diagnostics/dify/self_service_api.py
+    - src/aiops_diagnostics/onboarding/managed_apps.py
+    - src/aiops_diagnostics/gateway/routers/dify_management.py
     - services/dify-console-bridge/dify_console_bridge/self_service_bridge.py
-    - src/aiops_diagnostics/dify/self_service_config.py
-    - src/aiops_diagnostics/dify/self_service_identity.py
-    - src/aiops_diagnostics/dify/self_service_prepare.py
+    - src/aiops_diagnostics/onboarding/self_service_config.py
+    - src/aiops_diagnostics/onboarding/self_service_identity.py
+    - src/aiops_diagnostics/onboarding/self_service_prepare.py
     - src/aiops_diagnostics/onboarding/operator_prep.py
     - src/aiops_diagnostics/onboarding/consumer_prep.py
     - src/aiops_diagnostics/onboarding/runtime.py
     - src/aiops_diagnostics/dify/self_service_store.py
     - src/aiops_diagnostics/dify/service_keys.py
     - src/aiops_diagnostics/dify/knowledge_connection.py
-    - src/aiops_diagnostics/dify/operator_run_logs_api.py
+    - src/aiops_diagnostics/gateway/routers/operator_run_logs.py
     - src/aiops_diagnostics/dify/dify_workspace_template.dsl.yml
     - docs/agents/operator-cpms/run-logs.md
     - tests/dify/test_dual_entry.py
@@ -45,11 +45,10 @@ code:
 - `entry` = 业务入口（`consumer`/`operator`）；`scenario` = 执行路由（首个切片每入口一条已注册）；`channel` = 该入口是否接线。
 - channel 语义 = **声明优先 + 观测兜底**：有声明看声明；无声明且无成功 run = `pending` fail-closed。`has_succeeded_for_tenant` 看的是成功运行记录不是配置——"AI 准备好了"≠"用户能用上"。
 
-## 幂等作业与顺序
+## 当前开通入口与旧队列
 
-- `operator_setup_jobs`：`UNIQUE(actor, request_key)` + step + resources JSON + 租约；服务重启把中断作业标 retryable；**凭据绝不入库**（ADR-0162）。HTTP 202 = "已受理"，完成只能由读作业状态证明——失败永不写成功结果。
-- 一次开通 = 公共准备一次 + 每入口准备：`workspace → knowledge → dependencies`（共享客户空间）然后 `consumer: application → key → register → publish` / `operator: application → register → publish`。**两入口不是一个事务**——一个失败不回滚另一个（外部资源无法可靠回滚），`partial` 是诚实状态；`failed_step` 记进 resources，重试只续失败的那个入口。
-- 开通必须装配：环境登记（business-environments manifest）、工作区（claim→create→ready）、知识空间（RAGFlow 租户，`knowledge_ready` 才算 "complete"）、模型凭据（写+激活+读回）、cpms-node 工具 provider（OpenAPI 派生目录带 `x-` 规格哈希做漂移检测）、每工作区知识连接、Service key、节点能力检查。**依赖每次重试都要对权威重验**——不读全局默认插件版本（ADR-0235：工作区已跑 0.0.2 还装 0.0.1 是真事故）。
+- 新客户开通走独立管理台 `/aiops/environments` 的环境向导；候选准备、登记和发布边界见 [环境开通](../gateway/environment-onboarding.mdx)。受管应用的查询、草稿和版本操作仍由 Gateway 管理面承载。
+- ADR-0372 / ADR-0375 已退役 Dify 首页的旧开通横幅及其异步开通接口。`operator_setup_jobs` 只保留表定义以兼容回滚，`self_service_store.py` 不再读写该队列。不要用旧作业的状态判断当前环境向导的进度。
 
 ## Service key 生命周期（service_keys.py）
 
@@ -61,10 +60,10 @@ snapshot-先 → create → reconcile：Dify 只在创建时返回完整 token�
   环境任务白名单已扩到约一打固定形状（`environment-update`/`environment-draft-save`/`environment-plan`/candidate_task+installation/installation_task+registration_plan/registration_task+validation_plan+capabilities/validation_task+publication_plan/verify_task/site、workspace、knowledge、connection 各 `*_task`/`id+cancel` 等），全部正则钉字段，仍不接受工作区ID、任意URL或执行参数；准备串联须Gateway与桥配套，旧单步骤保持。
   D37安装只接`candidate_task/installation=true`确认，部署材料由控制端冻结、运维搬运；原平台/目录权限不变，浏览器不能提交制品路径或执行参数。
 - `self_service_identity`：管理身份只经真 Dify 登录交换读，浏览器不提供任何身份声明。`identity()`/`require_target()` 在配 `environment_registry_file` 时先过登记准入（平台哨兵/租户行准入合同归 [identity-scope](../identity/identity-scope.mdx)）——未开通/停用 → `SetupRefused("TENANT_ENVIRONMENT_NOT_ENABLED")`（非 `SETUP_` 前缀的共享拒码，ADR-0256/0332）；准入/平台权限两闸均可按调用点关断（`require_admission=`/`require_platform_permissions=`），环境管理面就绕开它们（其授权走显式目录授权而非登记准入）。`self_service_config` = 平台维护的 profiles（JSON 0600）被应用引用；不接受浏览器给的路径/凭据/端点。
-- `self_service_api` 会话分两层：`session()` 保 `SETUP_DISABLED` 闸+operator-profiles 委派；`management_session` 只要发布 key Bearer、**不吃 operator-profiles 闸**——`onboarding/management.py`（本地别名 `environment_management`）的 `register` 把环境目录管理面挂在其下，所以无 operator profiles 的安装仍可做环境管理。配登记文件时 catalogue 的租户选项/工作区/来源再与 `enabled_tenant_ids()` 求交（ADR-0332）——停用租户从自助目录里消失，不只是被准入闸拒。
+- `gateway/routers/dify_management.py` 会话分两层：`session()` 保 `SETUP_DISABLED` 闸+operator-profiles 委派；`management_session` 只要发布 key Bearer、**不吃 operator-profiles 闸**——`onboarding/management.py`（本地别名 `environment_management`）的 `register` 把环境目录管理面挂在其下，所以无 operator profiles 的安装仍可做环境管理。旧自助开通的 `catalogue` 接口已退役，现行环境目录不依赖此入口。
 - 草稿完整性：发布比对当前草稿指纹与创建时冻结值；并发发布或源版本变化 → `SETUP_DRAFT_CHANGED`/`SETUP_SOURCE_CHANGED`/`SETUP_ACTOR_CHANGED`——让运营刷新，不是系统猜。consumer 的 `change_version` 另有 `SETUP_VERSION_ENVIRONMENT_MISMATCH` 写路径闸（ADR-0333，语义归 [execution-delegation](../execution/execution-delegation.mdx)）——钉着别的执行环境的冻结快照不能被重指上路由。
 - consumer 选库与草稿接管（ADR-0255）：detail 的 `knowledge_base_ids` 从**当前草稿导出的 workflow** 经 `consumer_source_ids` 投影（非开通时 targets 快照），并附 `live_app_id`/`live_version_no`——抽屉看/改的是应用真草稿的选库。拉 DSL 同步**先验证选库再建本地草稿**（坏选库不留半成品 Agent）；失败首次接管只认 `self_service_store.recoverable_consumer_draft` 身份（`entry=consumer`、`consumer-<app_id>` 名、`created_by=aiops-admin`、status=draft、revision=1、`published_version IS NULL`、无 agent_versions 行）——配置/提示词相等不再证明归属，不符 → refused `existing draft is not the one this operation created`；快照顶层 `knowledge_base_ids`（有 bootstrap 时连 `prompt`/`model`）由同一份冻结 workflow 投影，绝不继承上一版。
-- `dify/operator_run_logs_api.py`（本包的 FastAPI 管理面）：Java run 元数据只读视图——`POST /v1/dify/management/run-logs` 列表 + `.../detail` 按 run_id 单条（缺则 `OPERATOR_RUN_NOT_FOUND`），逐请求重验公司身份+app 归属+租户；过期业务结果不恢复，但问题全文/订单号属输入标识仍投影（ADR-0249），ADR-0251 起行级摘要（入参+白名单结果字段的 `tool_summaries`）也过同一 `qa_id + scope_fingerprint` 闸进 detail 响应，不投影面不变；`no-store`。与 `execution/operator_run_logs.py`（账本投影白名单，列表与详情同一 `metadata()`）同名不同层，别混。
+- `gateway/routers/operator_run_logs.py`（Gateway 的 FastAPI 管理面）：Java run 元数据只读视图——`POST /v1/dify/management/run-logs` 列表 + `.../detail` 按 run_id 单条（缺则 `OPERATOR_RUN_NOT_FOUND`），逐请求重验公司身份+app 归属+租户；过期业务结果不恢复，但问题全文/订单号属输入标识仍投影（ADR-0249），ADR-0251 起行级摘要（入参+白名单结果字段的 `tool_summaries`）也过同一 `qa_id + scope_fingerprint` 闸进 detail 响应，不投影面不变；`no-store`。与 `execution/operator_run_logs.py`（账本投影白名单，列表与详情同一 `metadata()`）同名不同层，别混。
 - `knowledge_connection.py`：`ExternalKnowledgeApis.tenant_id` 是**工作区级**的；只有平台端点/key 可作创建模板。`ensure()` 的 `pending`/`save`/`name` 参数：名字 ≤40 字符（Dify 上限）；pending-attempt 跟踪让重试抛 `DIFY_KNOWLEDGE_CONNECTION_UNCONFIRMED` 而非重发 POST；对账时重读行并 `hmac.compare_digest` 核对 `api_key`（不符 = `knowledge connection credential mismatch`）——未知结果不只对账，还重验凭据。
   候选knowledge-connect另用复合范围凭据，先保存创建意图；未知结果只对账，不触发原首次开通发布流程。
 - `SelfServiceStore(path, readonly=True)` 只读模式：`validate_private_file`+`gateway_schema.check`，不建目录不加保护——给不能物化存储的观察方用。
@@ -80,7 +79,7 @@ snapshot-先 → create → reconcile：Dify 只在创建时返回完整 token�
 environment-runtime以有效计划/双端观察与明确专属节点导出私有运行工件，Console只读，不写准入/路由。
 同环境/工作区/单库、模板和取消边界重核，秘密仅在私有工件；导出不等于安装或真实业务验证。
 
-稳定 `SETUP_*` 码族——**每个码命名失败的步骤和下一步动作**（`SETUP_KEY_DIRECTORY_UNWRITABLE` → 修 systemd 保护目录；`SETUP_BUSINESS_ENVIRONMENT_AMBIGUOUS` → 标 `default:true`；`SETUP_APP_FORBIDDEN`/`SETUP_TENANT_FORBIDDEN`/`SETUP_IDENTITY_MISMATCH` → 授权问题不是配置）。`TENANT_ENVIRONMENT_NOT_ENABLED` 是唯一非 `SETUP_` 前缀成员——它来自登记准入闸，不是装配步骤。拒绝 ≠ 冲突 ≠ 流程非法——三条不同的异常路径（`self_service_api.py`）。
+稳定 `SETUP_*` 码族——**每个码命名失败的步骤和下一步动作**（`SETUP_KEY_DIRECTORY_UNWRITABLE` → 修 systemd 保护目录；`SETUP_BUSINESS_ENVIRONMENT_AMBIGUOUS` → 标 `default:true`；`SETUP_APP_FORBIDDEN`/`SETUP_TENANT_FORBIDDEN`/`SETUP_IDENTITY_MISMATCH` → 授权问题不是配置）。`TENANT_ENVIRONMENT_NOT_ENABLED` 是唯一非 `SETUP_` 前缀成员——它来自登记准入闸，不是装配步骤。拒绝 ≠ 冲突 ≠ 流程非法——三条不同的异常路径（`gateway/routers/dify_management.py`）。
 
 ## Canonical anchors
 
@@ -96,7 +95,7 @@ revision 1、同 workspace、`agent_name==entry-app_id`、同 profile/scenario�
 正式路由/密钥/准入不变，目标不取得共享Console管理凭据。依据[ADR-0290（归档）](https://github.com/kilbertert/AI-Ops-history-archive/blob/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr/0290-inactive-runtime-registration.md)。
 
 - `src/aiops_diagnostics/dify/dual_entry.py`（entry/scenario/channel 词表+channel 语义）
-- `src/aiops_diagnostics/dify/self_service.py` + `self_service_store.py`（幂等作业、partial 状态）
+- `src/aiops_diagnostics/onboarding/managed_apps.py` + `self_service_store.py`（受管应用生命周期与目录存储；模块归属见 ADR-0376）
 - `src/aiops_diagnostics/dify/service_keys.py`（快照→创建→对账、路径不发密钥）
 - `services/dify-console-bridge/dify_console_bridge/self_service_bridge.py`（同源闸）
 - `src/aiops_diagnostics/dify/knowledge_connection.py`（工作区级知识连接）
