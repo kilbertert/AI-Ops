@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated
 
 import typer
@@ -61,6 +62,13 @@ def serve(
     # After validate(): a bad log level is a startup error like any other bad
     # setting, and it must fail before the port is taken rather than after.
     configure_gateway_logging(settings.log_level)
+    logging.getLogger("aiops.gateway").info(
+        "gateway_starting environment=%s role=%s bind=%s port=%s",
+        settings.environment,
+        settings.role,
+        settings.bind_host,
+        settings.port,
+    )
     gateway = create_gateway_app(settings=settings)
     # `log_config=None` keeps uvicorn from calling `dictConfig` over ours —
     # Python's documented recipe for "configure logging yourself, then hand
