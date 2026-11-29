@@ -49,8 +49,8 @@ class SelfServiceStore:
         with gateway_db.connection(self.path, write=write) as connection:
             yield connection
 
-    def app(self, app_id: str) -> dict | None:
-        with self.connection(write=False) as db:
+    def app(self, app_id: str, *, connection=None) -> dict | None:
+        with nullcontext(connection) if connection is not None else self.connection(write=False) as db:
             row = db.execute("SELECT * FROM operator_apps WHERE app_id=?", (app_id,)).fetchone()
         return dict(row) if row else None
 
