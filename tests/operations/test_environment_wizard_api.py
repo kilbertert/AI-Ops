@@ -1,12 +1,13 @@
-"""V2 自助开通向导全链路 FastAPI 路由契约与安全边界测试（ADR-0358 / ADR-0379）。
+"""V2 自助开通向导全链路 FastAPI 路由契约与安全边界测试（ADR-0358 / ADR-0379 / ADR-0381）。
 
 拦截的具体错误：
-1. `/v1/dify/management/environment-wizard` 17 项白名单动作任一项出现越权放行、多余键放行、
+1. `/v1/dify/management/environment-wizard` 18 项白名单动作任一项出现越权放行、多余键放行、
    未引导主机越步执行或凭据回显/落盘；
 2. `/v1/internal/environment-bootstrap/script/{token}` 与 `/callback` 出现明文令牌落盘、
    二次重放成功或指纹漂移未返 409；
 3. `db_remediate` 绕过二次确认框、摘要校验或静态白名单；
-4. `kb_upload` 接受超限/路径穿越/非法 base64，或已退役动作 `artifact_pool_status` 未被拒绝。
+4. `kb_upload` 接受超限/路径穿越/非法 base64，或已退役动作 `artifact_pool_status` 未被拒绝；
+5. `toolpack_preflight` 放行非法字段/未声明工具/未引导主机/越权环境，或在无只读钩子时尝试直连主机。
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from fastapi.testclient import TestClient
 
 from aiops_diagnostics.dify.self_service_store import SetupConflict
 from aiops_diagnostics.onboarding import (
+    data_preflight,
     discovery,
     management,
     registry,
@@ -723,3 +725,173 @@ def test_infra_orchestrator_enforces_validation_and_live_probe_contract() -> Non
     )
     assert probe_fail["passed"] is False
     assert probe_fail["failed_step"] == "live_probe"
+
+
+def _full_toolpack_observed_tables() -> dict[str, dict[str, list[str]]]:
+    observed: dict[str, dict[str, set[str]]] = {}
+    for probes in data_preflight.TOOL_SCHEMA_PROBES.values():
+        for probe in probes:
+            observed.setdefault(str(probe["database"]), {}).setdefault(str(probe["table"]), set()).update(
+                probe["required_columns"]
+            )
+    return {db: {tbl: sorted(cols) for tbl, cols in tbls.items()} for db, tbls in observed.items()}
+
+
+def test_toolpack_preflight_wizard_action_guards_and_readiness_evaluation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """toolpack_preflight 动作：白名单、越权、未引导、无钩子降级、正常评估与零秘密净化（ADR-0381）。"""
+
+    class _BridgeRejected(Exception):
+        def __init__(self, status: int, message: str) -> None:
+            super().__init__(message)
+            self.status = status
+
+    # 控制台桥与派发层白名单严格一致，且桥接受 toolpack_preflight
+    assert self_service_bridge._WIZARD_ACTIONS == wizard_dispatch.SUPPORTED_WIZARD_ACTIONS
+    assert "toolpack_preflight" in self_service_bridge._WIZARD_ACTIONS
+    self_service_bridge._validate_payload(
+        "environment-wizard",
+        {"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+        SimpleNamespace(),
+        _BridgeRejected,
+    )
+
+    seen_requests: list[dict[str, object]] = []
+    probe_state: dict[str, object] = {"drop_deleted_at": False}
+
+    def _probe_runner(req: dict[str, object]) -> dict[str, object]:
+        seen_requests.append(req)
+        tables = _full_toolpack_observed_tables()
+        if probe_state["drop_deleted_at"]:
+            tables["qumall_mall"]["shop_level"] = [
+                col for col in tables["qumall_mall"]["shop_level"] if col != "deleted_at"
+            ]
+        return {
+            "observed_tables": tables,
+            "mysql_password": "NEVER_ECHO_THIS_PASSWORD",
+            "operator_token": "NEVER_ECHO_THIS_TOKEN",
+        }
+
+    hooks = wizard_dispatch.WizardRuntimeHooks(
+        host_bootstrap_runner=lambda **_kw: {
+            "host_fingerprint_sha256": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "hostname": "jiejia-gw",
+            "machine_id_sha256": "b" * 64,
+            "python_minor": "3.12",
+            "service_user_present": True,
+            "venv_ready": True,
+            "nginx_flavor": "standard",
+        },
+        host_keygen_runner=_fake_keygen,
+        toolpack_probe_runner=_probe_runner,
+    )
+    client, _ = _build_wizard_app(tmp_path, hooks=hooks, monkeypatch=monkeypatch)
+
+    # 1. 越权环境必须 403 拒绝（u-limited 仅被授权 staging）
+    r_denied = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_limited_headers(),
+        json={"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+    )
+    assert r_denied.status_code == 403
+    assert r_denied.json()["error"]["code"] == "ENVIRONMENT_ACCESS_DENIED"
+
+    # 2. 未引导主机必须 fail-closed（ENVIRONMENT_HOST_NOT_ENROLLED）
+    r_not_enrolled = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+    )
+    assert r_not_enrolled.status_code == 400
+    assert r_not_enrolled.json()["error"]["code"] == "ENVIRONMENT_HOST_NOT_ENROLLED"
+    assert seen_requests == []
+
+    # 3. 引导 jiejia 主机
+    r_enroll = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "host_enroll_password",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "address": "8.148.223.139",
+                "password": "EPHEMERAL_TOOLPACK_PW",
+            },
+        },
+    )
+    assert r_enroll.status_code == 200
+
+    # 4. 非法额外字段、非法 tools 类型与未声明工具名均必须 400 ENVIRONMENT_WIZARD_INVALID
+    for bad_payload in (
+        {"environment": "jiejia", "extra_key": "nope"},
+        {"environment": "jiejia", "tools": "cpms_order_detail"},
+        {"environment": "jiejia", "tools": []},
+        {"environment": "jiejia", "tools": [123]},
+        {"environment": "jiejia", "tools": ["cpms_undeclared_tool"]},
+    ):
+        r_bad = client.post(
+            "/v1/dify/management/environment-wizard",
+            headers=_admin_headers(),
+            json={"wizard_action": "toolpack_preflight", "wizard_payload": bad_payload},
+        )
+        assert r_bad.status_code == 400, bad_payload
+        assert r_bad.json()["error"]["code"] == "ENVIRONMENT_WIZARD_INVALID"
+
+    # 5. 全量正常探测返回 200 且绝不回显任何秘密
+    r_ok = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["schema"] == "aiops-toolpack-preflight/1"
+    assert body["environment"] == "jiejia"
+    assert body["total_tools"] == len(data_preflight.TOOL_SCHEMA_PROBES)
+    assert body["all_ready"] is True
+    assert body["blocked_tools"] == []
+    assert "NEVER_ECHO_THIS_PASSWORD" not in r_ok.text
+    assert "NEVER_ECHO_THIS_TOKEN" not in r_ok.text
+    assert len(seen_requests) == 1
+
+    # 6. 指定合法工具子集 + 缺 deleted_at 列时准确上报 blocked_tools
+    probe_state["drop_deleted_at"] = True
+    r_subset = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "toolpack_preflight",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "tools": ["cpms_order_settlement", "cpms_order_settlement_check"],
+            },
+        },
+    )
+    assert r_subset.status_code == 200
+    sub_body = r_subset.json()
+    assert sub_body["total_tools"] == 2
+    assert sub_body["all_ready"] is False
+    assert sub_body["ready_tools"] == []
+    assert [item["tool"] for item in sub_body["blocked_tools"]] == [
+        "cpms_order_settlement",
+        "cpms_order_settlement_check",
+    ]
+    assert sub_body["blocked_tools"][0]["missing"] == [
+        {
+            "database": "qumall_mall",
+            "table": "shop_level",
+            "missing_columns": ["deleted_at"],
+            "reason": "missing_columns",
+        }
+    ]
+
+    # 7. 未绑定 toolpack_probe_runner 钩子时返回干净不可用错误码（绝不直连真实主机）
+    hooks.toolpack_probe_runner = None
+    r_no_hook = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+    )
+    assert r_no_hook.status_code == 400
+    assert r_no_hook.json()["error"]["code"] == "ENVIRONMENT_TOOLPACK_PREFLIGHT_UNAVAILABLE"

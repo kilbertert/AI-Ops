@@ -123,11 +123,13 @@ def _restore_nginx_backup(bak_dir: Path | None, env: str, api_domain: str) -> bo
     restored = False
     for src_name, dst in (
         ("aiops-user-ingress.conf", ext_dir / "aiops-user-ingress.conf"),
+        ("aiops-tool-ingress.conf", ext_dir / "aiops-tool-ingress.conf"),
         ("environment-user-ingress-proxy.inc", _etc_root(env) / "environment-user-ingress-proxy.inc"),
     ):
         src = bak_dir / src_name
         if src.is_file():
-            shutil.copy2(src, dst)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _write_atomic(dst, src.read_bytes(), (src.stat().st_mode & 0o777) or 0o644)
             restored = True
     return restored
 
@@ -171,6 +173,7 @@ def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
         health = {}
 
     uconf_p = (NGINX_VHOST_EXT_BASE / api_domain / "aiops-user-ingress.conf") if api_domain else None
+    tconf_p = (NGINX_VHOST_EXT_BASE / api_domain / "aiops-tool-ingress.conf") if api_domain else None
     pinc_p = etc / "environment-user-ingress-proxy.inc"
 
     prev = inst.get("previous_release")
@@ -191,6 +194,7 @@ def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
         "python_minor": str(inst.get("python") or "3.12") or "3.12",
         "health": health,
         "user_conf": uconf_p.read_text(encoding="utf-8") if uconf_p and uconf_p.is_file() else "",
+        "tool_conf": tconf_p.read_text(encoding="utf-8") if tconf_p and tconf_p.is_file() else "",
         "proxy_inc": pinc_p.read_text(encoding="utf-8") if pinc_p.is_file() else "",
         "previous_release": prev_out,
     }
@@ -245,7 +249,7 @@ def cmd_pull_verify(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def cmd_sync_nginx(payload: dict[str, Any]) -> dict[str, Any]:
-    """按需更新受控 Nginx 用户入口文件并执行 `nginx -t` 守卫（失败自动回退备份）。"""
+    """按需更新受控 Nginx 用户入口与工具入口文件并执行 `nginx -t` 守卫（失败自动回退备份）。"""
     env = str(payload["env"])
     api_domain = str(payload.get("api_domain") or "")
     stage = Path(str(payload["stage_dir"]))
@@ -253,36 +257,59 @@ def cmd_sync_nginx(payload: dict[str, Any]) -> dict[str, Any]:
     nginx_bin = _nginx_bin()
 
     if not api_domain:
-        return {"nginx_changed": False}
+        return {"nginx_changed": False, "tool_nginx_changed": False}
 
     ext_dir = NGINX_VHOST_EXT_BASE / api_domain
     uconf_dst = ext_dir / "aiops-user-ingress.conf"
+    tconf_dst = ext_dir / "aiops-tool-ingress.conf"
     pinc_dst = _etc_root(env) / "environment-user-ingress-proxy.inc"
     uconf_new = (stage / "aiops-user-ingress.conf").read_bytes()
     pinc_new = (stage / "environment-user-ingress-proxy.inc").read_bytes()
-    uconf_cur = uconf_dst.read_bytes() if uconf_dst.is_file() else b""
-    pinc_cur = pinc_dst.read_bytes() if pinc_dst.is_file() else b""
+    tconf_stage = stage / "aiops-tool-ingress.conf"
+    has_tconf_stage = tconf_stage.is_file()
+    tconf_new = tconf_stage.read_bytes() if has_tconf_stage else b""
 
-    changed = (uconf_new != uconf_cur) or (pinc_new != pinc_cur)
+    uconf_existed = uconf_dst.is_file()
+    pinc_existed = pinc_dst.is_file()
+    tconf_existed = tconf_dst.is_file()
+    uconf_cur = uconf_dst.read_bytes() if uconf_existed else b""
+    pinc_cur = pinc_dst.read_bytes() if pinc_existed else b""
+    tconf_cur = tconf_dst.read_bytes() if tconf_existed else b""
+
+    user_changed = (uconf_new != uconf_cur) or (pinc_new != pinc_cur)
+    tool_changed = has_tconf_stage and (tconf_new != tconf_cur)
+    changed = user_changed or tool_changed
     if not changed:
         subprocess.run([nginx_bin, "-t"], check=True, capture_output=True, text=True)
-        return {"nginx_changed": False}
+        return {"nginx_changed": False, "tool_nginx_changed": False}
 
     ext_dir.mkdir(parents=True, exist_ok=True)
+    pinc_dst.parent.mkdir(parents=True, exist_ok=True)
     bak.mkdir(parents=True, exist_ok=True)
     os.chmod(bak, 0o700)
-    if uconf_dst.is_file():
+    if uconf_existed:
         shutil.copy2(uconf_dst, bak / "aiops-user-ingress.conf")
-    if pinc_dst.is_file():
+    if pinc_existed:
         shutil.copy2(pinc_dst, bak / "environment-user-ingress-proxy.inc")
+    if has_tconf_stage and tconf_existed:
+        shutil.copy2(tconf_dst, bak / "aiops-tool-ingress.conf")
 
-    _write_atomic(uconf_dst, uconf_new, 0o644)
-    _write_atomic(pinc_dst, pinc_new, 0o644)
+    if user_changed:
+        _write_atomic(uconf_dst, uconf_new, 0o644)
+        _write_atomic(pinc_dst, pinc_new, 0o644)
+    if tool_changed:
+        _write_atomic(tconf_dst, tconf_new, 0o644)
     chk = subprocess.run([nginx_bin, "-t"], capture_output=True, text=True)
     if chk.returncode != 0:
         _restore_nginx_backup(bak, env, api_domain)
+        if user_changed and not uconf_existed:
+            uconf_dst.unlink(missing_ok=True)
+        if user_changed and not pinc_existed:
+            pinc_dst.unlink(missing_ok=True)
+        if tool_changed and not tconf_existed:
+            tconf_dst.unlink(missing_ok=True)
         raise RuntimeError("NGINX_TEST_FAILED")
-    return {"nginx_changed": True}
+    return {"nginx_changed": True, "tool_nginx_changed": tool_changed}
 
 
 def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:

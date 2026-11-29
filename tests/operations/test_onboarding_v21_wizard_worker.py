@@ -67,7 +67,7 @@ def _fake_keygen(priv_path: Path, comment: str) -> tuple[str, str]:
 
 def test_bridge_and_dispatch_wizard_action_parity() -> None:
     assert BRIDGE_WIZARD_ACTIONS == wizard_dispatch.SUPPORTED_WIZARD_ACTIONS
-    assert len(BRIDGE_WIZARD_ACTIONS) == 17
+    assert len(BRIDGE_WIZARD_ACTIONS) == 18
     assert "artifact_pool_status" not in BRIDGE_WIZARD_ACTIONS
     assert {
         "publish_environment",
@@ -75,6 +75,7 @@ def test_bridge_and_dispatch_wizard_action_parity() -> None:
         "release_probe",
         "environment_upgrade",
         "environment_rollback",
+        "toolpack_preflight",
     }.issubset(BRIDGE_WIZARD_ACTIONS)
 
 

@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import importlib.util
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -655,3 +657,514 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
     assert out["runtime_mode"] == "docker"
     assert out["image_digest"] == digest
     assert subcmds == ["probe", "cold-install"]
+
+
+def test_host_release_agent_remains_free_of_sqlite_and_app_commands() -> None:
+    """确认扩充工具入口同步后，host_release_agent.py 仍保持零 sqlite3、零 cmd_app_*。"""
+    agent_path = REPO_ROOT / "src/aiops_diagnostics/onboarding/host_release_agent.py"
+    source = agent_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert "sqlite3" not in imported
+    assert "cmd_app_" not in source
+    assert "_open_gateway_db" not in source
+    agent = _load_host_agent()
+    assert set(agent._COMMANDS) == {
+        "probe",
+        "pull-verify",
+        "sync-nginx",
+        "switch",
+        "rollback",
+        "cold-install",
+    }
+
+
+def test_host_release_agent_tool_ingress_sync_rollback_and_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 cmd_probe/cmd_sync_nginx/cmd_switch/cmd_rollback 对 aiops-tool-ingress.conf 的原子同步与回滚。"""
+    agent = _load_host_agent()
+    opt_base = tmp_path / "opt"
+    etc_base = tmp_path / "etc"
+    systemd_dir = tmp_path / "systemd"
+    nginx_ext = tmp_path / "nginx_ext"
+    monkeypatch.setattr(agent, "OPT_BASE", opt_base)
+    monkeypatch.setattr(agent, "ETC_BASE", etc_base)
+    monkeypatch.setattr(agent, "VAR_BASE", tmp_path / "var/lib")
+    monkeypatch.setattr(agent, "SYSTEMD_DIR", systemd_dir)
+    monkeypatch.setattr(agent, "NGINX_VHOST_EXT_BASE", nginx_ext)
+
+    env = "jiejia"
+    api_domain = "api.juxichongdian.cn"
+    opt_root = opt_base / f"aiops-access-{env}"
+    etc_root = etc_base / f"aiops-access-{env}"
+    ext_dir = nginx_ext / api_domain
+    for d in (opt_root, etc_root / "registry", systemd_dir, ext_dir):
+        d.mkdir(parents=True)
+
+    user_conf_v1 = "location = /v1/faq/catalog { return 200; }\n"
+    proxy_inc_v1 = "proxy_pass http://127.0.0.1:8788;\n"
+    tool_conf_v1 = '# v1\nif ($realip_remote_addr !~ "^(47[.]110[.]1[.]1)$") { return 403; }\n'
+    tool_conf_v2 = '# v2\nif ($realip_remote_addr !~ "^(47[.]110[.]1[.]1)$") { return 403; }\n'
+    tool_conf_bad = "# broken\nnot_a_directive;\n"
+
+    (ext_dir / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (etc_root / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (ext_dir / "aiops-tool-ingress.conf").write_text(tool_conf_v1, encoding="utf-8")
+
+    # 1. cmd_probe 返回 tool_conf（无 api_domain 或文件不存在时返回空串，兼容既有字段）
+    monkeypatch.setattr(agent.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=0))
+    probed = agent.cmd_probe({"env": env, "api_domain": api_domain})
+    assert probed["tool_conf"] == tool_conf_v1
+    assert probed["user_conf"] == user_conf_v1
+    assert probed["proxy_inc"] == proxy_inc_v1
+    assert agent.cmd_probe({"env": env, "api_domain": ""})["tool_conf"] == ""
+    assert agent.cmd_probe({"env": env, "api_domain": "absent.example"})["tool_conf"] == ""
+
+    # 2. cmd_sync_nginx：三文件均未变更时返回 False/False
+    stage_same = tmp_path / "stage_same"
+    stage_same.mkdir()
+    (stage_same / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (stage_same / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (stage_same / "aiops-tool-ingress.conf").write_text(tool_conf_v1, encoding="utf-8")
+    same_res = agent.cmd_sync_nginx(
+        {
+            "env": env,
+            "api_domain": api_domain,
+            "stage_dir": str(stage_same),
+            "bak_dir": str(tmp_path / "bak_same"),
+        }
+    )
+    assert same_res == {"nginx_changed": False, "tool_nginx_changed": False}
+
+    # 3. cmd_sync_nginx：仅 tool_conf 变更但 nginx -t 失败时自动原子恢复原文件
+    stage_bad = tmp_path / "stage_bad"
+    stage_bad.mkdir()
+    (stage_bad / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (stage_bad / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (stage_bad / "aiops-tool-ingress.conf").write_text(tool_conf_bad, encoding="utf-8")
+    bak_bad = tmp_path / "bak_bad"
+
+    def _fail_nginx_test(cmd, *_a, **_k):
+        if len(cmd) >= 2 and cmd[1] == "-t":
+            return SimpleNamespace(returncode=1, stdout="", stderr="invalid directive")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(agent.subprocess, "run", _fail_nginx_test)
+    with pytest.raises(RuntimeError, match="NGINX_TEST_FAILED"):
+        agent.cmd_sync_nginx(
+            {
+                "env": env,
+                "api_domain": api_domain,
+                "stage_dir": str(stage_bad),
+                "bak_dir": str(bak_bad),
+            }
+        )
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v1
+    assert (os.stat(bak_bad).st_mode & 0o777) == 0o700
+
+    # 4. cmd_sync_nginx：仅 tool_conf 变更且 nginx -t 成功 -> 0644 原子写入并备份原文件
+    nginx_cmds: list[list[str]] = []
+
+    def _ok_subproc(cmd, *_a, **_k):
+        nginx_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(agent.subprocess, "run", _ok_subproc)
+    stage_v2 = tmp_path / "stage_v2"
+    stage_v2.mkdir()
+    (stage_v2 / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (stage_v2 / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (stage_v2 / "aiops-tool-ingress.conf").write_text(tool_conf_v2, encoding="utf-8")
+    (stage_v2 / f"aiops-access-{env}.service").write_text(
+        container_registry.render_container_systemd_unit(env), encoding="utf-8"
+    )
+    bak_v2 = tmp_path / "bak_v2"
+    sync_res = agent.cmd_sync_nginx(
+        {
+            "env": env,
+            "api_domain": api_domain,
+            "stage_dir": str(stage_v2),
+            "bak_dir": str(bak_v2),
+        }
+    )
+    assert sync_res == {"nginx_changed": True, "tool_nginx_changed": True}
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v2
+    assert (os.stat(ext_dir / "aiops-tool-ingress.conf").st_mode & 0o777) == 0o644
+    assert (bak_v2 / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v1
+
+    # 5. cmd_switch 异常时自动回滚并恢复 aiops-tool-ingress.conf
+    old_digest = "sha256:" + "11" * 32
+    old_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{old_digest}"
+    new_digest = "sha256:" + "22" * 32
+    new_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{new_digest}"
+    (opt_root / "container.env").write_text(
+        agent._render_container_env(env, old_ref, 8788, 996, 986), encoding="utf-8"
+    )
+    (systemd_dir / f"aiops-access-{env}.service").write_text("[Unit]\nDescription=old\n", encoding="utf-8")
+    (opt_root / "installed.json").write_text(
+        json.dumps(
+            {
+                "runtime_mode": "docker",
+                "version": "1.43.22+aaaaaaaaaaaa",
+                "revision": "a" * 40,
+                "image_ref": old_ref,
+                "image_digest": old_digest,
+                "port": 8788,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        agent, "_poll_health", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("HEALTH_VERIFY_FAILED"))
+    )
+    with pytest.raises(SystemExit, match="AUTO_ROLLED_BACK:HEALTH_VERIFY_FAILED"):
+        agent.cmd_switch(
+            {
+                "env": env,
+                "port": 8788,
+                "stage_dir": str(stage_v2),
+                "bak_dir": str(bak_v2),
+                "api_domain": api_domain,
+                "target_ver": "1.43.23+bbbbbbbbbbbb",
+                "target_rev": "b" * 40,
+                "target_tag": "v1.43.23",
+                "image_ref": new_ref,
+                "image_digest": new_digest,
+                "old_image_ref": old_ref,
+                "run_uid": 996,
+                "run_gid": 986,
+                "nginx_changed": True,
+                "pre_hashes": {},
+            }
+        )
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v1
+    assert old_ref in (opt_root / "container.env").read_text(encoding="utf-8")
+
+    # 6. 再次同步并切换成功，再执行手动 cmd_rollback -> 同样恢复 aiops-tool-ingress.conf
+    stage_v2_ok = tmp_path / "stage_v2_ok"
+    stage_v2_ok.mkdir()
+    (stage_v2_ok / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (stage_v2_ok / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (stage_v2_ok / "aiops-tool-ingress.conf").write_text(tool_conf_v2, encoding="utf-8")
+    (stage_v2_ok / f"aiops-access-{env}.service").write_text(
+        container_registry.render_container_systemd_unit(env), encoding="utf-8"
+    )
+    bak_v2_ok = tmp_path / "bak_v2_ok"
+    assert agent.cmd_sync_nginx(
+        {
+            "env": env,
+            "api_domain": api_domain,
+            "stage_dir": str(stage_v2_ok),
+            "bak_dir": str(bak_v2_ok),
+        }
+    ) == {"nginx_changed": True, "tool_nginx_changed": True}
+    monkeypatch.setattr(
+        agent, "_poll_health", lambda *_a, **_k: {"ok": True, "version": "1.43.23+bbbbbbbbbbbb"}
+    )
+    sw_ok = agent.cmd_switch(
+        {
+            "env": env,
+            "port": 8788,
+            "stage_dir": str(stage_v2_ok),
+            "bak_dir": str(bak_v2_ok),
+            "api_domain": api_domain,
+            "target_ver": "1.43.23+bbbbbbbbbbbb",
+            "target_rev": "b" * 40,
+            "target_tag": "v1.43.23",
+            "image_ref": new_ref,
+            "image_digest": new_digest,
+            "old_image_ref": old_ref,
+            "run_uid": 996,
+            "run_gid": 986,
+            "nginx_changed": True,
+            "pre_hashes": {},
+        }
+    )
+    assert sw_ok["ok"] is True
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v2
+    assert any(cmd[-2:] == ["-s", "reload"] for cmd in nginx_cmds)
+
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda _u: SimpleNamespace(pw_uid=996, pw_gid=986))
+    monkeypatch.setattr(
+        agent, "_poll_health", lambda *_a, **_k: {"ok": True, "version": "1.43.22+aaaaaaaaaaaa"}
+    )
+    rb_res = agent.cmd_rollback({"env": env, "port": 8788, "api_domain": api_domain, "protected_paths": []})
+    assert rb_res["ok"] is True
+    assert rb_res["nginx_restored"] is True
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v1
+
+
+def test_oci_upgrade_auto_syncs_tool_ingress_when_present_and_skips_when_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """升级时客户机存在 aiops-tool-ingress.conf 则按目标修订精准同步，不存在则不强行新增暴露面。"""
+    reg_path, assets_dir = _setup_registry(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    for rel in (
+        "ops/nginx",
+        "deploy/node-runtime",
+        "src/aiops_diagnostics/operator",
+    ):
+        (repo / rel).mkdir(parents=True)
+    (repo / "ops/nginx/environment-user-ingress.conf").write_text(
+        "# （环境 __ENV__）\nlocation = /v1/faq/catalog {\n"
+        "  include /etc/aiops-access-__ENV__/environment-user-ingress-proxy.inc;\n}\n",
+        encoding="utf-8",
+    )
+    (repo / "ops/nginx/environment-user-ingress-proxy.inc").write_text(
+        "proxy_pass http://127.0.0.1:8788;\n", encoding="utf-8"
+    )
+    (repo / "ops/nginx/environment-user-ingress-routes.txt").write_text(
+        "GET /v1/faq/catalog\n", encoding="utf-8"
+    )
+    (repo / "deploy/node-runtime/gateway-callback-locations.conf.template").write_text(
+        (REPO_ROOT / "deploy/node-runtime/gateway-callback-locations.conf.template").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    (repo / "ops/nginx/dify-consumer-callback.conf").write_text(
+        (REPO_ROOT / "ops/nginx/dify-consumer-callback.conf").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    tools_v22 = {
+        "schema": "aiops-operator-tools/1",
+        "tools": [
+            {
+                "name": "cpms_order_detail",
+                "request": {"method": "GET", "path_template": "/chOrderInfo/getOrderInfoDetail/{order_no}"},
+            }
+        ],
+    }
+    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(
+        json.dumps(tools_v22), encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v22"], cwd=repo, check=True)
+    rev22 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.43.22", "-m", "v1.43.22", rev22], cwd=repo, check=True)
+
+    tools_v23 = {
+        "schema": "aiops-operator-tools/1",
+        "tools": [
+            *tools_v22["tools"],
+            {
+                "name": "cpms_order_settlement",
+                "request": {"method": "GET", "path_template": "/chOrderInfo/settlement/{order_no}"},
+            },
+        ],
+    }
+    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(
+        json.dumps(tools_v23), encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v23"], cwd=repo, check=True)
+    rev23 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.43.23", "-m", "v1.43.23", rev23], cwd=repo, check=True)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", rev23], cwd=repo, check=True)
+
+    digest22 = "sha256:" + "e2" * 32
+    ref22 = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest22}"
+    digest23 = "sha256:" + "e3" * 32
+    ref23 = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest23}"
+    catalog = release_governance.collect_git_annotated_releases(
+        repo,
+        image_entries={
+            rev23: {
+                "schema": "aiops-gateway-image/1",
+                "tag": "v1.43.23",
+                "revision": rev23,
+                "image_ref": ref23,
+                "image_digest": digest23,
+                "image_tag": "v1.43.23",
+            }
+        },
+    )
+    release_governance.save_release_catalog(assets_dir, catalog)
+    monkeypatch.setattr(
+        release_worker.container_registry, "discover_release_images_from_github", lambda *_a, **_kw: {}
+    )
+    monkeypatch.setattr(release_worker, "_read_registry_config_from_central", lambda *_a, **_kw: None)
+
+    v22_tool_conf = release_worker._render_revision_tool_ingress(
+        repo, rev22, 8790, ["47.110.1.1", "120.26.2.2"]
+    )["tool_conf"]
+    v23_expected_sha = next(e["tool_ingress_sha256"] for e in catalog if e["revision"] == rev23)
+    assert v23_expected_sha
+
+    def _run_case(initial_tool_conf: str) -> tuple[dict, dict[str, str], dict]:
+        copied: dict[str, str] = {}
+        state_store: dict[str, dict] = {}
+        runtime = {
+            "ver": f"1.43.22+{rev22[:12]}",
+            "rev": rev22,
+            "img_ref": ref22,
+            "digest": digest22,
+            "tool_conf": initial_tool_conf,
+        }
+
+        def _req(payload: dict) -> dict:
+            op = payload.get("wizard_job")
+            if op == "save_release_catalog":
+                return {"ok": True}
+            if op == "save_release_state":
+                state_store[payload["environment"]] = payload["state"]
+                return {"ok": True}
+            if op == "progress":
+                return wizard_jobs.update_job_progress(
+                    reg_path,
+                    payload["job_id"],
+                    step=payload["step"],
+                    step_state=payload["step_state"],
+                    steps_payload=payload["steps"],
+                )
+            if op == "complete":
+                return wizard_jobs.complete_job(
+                    reg_path,
+                    payload["job_id"],
+                    passed=payload["passed"],
+                    result=payload.get("result") or {},
+                    error_code=payload.get("error_code") or "",
+                    failed_step=payload.get("failed_step") or "",
+                    steps_payload=payload.get("steps"),
+                )
+            return {}
+
+        class _Host:
+            def copy_file(self, local: Path, remote: str) -> None:
+                copied[remote] = local.read_text(encoding="utf-8")
+
+            def run_cmd(
+                self, cmd: str, *, input_data: bytes | str | None = None, timeout_sec: int = 120
+            ) -> subprocess.CompletedProcess[str]:
+                if cmd.startswith("python3 - "):
+                    subcmd = shlex.split(cmd)[2]
+                    if subcmd == "probe":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "port": 8790,
+                                    "runtime_mode": "docker",
+                                    "docker_available": True,
+                                    "current_image_ref": runtime["img_ref"],
+                                    "current_image_digest": runtime["digest"],
+                                    "current_release_name": runtime["digest"][:19],
+                                    "installed_version": runtime["ver"],
+                                    "installed_revision": runtime["rev"],
+                                    "python_minor": "3.12",
+                                    "health": {
+                                        "ok": True,
+                                        "version": runtime["ver"],
+                                        "business_mutations": "disabled",
+                                    },
+                                    "user_conf": "",
+                                    "tool_conf": runtime["tool_conf"],
+                                    "proxy_inc": "",
+                                    "previous_release": None,
+                                }
+                            ),
+                            stderr="",
+                        )
+                    if subcmd == "pull-verify":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "pre_hashes": {},
+                                    "old_image_ref": runtime["img_ref"],
+                                    "run_uid": 996,
+                                    "run_gid": 986,
+                                }
+                            ),
+                            stderr="",
+                        )
+                    if subcmd == "sync-nginx":
+                        tool_staged = next(
+                            (v for k, v in copied.items() if k.endswith("/aiops-tool-ingress.conf")),
+                            None,
+                        )
+                        tool_changed = tool_staged is not None and tool_staged != runtime["tool_conf"]
+                        if tool_changed and tool_staged is not None:
+                            runtime["tool_conf"] = tool_staged
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps(
+                                {"nginx_changed": tool_changed, "tool_nginx_changed": tool_changed}
+                            ),
+                            stderr="",
+                        )
+                    if subcmd == "switch":
+                        runtime["ver"] = f"1.43.23+{rev23[:12]}"
+                        runtime["rev"] = rev23
+                        runtime["img_ref"] = ref23
+                        runtime["digest"] = digest23
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps({"ok": True, "untouched_config_verified": True}),
+                            stderr="",
+                        )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        job = wizard_jobs.enqueue_job(
+            reg_path,
+            environment="jiejia",
+            action="environment_upgrade",
+            request={
+                "environment": "jiejia",
+                "target_tag": "v1.43.23",
+                "target_revision": rev23,
+                "target_version": "1.43.23",
+                "target_full_version": f"1.43.23+{rev23[:12]}",
+                "target_image_ref": ref23,
+                "gateway_url": "https://api.juxichongdian.cn",
+                "api_domain": "api.juxichongdian.cn",
+                "tenant_id": "1990990768688599040",
+            },
+        )
+        done = wizard_worker.execute_environment_upgrade_job(
+            repo,
+            "41",
+            job,
+            request=_req,
+            pinned_factory=lambda *_a, **_kw: _Host(),
+            public_smoke_fn=lambda *_a: {"passed": True, "checks": []},
+        )
+        return done, copied, state_store["jiejia"]
+
+    # Case A: 客户机已有 aiops-tool-ingress.conf -> 自动渲染目标修订并投递
+    done_present, copied_present, state_present = _run_case(v22_tool_conf)
+    assert done_present["passed"] is True
+    assert done_present["nginx_changed"] is True
+    assert done_present["result"]["tool_nginx_changed"] is True
+    staged_key = "/var/backups/aiops-upgrade-stage-jiejia/aiops-tool-ingress.conf"
+    assert staged_key in copied_present
+    staged_conf = copied_present[staged_key]
+    assert "cpms_order_settlement" in staged_conf
+    assert "chOrderInfo/settlement/[A-Za-z0-9_-]{1,80}" in staged_conf
+    assert 'if ($realip_remote_addr !~ "^(47[.]110[.]1[.]1|120[.]26[.]2[.]2)$")' in staged_conf
+    assert "http://127.0.0.1:8790" in staged_conf
+    assert state_present["tool_ingress_present"] is True
+    assert state_present["current_tool_ingress_sha256"] == v23_expected_sha
+
+    # Case B: 客户机原本无 aiops-tool-ingress.conf -> 跳过投递，不新增暴露面
+    done_absent, copied_absent, state_absent = _run_case("")
+    assert done_absent["passed"] is True
+    assert done_absent["result"]["tool_nginx_changed"] is False
+    assert not any(k.endswith("aiops-tool-ingress.conf") for k in copied_absent)
+    assert state_absent["tool_ingress_present"] is False
+    assert state_absent["current_tool_ingress_sha256"] == ""

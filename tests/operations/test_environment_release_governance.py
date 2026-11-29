@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -344,3 +345,226 @@ def test_cross_region_cp_defaults_to_480s() -> None:
     assert (
         inspect.signature(wizard_worker.PinnedCustomerHost.copy_file).parameters["timeout_sec"].default == 480
     )
+
+
+def test_extract_allowed_tool_sources_and_render_revision_tool_ingress_exact_parity(tmp_path: Path) -> None:
+    """校验来源 IPv4 严格解析与目标修订纯内存渲染和 render_node_callback.render_ingress 逐字节一致。"""
+    # 1. _extract_allowed_tool_sources 正反例
+    assert release_worker._extract_allowed_tool_sources(
+        '    if ($realip_remote_addr !~ "^(47[.]110[.]1[.]1)$") { return 403; }\n'
+    ) == ["47.110.1.1"]
+    assert release_worker._extract_allowed_tool_sources(
+        '# if ($realip_remote_addr !~ "^(9[.]9[.]9[.]9)$") { return 403; }\n'
+        "    if ($realip_remote_addr !~ "
+        '"^(47[.]110[.]1[.]1|120[.]26[.]2[.]2|47[.]110[.]1[.]1)$") { return 403; }\n'
+        '    if ($realip_remote_addr !~ "^(47\\.110\\.1\\.1|120\\.26\\.2\\.2)$") { return 403; }\n'
+    ) == ["47.110.1.1", "120.26.2.2"]
+
+    for bad_conf in (
+        "",
+        "allow 47.110.1.1;\ndeny all;\n",
+        'if ($realip_remote_addr !~ "^(47.110.1.1)$") { return 403; }\n',
+        'if ($realip_remote_addr !~ "^(47[.]110[.]1[.]0/24)$") { return 403; }\n',
+        'if ($realip_remote_addr !~ "^(01[.]2[.]3[.]4)$") { return 403; }\n',
+        'if ($realip_remote_addr !~ "^(256[.]1[.]1[.]1)$") { return 403; }\n',
+        'if ($realip_remote_addr !~ "^(47[.]110[.]1[.]1|.*)$") { return 403; }\n',
+        'if ($realip_remote_addr !~ "^(47[.]110[.]1[.]1)$") { return 403; }\n'
+        'if ($realip_remote_addr !~ "^(120[.]26[.]2[.]2)$") { return 403; }\n',
+    ):
+        assert release_worker._extract_allowed_tool_sources(bad_conf) == []
+
+    # 2. _render_revision_tool_ingress 精确渲染 + 与 render_node_callback.render_ingress 逐字节一致
+    repo_root = Path(__file__).resolve().parents[2]
+    render_ingress = runpy.run_path(str(repo_root / "tools/content/render_node_callback.py"))[
+        "render_ingress"
+    ]
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    for rel in (
+        "src/aiops_diagnostics/operator/operator_tools.json",
+        "deploy/node-runtime/gateway-callback-locations.conf.template",
+        "ops/nginx/dify-consumer-callback.conf",
+    ):
+        dst = repo / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text((repo_root / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+    rev1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    # 故意把工作树改成脏内容，验证 _render_revision_tool_ingress 严格走 git show 且不改工作树
+    dirty_marker = '{"broken": true}\n'
+    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(dirty_marker, encoding="utf-8")
+
+    sources = ["47.110.1.1", "120.26.2.2"]
+    rendered = release_worker._render_revision_tool_ingress(repo, rev1, 8788, sources)
+    expected = render_ingress("http://127.0.0.1:8788", sources)
+    assert rendered["tool_conf"] == expected
+    assert release_worker._extract_allowed_tool_sources(rendered["tool_conf"]) == sources
+    tools_file = repo / "src/aiops_diagnostics/operator/operator_tools.json"
+    assert tools_file.read_text(encoding="utf-8") == dirty_marker
+
+    # 不同端口与不同来源 IP 归一化后 sha256 必须一致
+    rendered_other_host = release_worker._render_revision_tool_ingress(repo, rev1, 8792, ["192.0.2.10"])
+    assert rendered_other_host["tool_ingress_sha256"] == rendered["tool_ingress_sha256"]
+
+    # 新增工具后 sha256 必须变化
+    orig_tools_path = repo_root / "src/aiops_diagnostics/operator/operator_tools.json"
+    tools_doc = json.loads(orig_tools_path.read_text("utf-8"))
+    tools_doc["tools"].append(
+        {
+            "name": "cpms_synthetic_extra",
+            "request": {"method": "GET", "path_template": "/chExtra/query/{order_no}"},
+        }
+    )
+    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(
+        json.dumps(tools_doc), encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add tool"], cwd=repo, check=True)
+    rev2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    rendered_v2 = release_worker._render_revision_tool_ingress(repo, rev2, 8788, sources)
+    assert rendered_v2["tool_ingress_sha256"] != rendered["tool_ingress_sha256"]
+    assert "cpms_synthetic_extra" in rendered_v2["tool_conf"]
+    assert "chExtra/query/[A-Za-z0-9_-]{1,80}" in rendered_v2["tool_conf"]
+
+
+def test_release_governance_tool_ingress_diff_probe_and_legacy_compat(tmp_path: Path) -> None:
+    """验证 collect/save/overview/probe 的工具入口差异字段与旧目录平滑兼容。"""
+    reg_path, assets_dir = _setup_registry_with_jiejia(tmp_path)
+    repo_root = Path(__file__).resolve().parents[2]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    for rel in ("ops/nginx", "deploy/node-runtime", "src/aiops_diagnostics/operator"):
+        (repo / rel).mkdir(parents=True)
+    (repo / "ops/nginx/environment-user-ingress.conf").write_text("location = /v1/faq/catalog {}\n")
+    (repo / "ops/nginx/environment-user-ingress-proxy.inc").write_text("proxy_pass http://127.0.0.1:8788;\n")
+    (repo / "ops/nginx/environment-user-ingress-routes.txt").write_text("GET /v1/faq/catalog\n")
+    (repo / "deploy/node-runtime/gateway-callback-locations.conf.template").write_text(
+        (repo_root / "deploy/node-runtime/gateway-callback-locations.conf.template").read_text("utf-8")
+    )
+    (repo / "ops/nginx/dify-consumer-callback.conf").write_text(
+        (repo_root / "ops/nginx/dify-consumer-callback.conf").read_text("utf-8")
+    )
+    t1 = {
+        "schema": "aiops-operator-tools/1",
+        "tools": [
+            {
+                "name": "cpms_order_detail",
+                "request": {"method": "GET", "path_template": "/chOrderInfo/getOrderInfoDetail/{order_no}"},
+            }
+        ],
+    }
+    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(json.dumps(t1))
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v19"], cwd=repo, check=True)
+    rev19 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.43.19", "-m", "v1.43.19", rev19], cwd=repo, check=True)
+
+    t2 = {
+        "schema": "aiops-operator-tools/1",
+        "tools": [
+            *t1["tools"],
+            {
+                "name": "cpms_order_settlement",
+                "request": {"method": "GET", "path_template": "/chOrderInfo/settlement/{order_no}"},
+            },
+        ],
+    }
+    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(json.dumps(t2))
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v20"], cwd=repo, check=True)
+    rev20 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.43.20", "-m", "v1.43.20", rev20], cwd=repo, check=True)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", rev20], cwd=repo, check=True)
+
+    collected = release_governance.collect_git_annotated_releases(repo)
+    assert [r["tag"] for r in collected] == ["v1.43.20", "v1.43.19"]
+    sha20 = collected[0]["tool_ingress_sha256"]
+    sha19 = collected[1]["tool_ingress_sha256"]
+    assert sha20 and sha19 and sha20 != sha19
+    release_governance.save_release_catalog(assets_dir, collected)
+
+    # probe_customer_release_state 对非空 tool_conf 规范化出与目录一致的 sha256
+    rendered_v19 = release_worker._render_revision_tool_ingress(repo, rev19, 8791, ["47.110.1.1"])[
+        "tool_conf"
+    ]
+
+    class _ProbeHost:
+        def __init__(self, tool_conf: str) -> None:
+            self.tool_conf = tool_conf
+
+        def run_cmd(self, cmd: str, **_kw):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "port": 8791,
+                        "runtime_mode": "docker",
+                        "docker_available": True,
+                        "installed_version": f"1.43.19+{rev19[:12]}",
+                        "installed_revision": rev19,
+                        "health": {"ok": True, "version": f"1.43.19+{rev19[:12]}"},
+                        "user_conf": "",
+                        "tool_conf": self.tool_conf,
+                        "proxy_inc": "",
+                    }
+                ),
+                stderr="",
+            )
+
+    probed_present = release_worker.probe_customer_release_state(
+        _ProbeHost(rendered_v19), "jiejia", "api.juxichongdian.cn", collected
+    )
+    assert probed_present["tool_ingress_present"] is True
+    assert probed_present["current_tool_ingress_sha256"] == sha19
+
+    probed_absent = release_worker.probe_customer_release_state(
+        _ProbeHost(""), "jiejia", "api.juxichongdian.cn", collected
+    )
+    assert probed_absent["tool_ingress_present"] is False
+    assert probed_absent["current_tool_ingress_sha256"] == ""
+
+    release_governance.save_environment_release_state(
+        assets_dir,
+        "jiejia",
+        {
+            "current_version": f"1.43.19+{rev19[:12]}",
+            "current_revision": rev19,
+            "tool_ingress_present": True,
+            "current_tool_ingress_sha256": sha19,
+        },
+    )
+    overview = release_governance.build_release_overview(reg_path, "jiejia", assets_dir=assets_dir)
+    assert overview["tool_ingress_present"] is True
+    assert overview["current_tool_ingress_sha256"] == sha19
+    by_tag = {e["tag"]: e for e in overview["available_releases"]}
+    assert by_tag["v1.43.20"]["tool_ingress_sha256"] == sha20
+    assert by_tag["v1.43.20"]["tool_ingress_changed"] is True
+    assert by_tag["v1.43.19"]["tool_ingress_sha256"] == sha19
+    assert by_tag["v1.43.19"]["tool_ingress_changed"] is False
+    assert set(by_tag["v1.43.20"]["ingress_diff"]) == {"changed", "added_routes", "removed_routes"}
+
+    # 旧目录与旧状态（无 tool_ingress_* 字段）平滑默认 False / 空串
+    release_governance.save_release_catalog(
+        assets_dir,
+        [{"tag": "v1.43.20", "revision": rev20, "ingress_routes": ["GET /v1/faq/catalog"]}],
+    )
+    release_governance.save_environment_release_state(
+        assets_dir,
+        "jiejia",
+        {"current_version": f"1.43.19+{rev19[:12]}", "current_revision": rev19},
+    )
+    legacy_overview = release_governance.build_release_overview(reg_path, "jiejia", assets_dir=assets_dir)
+    assert legacy_overview["tool_ingress_present"] is False
+    assert legacy_overview["current_tool_ingress_sha256"] == ""
+    assert legacy_overview["available_releases"][0]["tool_ingress_sha256"] == ""
+    assert legacy_overview["available_releases"][0]["tool_ingress_changed"] is False
