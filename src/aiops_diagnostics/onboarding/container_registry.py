@@ -18,7 +18,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from aiops_diagnostics.common.private_files import validate_private_file
+from aiops_diagnostics.common.private_files import (
+    ensure_private_directory,
+    validate_private_file,
+    write_private_text,
+)
 
 REGISTRY_CONFIG_SCHEMA = "aiops-container-registry/1"
 IMAGE_METADATA_SCHEMA = "aiops-gateway-image/1"
@@ -365,17 +369,95 @@ def _resolve_github_repo_slug(repo_root: Path) -> str:
     return matched.group("slug") if matched else ""
 
 
+def _release_image_cache_path() -> Path:
+    return Path.home() / ".cache" / "aiops-diagnostics" / "release-image-descriptors.json"
+
+
+def _load_disk_image_cache() -> dict[str, dict[str, Any]]:
+    path = _release_image_cache_path()
+    if not path.is_file():
+        return {}
+    try:
+        validate_private_file(path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            parsed = sanitize_image_descriptor(v)
+            if parsed is not None:
+                parsed["asset_stamp"] = str(v.get("asset_stamp") or "")
+                out[k] = parsed
+        return out
+    except Exception:
+        return {}
+
+
+def _save_disk_image_cache(entries: dict[str, dict[str, Any]]) -> None:
+    if not entries:
+        return
+    try:
+        path = _release_image_cache_path()
+        ensure_private_directory(path.parent)
+        write_private_text(path, json.dumps(entries, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        return
+
+
+def _batch_list_release_assets(repo_root: Path, slug: str) -> tuple[dict[str, tuple[str, str]], bool] | None:
+    """单次调用 GitHub Releases API 批量映射 tag -> (gateway-image.json 附件地址, 附件版本戳)。"""
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{slug}/releases?per_page=30"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        items = json.loads(proc.stdout)
+        if not isinstance(items, list):
+            return None
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        return None
+    assets_by_tag: dict[str, tuple[str, str]] = {}
+    for rel in items:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag_name = str(rel.get("tag_name") or "").strip()
+        if not tag_name:
+            continue
+        assets = rel.get("assets")
+        if not isinstance(assets, list):
+            continue
+        for asset in assets:
+            if isinstance(asset, dict) and asset.get("name") == "gateway-image.json":
+                url = str(asset.get("url") or "").strip()
+                stamp = f"{asset.get('id') or ''}:{asset.get('updated_at') or ''}"
+                if url:
+                    assets_by_tag[tag_name] = (url, stamp)
+                break
+    return assets_by_tag, len(items) >= 30
+
+
 def discover_release_images_from_github(
     repo_root: Path,
     releases: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """从 GitHub Releases 附件 `gateway-image.json` 发现正式版本的不可变镜像摘要（带缓存、失败静默降级）。"""
+    """从 GitHub Releases 附件 `gateway-image.json` 发现正式版本的不可变镜像摘要（带附件版本戳重校验）。"""
     slug = _resolve_github_repo_slug(repo_root)
     if not slug:
         return {}
 
     now = time.time()
+    disk_cache = _load_disk_image_cache()
+    disk_dirty = False
     discovered: dict[str, dict[str, Any]] = {}
+    candidates: list[tuple[str, str, str]] = []
+
     for item in releases:
         tag = str(item.get("tag") or "").strip()
         rev = str(item.get("revision") or "").strip().lower()
@@ -387,28 +469,65 @@ def discover_release_images_from_github(
             if cached[1] is not None:
                 discovered[rev] = cached[1]
             continue
+        candidates.append((tag, rev, cache_key))
+
+    if not candidates:
+        return discovered
+
+    batch_res = _batch_list_release_assets(repo_root, slug)
+    batch_assets = batch_res[0] if batch_res is not None else None
+    batch_has_more = batch_res[1] if batch_res is not None else True
+
+    for tag, rev, cache_key in candidates:
+        asset_url = ""
+        asset_stamp = ""
+        if batch_assets is not None and tag in batch_assets:
+            asset_url, asset_stamp = batch_assets[tag]
+        elif batch_assets is None or batch_has_more:
+            try:
+                rel_proc = subprocess.run(
+                    [
+                        "gh",
+                        "api",
+                        f"repos/{slug}/releases/tags/{tag}",
+                        "--jq",
+                        (
+                            '.assets[] | select(.name == "gateway-image.json") '
+                            '| [.url, (.id|tostring), (.updated_at // "")] | @tsv'
+                        ),
+                    ],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if rel_proc.returncode == 0 and rel_proc.stdout.strip():
+                    parts = rel_proc.stdout.strip().splitlines()[0].split("\t")
+                    asset_url = parts[0].strip() if parts else ""
+                    if len(parts) >= 3:
+                        asset_stamp = f"{parts[1].strip()}:{parts[2].strip()}"
+            except (OSError, subprocess.SubprocessError):
+                asset_url = ""
+
+        # 命中磁盘缓存需同时核验附件版本戳一致，防止 backfill 替换附件后继续返回旧仓库镜像
+        disk_hit = disk_cache.get(cache_key)
+        if (
+            disk_hit is not None
+            and asset_url
+            and asset_stamp
+            and disk_hit.get("asset_stamp") == asset_stamp
+            and (not disk_hit.get("revision") or disk_hit["revision"] == rev)
+        ):
+            normalized = {k: v for k, v in disk_hit.items() if k != "asset_stamp"}
+            normalized["revision"] = rev
+            normalized["tag"] = tag
+            _GITHUB_IMAGE_CACHE[cache_key] = (now, normalized)
+            discovered[rev] = normalized
+            continue
 
         desc: dict[str, Any] | None = None
-        try:
-            rel_proc = subprocess.run(
-                [
-                    "gh",
-                    "api",
-                    f"repos/{slug}/releases/tags/{tag}",
-                    "--jq",
-                    '.assets[] | select(.name == "gateway-image.json") | .url',
-                ],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            asset_url = (
-                rel_proc.stdout.strip().splitlines()[0]
-                if rel_proc.returncode == 0 and rel_proc.stdout.strip()
-                else ""
-            )
-            if asset_url:
+        if asset_url:
+            try:
                 dl_proc = subprocess.run(
                     ["gh", "api", asset_url, "-H", "Accept: application/octet-stream"],
                     cwd=str(repo_root),
@@ -423,10 +542,16 @@ def discover_release_images_from_github(
                         parsed["revision"] = rev
                         parsed["tag"] = tag
                         desc = parsed
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
-            desc = None
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+                desc = None
 
         _GITHUB_IMAGE_CACHE[cache_key] = (now, desc)
         if desc is not None:
             discovered[rev] = desc
+            if asset_stamp:
+                disk_cache[cache_key] = {**desc, "asset_stamp": asset_stamp}
+                disk_dirty = True
+
+    if disk_dirty:
+        _save_disk_image_cache(disk_cache)
     return discovered

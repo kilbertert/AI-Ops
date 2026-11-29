@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from aiops_diagnostics.onboarding import (
+    container_registry,
     host_enrollment,
     host_release_agent,
     registry,
@@ -683,3 +684,249 @@ def test_customer_ingress_rollback_restores_missing_files(tmp_path, monkeypatch,
         assert not tool.exists()
     if outcome != "post-switch":
         assert all(call[0] == "fixture" for call in calls)
+
+
+def test_release_notes_parsing_replaces_chore_release_commit_subject(tmp_path: Path) -> None:
+    """验证版本目录优先抽取 RELEASE-NOTES.md 面向用户变更日志，替换 chore(release) 提交标题。"""
+    reg_path, assets_dir = _setup_registry_with_jiejia(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    (repo / "ops/nginx").mkdir(parents=True)
+    (repo / "ops/nginx/environment-user-ingress.conf").write_text("location = /v1/faq/catalog {}\n")
+    (repo / "ops/nginx/environment-user-ingress-proxy.inc").write_text("proxy_pass http://127.0.0.1:8788;\n")
+    (repo / "ops/nginx/environment-user-ingress-routes.txt").write_text("GET /v1/faq/catalog\n")
+
+    # 1. 无 RELEASE-NOTES 章节的早期标签：应回退至非 chore(release) 的业务提交标题
+    (repo / "legacy.txt").write_text("v1.43.20 feature\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "feat(gateway): 新增旧版健康报告路由"], cwd=repo, check=True)
+    rev20 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.43.20", "-m", "v1.43.20", rev20], cwd=repo, check=True)
+
+    # 2. v1.45.0：tagged 提交标题是 chore(release)，应从 RELEASE-NOTES.md 解析中文分类变更
+    notes_v45 = (
+        "# 发布说明\n\n"
+        "## [1.45.0] - 2026-11-29\n\n"
+        "### Added\n"
+        "- **双端统一声明式 `AgentSpec` 与原生受控执行器**：新增 [设计文档](docs/adr/0385.md) 支持。\n\n"
+        "### Changed\n"
+        "- **发版链简化与控制台模块化**：\n"
+        "  - 退役离线制品池并按 Tab 拆分管理台。\n"
+        "  - 远端应用发布统一经容器内 Store 契约。\n\n"
+        "### Fixed\n"
+        "- **加固 41 排空探针失败即拒绝策略**：数据库不可读时 fail-closed。\n\n"
+        "### Notes\n"
+        "- 升级前确认现役绑定已迁移至 v6。\n"
+    )
+    (repo / "RELEASE-NOTES.md").write_text(notes_v45, encoding="utf-8")
+    subprocess.run(["git", "add", "RELEASE-NOTES.md"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "chore(release): 准备 v1.45.0 正式版本发布说明与元数据 (#1858)"],
+        cwd=repo,
+        check=True,
+    )
+    rev45 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.45.0", "-m", "v1.45.0", rev45], cwd=repo, check=True)
+
+    # 3. v1.46.0：英文 chore(release) 提交标题
+    notes_v46 = (
+        "# 发布说明\n\n"
+        "## [1.46.0] - 2026-11-29\n\n"
+        "### Added\n"
+        "- **客户边缘单跳签名只读工具服务端点**：新增 HMAC-SHA256 防篡改校验。\n\n"
+        "### Notes\n"
+        "- 分阶段先升级客户边缘机。\n\n" + notes_v45.split("\n\n", 1)[1]
+    )
+    (repo / "RELEASE-NOTES.md").write_text(notes_v46, encoding="utf-8")
+    subprocess.run(["git", "add", "RELEASE-NOTES.md"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "chore(release): prepare v1.46.0 release metadata (#1863)"],
+        cwd=repo,
+        check=True,
+    )
+    rev46 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.46.0", "-m", "v1.46.0", rev46], cwd=repo, check=True)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", rev46], cwd=repo, check=True)
+
+    collected = release_governance.collect_git_annotated_releases(repo)
+    by_tag = {item["tag"]: item for item in collected}
+    assert set(by_tag) == {"v1.46.0", "v1.45.0", "v1.43.20"}
+
+    assert "chore(release)" not in by_tag["v1.46.0"]["summary"]
+    assert "客户边缘单跳签名只读工具服务端点" in by_tag["v1.46.0"]["summary"]
+    assert [s["category"] for s in by_tag["v1.46.0"]["changelog_sections"]] == ["新增", "注意事项"]
+
+    assert "chore(release)" not in by_tag["v1.45.0"]["summary"]
+    assert [s["category"] for s in by_tag["v1.45.0"]["changelog_sections"]] == [
+        "新增",
+        "变更",
+        "修复",
+        "注意事项",
+    ]
+    # Markdown 相对链接目标应已剥离，只留可读文本
+    assert "docs/adr/0385.md" not in by_tag["v1.45.0"]["changelog_sections"][0]["items"][0]
+    assert "设计文档" in by_tag["v1.45.0"]["changelog_sections"][0]["items"][0]
+
+    assert by_tag["v1.43.20"]["summary"] == "feat(gateway): 新增旧版健康报告路由"
+    assert by_tag["v1.43.20"]["changelog_sections"] == [
+        {"category": "版本变更", "items": ["feat(gateway): 新增旧版健康报告路由"]}
+    ]
+
+    # save_release_catalog 幂等：重复写入相同条目不刷新 updated_at
+    release_governance.save_release_catalog(assets_dir, collected)
+    first_cat = release_governance.load_release_catalog(assets_dir)
+    release_governance.save_release_catalog(assets_dir, collected)
+    second_cat = release_governance.load_release_catalog(assets_dir)
+    assert second_cat["updated_at"] == first_cat["updated_at"]
+
+    # 历史记录包含 infra_provision / publish_environment / release_probe（含 health_ok 提升）
+    j_infra = wizard_jobs.enqueue_job(
+        reg_path,
+        environment="jiejia",
+        action="infra_provision",
+        request={"gateway_url": "https://api.juxichongdian.cn"},
+    )
+    wizard_jobs.complete_job(
+        reg_path, j_infra["job_id"], passed=True, result={"gateway_url": "https://api.juxichongdian.cn"}
+    )
+    j_pub = wizard_jobs.enqueue_job(
+        reg_path,
+        environment="jiejia",
+        action="publish_environment",
+        request={"gateway_url": "https://api.juxichongdian.cn"},
+    )
+    wizard_jobs.complete_job(reg_path, j_pub["job_id"], passed=True, result={"published": True})
+    j_probe = wizard_jobs.enqueue_job(reg_path, environment="jiejia", action="release_probe", request={})
+    wizard_jobs.complete_job(
+        reg_path,
+        j_probe["job_id"],
+        passed=True,
+        result={
+            "current_version": f"1.45.0+{rev45[:12]}",
+            "health_ok": True,
+            "current_image_digest": f"sha256:{'a' * 64}",
+        },
+    )
+
+    overview = release_governance.build_release_overview(reg_path, "jiejia", assets_dir=assets_dir)
+    ov_by_tag = {e["tag"]: e for e in overview["available_releases"]}
+    assert ov_by_tag["v1.46.0"]["changelog_sections"] == by_tag["v1.46.0"]["changelog_sections"]
+    actions_seen = {h["action"] for h in overview["history"]}
+    assert {"infra_provision", "publish_environment", "release_probe"}.issubset(actions_seen)
+    probe_row = next(h for h in overview["history"] if h["action"] == "release_probe")
+    assert probe_row["health_ok"] is True
+    assert probe_row["current_image_digest"] == f"sha256:{'a' * 64}"
+
+
+def test_github_image_batch_discovery_and_priority_job_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证批量 GitHub Releases 发现 + 附件版本戳缓存重校验，以及待执行任务优先认领。"""
+    rev = "d" * 40
+    digest = f"sha256:{'e' * 64}"
+    img_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest}"
+    digest_v2 = f"sha256:{'f' * 64}"
+    img_ref_v2 = f"acr-new.example.com/release/aiops-gateway@{digest_v2}"
+    cache_file = tmp_path / "cache" / "release-image-descriptors.json"
+
+    monkeypatch.setattr(container_registry, "_release_image_cache_path", lambda: cache_file)
+    monkeypatch.setattr(container_registry, "_resolve_github_repo_slug", lambda _r: "org/AI-Ops")
+    container_registry._GITHUB_IMAGE_CACHE.clear()
+
+    asset_state = {"id": 123, "updated_at": "2026-11-29T16:30:00Z", "image_ref": img_ref, "digest": digest}
+    gh_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw):
+        gh_calls.append(cmd)
+        if cmd[:3] == ["gh", "api", "repos/org/AI-Ops/releases?per_page=30"]:
+            body = [
+                {
+                    "tag_name": "v1.46.0",
+                    "draft": False,
+                    "assets": [
+                        {
+                            "id": asset_state["id"],
+                            "updated_at": asset_state["updated_at"],
+                            "name": "gateway-image.json",
+                            "url": f"https://api.github.com/repos/org/AI-Ops/releases/assets/{asset_state['id']}",
+                        }
+                    ],
+                }
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+        if cmd[:2] == ["gh", "api"] and "/releases/assets/" in cmd[2]:
+            asset_body = {
+                "schema": "aiops-gateway-image/1",
+                "tag": "v1.46.0",
+                "revision": rev,
+                "image_ref": asset_state["image_ref"],
+                "image_digest": asset_state["digest"],
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(asset_body), stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(container_registry.subprocess, "run", fake_run)
+    first = container_registry.discover_release_images_from_github(
+        tmp_path, [{"tag": "v1.46.0", "revision": rev}]
+    )
+    assert first[rev]["image_ref"] == img_ref
+    assert len(gh_calls) == 2
+    assert cache_file.is_file()
+
+    # 模拟 oneshot 新进程（清空内存缓存）：仅 1 次批量列表校验附件版本戳，跳过附件下载
+    container_registry._GITHUB_IMAGE_CACHE.clear()
+    second = container_registry.discover_release_images_from_github(
+        tmp_path, [{"tag": "v1.46.0", "revision": rev}]
+    )
+    assert second[rev]["image_ref"] == img_ref
+    assert len(gh_calls) == 3
+
+    # 模拟补发/迁移替换同 tag 附件（asset id / updated_at 变更）：必须失效旧缓存并重新拉取新镜像摘要
+    container_registry._GITHUB_IMAGE_CACHE.clear()
+    asset_state.update(
+        {"id": 456, "updated_at": "2026-11-29T18:00:00Z", "image_ref": img_ref_v2, "digest": digest_v2}
+    )
+    third = container_registry.discover_release_images_from_github(
+        tmp_path, [{"tag": "v1.46.0", "revision": rev}]
+    )
+    assert third[rev]["image_ref"] == img_ref_v2
+    assert len(gh_calls) == 5
+
+    # run_pending_wizard_jobs 存在排队任务时必须优先认领执行，不得被空闲 sync_release_catalog 阻塞
+    order: list[str] = []
+    monkeypatch.setattr(
+        wizard_worker,
+        "sync_release_catalog_to_central",
+        lambda *_a, **_k: order.append("sync") or [],
+    )
+    monkeypatch.setattr(
+        wizard_worker,
+        "execute_release_probe_job",
+        lambda *_a, **_k: order.append("probe") or {"passed": True},
+    )
+
+    def req_with_job(payload: dict) -> dict:
+        if payload.get("wizard_job") == "claim":
+            order.append("claim")
+            return {
+                "job": {
+                    "job_id": "wizjob_0123456789abcdef01234567",
+                    "environment": "jiejia",
+                    "action": "release_probe",
+                }
+            }
+        return {"ok": True}
+
+    wizard_worker.run_pending_wizard_jobs(tmp_path, "41", request=req_with_job)
+    assert order == ["claim", "probe"]
+
+    order.clear()
+    wizard_worker.run_pending_wizard_jobs(
+        tmp_path,
+        "41",
+        request=lambda p: {"job": None} if p.get("wizard_job") == "claim" else {},
+    )
+    assert order == ["sync"]
