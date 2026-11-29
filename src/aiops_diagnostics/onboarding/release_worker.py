@@ -176,6 +176,55 @@ def _render_revision_user_ingress(root: Path, revision: str, env: str, local_por
     }
 
 
+def _extract_allowed_tool_sources(tool_conf: str) -> list[str]:
+    """从现役 `aiops-tool-ingress.conf` 解析 `if ($realip_remote_addr !~ "^(...)$")` 的规范 IPv4 来源列表。"""
+    return release_governance.extract_allowed_tool_sources(tool_conf)
+
+
+def _render_revision_tool_ingress(
+    root: Path, revision: str, local_port: int, sources: list[str]
+) -> dict[str, Any]:
+    """纯内存从目标 git 修订树渲染逐工具精确白名单 `aiops-tool-ingress.conf` 并计算规范化摘要。"""
+    tools_proc = subprocess.run(
+        ["git", "show", f"{revision}:src/aiops_diagnostics/operator/operator_tools.json"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    locs_proc = subprocess.run(
+        ["git", "show", f"{revision}:deploy/node-runtime/gateway-callback-locations.conf.template"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    consumer_proc = subprocess.run(
+        ["git", "show", f"{revision}:ops/nginx/dify-consumer-callback.conf"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    tool_conf = release_governance.render_tool_ingress_conf(
+        tools_proc.stdout,
+        locs_proc.stdout,
+        consumer_proc.stdout,
+        local_port=local_port,
+        sources=sources,
+    )
+    return {
+        "tool_conf": tool_conf,
+        "tool_ingress_sha256": release_governance.render_tool_ingress_sha256(
+            tool_conf, local_port=local_port
+        ),
+        "sources": list(sources),
+    }
+
+
 def _match_routes_by_nginx_locations(user_conf: str) -> list[str]:
     locations = re.findall(r"^\s*location\s+(?:=|\^~)\s+(/v1/[^\s{]+)", user_conf, re.MULTILINE)
     return [f"NGINX {loc}" for loc in locations]
@@ -190,6 +239,7 @@ def probe_customer_release_state(
     raw = run_host_agent(pinned_host, "probe", {"env": env, "api_domain": api_domain}, timeout_sec=30)
     port = int(raw.get("port") or 8788)
     uconf = str(raw.get("user_conf") or "")
+    tconf = str(raw.get("tool_conf") or "")
     pinc = str(raw.get("proxy_inc") or "")
     norm_conf = (
         uconf.replace(f"/etc/aiops-access-{env}/", "/etc/aiops-access-__ENV__/")
@@ -198,6 +248,11 @@ def probe_customer_release_state(
     )
     norm_inc = pinc.replace(f"http://127.0.0.1:{port}", "http://127.0.0.1:8788")
     norm_sha = release_governance.render_ingress_sha256(norm_conf, norm_inc) if uconf and pinc else ""
+    tool_ingress_present = bool(tconf.strip())
+    current_tool_ingress_sha = (
+        release_governance.render_tool_ingress_sha256(tconf, local_port=port) if tool_ingress_present else ""
+    )
+    tool_ingress_sources = _extract_allowed_tool_sources(tconf) if tool_ingress_present else []
 
     health = raw.get("health") if isinstance(raw.get("health"), dict) else {}
     cur_ver = str(health.get("version") or raw.get("installed_version") or "")
@@ -246,6 +301,9 @@ def probe_customer_release_state(
         "business_mutations": str(health.get("business_mutations") or ""),
         "current_ingress_sha256": norm_sha,
         "current_ingress_routes": routes,
+        "tool_ingress_present": tool_ingress_present,
+        "current_tool_ingress_sha256": current_tool_ingress_sha,
+        "tool_ingress_sources": tool_ingress_sources,
         "rollback_target": rollback_target,
     }
 
@@ -269,6 +327,8 @@ def _persist_release_state(
                 "business_mutations": probe_data["business_mutations"],
                 "current_ingress_sha256": probe_data["current_ingress_sha256"],
                 "current_ingress_routes": probe_data["current_ingress_routes"],
+                "tool_ingress_present": bool(probe_data.get("tool_ingress_present")),
+                "current_tool_ingress_sha256": str(probe_data.get("current_tool_ingress_sha256") or ""),
                 "rollback_target": probe_data["rollback_target"],
                 "last_probed_at": time.time(),
             },
@@ -405,6 +465,8 @@ def execute_release_probe_job(
                 "docker_available": probe_data["docker_available"],
                 "health_ok": probe_data["health_ok"],
                 "business_mutations": probe_data["business_mutations"],
+                "tool_ingress_present": probe_data["tool_ingress_present"],
+                "current_tool_ingress_sha256": probe_data["current_tool_ingress_sha256"],
             },
         }
     )
@@ -465,6 +527,10 @@ def execute_environment_upgrade_job(
         local_port = int(before_probe["port"])
         registry_cfg = _read_registry_config_from_central(read_central_fn, root, central_target)
         nginx_bundle = _render_revision_user_ingress(root, target_rev, env, local_port)
+        tool_ingress_bundle: dict[str, Any] | None = None
+        tool_sources = list(before_probe.get("tool_ingress_sources") or [])
+        if before_probe.get("tool_ingress_present") and 1 <= len(tool_sources) <= 8:
+            tool_ingress_bundle = _render_revision_tool_ingress(root, target_rev, local_port, tool_sources)
     except Exception as exc:
         return _fail(0, str(exc).strip()[:120] or "RELEASE_RESOLVE_ARTIFACT_FAILED", None)
     _update(0, "passed", "")
@@ -486,10 +552,13 @@ def execute_environment_upgrade_job(
             unit_f.write_text(container_registry.render_container_systemd_unit(env), encoding="utf-8")
             unit_f.chmod(0o644)
             pinned_host.copy_file(unit_f, f"{stage_remote}/aiops-access-{env}.service")
-            for fname, txt in (
+            nginx_files: list[tuple[str, str]] = [
                 ("aiops-user-ingress.conf", nginx_bundle["user_conf"]),
                 ("environment-user-ingress-proxy.inc", nginx_bundle["proxy_inc"]),
-            ):
+            ]
+            if tool_ingress_bundle is not None:
+                nginx_files.append(("aiops-tool-ingress.conf", tool_ingress_bundle["tool_conf"]))
+            for fname, txt in nginx_files:
                 nf = tmp / fname
                 nf.write_text(txt, encoding="utf-8")
                 nf.chmod(0o644)
@@ -525,6 +594,7 @@ def execute_environment_upgrade_job(
             timeout_sec=45,
         )
         nginx_changed = bool(ngx_info.get("nginx_changed"))
+        tool_nginx_changed = bool(ngx_info.get("tool_nginx_changed"))
     except Exception as exc:
         return _fail(2, str(exc).strip()[:120] or "CUSTOMER_NGINX_SYNC_FAILED", None)
     _update(2, "passed", "")
@@ -588,6 +658,7 @@ def execute_environment_upgrade_job(
                 "runtime_mode": "docker",
                 "image_digest": target_digest,
                 "nginx_changed": nginx_changed,
+                "tool_nginx_changed": tool_nginx_changed,
                 "untouched_config_verified": True,
                 "rolled_back_automatically": False,
                 "smoke_passed": True,
