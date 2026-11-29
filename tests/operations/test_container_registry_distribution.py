@@ -1277,6 +1277,26 @@ def _insert_async_job(conn: sqlite3.Connection, diagnosis_id: str, status: str) 
     )
 
 
+@pytest.mark.parametrize("invalid_path", ["directory", "dangling_symlink", "invalid_sqlite"])
+def test_host_release_agent_drain_refuses_existing_invalid_database_path(
+    tmp_path: Path, invalid_path: str
+) -> None:
+    from aiops_diagnostics.onboarding import host_release_agent as agent
+
+    db_path = tmp_path / "gateway.db"
+    if invalid_path == "directory":
+        db_path.mkdir()
+    elif invalid_path == "dangling_symlink":
+        db_path.symlink_to(tmp_path / "missing.db")
+    else:
+        db_path.write_bytes(b"not a SQLite database")
+
+    with pytest.raises(RuntimeError, match="^IN_FLIGHT_DRAIN_FAILED:"):
+        agent._wait_for_drain(db_path, timeout_sec=0)
+    assert not (tmp_path / "gateway.db-wal").exists()
+    assert not (tmp_path / "gateway.db-shm").exists()
+
+
 def test_host_release_agent_in_flight_drain_guard_and_force_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
