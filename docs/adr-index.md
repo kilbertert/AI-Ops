@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 132 份核心架构决策**（其中 131 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 133 份核心架构决策**（其中 132 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -13,9 +13,10 @@
 
 | 主题 | 现行生效真相 | 已推翻 / 已退役历史（请勿沿用） |
 |---|---|---|
-| **总体拓扑与唯一入口** | [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)（Nginx → `aiops-dify-edge` + `aiops-dify-web` + Dify API + `inner-api-forward`） | 散落各 `README.md` 中的手写多份运行图与旧 `tar.gz` / systemd 部署指令 |
+| **总体拓扑与唯一入口** | [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)（Nginx → `aiops-dify-edge`（`/aiops/*` 双端工作台 + `login-proxy`）与可选历史兼容子组件 `aiops-dify-web` / Dify API；全栈已支持零 Dify 依赖冷启运行，见 ADR-0377 / ADR-0378） | 散落各 `README.md` 中的手写多份运行图、旧 `tar.gz`/systemd 指令，以及把 Dify 当作不可替代控制面宿主 |
 | **边缘侧边车分发** | [ADR-0367](adr/0367-dify-edge-sidecars-acr-convergence.md)、[ADR-0369](adr/0369-retire-legacy-dify-edge-bundles-and-add-request-tracing.md)：单一共享 ACR `@sha256` 镜像 `aiops-dify-edge`，双容器不同 Linux UID 隔离（`aiopsbridge` / `aiopslogin`），支持 `X-Request-Id` | `build-bundle.sh` / `deploy.sh` / 独立 systemd unit（已在 ADR-0369 删除） |
-| **独立管理台 (`/aiops/*`)** | [ADR-0368](adr/0368-decouple-aiops-admin-console-from-dify-web.md)、[ADR-0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md)：`services/aiops-console/` 由 `aiops-dify-console-bridge` 同源托管，提供「环境与租户」与双端统一「智能体工作台」；会话鉴权经 `login-proxy` 与 Dify API 容器解耦，管家端 SOP/工具/预览/日志已全原生闭环 | 把环境管理或管家编排/日志嵌进 Dify Next.js 源码补丁编译，或经 `/__aiops/operator-preview` 假 SSE 桥与旧 `/v1/dify/trial*` 预览 |
+| **独立管理台 (`/aiops/*`)** | [ADR-0368](adr/0368-decouple-aiops-admin-console-from-dify-web.md)、[ADR-0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md)、[ADR-0378](adr/0378-native-consumer-agent-studio-and-optional-dify-retirement-path.md)：`services/aiops-console/` 由 `aiops-dify-console-bridge` 同源托管，提供「环境与租户」与双端完整原生「智能体工作台」（管家 + 客服表单编辑/预览/发版/回滚/日志），会话鉴权经 `login-proxy` 彻底解耦 Dify 容器 | 把环境管理、管家编排/日志或客服日常编辑强绑进 Dify Next.js 补丁，或经 `/__aiops/operator-preview` 假 SSE 桥与旧 `/v1/dify/trial*` 预览 |
+| **C 端客服执行与 Dify 退场路径** | [ADR-0378](adr/0378-native-consumer-agent-studio-and-optional-dify-retirement-path.md)：进程内受控原生执行器 `engine="native"`（复用 `common/model_request.py` 与 `consumer_agent.py` 5 项只读能力，零公网回调折返）与 `engine="dify"` 无损共存、秒级回滚；全量切至 `native` 且 36 实测 0 流量后另立 PR 彻底下线 Dify 整栈 | 为固定 3 节点模板永久强制依赖外部 Dify 运行，或未经灰度观察窗直接一刀切删掉 `engine="dify"` 回滚路径 |
 | **Dify Web 前端扩展与分发** | [ADR-0365](adr/0365-dify-web-acr-oci-distribution.md)、[ADR-0366](adr/0366-retire-nginx-subfilter-js-injection.md)：`deploy/dify-36/web-patches/` 编译入 `aiops-dify-web` ACR `@sha256` 镜像，RAGFlow 卡与发布条均为 React 组件 | Nginx `sub_filter` 运行时野生 JS 脚本注入（已在 ADR-0366 退役） |
 | **工作区与登录隔离模型** | 短期演进与目标设计：[ADR-0023](adr/0023-dify-login-proxy-signs-console-sessions.md)（自签会话）、[ADR-0059](adr/0059-one-workspace-per-tenant-per-environment.md) + [ADR-0068](adr/0068-claim-before-create-and-two-kinds-of-failure.md) + [ADR-0072](adr/0072-login-proxy-provisions-per-tenant.md)（按租户×环境分配 workspace） | 早期的单一全局工作区假设（`ADR-0056` 已到期并归档） |
 | **环境 95 独立重建实验** | [环境 95 事实清单](agents/env-95-facts.md)：95 已改回接入平台目录，旧 95 重建方案已撤回（见 [环境目录规范](agents/environment-registry.md)） | `ADR-0257`/`0260`/`0262`/`0263`/`0264` 95 专项重建方案（已撤回/归档） |
@@ -44,7 +45,7 @@
 | [ADR-0320](adr/0320-registry-entry-dispatches-caller-chains.md) | 登记表按申报入口分派本环境凭据链，operator 令牌走本环境 UPMS | 已采纳 |
 | [ADR-0332](adr/0332-platform-and-manager-admission-under-environment-registry.md) | 启用运行目录后的平台账号与目录管理员登录准入边界 | 已采纳 |
 
-## 二、Dify @ 36 架构与边缘侧边车（36 份，含 1 份墓碑冷静期）
+## 二、Dify @ 36 架构与边缘侧边车（37 份，含 1 份墓碑冷静期）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -84,6 +85,7 @@
 | [ADR-0375](adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) | 退役旧版 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 与桥层旧路由，清理 `operator_setup_jobs` 死队列并收敛开场白与受管应用真源（取代 ADR-0018） | 已采纳 |
 | [ADR-0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md) | 将 `dify/` 收口为单向外部协议适配器与三大深模块门面（`DifyWorkspacePort`/`DifyStudioPort`/`DifyChatRuntimePort`），迁出平台控制面并新增 AST 接缝回归锁 | 已采纳 |
 | [ADR-0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md) | 反转控制台主客关系：`/__aiops/manage` 会话鉴权解耦 Dify 容器，管家编排/直连发布/原生预览/运行日志迁入 `aiops-console` 双端工作台，瘦身 Web 补丁并退役假 SSE 桥与旧 `/v1/dify/trial*` | 已采纳 |
+| [ADR-0378](adr/0378-native-consumer-agent-studio-and-optional-dify-retirement-path.md) | 引入网关进程内受控原生客服执行器（`engine="native"`）与独立控制台原生客服表单工作台，与 `engine="dify"` 无损共存可秒级回滚，达成零 Dify 冷启并确立 36 Dify 观测触发退役判据 | 已采纳 |
 
 ## 三、Gateway、Schema、执行节点与电池健康（18 份）
 
@@ -195,7 +197,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0377`**。新增 ADR **必须从 `0378` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0378`**。新增 ADR **必须从 `0379` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

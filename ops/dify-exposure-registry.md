@@ -52,10 +52,13 @@
 | 原生管家试运行（启动） | `/v1/dify/management/operator/preview` | POST | 同上，按当前公司本人权限与站点范围 | 复用 `start_operator_cpms` 以草稿提示词与工具白名单启动原生只读预览（零 Dify、零假 SSE），不改正式版本或路由（ADR-0377） |
 | 原生管家试运行（轮询回读） | `/v1/dify/management/operator/preview/result` | POST | 同上＋核对本人主体、范围与 `app_id` | 轮询读取本次原生管家试运行状态、诊断摘要、证据与拒绝提示，不读取正式业务结果（ADR-0377） |
 | 原生管家试运行（取消） | `/v1/dify/management/operator/preview/cancel` | POST | 同上＋核对本人主体、范围与 `app_id` | 撤销本次原生管家试运行取数授权并落取消终态，不可取消正式任务、不写业务数据（ADR-0377） |
+| 原生客服工作台回读 | `/v1/dify/management/consumer/studio` | POST | 发布服务key＋经 `login-proxy` 核验的活动公司会话＋环境/租户授权 | 读取或按 `(environment, tenant_id)` 初始化客户端客服指令、开场白、预设问题、迭代上限、选库与能力开关，兼容既有 UUID 与 `native-consumer-*` 零 Dify 应用（ADR-0378） |
+| 原生客服直连发版 | `/v1/dify/management/consumer/publish` | POST | 同上，核对指令/迭代上限/已授权知识库归属与 `revision` 乐观锁 | 冻结客户端客服原生配置快照写入 `agent_versions` 并原子切换 `chat_route_bindings(engine="native")`（含远端受管发布），保留历史 `engine="dify"` 版本可秒级回滚（ADR-0378） |
+| 原生客服草稿试运行 | `/v1/dify/management/consumer/preview` | POST | 同上，按当前公司授权范围与应用归属 | 使用未保存表单草稿在网关进程内直跑 `consumer_native_runtime` 只读预览（零 Dify 调用），复用 `trial/result` 与 `trial/cancel` 轮询与停止，不改正式版本或路由（ADR-0378） |
 
-**以上为现役适配面和受控管理面（共 31 条）。** PRD #577 说集合"至少包含知识检索适配路由，以及智能体运行所需的只读工具
+**以上为现役适配面和受控管理面（共 34 条）。** PRD #577 说集合"至少包含知识检索适配路由，以及智能体运行所需的只读工具
 端点"。第二类**今天一个都还没有**：智能体的运行在我们侧（那是 PRD 的核心边界），Dify 侧
-只负责编排与调试预览；预览要打公司数据需要一条**专门的调试身份**（#586），而那条身份还不
+仅退居可选历史 C 端兼容编排与执行引擎（ADR-0378）；预览要打公司数据需要一条**专门的调试身份**（#586），而那条身份还不
 存在。所以给 Dify 的只有这几跳。
 **新增或退役任何面向 Dify 的端点，必须同时更新这张表** —— CI 会拦漏登记或残留已删端点的提交。
 
@@ -63,15 +66,15 @@
 
 本节原来写着「任何会改生产数据的端点都不得进这张表」。早期 [ADR-0018](../docs/adr/0018-operator-publish-route-shared-key.md) 曾以独立共享密钥开放 `/v1/dify/{publish,restore,versions,retract}`，已由 **[ADR-0375](../docs/adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) 退役**；随后阶段 P0 暂留的 3 条旧试运行端点（`/v1/dify/trial`、`/v1/dify/trial/{trial_id}`、`/v1/dify/trial/{trial_id}/cancel`）亦已随管家端迁入独立工作台由 **[ADR-0377](../docs/adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md) 正式退役**（2026-11-29）。
 
-当前表中保留的 `/v1/dify/management/*`（含 6 条独立工作台与原生管家端点）属于**有界显式例外**，不放宽「禁止改生产业务数据」的红线：
+当前表中保留的 `/v1/dify/management/*`（含 P2 的 6 条独立工作台/原生管家端点与 P3 按 [ADR-0378](../docs/adr/0378-native-consumer-agent-studio-and-optional-dify-retirement-path.md) 新增的 3 条原生客服工作台端点）属于**有界显式例外**，不放宽「禁止改生产业务数据」的红线：
 
 - **它们改的不是生产业务数据，而是 AI-Ops 自身的智能体配置与运行目录。** 不碰充电库、不碰任何订单/
   用户/TDengine 数据，也不执行任何公司侧业务写操作。发布与回滚写的是受管环境 `gateway.db` 里的
-  `agent_versions` 与 `chat_route_bindings`（带 `revision` 乐观锁），走同一道发布门与审计账本；原生管家直连发布不经过 Dify `export_dsl`。
+  `agent_versions` 与 `chat_route_bindings`（带 `revision` 乐观锁），走同一道发布门与审计账本；原生管家（`engine="node"`）与原生客服（`engine="native"`）直连发布均不经过 Dify `export_dsl`。
 - **双重身份与最小作用域强校验，且会话核验解耦 Dify 容器。** 全部 `/v1/dify/management/*`
-  均要求「独立发布/试用服务密钥（`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY` / `TRIAL_API_KEY`，启动期强制与知识库/调试/控制台凭据互不相同）＋ 服务端校验的活动公司会话（边缘桥改经 `login-proxy` 核验，与 Dify API 容器故障域隔离）＋ 租户/应用/环境显式授权」，按人记账（ADR-0024 / ADR-0028 / ADR-0373 / ADR-0377）。
-- **人工显式触发，不做定时覆盖。** 管家与客服草稿均须由运营显式触发发布并校验白名单/摘要与 `revision`；重复发布内容未变时收敛为 no-op，撤回仅标 `retracted` 永不删行（ADR-0127）。
-- **原生管家预览不写正式状态。** `/v1/dify/management/operator/preview*` 仅以 JSON 轮询方式复用 `start_operator_cpms` 运行只读诊断预览，不产生正式版本、不修改路由指针，并支持随时撤销本轮取数授权。
+  均要求「独立发布/试用服务密钥（`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY` / `TRIAL_API_KEY`，启动期强制与知识库/调试/控制台凭据互不相同）＋ 服务端校验的活动公司会话（边缘桥改经 `login-proxy` 核验，与 Dify API 容器故障域隔离）＋ 租户/应用/环境显式授权」，按人记账（ADR-0024 / ADR-0028 / ADR-0373 / ADR-0377 / ADR-0378）。
+- **人工显式触发，不做定时覆盖。** 管家与客服草稿均须由运营显式触发发布并校验白名单/摘要/选库授权与 `revision`；重复发布内容未变时收敛为 no-op，撤回仅标 `retracted` 永不删行（ADR-0127）；客服切至 `engine="native"` 后仍可一键恢复历史 `engine="dify"` 版本。
+- **原生双端预览不写正式状态。** `/v1/dify/management/operator/preview*`（复用 `start_operator_cpms`）与 `/v1/dify/management/consumer/preview`（直跑 `consumer_native_runtime`，复用 `trial/result` / `trial/cancel`）均以 JSON 轮询方式运行只读诊断/问答预览，不产生正式版本、不修改路由指针，并支持随时撤销本轮取数授权。
 
 
 ## 二、集合**之外**一律不可达
