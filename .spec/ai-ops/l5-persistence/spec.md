@@ -25,7 +25,9 @@ PostgreSQL」——这是一条已声明的迁移债，不是遗漏。
 ## 不变量
 
 - **异步作业生命周期只有一处定义**（`async_job_lifecycle`）：四张表按命名 profile 声明各自
-  差异，而不是各写一份过期语句与 claim guard。副本的代价已经量过：同一规则曾有五份手写副本、
+  差异，而不是各写一份过期语句与 claim guard。`GatewayStore` 对 `async_jobs` 表提供语义明确的
+  `get_async_job` / `get_ops_analysis_job` / `get_studio_trial_job`（ADR-0384，Schema 维持 v4 不变；
+  `get_standard_diagnosis` 仅作存量兼容别名保留）。副本的代价已经量过：同一规则曾有五份手写副本、
   两种极性拼写、两套常量族。
 - **指标按构造脱敏**：只存租户/路由/计数/延迟/失败码，**从不**存问题正文、答案正文、
   提示词、知识库内容、媒体 URL、令牌或存储路径。长期监控数据的形状由写入处决定，不由读取处约定。

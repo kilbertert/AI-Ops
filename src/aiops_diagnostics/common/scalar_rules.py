@@ -44,6 +44,21 @@ from datetime import UTC, datetime, tzinfo
 REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
+def unique_json_object(
+    pairs: list[tuple[str, object]],
+    *,
+    error_cls: type[Exception] = ValueError,
+    message: str = "duplicate JSON object key",
+) -> dict[str, object]:
+    """作为 ``json.loads(..., object_pairs_hook=...)`` 拒绝重复键的对象构造器（ADR-0384）。"""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise error_cls(message)
+        result[key] = value
+    return result
+
+
 def now_utc() -> datetime:
     """「现在」的唯一答案：UTC、带时区。"""
     return datetime.now(UTC)

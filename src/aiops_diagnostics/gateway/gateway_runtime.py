@@ -292,7 +292,7 @@ class GatewayRuntime:
         return job
 
     def get_operations_analysis(self, context: ScopeContext, analysis_id: str) -> dict[str, Any] | None:
-        job = self.store.get_standard_diagnosis(analysis_id, context.scope_fingerprint)
+        job = self.store.get_ops_analysis_job(analysis_id, context.scope_fingerprint)
         if job and (job.get("result") or {}).get("_offline_references"):
             with data_sources.scoped_mysql_source(
                 self.diagnostic_settings, resolve_query_scope(context)
@@ -468,7 +468,7 @@ class GatewayRuntime:
         return trial_job_runner.trial_context_for(self, initiator)
 
     def get_trial(self, context: ScopeContext, trial_id: str) -> dict[str, Any] | None:
-        return self.store.get_standard_diagnosis(trial_id, context.scope_fingerprint)
+        return self.store.get_studio_trial_job(trial_id, context.scope_fingerprint)
 
     def _execute_trial(self, trial_id: str) -> None:
         trial_job_runner.execute_trial(self, trial_id)

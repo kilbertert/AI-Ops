@@ -5,6 +5,7 @@ code:
   - src/aiops_diagnostics/common/model_request.py
 related:
   - src/aiops_diagnostics/consumer/consumer_chat_service.py
+  - src/aiops_diagnostics/execution/turn_guard.py
   - src/aiops_diagnostics/consumer/presentation.py
   - src/aiops_diagnostics/operator/ops_analysis_narrative.py
   - src/aiops_diagnostics/dify/dify_trial.py
@@ -31,7 +32,7 @@ Python Thin Harness、诊断 CLI、通用问答/分类回退不属于当前架�
 
 ## 不变量
 
-- 入口缺少业务绑定时明确拒绝，不回落旧执行器或旧 FAQ 匹配；C 端强制 `MIN_SERVICEABLE_CALLBACK_VERSION = 6`（ADR-0383），旧意图分类器（`consumer_intent.py`）与 v1–5 回调（`legacy_callbacks.py`）已退役。
+- 入口缺少业务绑定时明确拒绝，不回落旧执行器或旧 FAQ 匹配；C 端强制 `MIN_SERVICEABLE_CALLBACK_VERSION = 6`（ADR-0383），旧意图分类器（`consumer_intent.py`）与 v1–5 回调（`legacy_callbacks.py`）已退役；线上、Studio 预览与停用候选的三点安全守卫统一经 `execution/turn_guard.py`（`TurnGuard` 协议，ADR-0384）执行，业务核心层零 `onboarding` 反向依赖。
 - 运维聚合说明等一次性模型辅助请求只有一次有界 HTTP 请求，不生成工具调用、任意 shell 或持久线程。
 - 结构化输出不完整、拒绝、工具调用均拒绝；语言守卫在业务定稿点执行。
 - 发布/知识元数据校验保留，旧 Python 草稿与工具名单不再执行。

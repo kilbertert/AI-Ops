@@ -12,6 +12,7 @@ from aiops_diagnostics.execution.run_deliverability import SUCCEEDED, deliverabl
 from aiops_diagnostics.onboarding import business
 from aiops_diagnostics.onboarding import registry as environment_registry
 from aiops_diagnostics.onboarding.candidate_trial import consumer_identity
+from aiops_diagnostics.onboarding.consumer_trial import CandidateTurnGuard
 from aiops_diagnostics.onboarding.release import read_record
 
 
@@ -260,7 +261,7 @@ def _start(context, payload):
         app["settings"],
         case["cases"]["consumer"]["question"],
         draft=True,
-        candidate=adapter,
+        guard=CandidateTurnGuard(adapter),
         published=lambda: (app["app_id"], app["workflow_id"], app["key"]),
     )
     file = trial_path(context, doc["id"], "consumer")

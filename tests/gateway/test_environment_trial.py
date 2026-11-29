@@ -148,8 +148,8 @@ def test_candidate_tool_roundtrip_and_completed_readback_keep_normal_admission_c
     from operations.test_operator_cpms import environment as operator_environment
 
     from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.execution import operator_profiles
     from aiops_diagnostics.gateway import gateway_db
-    from aiops_diagnostics.onboarding import self_service_config
     from aiops_diagnostics.onboarding.registry import RegistryError
     from aiops_diagnostics.operator import operator_cpms
 
@@ -160,7 +160,7 @@ def test_candidate_tool_roundtrip_and_completed_readback_keep_normal_admission_c
         settings.operator_profiles_file = "synthetic-profile"
         profile = "operator-env-a"
         monkeypatch.setattr(
-            self_service_config,
+            operator_profiles,
             "profiles",
             lambda _: {
                 profile: {

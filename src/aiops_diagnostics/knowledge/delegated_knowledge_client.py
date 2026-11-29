@@ -35,9 +35,9 @@ def load(path, environment):
     validate_private_file(path)
     if path.stat().st_size > 262144:
         raise ValueError("delegated knowledge configuration too large")
-    from aiops_diagnostics.onboarding.registry import _unique_object
+    from aiops_diagnostics.common.scalar_rules import unique_json_object
 
-    body = json.loads(path.read_text(), object_pairs_hook=_unique_object)
+    body = json.loads(path.read_text(), object_pairs_hook=unique_json_object)
     if (
         not isinstance(body, dict)
         or set(body) != {"schema", "base_url", "capabilities"}

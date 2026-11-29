@@ -10,7 +10,7 @@
 AI-Ops 面向公司 C 端用户与 B 端充电运营管家，**全链路严格只读**（严禁退款、补发、重算落库、停充、改单、修改配置、重放消息或重启服务）：
 
 - **身份与数据范围唯一真源**：所有请求在入口经 `identity/caller_auth.py` 解析为不可变 `ScopeContext`（携带租户、主体、站点/本人数据范围与能力来源档 `asserted/derived/unasserted`），请求体与模型输出**永远不得放宽范围**。
-- **订单与知识双重重验**：订单可见性由 `identity/order_visibility.py` 与 `identity/query_scope.py` 共用；每轮取数均签发短期受限授权（`DataGrant` / 工具授权令牌），在取数前、取数后、终态交付与回读时逐次复核，越权与不存在统一返回 `404`。
+- **订单与知识双重重验**：订单可见性由 `identity/order_visibility.py` 与 `identity/query_scope.py` 共用；每轮取数均签发短期受限授权（`DataGrant` / 工具授权令牌），统一经 `execution/turn_guard.py` 的 `TurnGuard` 协议在入口准入、工具调用前后、终态交付与回读时逐次复核（ADR-0384），越权与不存在统一返回 `404`。
 - **模型只做理解与表达，不做鉴权与核算**：模型永远不接触数据库凭据、登录令牌或任意 SQL；关键金额、状态码与清分规则全部由确定性代码计算并附带缺口标注。
 
 ---
@@ -45,8 +45,8 @@ flowchart LR
 
 - **暴露面唯一登记表**：Dify 与受控管理面可达的 Gateway 端点精确锁定在 [`ops/dify-exposure-registry.md`](../../ops/dify-exposure-registry.md)（现役 **31 条**，由 `tests/dify/test_dify_exposure_registry.py` 强制集合相等），覆盖外接知识检索/清单、工作区解析与双重身份保护的 `/v1/dify/management/*`。
 - **双端统一管理入口（`/aiops/*`）**：`services/aiops-console/` 由边缘侧边车 `services/dify-console-bridge/` 同源托管，会话鉴权经 `services/dify-login-proxy/` 直验（与 Dify API 容器故障域隔离）。运营在同一工作台管理环境/租户、原生编辑/预览/直连发布管家端（含远端客户机 SSH 发布），并管理 C 端知识授权、草稿试运行、版本回滚及按需跳转 Dify 客服工作流画布。
-- **Gateway 单向适配器接缝**：`src/aiops_diagnostics/dify/` 是纯外部协议适配器与专属表存储，向上零反向依赖；包外所有模块统一经 `DifyWorkspacePort`、`DifyStudioPort`、`DifyChatRuntimePort` 公开门面调用（AST 锁 `tests/dify/test_dify_adapter_seam.py` 守卫，且顶层零 `yaml`/`dotenv` 以保障边缘轻量化容器启动）。
-- **不可变版本与 SQLite 单点 Schema**：Gateway 全部状态（`agents`、`agent_versions`、`chat_route_bindings`、`agent_runs`、`chat_dify_runs`、`async_jobs`、`qa_events` 等 28 张表）由 `gateway/gateway_schema.py` 单点权威治理（现役 **`VERSION = 4`**）。发布只追加不可变版本并按 `revision` 乐观锁推进路由指针；撤回标 `retracted` 永不删行；历史 v1–5 消费者快照只读可查，禁止恢复为 `active`（`409 CONSUMER_VERSION_UPGRADE_REQUIRED`）。
+- **Gateway 单向适配器接缝与核心领域层零反向依赖**：`src/aiops_diagnostics/dify/` 是纯外部协议适配器与专属表存储，统一经 `DifyWorkspacePort`、`DifyStudioPort`、`DifyChatRuntimePort` 公开门面暴露（`tests/dify/test_dify_adapter_seam.py` 守卫，顶层零 `yaml`/`dotenv`）；10 个核心业务/基础包（`common`、`identity`、`data`、`health`、`conversation`、`knowledge`、`publication`、`consumer`、`operator`、`execution`）对 `onboarding`、`admin` 与控制面路由的反向导入边已按 [ADR-0384](../adr/0384-turn-guard-capability-seam-and-domain-layer-isolation.md) 清零并由 `tests/execution/test_domain_layer_isolation.py` 永久锁定。
+- **不可变版本与 SQLite 单点 Schema**：Gateway 全部状态（`agents`、`agent_versions`、`chat_route_bindings`、`agent_runs`、`chat_dify_runs`、`async_jobs`、`qa_events` 等 28 张表）由 `gateway/gateway_schema.py` 单点权威治理（现役 **`VERSION = 4`**，业务查询统一使用 `get_async_job` / `get_ops_analysis_job` / `get_studio_trial_job`，内部运行回调同时提供 `/v1/internal/runs/{run_id}/*` 正名路由与旧路径双兼容）。发布只追加不可变版本并按 `revision` 乐观锁推进路由指针；撤回标 `retracted` 永不删行；历史 v1–5 消费者快照只读可查，禁止恢复为 `active`（`409 CONSUMER_VERSION_UPGRADE_REQUIRED`）。
 
 ---
 

@@ -634,7 +634,7 @@ def trial_binding(settings, app_id):
     row = SelfServiceStore(settings.database_file).app(app_id)
     if not row or row["entry"] != "operator" or row["environment"] != settings.execution_environment:
         return None
-    from aiops_diagnostics.onboarding.self_service_config import profiles
+    from aiops_diagnostics.execution.operator_profiles import profiles
 
     profile = profiles(settings)[row["profile_id"]]
     target = profile["target"]

@@ -46,7 +46,7 @@ flowchart LR
 
 ## 三、系统模块与依赖关系
 
-`src/aiops_diagnostics/` 全包保持**严格无环单向分层**（`tests/test_readme_architecture.py` 同时覆盖绝对导入、相对导入、自导入与函数内延迟导入，强制全包零循环依赖，见 ADR-0339；`tests/dify/test_dify_adapter_seam.py` 锁定 `dify/` 向上零依赖且包外统一经公开门面导入，见 ADR-0376）。单文件可由源码树或 `node .sandcastle/repo-map.mjs --stdout` 按需枚举。
+`src/aiops_diagnostics/` 全包保持**严格无环单向分层**（`tests/test_readme_architecture.py` 同时覆盖绝对导入、相对导入、自导入与函数内延迟导入，强制全包零循环依赖，见 ADR-0339；`tests/dify/test_dify_adapter_seam.py` 锁定 `dify/` 向上零依赖且包外统一经公开门面导入，见 ADR-0376；`tests/execution/test_domain_layer_isolation.py` 锁定 10 个核心业务/基础包对 `onboarding`/`admin`/`gateway.{routers,gateway_api}` 导入边严格为 0，见 ADR-0384）。单文件可由源码树或 `node .sandcastle/repo-map.mjs --stdout` 按需枚举。
 
 | 职责 | 源码入口 | 核心说明 |
 |---|---|---|
@@ -55,12 +55,12 @@ flowchart LR
 | 运维命令行子命令分组 | [admin](src/aiops_diagnostics/admin/) | `aiops-admin` 按域拆分为 `onboarding`、`dify`、`knowledge`、`maintenance` 与共享 `common` |
 | 身份、授权和数据范围 | [identity](src/aiops_diagnostics/identity/) | 公司主体解析、能力来源档、订单可见性与数据范围 |
 | 客服编排与事实交付 | [consumer](src/aiops_diagnostics/consumer/) | C 端 v6 唯一现役主路径（`presentation` / `billing` / `knowledge_access` / `agent_contract`，`MIN_SERVICEABLE_CALLBACK_VERSION=6`，历史 v1–5 已按 ADR-0383 退役） |
-| 节点合同、委派和运行账本 | [execution](src/aiops_diagnostics/execution/) | 路由绑定、节点委派、执行清单、数据授权、工作流试运行 `dify_workflow_trial.py` 与运行日志 |
+| 节点合同、委派和运行账本 | [execution](src/aiops_diagnostics/execution/) | 路由绑定、节点委派、执行清单、数据授权、统一轮次守卫 `turn_guard.py`（ADR-0384）、`operator_profiles.py`、工作流试运行 `dify_workflow_trial.py` 与运行日志 |
 | 管家编排与受控工具 | [operator](src/aiops_diagnostics/operator/) | `operator_cpms.py`（拆为 `cpms_task_store` / `cpms_proxy` / `cpms_evidence`）与 `ops_analysis_runner.py` |
 | 发布、恢复与内容生命周期 | [publication](src/aiops_diagnostics/publication/) | Agent/快捷动作生命周期、`route_advancement.py` 指针推进、Dify DSL 领域收敛 `dify_dsl_sync.py` 与发布校验 |
 | 知识与会话 | [knowledge](src/aiops_diagnostics/knowledge/)、[conversation](src/aiops_diagnostics/conversation/) | 知识检索、租户命名空间开户、签名媒体服务 `media_service.py`、多轮会话与 FAQ |
 | 健康与只读取数 | [health](src/aiops_diagnostics/health/)、[data](src/aiops_diagnostics/data/) | 健康报告执行器 `health_job_runner.py` 与共享只读数据源 |
-| 通用原语与 Dify 适配器 | [common](src/aiops_diagnostics/common/)、[dify](src/aiops_diagnostics/dify/) | 标准库级 HTTP/鉴权/常量/错误/配置原语；Gateway 侧单向 Dify 外部协议适配器，统一经 `ports.py` 三大深模块门面（`DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort`）对外暴露 |
+| 通用原语与 Dify 适配器 | [common](src/aiops_diagnostics/common/)、[dify](src/aiops_diagnostics/dify/) | 标准库级 HTTP/鉴权/常量/错误/配置/只读环境登记（`environment_registry.py`、`business_environments.py`）原语；Gateway 侧单向 Dify 外部协议适配器，统一经 `ports.py` 三大深模块门面（`DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort`）对外暴露 |
 
 ## 四、仓库目录
 
