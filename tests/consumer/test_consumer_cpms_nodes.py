@@ -94,6 +94,7 @@ def test_legacy_binding_keeps_its_fingerprint_and_old_callback(tmp_path, monkeyp
         binding = select_binding(env["settings"], caller, scenario="consumer_service")
         fields = asdict(binding)
         fields.pop("callback_version")
+        fields.pop("native_config", None)
         expected = hashlib.sha256(
             (json.dumps(fields, sort_keys=True) + digest(binding.content_file)).encode()
         ).hexdigest()
