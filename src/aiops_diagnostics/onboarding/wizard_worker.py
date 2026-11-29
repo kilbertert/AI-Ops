@@ -20,13 +20,13 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import shlex
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -1265,8 +1265,10 @@ def run_pending_wizard_jobs(
     claim_resp = request({"wizard_job": "claim"})
     job = claim_resp.get("job") if isinstance(claim_resp, dict) else None
     if not isinstance(job, dict) or not job.get("job_id"):
-        with suppress(Exception):
+        try:
             sync_release_catalog_to_central(root_path, central_target, request=request)
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).warning("release catalog sync skipped: %s", exc)
         return None
     action = str(job.get("action") or "")
     if action == "infra_provision":

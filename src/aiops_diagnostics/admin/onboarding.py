@@ -404,12 +404,17 @@ def _environment_dispatch(context, *, trial=False):
         host = settings.bind_host if settings.bind_host not in {"0.0.0.0", "::"} else "127.0.0.1"
         with socket.socket() as sock:
             sock.bind((host, 0))
-        raw = sys.stdin.buffer.read(65537)
-        if len(raw) > 65536:
+        raw = sys.stdin.buffer.read(262145)
+        if len(raw) > 262144:
             raise ValueError("input too large")
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("invalid payload")
+        max_input_bytes = (
+            262144 if (not trial and payload.get("wizard_job") == "save_release_catalog") else 65536
+        )
+        if len(raw) > max_input_bytes:
+            raise ValueError("input too large")
         port = int(os.environ.get("AIOPS_GATEWAY_PORT", "18951")) if target_profile else settings.port
         if trial:
             import time

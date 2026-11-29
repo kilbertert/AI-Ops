@@ -53,6 +53,9 @@ _CHANGELOG_CATEGORY_MAP: dict[str, str] = {
     "notes": "注意事项",
 }
 _SUMMARY_PRIORITY_CATEGORIES = ("新增", "变更", "修复", "安全", "移除", "更新")
+_MAX_CHANGELOG_SECTIONS = 6
+_MAX_CHANGELOG_ITEMS_PER_SECTION = 10
+_MAX_CHANGELOG_ITEM_CHARS = 600
 
 
 def _join_wrapped_text(base: str, continuation: str) -> str:
@@ -72,18 +75,33 @@ def _is_release_prep_subject(subject: str) -> bool:
     return bool(_RELEASE_PREP_SUBJECT_RE.match(str(subject or "").strip()))
 
 
+def _truncate_changelog_item(text: str, max_chars: int = _MAX_CHANGELOG_ITEM_CHARS) -> str:
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip(" ；，,:") + "…"
+
+
 def _normalize_changelog_sections(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
     for sec in raw:
+        if len(out) >= _MAX_CHANGELOG_SECTIONS:
+            break
         if not isinstance(sec, dict):
             continue
         category = str(sec.get("category") or "").strip() or "更新"
         raw_items = sec.get("items")
         if not isinstance(raw_items, list):
             continue
-        items = [str(item).strip() for item in raw_items if str(item).strip()]
+        items: list[str] = []
+        for item in raw_items:
+            cleaned = _truncate_changelog_item(item)
+            if cleaned:
+                items.append(cleaned)
+            if len(items) >= _MAX_CHANGELOG_ITEMS_PER_SECTION:
+                break
         if items:
             out.append({"category": category, "items": items})
     return out
@@ -201,9 +219,13 @@ def parse_release_notes_section(text: str, version: str) -> dict[str, Any] | Non
             if cleaned:
                 current_items[-1] = _join_wrapped_text(current_items[-1], cleaned)
 
-    structured = [
-        {"category": cat, "items": sections_by_cat[cat]} for cat in category_order if sections_by_cat.get(cat)
-    ]
+    structured = _normalize_changelog_sections(
+        [
+            {"category": cat, "items": sections_by_cat[cat]}
+            for cat in category_order
+            if sections_by_cat.get(cat)
+        ]
+    )
     if not structured:
         return None
     return {
