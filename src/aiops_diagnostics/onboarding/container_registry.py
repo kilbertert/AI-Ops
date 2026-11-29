@@ -18,7 +18,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from aiops_diagnostics.common.private_files import validate_private_file
+from aiops_diagnostics.common.private_files import (
+    ensure_private_directory,
+    validate_private_file,
+    write_private_text,
+)
 
 REGISTRY_CONFIG_SCHEMA = "aiops-container-registry/1"
 IMAGE_METADATA_SCHEMA = "aiops-gateway-image/1"
@@ -365,6 +369,76 @@ def _resolve_github_repo_slug(repo_root: Path) -> str:
     return matched.group("slug") if matched else ""
 
 
+def _release_image_cache_path() -> Path:
+    return Path.home() / ".cache" / "aiops-diagnostics" / "release-image-descriptors.json"
+
+
+def _load_disk_image_cache() -> dict[str, dict[str, Any]]:
+    path = _release_image_cache_path()
+    if not path.is_file():
+        return {}
+    try:
+        validate_private_file(path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            parsed = sanitize_image_descriptor(v)
+            if isinstance(k, str) and parsed is not None:
+                out[k] = parsed
+        return out
+    except Exception:
+        return {}
+
+
+def _save_disk_image_cache(entries: dict[str, dict[str, Any]]) -> None:
+    if not entries:
+        return
+    try:
+        path = _release_image_cache_path()
+        ensure_private_directory(path.parent)
+        write_private_text(path, json.dumps(entries, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        return
+
+
+def _batch_list_release_asset_urls(repo_root: Path, slug: str) -> dict[str, str] | None:
+    """单次调用 GitHub Releases API 批量映射 tag -> gateway-image.json 附件地址。"""
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{slug}/releases?per_page=30"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        items = json.loads(proc.stdout)
+        if not isinstance(items, list):
+            return None
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        return None
+    urls: dict[str, str] = {}
+    for rel in items:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag_name = str(rel.get("tag_name") or "").strip()
+        if not tag_name:
+            continue
+        assets = rel.get("assets")
+        if not isinstance(assets, list):
+            continue
+        for asset in assets:
+            if isinstance(asset, dict) and asset.get("name") == "gateway-image.json":
+                url = str(asset.get("url") or "").strip()
+                if url:
+                    urls[tag_name] = url
+                break
+    return urls
+
+
 def discover_release_images_from_github(
     repo_root: Path,
     releases: list[dict[str, Any]],
@@ -375,7 +449,11 @@ def discover_release_images_from_github(
         return {}
 
     now = time.time()
+    disk_cache = _load_disk_image_cache()
+    disk_dirty = False
     discovered: dict[str, dict[str, Any]] = {}
+    pending: list[tuple[str, str, str]] = []
+
     for item in releases:
         tag = str(item.get("tag") or "").strip()
         rev = str(item.get("revision") or "").strip().lower()
@@ -387,27 +465,44 @@ def discover_release_images_from_github(
             if cached[1] is not None:
                 discovered[rev] = cached[1]
             continue
+        disk_hit = disk_cache.get(cache_key)
+        if disk_hit is not None and (not disk_hit.get("revision") or disk_hit["revision"] == rev):
+            normalized = dict(disk_hit)
+            normalized["revision"] = rev
+            normalized["tag"] = tag
+            _GITHUB_IMAGE_CACHE[cache_key] = (now, normalized)
+            discovered[rev] = normalized
+            continue
+        pending.append((tag, rev, cache_key))
 
+    if not pending:
+        return discovered
+
+    batch_urls = _batch_list_release_asset_urls(repo_root, slug)
+    for tag, rev, cache_key in pending:
         desc: dict[str, Any] | None = None
         try:
-            rel_proc = subprocess.run(
-                [
-                    "gh",
-                    "api",
-                    f"repos/{slug}/releases/tags/{tag}",
-                    "--jq",
-                    '.assets[] | select(.name == "gateway-image.json") | .url',
-                ],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            asset_url = (
-                rel_proc.stdout.strip().splitlines()[0]
-                if rel_proc.returncode == 0 and rel_proc.stdout.strip()
-                else ""
-            )
+            if batch_urls is not None:
+                asset_url = batch_urls.get(tag, "")
+            else:
+                rel_proc = subprocess.run(
+                    [
+                        "gh",
+                        "api",
+                        f"repos/{slug}/releases/tags/{tag}",
+                        "--jq",
+                        '.assets[] | select(.name == "gateway-image.json") | .url',
+                    ],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                asset_url = (
+                    rel_proc.stdout.strip().splitlines()[0]
+                    if rel_proc.returncode == 0 and rel_proc.stdout.strip()
+                    else ""
+                )
             if asset_url:
                 dl_proc = subprocess.run(
                     ["gh", "api", asset_url, "-H", "Accept: application/octet-stream"],
@@ -429,4 +524,9 @@ def discover_release_images_from_github(
         _GITHUB_IMAGE_CACHE[cache_key] = (now, desc)
         if desc is not None:
             discovered[rev] = desc
+            disk_cache[cache_key] = desc
+            disk_dirty = True
+
+    if disk_dirty:
+        _save_disk_image_cache(disk_cache)
     return discovered
