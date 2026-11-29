@@ -48,6 +48,7 @@ export type StudioAppItem = {
   route_revision: number
   remote_managed: boolean
   model: string
+  engine?: 'node' | 'native' | 'dify' | string | null
   workspace_id?: string | null
   native_managed?: boolean
   channel?: string | null
@@ -83,23 +84,30 @@ export type OperatorStudioDetail = {
   readiness_reason?: string | null
 }
 
-type ConsumerStatus = {
-  app_id?: string
-  managed?: boolean
-  entry?: EntryKey
-  model?: string
-  model_options?: { max_tokens?: number } | null
+export type ConsumerStudioDetail = {
+  managed: boolean
+  app_id: string
+  environment: string
+  environment_name: string
+  tenant_id: string
+  tenant_name: string
+  remote_managed: boolean
+  native_managed?: boolean
+  engine?: 'native' | 'dify' | string | null
+  published: boolean
   version_no?: number | null
-  route_revision?: number
-  published?: boolean
+  route_revision: number
+  instruction: string
+  opening_statement?: string | null
+  suggested_questions?: string[] | null
+  maximum_iterations: number
+  knowledge_base_ids: string[]
+  live_order_status: boolean
+  live_billing_record: boolean
+  available_knowledge_bases: KnowledgeLibrary[]
+  model: string
   channel?: string | null
   channel_note?: string | null
-  live_app_id?: string | null
-  live_version_no?: number | null
-  environment?: string
-  environment_name?: string
-  tenant_name?: string
-  remote_managed?: boolean
 }
 
 type PreviewPayload = {
@@ -168,6 +176,23 @@ const TERMINAL_PREVIEW_STATUSES = new Set([
 ])
 
 const MAX_PROMPT_LENGTH = 16000
+const MIN_CONSUMER_ITERATIONS = 1
+const MAX_CONSUMER_ITERATIONS = 8
+const MAX_KNOWLEDGE_BASES = 20
+const MAX_SUGGESTED_QUESTIONS = 10
+const UUID_APP_ID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+
+function isUuidAppId(appId: string): boolean {
+  return UUID_APP_ID_RE.test(appId)
+}
+
+function cleanSuggestedQuestions(items: string[]): string[] {
+  return items.map((item) => item.trim()).filter(Boolean)
+}
+
+function sameOrderedList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx])
+}
 
 function formatEnvBadge(
   environmentName?: string | null,
@@ -242,6 +267,7 @@ export default function AgentStudio({
   const [selectedNativeInit, setSelectedNativeInit] = useState<{
     environment: string
     tenantId: string
+    entry: EntryKey
   } | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmDialogState>(null)
 
@@ -281,11 +307,12 @@ export default function AgentStudio({
           setSelectedAppId(tenantMatches[0].app_id)
           return
         }
-        if (target.environment && (!target.entry || target.entry === 'operator')) {
+        if (target.environment) {
           setSelectedAppId('')
           setSelectedNativeInit({
             environment: target.environment,
             tenantId: target.tenantId,
+            entry: target.entry || 'operator',
           })
           return
         }
@@ -398,7 +425,7 @@ export default function AgentStudio({
           <div>
             <h1 className="system-xl-semibold text-text-primary">智能体工作台</h1>
             <p className="mt-0.5 system-xs-regular text-text-secondary">
-              双端统一管理：原生态编排、发版、预览与追踪管家端，并同屏查看客户端客服版本、知识授权与草稿预览。
+              双端统一管理：原生态编排、发版、预览与追踪管家端与客户端客服，无需跨后台切换。
             </p>
           </div>
         </div>
@@ -516,11 +543,13 @@ export default function AgentStudio({
                             setSelectedNativeInit({
                               environment: group.environment,
                               tenantId: group.tenantId,
+                              entry: 'operator',
                             })
                           }}
                           className={`flex h-full cursor-pointer flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
                             selectedNativeInit?.environment === group.environment &&
-                            selectedNativeInit?.tenantId === group.tenantId
+                            selectedNativeInit?.tenantId === group.tenantId &&
+                            selectedNativeInit?.entry === 'operator'
                               ? 'border-state-accent-solid bg-state-accent-hover/70'
                               : 'border-dashed border-divider-deep bg-components-panel-bg/60 hover:border-state-accent-solid/60'
                           }`}
@@ -546,10 +575,27 @@ export default function AgentStudio({
                           />
                         ))
                       ) : (
-                        <div className="flex h-full flex-col items-start justify-center gap-1 rounded-xl border border-dashed border-divider-regular bg-background-section-burn/50 p-2.5 text-left">
-                          <span className="system-xs-semibold text-text-tertiary">客户端客服</span>
-                          <span className="text-[11px] text-text-quaternary">尚未开通</span>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedAppId('')
+                            setSelectedNativeInit({
+                              environment: group.environment,
+                              tenantId: group.tenantId,
+                              entry: 'consumer',
+                            })
+                          }}
+                          className={`flex h-full cursor-pointer flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                            selectedNativeInit?.environment === group.environment &&
+                            selectedNativeInit?.tenantId === group.tenantId &&
+                            selectedNativeInit?.entry === 'consumer'
+                              ? 'border-state-accent-solid bg-state-accent-hover/70'
+                              : 'border-dashed border-divider-deep bg-components-panel-bg/60 hover:border-state-accent-solid/60'
+                          }`}
+                        >
+                          <span className="system-xs-semibold text-text-primary">客户端客服</span>
+                          <span className="text-[11px] text-text-tertiary">点击原生初始化</span>
+                        </button>
                       )}
                     </div>
                   </div>
@@ -560,9 +606,20 @@ export default function AgentStudio({
         </LiquidGlassSurface>
 
         <div className="min-w-0">
-          {selectedNativeInit ? (
+          {selectedNativeInit?.entry === 'operator' ? (
             <OperatorStudioWorkspace
-              key={`native:${selectedNativeInit.environment}:${selectedNativeInit.tenantId}`}
+              key={`native:operator:${selectedNativeInit.environment}:${selectedNativeInit.tenantId}`}
+              initEnvironment={selectedNativeInit.environment}
+              initTenantId={selectedNativeInit.tenantId}
+              onRequestConfirm={setConfirmState}
+              onAppUpdated={(patch) => {
+                handleAppUpdated(patch)
+                void loadApps({ appId: patch.app_id }, false)
+              }}
+            />
+          ) : selectedNativeInit?.entry === 'consumer' ? (
+            <ConsumerStudioWorkspace
+              key={`native:consumer:${selectedNativeInit.environment}:${selectedNativeInit.tenantId}`}
               initEnvironment={selectedNativeInit.environment}
               initTenantId={selectedNativeInit.tenantId}
               onRequestConfirm={setConfirmState}
@@ -675,10 +732,20 @@ function AppEntryCard({
         >
           {app.published && app.version_no ? `正式 V${app.version_no}` : '尚未发布'}
         </span>
-        {app.native_managed && (
+        {!isOperator && app.engine === 'native' ? (
           <span className="rounded-md bg-components-badge-bg-blue-light-soft px-1.5 py-0.5 text-[10px] font-medium text-text-accent">
-            原生
+            原生引擎
           </span>
+        ) : !isOperator && app.engine === 'dify' ? (
+          <span className="rounded-md bg-components-badge-bg-gray-soft px-1.5 py-0.5 text-[10px] font-medium text-text-secondary">
+            Dify 兼容
+          </span>
+        ) : (
+          app.native_managed && (
+            <span className="rounded-md bg-components-badge-bg-blue-light-soft px-1.5 py-0.5 text-[10px] font-medium text-text-accent">
+              原生
+            </span>
+          )
         )}
       </div>
       {!isOperator && (
@@ -1537,105 +1604,174 @@ function OperatorStudioWorkspace({
 
 function ConsumerStudioWorkspace({
   app,
+  initEnvironment,
+  initTenantId,
   onRequestConfirm,
   onAppUpdated,
 }: {
-  app: StudioAppItem
+  app?: StudioAppItem
+  initEnvironment?: string
+  initTenantId?: string
   onRequestConfirm: (state: ConfirmDialogState) => void
   onAppUpdated: (patch: Partial<StudioAppItem> & { app_id: string }) => void
 }) {
-  const [status, setStatus] = useState<ConsumerStatus | null>(null)
-  const [libraries, setLibraries] = useState<KnowledgeLibrary[]>([])
-  const [loadingKb, setLoadingKb] = useState(true)
+  const [studio, setStudio] = useState<ConsumerStudioDetail | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+
+  // Editable consumer native form draft state
+  const [draftInstruction, setDraftInstruction] = useState('')
+  const [draftOpening, setDraftOpening] = useState('')
+  const [draftQuestions, setDraftQuestions] = useState<string[]>([])
+  const [draftMaxIterations, setDraftMaxIterations] = useState(5)
+  const [draftKbIds, setDraftKbIds] = useState<string[]>([])
+  const [draftLiveOrderStatus, setDraftLiveOrderStatus] = useState(true)
+  const [draftLiveBillingRecord, setDraftLiveBillingRecord] = useState(true)
+
+  const [busy, setBusy] = useState(false)
+  const [statusMessage, setStatusMessage] = useState('')
   const [kbBusy, setKbBusy] = useState(false)
   const [kbMessage, setKbMessage] = useState('')
-  const [versionBusy, setVersionBusy] = useState(false)
-  const [versionMessage, setVersionMessage] = useState('')
 
-  // Consumer draft preview state (trial / trial-result / trial-cancel)
+  // Native consumer draft preview state (consumer-studio-preview -> trial-result / trial-cancel)
   const [question, setQuestion] = useState('')
   const [orderNo, setOrderNo] = useState('')
   const [trialId, setTrialId] = useState('')
-  const [trialBusy, setTrialBusy] = useState(false)
-  const [trialResultText, setTrialResultText] = useState('')
-  const activeTrialRef = useRef('')
+  const [previewBusy, setPreviewBusy] = useState(false)
+  const [previewStatus, setPreviewStatus] = useState('')
+  const [previewSummary, setPreviewSummary] = useState('')
+  const [previewTools, setPreviewTools] = useState<string[]>([])
+  const [previewLimitations, setPreviewLimitations] = useState('')
+  const [previewError, setPreviewError] = useState('')
+  const activeTrialRef = useRef<{ appId: string; trialId: string }>({ appId: '', trialId: '' })
 
   useEffect(() => {
-    activeTrialRef.current = trialId
-  }, [trialId])
+    activeTrialRef.current = { appId: studio?.app_id || app?.app_id || '', trialId }
+  }, [studio?.app_id, app?.app_id, trialId])
 
   useEffect(
     () => () => {
-      if (activeTrialRef.current) {
+      const current = activeTrialRef.current
+      if (current.appId && current.trialId) {
         void manage('trial-cancel', {
-          app_id: app.app_id,
-          trial_id: activeTrialRef.current,
+          app_id: current.appId,
+          trial_id: current.trialId,
         }).catch(() => {})
       }
     },
-    [app.app_id],
+    [],
   )
 
-  const loadConsumerState = useCallback(async () => {
-    setLoadingKb(true)
+  const applyStudioSnapshot = useCallback((next: ConsumerStudioDetail) => {
+    setStudio(next)
+    setDraftInstruction(next.instruction)
+    setDraftOpening(next.opening_statement || '')
+    setDraftQuestions(Array.isArray(next.suggested_questions) ? next.suggested_questions : [])
+    setDraftMaxIterations(
+      Number.isInteger(next.maximum_iterations) && next.maximum_iterations >= MIN_CONSUMER_ITERATIONS
+        ? Math.min(MAX_CONSUMER_ITERATIONS, next.maximum_iterations)
+        : 5,
+    )
+    setDraftKbIds(Array.isArray(next.knowledge_base_ids) ? next.knowledge_base_ids : [])
+    setDraftLiveOrderStatus(Boolean(next.live_order_status))
+    setDraftLiveBillingRecord(Boolean(next.live_billing_record))
+  }, [])
+
+  const loadStudio = useCallback(async () => {
+    setLoading(true)
+    setLoadError('')
     try {
-      const [stRes, kbRes] = await Promise.all([
-        manage('status', { app_id: app.app_id }).catch(() => null),
-        manage('knowledge', { app_id: app.app_id }),
-      ])
-      if (stRes && typeof stRes === 'object') {
-        const st = stRes as ConsumerStatus
-        setStatus(st)
-        const patch: Partial<StudioAppItem> & { app_id: string } = {
-          app_id: app.app_id,
-          published: Boolean(st.published),
-          version_no: st.version_no ?? null,
-        }
-        if (typeof st.route_revision === 'number') patch.route_revision = st.route_revision
-        if (st.channel !== undefined) patch.channel = st.channel
-        if (st.channel_note !== undefined) patch.channel_note = st.channel_note
-        if (st.model) patch.model = st.model
-        onAppUpdated(patch)
+      const reqPayload: Record<string, unknown> = app?.app_id
+        ? { app_id: app.app_id }
+        : initEnvironment && initTenantId
+          ? { environment: initEnvironment, tenant_id: initTenantId }
+          : {}
+      const data = (await manage('consumer-studio', reqPayload)) as ConsumerStudioDetail
+      const normalized: ConsumerStudioDetail = {
+        ...data,
+        instruction: typeof data.instruction === 'string' ? data.instruction : '',
+        opening_statement: typeof data.opening_statement === 'string' ? data.opening_statement : '',
+        suggested_questions: Array.isArray(data.suggested_questions)
+          ? data.suggested_questions.filter((q): q is string => typeof q === 'string')
+          : [],
+        maximum_iterations:
+          typeof data.maximum_iterations === 'number' && Number.isInteger(data.maximum_iterations)
+            ? data.maximum_iterations
+            : 5,
+        knowledge_base_ids: Array.isArray(data.knowledge_base_ids)
+          ? data.knowledge_base_ids.filter((id): id is string => typeof id === 'string')
+          : [],
+        live_order_status: Boolean(data.live_order_status),
+        live_billing_record: Boolean(data.live_billing_record),
+        available_knowledge_bases: Array.isArray(data.available_knowledge_bases)
+          ? data.available_knowledge_bases
+          : [],
       }
-      const list = (kbRes as { libraries?: KnowledgeLibrary[] })?.libraries
-      setLibraries(Array.isArray(list) ? list : [])
+      applyStudioSnapshot(normalized)
+      onAppUpdated({
+        app_id: normalized.app_id,
+        published: normalized.published,
+        version_no: normalized.version_no ?? null,
+        route_revision: normalized.route_revision,
+        engine: normalized.engine ?? null,
+        channel: normalized.channel ?? null,
+        channel_note: normalized.channel_note ?? null,
+        model: normalized.model,
+        remote_managed: normalized.remote_managed,
+        native_managed: normalized.native_managed,
+      })
     } catch (e) {
-      setKbMessage(e instanceof Error ? e.message : '读取客户端知识库列表失败')
+      setLoadError(e instanceof Error ? e.message : '读取客户端客服工作台失败')
     } finally {
-      setLoadingKb(false)
+      setLoading(false)
     }
-  }, [app.app_id, onAppUpdated])
+  }, [app?.app_id, initEnvironment, initTenantId, applyStudioSnapshot, onAppUpdated])
 
   useEffect(() => {
-    void loadConsumerState()
-  }, [loadConsumerState])
+    void loadStudio()
+  }, [loadStudio])
 
+  // Poll native consumer preview via trial-result
   useEffect(() => {
-    if (!trialId) return
+    const activeAppId = studio?.app_id
+    if (!trialId || !activeAppId) return
     let active = true
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
       try {
         const res = (await manage('trial-result', {
-          app_id: app.app_id,
+          app_id: activeAppId,
           trial_id: trialId,
         })) as PreviewPayload
         if (!active) return
         const st = String(res.status || '')
+        setPreviewStatus(st)
         if (TERMINAL_PREVIEW_STATUSES.has(st)) {
-          setTrialResultText(
-            extractPreviewSummary(res) ||
-              (st === 'cancelled'
-                ? '预览已停止'
-                : formatPreviewFailure(res)),
-          )
           setTrialId('')
+          if (st === 'completed' || st === 'succeeded') {
+            setPreviewSummary(
+              extractPreviewSummary(res) || '预览已完成，未返回文本内容。',
+            )
+            setPreviewTools(extractPreviewTools(res))
+            setPreviewLimitations(extractPreviewLimitations(res))
+            setPreviewError('')
+          } else if (st === 'cancelled') {
+            setPreviewSummary('')
+            setPreviewTools([])
+            setPreviewLimitations('')
+            setPreviewError('预览已停止')
+          } else {
+            setPreviewSummary(extractPreviewSummary(res))
+            setPreviewTools(extractPreviewTools(res))
+            setPreviewLimitations(extractPreviewLimitations(res))
+            setPreviewError(formatPreviewFailure(res))
+          }
         } else {
           timer = setTimeout(poll, 1000)
         }
       } catch (e) {
         if (!active) return
-        setTrialResultText(e instanceof Error ? e.message : '预览结果暂时不可读')
+        setPreviewError(e instanceof Error ? e.message : '预览结果暂时不可读，正在重试…')
         timer = setTimeout(poll, 3000)
       }
     }
@@ -1644,34 +1780,101 @@ function ConsumerStudioWorkspace({
       active = false
       clearTimeout(timer)
     }
-  }, [trialId, app.app_id])
+  }, [trialId, studio?.app_id])
 
-  const remoteManaged = status?.remote_managed ?? app.remote_managed
-  const published = status?.published ?? app.published
-  const versionNo = status?.version_no ?? app.version_no
-  const routeRevision = status?.route_revision ?? app.route_revision
-  const channel = status?.channel ?? app.channel
-  const channelNote = status?.channel_note ?? app.channel_note
-  const model = status?.model || app.model
-  const envBadge = formatEnvBadge(
-    status?.environment_name || app.environment_name,
-    status?.environment || app.environment,
-    status?.tenant_name || app.tenant_name,
-  )
+  if (loading && !studio) {
+    return (
+      <LiquidGlassSurface variant="elevated" className="rounded-2xl p-6">
+        <p role="status" className="system-sm-regular text-text-secondary">
+          正在读取客户端客服工作台配置…
+        </p>
+      </LiquidGlassSurface>
+    )
+  }
+
+  if (loadError && !studio) {
+    return (
+      <LiquidGlassSurface variant="elevated" className="flex flex-col gap-3 rounded-2xl p-6">
+        <p role="alert" className="system-sm-medium text-text-destructive">
+          {loadError}
+        </p>
+        <div>
+          <Button variant="secondary" size="small" onClick={() => void loadStudio()}>
+            重试加载
+          </Button>
+        </div>
+      </LiquidGlassSurface>
+    )
+  }
+
+  if (!studio) return null
+
+  const libraries = studio.available_knowledge_bases
+  const envBadge = formatEnvBadge(studio.environment_name, studio.environment, studio.tenant_name)
   const targetLabel = envBadge ? `${envBadge} · ${entryLabels.consumer}` : entryLabels.consumer
+  const cleanedDraftQuestions = cleanSuggestedQuestions(draftQuestions)
+  const cleanedSavedQuestions = cleanSuggestedQuestions(studio.suggested_questions || [])
+
+  const dirty =
+    draftInstruction !== studio.instruction ||
+    draftOpening.trim() !== (studio.opening_statement || '').trim() ||
+    !sameOrderedList(cleanedDraftQuestions, cleanedSavedQuestions) ||
+    draftMaxIterations !== studio.maximum_iterations ||
+    !sameToolSelection(draftKbIds, studio.knowledge_base_ids) ||
+    draftLiveOrderStatus !== studio.live_order_status ||
+    draftLiveBillingRecord !== studio.live_billing_record
+
+  const instructionEmpty = draftInstruction.trim().length === 0
+  const instructionTooLong = draftInstruction.length > MAX_PROMPT_LENGTH
+  const iterationsInvalid =
+    !Number.isInteger(draftMaxIterations) ||
+    draftMaxIterations < MIN_CONSUMER_ITERATIONS ||
+    draftMaxIterations > MAX_CONSUMER_ITERATIONS
+  const invalidSelectedKbs = draftKbIds.filter(
+    (id) => !libraries.some((row) => row.id === id && row.allowed),
+  )
+  const orphanSelectedKbs = draftKbIds.filter((id) => !libraries.some((row) => row.id === id))
+  const tooManyKbs = draftKbIds.length > MAX_KNOWLEDGE_BASES
+  const formBlocked =
+    instructionEmpty ||
+    instructionTooLong ||
+    iterationsInvalid ||
+    invalidSelectedKbs.length > 0 ||
+    tooManyKbs
+
+  const engine = studio.engine || (studio.published ? 'native' : null)
+  const hasLegacyCanvas = isUuidAppId(studio.app_id)
+
+  const toggleKbSelected = (kbId: string, checked: boolean) => {
+    setDraftKbIds((prev) => {
+      if (checked) return prev.includes(kbId) ? prev : [...prev, kbId]
+      return prev.filter((id) => id !== kbId)
+    })
+  }
 
   const toggleKnowledgeAccess = async (kbId: string, allowed: boolean) => {
     setKbBusy(true)
     setKbMessage('')
     try {
       await manage('knowledge-access', {
-        app_id: app.app_id,
+        app_id: studio.app_id,
         knowledge_base_id: kbId,
         allowed,
       })
-      setLibraries((prev) => prev.map((row) => (row.id === kbId ? { ...row, allowed } : row)))
+      setStudio((prev) =>
+        prev
+          ? {
+              ...prev,
+              available_knowledge_bases: prev.available_knowledge_bases.map((row) =>
+                row.id === kbId ? { ...row, allowed } : row,
+              ),
+            }
+          : prev,
+      )
       setKbMessage(
-        allowed ? '已允许客户端使用该知识库；如需选用请前往工作流画布保存并发布' : '已停止客户端使用该知识库',
+        allowed
+          ? '已允许客户端使用该知识库；请在左侧勾选「本应用选用」后发布生效'
+          : '已停止客户端使用该知识库（若本应用仍勾选该库，发布前请先取消选用）',
       )
     } catch (e) {
       setKbMessage(e instanceof Error ? e.message : '知识授权未保存')
@@ -1680,37 +1883,132 @@ function ConsumerStudioWorkspace({
     }
   }
 
-  const startConsumerTrial = async () => {
-    if (!question.trim()) return
-    setTrialBusy(true)
-    setTrialResultText('正在准备客户端客服预览…')
+  const executePublish = async () => {
+    setBusy(true)
+    setStatusMessage('')
     try {
-      const res = (await manage('trial', {
-        app_id: app.app_id,
-        question: question.trim(),
-        order_no: orderNo.trim(),
-      })) as PreviewPayload
-      if (!res.trial_id) throw new Error('预览未能开始')
-      setTrialId(res.trial_id)
-      setTrialResultText('预览进行中…')
+      const payload = {
+        app_id: studio.app_id,
+        revision: studio.route_revision,
+        instruction: draftInstruction,
+        opening_statement: draftOpening.trim(),
+        suggested_questions: cleanedDraftQuestions,
+        maximum_iterations: draftMaxIterations,
+        knowledge_base_ids: draftKbIds,
+        live_order_status: draftLiveOrderStatus,
+        live_billing_record: draftLiveBillingRecord,
+      }
+      const res = (await manage('consumer-studio-publish', payload)) as Partial<ConsumerStudioDetail> & {
+        app_id: string
+        version_no: number
+        route_revision: number
+      }
+      const nextStudio: ConsumerStudioDetail = {
+        ...studio,
+        app_id: res.app_id || studio.app_id,
+        engine: res.engine || 'native',
+        published: true,
+        version_no: res.version_no,
+        route_revision: res.route_revision,
+        instruction: typeof res.instruction === 'string' ? res.instruction : draftInstruction,
+        opening_statement:
+          typeof res.opening_statement === 'string' ? res.opening_statement : draftOpening.trim(),
+        suggested_questions: Array.isArray(res.suggested_questions)
+          ? res.suggested_questions
+          : cleanedDraftQuestions,
+        maximum_iterations:
+          typeof res.maximum_iterations === 'number'
+            ? res.maximum_iterations
+            : draftMaxIterations,
+        knowledge_base_ids: Array.isArray(res.knowledge_base_ids)
+          ? res.knowledge_base_ids
+          : draftKbIds,
+        live_order_status:
+          typeof res.live_order_status === 'boolean'
+            ? res.live_order_status
+            : draftLiveOrderStatus,
+        live_billing_record:
+          typeof res.live_billing_record === 'boolean'
+            ? res.live_billing_record
+            : draftLiveBillingRecord,
+      }
+      applyStudioSnapshot(nextStudio)
+      onAppUpdated({
+        app_id: nextStudio.app_id,
+        published: true,
+        version_no: nextStudio.version_no ?? null,
+        route_revision: nextStudio.route_revision,
+        engine: nextStudio.engine ?? 'native',
+      })
+      setStatusMessage(
+        `已发布到${targetLabel}（正式 V${res.version_no} · 原生引擎），本次客服配置已生效`,
+      )
     } catch (e) {
-      setTrialResultText(e instanceof Error ? e.message : '预览未能开始')
+      setStatusMessage(
+        `${e instanceof Error ? e.message : '发布未完成'}；发布未确认成功，请刷新核对正式版本`,
+      )
     } finally {
-      setTrialBusy(false)
+      setBusy(false)
     }
   }
 
-  const cancelConsumerTrial = async () => {
-    if (!trialId) return
-    setTrialBusy(true)
+  const requestPublish = () => {
+    if (formBlocked || busy) return
+    if (studio.remote_managed) {
+      onRequestConfirm({
+        title: '确认发布客户端客服至远端生产环境',
+        description: `确认将当前客户端客服配置（${draftKbIds.length} 个知识库、最大 ${draftMaxIterations} 轮工具迭代）发布到【${targetLabel}】生产环境？发布后将原子切换至原生引擎，随时可通过恢复历史版本回滚。`,
+        confirmLabel: '确认发布',
+        action: executePublish,
+      })
+      return
+    }
+    void executePublish()
+  }
+
+  const startPreview = async () => {
+    if (!question.trim() || formBlocked) return
+    setPreviewBusy(true)
+    setPreviewError('')
+    setPreviewSummary('')
+    setPreviewTools([])
+    setPreviewLimitations('')
+    setPreviewStatus('queued')
     try {
-      await manage('trial-cancel', { app_id: app.app_id, trial_id: trialId })
-      setTrialId('')
-      setTrialResultText('预览已停止')
+      const payload: Record<string, unknown> = {
+        app_id: studio.app_id,
+        instruction: draftInstruction,
+        maximum_iterations: draftMaxIterations,
+        knowledge_base_ids: draftKbIds,
+        live_order_status: draftLiveOrderStatus,
+        live_billing_record: draftLiveBillingRecord,
+        question: question.trim(),
+      }
+      if (orderNo.trim()) payload.order_no = orderNo.trim()
+      const res = (await manage('consumer-studio-preview', payload)) as PreviewPayload
+      if (!res.trial_id) throw new Error('预览服务未返回有效的试运行编号')
+      setPreviewStatus(res.status || 'running')
+      setTrialId(res.trial_id)
     } catch (e) {
-      setTrialResultText(e instanceof Error ? e.message : '停止预览失败，请重试')
+      setPreviewStatus('')
+      setPreviewError(e instanceof Error ? e.message : '预览未能开始')
     } finally {
-      setTrialBusy(false)
+      setPreviewBusy(false)
+    }
+  }
+
+  const cancelPreview = async () => {
+    if (!trialId) return
+    setPreviewBusy(true)
+    try {
+      await manage('trial-cancel', { app_id: studio.app_id, trial_id: trialId })
+      setTrialId('')
+      setPreviewStatus('cancelled')
+      setPreviewError('预览已停止')
+    } catch (e) {
+      setPreviewError(e instanceof Error ? e.message : '停止预览失败，请重试')
+    } finally {
+      setPreviewBusy(false)
     }
   }
 
@@ -1721,209 +2019,610 @@ function ConsumerStudioWorkspace({
         variant="elevated"
         aria-label="客户端客服状态与发布栏"
         data-aiops-studio-entry="consumer"
-        data-aiops-app={app.app_id}
-        data-aiops-environment={app.environment}
+        data-aiops-app={studio.app_id}
+        data-aiops-environment={studio.environment}
+        data-aiops-engine={engine || 'unassigned'}
         className="flex flex-col gap-3 rounded-2xl p-5"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               {envBadge && (
                 <span
                   data-aiops-env-badge="true"
                   className={
-                    remoteManaged
+                    studio.remote_managed
                       ? 'inline-flex items-center rounded-full border border-state-warning-active/40 bg-components-badge-bg-orange-soft px-2.5 py-0.5 system-xs-medium text-text-warning'
                       : 'inline-flex items-center rounded-full border border-divider-subtle bg-background-section-burn px-2.5 py-0.5 system-xs-medium text-text-secondary'
                   }
                 >
-                  {remoteManaged ? `远端生产 · ${envBadge}` : envBadge}
+                  {studio.remote_managed ? `远端生产 · ${envBadge}` : envBadge}
                 </span>
               )}
               <h2 className="system-lg-semibold text-text-primary">
-                {app.agent_name || `${app.tenant_name || app.tenant_id} · 客户端客服`}
+                {app?.agent_name || `${studio.tenant_name || studio.tenant_id} · 客户端客服`}
               </h2>
               <span
+                data-aiops-engine-badge="true"
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                  engine === 'native'
+                    ? 'bg-components-badge-bg-blue-light-soft text-text-accent'
+                    : engine === 'dify'
+                      ? 'bg-components-badge-bg-orange-soft text-text-warning'
+                      : 'bg-components-badge-bg-gray-soft text-text-secondary'
+                }`}
+              >
+                <StatusDot
+                  status={engine === 'native' ? 'normal' : engine === 'dify' ? 'warning' : 'default'}
+                  size="small"
+                />
+                {engine === 'native'
+                  ? '原生引擎'
+                  : engine === 'dify'
+                    ? 'Dify 兼容引擎'
+                    : '待发布（原生引擎）'}
+              </span>
+              <span
                 className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                  channel === 'connected'
+                  studio.channel === 'connected'
                     ? 'bg-components-badge-bg-green-soft text-text-success'
                     : 'bg-components-badge-bg-orange-soft text-text-warning'
                 }`}
               >
-                {channel === 'connected' ? '渠道已接入' : channelNote || 'AI 已准备，渠道待接入'}
+                {studio.channel === 'connected'
+                  ? '渠道已接入'
+                  : studio.channel_note || 'AI 已准备，渠道待接入'}
               </span>
+              {dirty && (
+                <span
+                  role="status"
+                  data-aiops-dirty="true"
+                  className="inline-flex items-center gap-1 rounded-full border border-state-warning-active/50 bg-components-badge-bg-orange-soft px-2.5 py-0.5 system-xs-medium text-text-warning"
+                >
+                  <StatusDot status="warning" size="small" />
+                  有未发布修改
+                </span>
+              )}
             </div>
             <p className="system-xs-regular text-text-tertiary">
-              {model || '平台默认模型'} · {published && versionNo ? `正式 V${versionNo}` : '尚未发布'} ·
-              修订 #{routeRevision}
+              {studio.model || '平台默认模型'} ·{' '}
+              {studio.published && studio.version_no ? `正式 V${studio.version_no}` : '尚未发布'} ·
+              修订 #{studio.route_revision}
             </p>
-            {!published && status?.live_app_id && (
-              <p className="system-xs-medium text-text-warning">
-                当前客户端仍使用另一应用的正式 V{status.live_version_no}；发布成功后才切换到本应用。
-              </p>
-            )}
+            <p className="system-xs-regular text-text-secondary">
+              {engine === 'dify'
+                ? '双引擎兼容：发布新版即原子切换至原生引擎（零 Dify 外呼）；恢复历史版本可秒级切回旧引擎。'
+                : '双引擎兼容：当前版本由网关原生引擎执行；可通过「版本操作 → 恢复历史版本」秒级切回历史版本（含旧引擎版本）。'}
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <a
-              href={`/app/${encodeURIComponent(app.app_id)}/workflow`}
-              className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-full border border-divider-accent bg-state-accent-hover px-3 text-[12px] font-medium text-text-accent transition-opacity hover:opacity-90"
+            {dirty && (
+              <Button
+                variant="ghost"
+                size="small"
+                disabled={busy}
+                onClick={() => {
+                  applyStudioSnapshot(studio)
+                  setStatusMessage('已还原为当前已发布配置')
+                }}
+              >
+                放弃未发布改动
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="small"
+              className="rounded-full!"
+              disabled={busy || formBlocked}
+              onClick={requestPublish}
             >
-              <span aria-hidden="true" className="i-ri-flow-chart size-3.5" />
-              打开工作流画布
-            </a>
+              <span aria-hidden="true" className="i-ri-rocket-2-line size-3.5" />
+              {busy ? '发布中…' : '发布到客户端客服'}
+            </Button>
             <VersionActionsMenu
-              appId={app.app_id}
-              revision={routeRevision}
-              published={published}
-              remoteManaged={remoteManaged}
+              appId={studio.app_id}
+              revision={studio.route_revision}
+              published={studio.published}
+              remoteManaged={studio.remote_managed}
               targetLabel={targetLabel}
-              busy={versionBusy}
-              onBusyChange={setVersionBusy}
-              onMessage={setVersionMessage}
-              onChanged={loadConsumerState}
+              busy={busy}
+              onBusyChange={setBusy}
+              onMessage={setStatusMessage}
+              onChanged={loadStudio}
               onRequestConfirm={onRequestConfirm}
             />
           </div>
         </div>
 
-        {versionMessage && (
-          <p role="status" className="border-t border-divider-subtle pt-2.5 system-xs-medium text-text-secondary">
-            {versionMessage}
-          </p>
+        {(statusMessage || hasLegacyCanvas) && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-divider-subtle pt-3">
+            {hasLegacyCanvas ? (
+              <details className="system-xs-regular text-text-tertiary">
+                <summary className="cursor-pointer select-none hover:text-text-secondary">
+                  兼容选项（存量 Dify 画布）
+                </summary>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <span>日常编辑与发版已完全迁入本工作台；仅排查旧版编排时按需打开：</span>
+                  <a
+                    href={`/app/${encodeURIComponent(studio.app_id)}/workflow`}
+                    className="inline-flex items-center gap-1 rounded-full border border-divider-regular bg-components-panel-bg px-2.5 py-0.5 text-[11px] font-medium text-text-secondary transition-colors hover:border-divider-deep hover:text-text-primary"
+                  >
+                    <span aria-hidden="true" className="i-ri-flow-chart size-3" />
+                    打开旧画布（兼容）
+                  </a>
+                </div>
+              </details>
+            ) : (
+              <span />
+            )}
+            {statusMessage && (
+              <span role="status" className="system-xs-medium text-text-secondary">
+                {statusMessage}
+              </span>
+            )}
+          </div>
         )}
       </LiquidGlassSurface>
 
-      <div className="grid gap-4 xl:grid-cols-2 xl:items-start">
-        <LiquidGlassSurface variant="card" className="flex flex-col gap-3 rounded-2xl p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] xl:items-start">
+        <div className="flex flex-col gap-4">
+          <LiquidGlassSurface variant="card" className="flex flex-col gap-3 rounded-2xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="system-md-semibold text-text-primary">客服系统指令</h3>
+                <p className="system-xs-regular text-text-tertiary">
+                  控制客户端客服的语气、回答范围与工具使用约束；可先在右侧使用未发布草稿直接预览。
+                </p>
+              </div>
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  instructionTooLong ? 'text-text-destructive' : 'text-text-tertiary'
+                }`}
+              >
+                {draftInstruction.length} / {MAX_PROMPT_LENGTH}
+              </span>
+            </div>
+            <Textarea
+              aria-label="客户端客服系统指令"
+              value={draftInstruction}
+              onChange={(e) => setDraftInstruction(e.target.value)}
+              rows={10}
+              placeholder="输入客户端客服系统指令与只读回答规则…"
+              className="font-mono text-[13px] leading-relaxed"
+            />
+            {instructionEmpty && (
+              <p role="alert" className="system-xs-medium text-text-warning">
+                客服系统指令不能为空，请填写后再预览或发布。
+              </p>
+            )}
+            {instructionTooLong && (
+              <p role="alert" className="system-xs-medium text-text-destructive">
+                客服系统指令已超过 {MAX_PROMPT_LENGTH} 字符上限，请精简后再发布。
+              </p>
+            )}
+          </LiquidGlassSurface>
+
+          <LiquidGlassSurface variant="card" className="flex flex-col gap-4 rounded-2xl p-5">
             <div>
-              <h3 className="system-md-semibold text-text-primary">租户知识库对客授权</h3>
+              <h3 className="system-md-semibold text-text-primary">开场白与预设问题</h3>
               <p className="system-xs-regular text-text-tertiary">
-                关闭会立即停止客户端检索该库；如需调整客服提示词或应用选库，请点击上方「打开工作流画布」。
+                配置小程序/客户端首次进入客服窗口时的欢迎语与快捷提问列表。
               </p>
             </div>
-            <Button
-              variant="secondary"
-              size="small"
-              disabled={loadingKb || kbBusy}
-              onClick={() => void loadConsumerState()}
-            >
-              刷新列表
-            </Button>
-          </div>
+            <div className="flex flex-col gap-1">
+              <label htmlFor="consumer-opening-statement" className="system-xs-medium text-text-secondary">
+                开场白
+              </label>
+              <Textarea
+                id="consumer-opening-statement"
+                aria-label="客服开场白"
+                value={draftOpening}
+                onChange={(e) => setDraftOpening(e.target.value)}
+                rows={2}
+                maxLength={2000}
+                placeholder="例如：您好，我是充电智能客服，可以帮您查询充电操作指引、订单状态与费用明细。"
+              />
+            </div>
 
-          {loadingKb ? (
-            <p role="status" className="system-sm-regular text-text-tertiary">
-              正在读取知识库授权…
-            </p>
-          ) : !libraries.length ? (
-            <p className="system-sm-regular text-text-tertiary">当前客户暂无知识库</p>
-          ) : (
             <div className="flex flex-col gap-2">
-              {libraries.map((row) => (
-                <label
-                  key={row.id}
-                  className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-divider-regular bg-components-panel-bg/80 px-3.5 py-2.5 transition-colors hover:border-divider-deep"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Checkbox
-                      aria-label={`允许对客：${row.name}`}
-                      checked={row.allowed}
-                      disabled={kbBusy}
-                      onCheckedChange={(checked) => void toggleKnowledgeAccess(row.id, checked)}
-                    />
-                    <span className="system-sm-medium text-text-primary">{row.name}</span>
-                  </span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                      row.allowed
-                        ? 'bg-components-badge-bg-green-soft text-text-success'
-                        : 'bg-components-badge-bg-gray-soft text-text-tertiary'
-                    }`}
-                  >
-                    {row.allowed ? '已允许对客' : '未授权'}
-                  </span>
-                </label>
-              ))}
-            </div>
-          )}
-
-          {kbMessage && (
-            <p role="status" aria-label="知识授权结果" className="system-xs-medium text-text-secondary">
-              {kbMessage}
-            </p>
-          )}
-        </LiquidGlassSurface>
-
-        <LiquidGlassSurface variant="elevated" className="flex flex-col gap-3 rounded-2xl p-5">
-          <div>
-            <h3 className="system-md-semibold text-text-primary">客户端客服预览</h3>
-            <p className="system-xs-regular text-text-tertiary">
-              使用当前草稿或正式版本验证客服问答与知识检索效果
-            </p>
-          </div>
-
-          {remoteManaged ? (
-            <div
-              role="status"
-              aria-label="客服预览结果"
-              className="rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3.5 system-sm-regular text-text-secondary"
-            >
-              跨环境管理模式：支持管理知识库授权及撤回/恢复至 {envBadge || app.environment}{' '}
-              生产；带真实业务订单的预览验证请在该业务环境内或「环境与租户 → 验证」中执行。
-            </div>
-          ) : (
-            <>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="consumer-preview-question" className="system-xs-medium text-text-secondary">
-                  问题
-                </label>
-                <Textarea
-                  id="consumer-preview-question"
-                  aria-label="客服预览问题"
-                  value={question}
-                  onChange={(e) => setQuestion(e.target.value)}
-                  disabled={trialBusy || !!trialId}
-                  maxLength={4000}
-                  rows={3}
-                  placeholder="输入客户常见咨询问题…"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="consumer-preview-order" className="system-xs-medium text-text-secondary">
-                  订单号（查单时填写）
-                </label>
-                <Input
-                  id="consumer-preview-order"
-                  aria-label="客服预览订单号"
-                  value={orderNo}
-                  onChange={(e) => setOrderNo(e.target.value)}
-                  disabled={trialBusy || !!trialId}
-                  maxLength={64}
-                />
-              </div>
-              <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="system-xs-medium text-text-secondary">
+                  预设问题（{cleanedDraftQuestions.length} / {MAX_SUGGESTED_QUESTIONS}）
+                </span>
                 <Button
-                  variant={trialId ? 'secondary' : 'primary'}
-                  tone={trialId ? 'destructive' : 'default'}
+                  variant="secondary"
                   size="small"
-                  className="rounded-full!"
-                  disabled={trialBusy || (!trialId && !question.trim())}
-                  onClick={() => void (trialId ? cancelConsumerTrial() : startConsumerTrial())}
+                  disabled={busy || draftQuestions.length >= MAX_SUGGESTED_QUESTIONS}
+                  onClick={() => setDraftQuestions((prev) => [...prev, ''])}
                 >
-                  {trialId ? '停止预览' : '开始预览'}
+                  <span aria-hidden="true" className="i-ri-add-line size-3.5" />
+                  添加预设问题
                 </Button>
               </div>
-              <div
-                role="status"
-                aria-label="客服预览结果"
-                className="min-h-28 max-h-72 overflow-y-auto rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3 system-sm-regular whitespace-pre-wrap text-text-secondary"
-              >
-                {trialResultText || '输入问题后点击「开始预览」查看客户端客服回复。'}
+              {!draftQuestions.length ? (
+                <p className="system-xs-regular text-text-tertiary">
+                  尚未设置预设问题，可点击上方按钮添加常见问题快捷入口。
+                </p>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {draftQuestions.map((item, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <Input
+                        aria-label={`预设问题 ${idx + 1}`}
+                        value={item}
+                        maxLength={200}
+                        placeholder={`输入预设问题 ${idx + 1}`}
+                        onChange={(e) => {
+                          const nextVal = e.target.value
+                          setDraftQuestions((prev) =>
+                            prev.map((q, i) => (i === idx ? nextVal : q)),
+                          )
+                        }}
+                      />
+                      <Button
+                        variant="ghost"
+                        tone="destructive"
+                        size="small"
+                        aria-label={`删除预设问题 ${idx + 1}`}
+                        onClick={() =>
+                          setDraftQuestions((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                      >
+                        删除
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </LiquidGlassSurface>
+
+          <LiquidGlassSurface variant="card" className="flex flex-col gap-4 rounded-2xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="system-md-semibold text-text-primary">推理上限与业务能力开关</h3>
+                <p className="system-xs-regular text-text-tertiary">
+                  所有能力均严格限制为当前登录用户本人范围的只读查询，绝不执行退款、停充或改单。
+                </p>
               </div>
-            </>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-divider-regular bg-components-panel-bg/80 p-3.5">
+              <div>
+                <label
+                  htmlFor="consumer-max-iterations"
+                  className="system-sm-semibold text-text-primary"
+                >
+                  最大工具迭代次数
+                </label>
+                <p className="system-xs-regular text-text-tertiary">
+                  单轮问答允许模型调用工具的最大步数（范围 {MIN_CONSUMER_ITERATIONS}–
+                  {MAX_CONSUMER_ITERATIONS}）
+                </p>
+              </div>
+              <div className="w-24">
+                <Input
+                  id="consumer-max-iterations"
+                  aria-label="最大迭代次数"
+                  type="number"
+                  min={MIN_CONSUMER_ITERATIONS}
+                  max={MAX_CONSUMER_ITERATIONS}
+                  step={1}
+                  value={Number.isNaN(draftMaxIterations) ? '' : String(draftMaxIterations)}
+                  onChange={(e) => {
+                    const parsed = Number.parseInt(e.target.value, 10)
+                    setDraftMaxIterations(Number.isNaN(parsed) ? 0 : parsed)
+                  }}
+                />
+              </div>
+            </div>
+            {iterationsInvalid && (
+              <p role="alert" className="system-xs-medium text-text-destructive">
+                最大迭代次数必须为 {MIN_CONSUMER_ITERATIONS} 至 {MAX_CONSUMER_ITERATIONS} 的整数。
+              </p>
+            )}
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <label
+                className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3.5 transition-colors ${
+                  draftLiveOrderStatus
+                    ? 'border-divider-accent bg-state-accent-hover/40'
+                    : 'border-divider-regular bg-components-panel-bg/80 hover:border-divider-deep'
+                }`}
+              >
+                <Checkbox
+                  aria-label="启用本人实时充电与订单状态查询"
+                  checked={draftLiveOrderStatus}
+                  disabled={busy}
+                  onCheckedChange={(checked) => setDraftLiveOrderStatus(checked)}
+                  className="mt-0.5"
+                />
+                <div className="space-y-1">
+                  <div className="system-sm-semibold text-text-primary">本人实时充电/订单状态</div>
+                  <p className="text-[11px] leading-4 text-text-secondary">
+                    允许查询登录用户本人名下的实时充电状态、停充状态与近期订单列表。
+                  </p>
+                </div>
+              </label>
+
+              <label
+                className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3.5 transition-colors ${
+                  draftLiveBillingRecord
+                    ? 'border-divider-accent bg-state-accent-hover/40'
+                    : 'border-divider-regular bg-components-panel-bg/80 hover:border-divider-deep'
+                }`}
+              >
+                <Checkbox
+                  aria-label="启用本人订单费用与账务查询"
+                  checked={draftLiveBillingRecord}
+                  disabled={busy}
+                  onCheckedChange={(checked) => setDraftLiveBillingRecord(checked)}
+                  className="mt-0.5"
+                />
+                <div className="space-y-1">
+                  <div className="system-sm-semibold text-text-primary">本人订单费用与账务</div>
+                  <p className="text-[11px] leading-4 text-text-secondary">
+                    允许只读查询登录用户本人的电费、服务费、分时明细、优惠与退款记录。
+                  </p>
+                </div>
+              </label>
+            </div>
+          </LiquidGlassSurface>
+
+          <LiquidGlassSurface variant="card" className="flex flex-col gap-3 rounded-2xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="system-md-semibold text-text-primary">对客知识库授权与本应用选库</h3>
+                <p className="system-xs-regular text-text-tertiary">
+                  仅开启「允许对客」的知识库可被本应用选用；关闭对客授权会立即停止所有客户端检索该库。
+                </p>
+              </div>
+              <Button
+                variant="secondary"
+                size="small"
+                disabled={loading || kbBusy || busy}
+                onClick={() => void loadStudio()}
+              >
+                刷新列表
+              </Button>
+            </div>
+
+            {!libraries.length ? (
+              <p className="system-sm-regular text-text-tertiary">当前客户暂无知识库</p>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {libraries.map((row) => {
+                  const selected = draftKbIds.includes(row.id)
+                  const selectDisabled = busy || (!row.allowed && !selected)
+                  return (
+                    <div
+                      key={row.id}
+                      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
+                        selected && !row.allowed
+                          ? 'border-state-destructive-border bg-state-destructive-hover/40'
+                          : selected
+                            ? 'border-divider-accent bg-state-accent-hover/35'
+                            : 'border-divider-regular bg-components-panel-bg/80'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="system-sm-medium text-text-primary">{row.name}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                              row.allowed
+                                ? 'bg-components-badge-bg-green-soft text-text-success'
+                                : 'bg-components-badge-bg-gray-soft text-text-tertiary'
+                            }`}
+                          >
+                            {row.allowed ? '已允许对客' : '未授权对客'}
+                          </span>
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-text-tertiary">
+                          {row.id}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4">
+                        <label
+                          className={`inline-flex items-center gap-1.5 system-xs-medium ${
+                            selectDisabled
+                              ? 'cursor-not-allowed text-text-quaternary'
+                              : 'cursor-pointer text-text-primary'
+                          }`}
+                        >
+                          <Checkbox
+                            aria-label={`本应用选用：${row.name}`}
+                            checked={selected}
+                            disabled={selectDisabled}
+                            onCheckedChange={(checked) => toggleKbSelected(row.id, checked)}
+                          />
+                          <span>本应用选用</span>
+                        </label>
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 system-xs-medium text-text-secondary">
+                          <Checkbox
+                            aria-label={`允许对客：${row.name}`}
+                            checked={row.allowed}
+                            disabled={kbBusy || busy}
+                            onCheckedChange={(checked) => void toggleKnowledgeAccess(row.id, checked)}
+                          />
+                          <span>允许对客</span>
+                        </label>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            {orphanSelectedKbs.map((id, idx) => (
+              <div
+                key={id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-state-warning-active/40 bg-components-badge-bg-orange-soft/60 px-3 py-2"
+              >
+                <span className="system-xs-medium text-text-warning">
+                  已失效的知识库引用 {idx + 1}（{id}）
+                </span>
+                <Button
+                  variant="secondary"
+                  size="small"
+                  disabled={busy}
+                  onClick={() => toggleKbSelected(id, false)}
+                >
+                  移除失效引用
+                </Button>
+              </div>
+            ))}
+
+            {invalidSelectedKbs.length > 0 && (
+              <p role="alert" className="system-xs-medium text-text-destructive">
+                存在未授权对客或已失效的知识库引用，请先开启对客授权或取消选用后再预览与发布。
+              </p>
+            )}
+            {tooManyKbs && (
+              <p role="alert" className="system-xs-medium text-text-destructive">
+                单应用最多同时选用 {MAX_KNOWLEDGE_BASES} 个知识库。
+              </p>
+            )}
+            {!invalidSelectedKbs.length && !draftKbIds.length && libraries.length > 0 && (
+              <p className="system-xs-regular text-text-warning">
+                当前未勾选任何知识库；若需知识库问答检索，请勾选至少 1 个已允许对客的知识库。
+              </p>
+            )}
+            {kbMessage && (
+              <p role="status" aria-label="知识授权结果" className="system-xs-medium text-text-secondary">
+                {kbMessage}
+              </p>
+            )}
+          </LiquidGlassSurface>
+        </div>
+
+        <LiquidGlassSurface
+          as="section"
+          variant="elevated"
+          aria-label="客户端客服原生预览"
+          className="flex flex-col gap-3 rounded-2xl p-5"
+        >
+          <div className="flex items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="aiops-glass-pill flex size-8 items-center justify-center rounded-xl text-text-success"
+            >
+              <span className="i-ri-chat-check-line size-4" />
+            </span>
+            <div>
+              <h3 className="system-md-semibold text-text-primary">站内原生客服预览</h3>
+              <p className="system-xs-regular text-text-tertiary">
+                直接使用当前表单草稿（指令、选库与能力开关）执行原生只读试运行
+              </p>
+            </div>
+          </div>
+
+          {studio.remote_managed && (
+            <p className="rounded-xl border border-divider-subtle bg-background-section-burn/55 px-3 py-2 system-xs-regular text-text-secondary">
+              跨环境提示：将以当前表单草稿执行原生预览；涉及客户机实单验收时请同步在目标环境复核。
+            </p>
           )}
+
+          <div className="flex flex-col gap-1">
+            <label htmlFor="consumer-preview-question" className="system-xs-medium text-text-secondary">
+              测试问题
+            </label>
+            <Textarea
+              id="consumer-preview-question"
+              aria-label="客服预览问题"
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              disabled={previewBusy || !!trialId}
+              maxLength={4000}
+              rows={4}
+              placeholder="输入客户常见咨询问题，例如：充电枪拔不出来怎么处理？或查询最近一笔订单费用"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label htmlFor="consumer-preview-order" className="system-xs-medium text-text-secondary">
+              订单号（可选，查单时填写）
+            </label>
+            <Input
+              id="consumer-preview-order"
+              aria-label="客服预览订单号"
+              value={orderNo}
+              onChange={(e) => setOrderNo(e.target.value)}
+              disabled={previewBusy || !!trialId}
+              maxLength={64}
+              placeholder="输入授权范围内的测试订单号"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant={trialId ? 'secondary' : 'primary'}
+              tone={trialId ? 'destructive' : 'default'}
+              size="medium"
+              className="rounded-full!"
+              disabled={previewBusy || (!trialId && (!question.trim() || formBlocked))}
+              onClick={() => void (trialId ? cancelPreview() : startPreview())}
+            >
+              <span
+                aria-hidden="true"
+                className={trialId ? 'i-ri-stop-circle-line size-4' : 'i-ri-send-plane-line size-4'}
+              />
+              {trialId ? '停止预览' : previewBusy ? '提交中…' : '开始预览'}
+            </Button>
+            {trialId && (
+              <span role="status" className="inline-flex items-center gap-1.5 system-xs-medium text-text-accent">
+                <StatusDot status="normal" size="small" />
+                预览进行中（{operatorReasonLabel(previewStatus || 'running')}）…
+              </span>
+            )}
+          </div>
+
+          {previewError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-state-destructive-border bg-state-destructive-hover/85 p-3 system-sm-medium text-text-destructive"
+            >
+              {previewError}
+            </div>
+          )}
+
+          <div
+            role="status"
+            aria-label="客服预览结果"
+            className="flex min-h-36 flex-col gap-3 rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3.5 system-sm-regular text-text-primary"
+          >
+            {previewSummary ? (
+              <>
+                <div className="whitespace-pre-wrap leading-relaxed">{previewSummary}</div>
+                {previewTools.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-divider-subtle pt-2.5">
+                    <span className="system-xs-medium text-text-tertiary">调用能力：</span>
+                    {previewTools.map((tool) => (
+                      <span
+                        key={tool}
+                        className="rounded-md bg-components-badge-bg-blue-light-soft px-2 py-0.5 text-[11px] font-medium text-text-accent"
+                      >
+                        {tool}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {previewLimitations && (
+                  <p className="rounded-lg bg-components-panel-bg/80 p-2.5 system-xs-regular text-text-secondary">
+                    说明：{previewLimitations}
+                  </p>
+                )}
+              </>
+            ) : (
+              <p className="system-xs-regular text-text-tertiary">
+                {trialId
+                  ? '正在等待原生客服执行器返回预览结果…'
+                  : '输入测试问题后点击「开始预览」，将基于当前未发布草稿展示原生回复与调用能力。'}
+              </p>
+            )}
+          </div>
         </LiquidGlassSurface>
       </div>
     </div>

@@ -16,6 +16,7 @@ const baseApps = [
     route_revision: 5,
     remote_managed: false,
     model: 'qwen-plus',
+    engine: 'node',
     workspace_id: 'ws-41',
     native_managed: true,
     channel: 'connected',
@@ -34,6 +35,7 @@ const baseApps = [
     route_revision: 9,
     remote_managed: false,
     model: 'qwen-max',
+    engine: 'dify',
     workspace_id: 'ws-41',
     native_managed: false,
     channel: 'connected',
@@ -52,12 +54,42 @@ const baseApps = [
     route_revision: 2,
     remote_managed: true,
     model: 'qwen-plus',
+    engine: 'node',
     workspace_id: null,
     native_managed: true,
     channel: 'connected',
     channel_note: null,
   },
 ]
+
+const baseConsumerStudio = {
+  managed: true,
+  app_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  environment: '41',
+  environment_name: '主环境 41',
+  tenant_id: '1001',
+  tenant_name: '趋视自营',
+  remote_managed: false,
+  native_managed: false,
+  engine: 'dify',
+  published: true,
+  version_no: 4,
+  route_revision: 9,
+  instruction: '你是趋视客户端只读充电客服，仅按知识库与本人订单证据作答。',
+  opening_statement: '您好，欢迎咨询趋视充电客服！',
+  suggested_questions: ['如何扫码启动充电？', '如何查看充电费用明细？'],
+  maximum_iterations: 5,
+  knowledge_base_ids: ['kb-faq'],
+  live_order_status: true,
+  live_billing_record: true,
+  available_knowledge_bases: [
+    { id: 'kb-faq', name: '趋视常见问答库', allowed: true },
+    { id: 'kb-promo', name: '活动说明库', allowed: false },
+  ],
+  model: 'qwen-max',
+  channel: 'connected',
+  channel_note: null,
+}
 
 const baseOperatorStudio = {
   managed: true,
@@ -224,7 +256,7 @@ describe('AgentStudio', () => {
     // 双端目录与默认选中管家端加载完成
     await waitFor(() => {
       expect(screen.getByText('趋视管家')).toBeTruthy()
-      expect(screen.getByRole('button', { name: /客户端客服/ })).toBeTruthy()
+      expect(screen.getByRole('button', { name: /客户端客服.*正式 V4/ })).toBeTruthy()
       expect(screen.getByLabelText('管家 SOP 系统提示词')).toBeTruthy()
     })
 
@@ -532,8 +564,13 @@ describe('AgentStudio', () => {
     })
   })
 
-  it('manages consumer knowledge access, workflow link, and consumer draft preview in the same console', async () => {
+  it('manages consumer native form, KB auth/selection linkage, publish to native engine, preview, and version rollback', async () => {
     const calls: { action: string; payload: Record<string, unknown> }[] = []
+    let currentConsumer = {
+      ...baseConsumerStudio,
+      available_knowledge_bases: baseConsumerStudio.available_knowledge_bases.map((k) => ({ ...k })),
+    }
+
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
@@ -547,37 +584,54 @@ describe('AgentStudio', () => {
         if (action === 'operator-studio') {
           return new Response(JSON.stringify(baseOperatorStudio), { status: 200 })
         }
-        if (action === 'status') {
-          return new Response(
-            JSON.stringify({
-              managed: true,
-              entry: 'consumer',
-              published: true,
-              version_no: 4,
-              route_revision: 9,
-              model: 'qwen-max',
-              channel: 'connected',
-            }),
-            { status: 200 },
-          )
-        }
-        if (action === 'knowledge') {
-          return new Response(
-            JSON.stringify({
-              libraries: [
-                { id: 'kb-faq', name: '趋视常见问答库', allowed: true },
-                { id: 'kb-promo', name: '活动说明库', allowed: false },
-              ],
-            }),
-            { status: 200 },
-          )
+        if (action === 'consumer-studio') {
+          return new Response(JSON.stringify(currentConsumer), { status: 200 })
         }
         if (action === 'knowledge-access') {
+          currentConsumer = {
+            ...currentConsumer,
+            available_knowledge_bases: currentConsumer.available_knowledge_bases.map((row) =>
+              row.id === body.knowledge_base_id ? { ...row, allowed: Boolean(body.allowed) } : row,
+            ),
+          }
           return new Response(JSON.stringify({ ok: true }), { status: 200 })
         }
-        if (action === 'trial') {
+        if (action === 'consumer-studio-publish') {
+          currentConsumer = {
+            ...currentConsumer,
+            engine: 'native',
+            published: true,
+            version_no: 5,
+            route_revision: 10,
+            instruction: String(body.instruction),
+            opening_statement: String(body.opening_statement || ''),
+            suggested_questions: (body.suggested_questions as string[]) || [],
+            maximum_iterations: Number(body.maximum_iterations),
+            knowledge_base_ids: (body.knowledge_base_ids as string[]) || [],
+            live_order_status: Boolean(body.live_order_status),
+            live_billing_record: Boolean(body.live_billing_record),
+          }
           return new Response(
-            JSON.stringify({ trial_id: 'tr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }),
+            JSON.stringify({
+              app_id: currentConsumer.app_id,
+              engine: 'native',
+              version_no: 5,
+              route_revision: 10,
+              published: true,
+              instruction: currentConsumer.instruction,
+              opening_statement: currentConsumer.opening_statement,
+              suggested_questions: currentConsumer.suggested_questions,
+              maximum_iterations: currentConsumer.maximum_iterations,
+              knowledge_base_ids: currentConsumer.knowledge_base_ids,
+              live_order_status: currentConsumer.live_order_status,
+              live_billing_record: currentConsumer.live_billing_record,
+            }),
+            { status: 200 },
+          )
+        }
+        if (action === 'consumer-studio-preview') {
+          return new Response(
+            JSON.stringify({ trial_id: 'tr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', status: 'running' }),
             { status: 200 },
           )
         }
@@ -585,10 +639,30 @@ describe('AgentStudio', () => {
           return new Response(
             JSON.stringify({
               status: 'completed',
-              result: { report: { summary: '客服预览答复：支持微信与支付宝扫码充电。' } },
+              result: {
+                report: {
+                  summary: '原生客服预览答复：支持微信与支付宝扫码充电。',
+                  evidence_tools: ['knowledge'],
+                },
+              },
             }),
             { status: 200 },
           )
+        }
+        if (action === 'versions') {
+          return new Response(JSON.stringify({ versions: [5, 4, 3] }), { status: 200 })
+        }
+        if (action === 'version') {
+          if (body.version_no === 4) {
+            currentConsumer = {
+              ...currentConsumer,
+              engine: 'dify',
+              version_no: 4,
+              route_revision: 11,
+              published: true,
+            }
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
         }
         return new Response(JSON.stringify({}), { status: 200 })
       }),
@@ -597,24 +671,29 @@ describe('AgentStudio', () => {
     render(<AgentStudio />)
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /客户端客服/ })).toBeTruthy()
+      expect(screen.getByRole('button', { name: /客户端客服.*正式 V4/ })).toBeTruthy()
     })
 
     // 切换至客户端客服卡片
-    fireEvent.click(screen.getByRole('button', { name: /客户端客服/ }))
+    fireEvent.click(screen.getByRole('button', { name: /客户端客服.*正式 V4/ }))
 
     await waitFor(() => {
-      expect(screen.getByText('租户知识库对客授权')).toBeTruthy()
+      expect(screen.getByText('Dify 兼容引擎')).toBeTruthy()
+      expect(screen.getByLabelText('客户端客服系统指令')).toBeTruthy()
       expect(screen.getByText('趋视常见问答库')).toBeTruthy()
     })
+    expect(screen.queryByText('有未发布修改')).toBeNull()
 
-    // 工作流画布按需外链
-    const canvasLink = screen.getByRole('link', { name: /打开工作流画布/ })
-    expect(canvasLink.getAttribute('href')).toBe(
+    // UUID 存量应用保留低优先级折叠兼容旧画布入口
+    const legacyLink = screen.getByRole('link', { name: /打开旧画布（兼容）/ })
+    expect(legacyLink.getAttribute('href')).toBe(
       '/app/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/workflow',
     )
 
-    // 授权知识库开关
+    // 1. 知识库授权与选库联动：未授权时「本应用选用」禁用；开启对客授权后即可勾选
+    const promoSelect = screen.getByLabelText('本应用选用：活动说明库') as HTMLInputElement
+    expect(promoSelect.disabled).toBe(true)
+
     fireEvent.click(screen.getByLabelText('允许对客：活动说明库'))
     await waitFor(() => {
       expect(
@@ -625,15 +704,230 @@ describe('AgentStudio', () => {
             c.payload.allowed === true,
         ),
       ).toBe(true)
+      expect((screen.getByLabelText('本应用选用：活动说明库') as HTMLInputElement).disabled).toBe(
+        false,
+      )
     })
 
-    // 客户端草稿预览
+    fireEvent.click(screen.getByLabelText('本应用选用：活动说明库'))
+
+    // 2. 编辑表单字段（指令、开场白、预设问题增删、迭代上限、业务能力开关）触发 dirty
+    fireEvent.change(screen.getByLabelText('客户端客服系统指令'), {
+      target: { value: '你是趋视原生引擎充电客服 v5，严格遵守只读边界。' },
+    })
+    fireEvent.change(screen.getByLabelText('客服开场白'), {
+      target: { value: '您好，欢迎体验原生充电客服！' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '删除预设问题 2' }))
+    fireEvent.click(screen.getByRole('button', { name: /添加预设问题/ }))
+    fireEvent.change(screen.getByLabelText('预设问题 2'), {
+      target: { value: '充电枪拔不出怎么办？' },
+    })
+    fireEvent.change(screen.getByLabelText('最大迭代次数'), {
+      target: { value: '6' },
+    })
+    fireEvent.click(screen.getByLabelText('启用本人订单费用与账务查询'))
+
+    expect(screen.getByText('有未发布修改')).toBeTruthy()
+
+    // 3. 使用未发布草稿发起站内原生客服预览
     fireEvent.change(screen.getByLabelText('客服预览问题'), {
       target: { value: '支持哪些支付方式？' },
     })
-    fireEvent.click(screen.getByRole('button', { name: '开始预览' }))
+    fireEvent.click(screen.getByRole('button', { name: /开始预览/ }))
     await waitFor(() => {
-      expect(screen.getByText('客服预览答复：支持微信与支付宝扫码充电。')).toBeTruthy()
+      expect(screen.getByText('原生客服预览答复：支持微信与支付宝扫码充电。')).toBeTruthy()
+    })
+    const previewCall = calls.find((c) => c.action === 'consumer-studio-preview')
+    expect(previewCall?.payload).toMatchObject({
+      app_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      instruction: '你是趋视原生引擎充电客服 v5，严格遵守只读边界。',
+      maximum_iterations: 6,
+      knowledge_base_ids: ['kb-faq', 'kb-promo'],
+      live_order_status: true,
+      live_billing_record: false,
+      question: '支持哪些支付方式？',
+    })
+
+    // 4. 一键发布切入原生引擎
+    fireEvent.click(screen.getByRole('button', { name: /发布到客户端客服/ }))
+    await waitFor(() => {
+      expect(screen.getByText(/正式 V5 · 原生引擎/)).toBeTruthy()
+      expect(screen.getAllByText('原生引擎').length).toBeGreaterThan(0)
+    })
+    expect(screen.queryByText('有未发布修改')).toBeNull()
+
+    const publishCall = calls.find((c) => c.action === 'consumer-studio-publish')
+    expect(publishCall?.payload).toMatchObject({
+      app_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      revision: 9,
+      instruction: '你是趋视原生引擎充电客服 v5，严格遵守只读边界。',
+      opening_statement: '您好，欢迎体验原生充电客服！',
+      suggested_questions: ['如何扫码启动充电？', '充电枪拔不出怎么办？'],
+      maximum_iterations: 6,
+      knowledge_base_ids: ['kb-faq', 'kb-promo'],
+      live_order_status: true,
+      live_billing_record: false,
+    })
+
+    // 5. 版本操作：恢复历史版本 V4 秒级切回 Dify 兼容引擎
+    fireEvent.click(screen.getByRole('button', { name: '版本操作' }))
+    fireEvent.click(screen.getByRole('button', { name: '查看历史' }))
+    await waitFor(() => {
+      expect(calls.some((c) => c.action === 'versions')).toBe(true)
+    })
+    fireEvent.click(screen.getByRole('combobox', { name: '历史版本' }))
+    fireEvent.click(screen.getByRole('option', { name: 'V4' }))
+    fireEvent.click(screen.getByRole('button', { name: '恢复所选版本' }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/历史版本 V4 已恢复/)).toBeTruthy()
+      expect(screen.getByText('Dify 兼容引擎')).toBeTruthy()
+    })
+  })
+
+  it('requires AlertDialog for remote native consumer publish, hides legacy canvas link, and cancels preview', async () => {
+    const calls: { action: string; payload: Record<string, unknown> }[] = []
+    const remoteConsumerApp = {
+      app_id: 'native-consumer-jiejia-2001',
+      environment: 'jiejia',
+      environment_name: '捷佳四轮国内充电',
+      tenant_id: '2001',
+      tenant_name: '捷佳',
+      entry: 'consumer' as const,
+      agent_name: '捷佳客服',
+      published: true,
+      version_no: 1,
+      route_revision: 3,
+      remote_managed: true,
+      model: 'qwen-max',
+      engine: 'native',
+      workspace_id: null,
+      native_managed: true,
+      channel: 'connected',
+      channel_note: null,
+    }
+    const remoteConsumerStudio = {
+      ...baseConsumerStudio,
+      app_id: 'native-consumer-jiejia-2001',
+      environment: 'jiejia',
+      environment_name: '捷佳四轮国内充电',
+      tenant_id: '2001',
+      tenant_name: '捷佳',
+      remote_managed: true,
+      native_managed: true,
+      engine: 'native',
+      version_no: 1,
+      route_revision: 3,
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        const action = String(body.action || '')
+        calls.push({ action, payload: body })
+
+        if (action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: [remoteConsumerApp] }), { status: 200 })
+        }
+        if (action === 'consumer-studio') {
+          return new Response(JSON.stringify(remoteConsumerStudio), { status: 200 })
+        }
+        if (action === 'consumer-studio-publish') {
+          return new Response(
+            JSON.stringify({
+              app_id: remoteConsumerStudio.app_id,
+              engine: 'native',
+              version_no: 2,
+              route_revision: 4,
+              published: true,
+              instruction: body.instruction,
+              opening_statement: body.opening_statement,
+              suggested_questions: body.suggested_questions,
+              maximum_iterations: body.maximum_iterations,
+              knowledge_base_ids: body.knowledge_base_ids,
+              live_order_status: body.live_order_status,
+              live_billing_record: body.live_billing_record,
+            }),
+            { status: 200 },
+          )
+        }
+        if (action === 'consumer-studio-preview') {
+          return new Response(
+            JSON.stringify({ trial_id: 'tr_dddddddddddddddddddddddddddddddd', status: 'running' }),
+            { status: 200 },
+          )
+        }
+        if (action === 'trial-result') {
+          return new Response(
+            JSON.stringify({ trial_id: body.trial_id, status: 'running' }),
+            { status: 200 },
+          )
+        }
+        if (action === 'trial-cancel') {
+          return new Response(
+            JSON.stringify({ trial_id: body.trial_id, status: 'cancelled' }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }),
+    )
+
+    render(
+      <AgentStudio
+        initialTarget={{
+          appId: 'native-consumer-jiejia-2001',
+          environment: 'jiejia',
+          tenantId: '2001',
+          entry: 'consumer',
+        }}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText(/远端生产 · 捷佳四轮国内充电/)).toBeTruthy()
+      expect(screen.getAllByText('原生引擎').length).toBeGreaterThan(0)
+    })
+
+    // 非 UUID 原生 ID 不显示旧版 Dify 画布兼容链接
+    expect(screen.queryByRole('link', { name: /打开旧画布（兼容）/ })).toBeNull()
+
+    // 远端发布先弹 AlertDialog 确认
+    fireEvent.click(screen.getByRole('button', { name: /发布到客户端客服/ }))
+    expect(screen.getByRole('alertdialog')).toBeTruthy()
+    expect(calls.some((c) => c.action === 'consumer-studio-publish')).toBe(false)
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(calls.some((c) => c.action === 'consumer-studio-publish')).toBe(false)
+
+    fireEvent.click(screen.getByRole('button', { name: /发布到客户端客服/ }))
+    fireEvent.click(screen.getByRole('button', { name: '确认发布' }))
+    await waitFor(() => {
+      expect(calls.some((c) => c.action === 'consumer-studio-publish')).toBe(true)
+      expect(screen.getByText(/正式 V2 · 原生引擎/)).toBeTruthy()
+    })
+
+    // 启动预览后支持 trial-cancel 随时停止
+    fireEvent.change(screen.getByLabelText('客服预览问题'), {
+      target: { value: '怎么开发票？' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /开始预览/ }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /停止预览/ })).toBeTruthy()
+    })
+    fireEvent.click(screen.getByRole('button', { name: /停止预览/ }))
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.action === 'trial-cancel' &&
+            c.payload.trial_id === 'tr_dddddddddddddddddddddddddddddddd',
+        ),
+      ).toBe(true)
+      expect(screen.getByText('预览已停止')).toBeTruthy()
     })
   })
 
@@ -704,7 +998,7 @@ describe('AgentStudio', () => {
       published: false,
       version_no: null,
     }
-    const requestedStatusIds: string[] = []
+    const requestedConsumerIds: string[] = []
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
@@ -719,23 +1013,18 @@ describe('AgentStudio', () => {
         if (action === 'operator-studio') {
           return new Response(JSON.stringify(baseOperatorStudio), { status: 200 })
         }
-        if (action === 'status') {
-          requestedStatusIds.push(String(body.app_id || ''))
+        if (action === 'consumer-studio') {
+          const id = String(body.app_id || '')
+          requestedConsumerIds.push(id)
           return new Response(
             JSON.stringify({
-              app_id: body.app_id,
-              managed: true,
-              entry: 'consumer',
-              published: body.app_id === liveConsumer.app_id,
-              version_no: body.app_id === liveConsumer.app_id ? 4 : null,
-              route_revision: 4,
-              channel: 'connected',
+              ...baseConsumerStudio,
+              app_id: id,
+              published: id === liveConsumer.app_id,
+              version_no: id === liveConsumer.app_id ? 4 : null,
             }),
             { status: 200 },
           )
-        }
-        if (action === 'knowledge-access') {
-          return new Response(JSON.stringify({ libraries: [] }), { status: 200 })
         }
         if (action === 'versions') {
           return new Response(JSON.stringify({ versions: [] }), { status: 200 })
@@ -765,14 +1054,57 @@ describe('AgentStudio', () => {
     const draftEl = aside.querySelector(`[title="${draftConsumer.app_id}"]`)!
     expect(Boolean(liveEl.compareDocumentPosition(draftEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
     await waitFor(() => {
-      expect(requestedStatusIds).toContain(liveConsumer.app_id)
+      expect(requestedConsumerIds).toContain(liveConsumer.app_id)
     })
     const draftBtn = draftEl.closest('button')
     expect(draftBtn).toBeTruthy()
     fireEvent.click(draftBtn!)
 
     await waitFor(() => {
-      expect(requestedStatusIds).toContain(draftConsumer.app_id)
+      expect(requestedConsumerIds).toContain(draftConsumer.app_id)
     })
+  })
+
+  it('blocks consumer publish when a selected KB loses customer access until unselected', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        const action = String(body.action || '')
+        if (action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: [baseApps[1]] }), { status: 200 })
+        }
+        if (action === 'consumer-studio') {
+          return new Response(JSON.stringify(baseConsumerStudio), { status: 200 })
+        }
+        if (action === 'knowledge-access') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    render(<AgentStudio />)
+    await waitFor(() => {
+      expect(screen.getByLabelText('允许对客：趋视常见问答库')).toBeTruthy()
+    })
+
+    // 撤销已选用知识库的对客授权 -> 立即告警且阻断发布按钮
+    fireEvent.click(screen.getByLabelText('允许对客：趋视常见问答库'))
+    await waitFor(() => {
+      expect(screen.getByText(/存在未授权对客或已失效的知识库引用/)).toBeTruthy()
+    })
+    expect((screen.getByRole('button', { name: /发布到客户端客服/ }) as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+
+    // 取消选用该库后解除阻断
+    fireEvent.click(screen.getByLabelText('本应用选用：趋视常见问答库'))
+    await waitFor(() => {
+      expect(screen.queryByText(/存在未授权对客或已失效的知识库引用/)).toBeNull()
+    })
+    expect((screen.getByRole('button', { name: /发布到客户端客服/ }) as HTMLButtonElement).disabled).toBe(
+      false,
+    )
   })
 })
