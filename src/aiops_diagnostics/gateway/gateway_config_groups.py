@@ -34,6 +34,7 @@ from aiops_diagnostics.common.endpoint_policy import (
     canonical_gateway_url,
     require_secure_endpoint,
 )
+from aiops_diagnostics.common.platform_paths import default_key_dir
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file
 from aiops_diagnostics.gateway.deployment_environment import (
     canonical_environment,
@@ -143,7 +144,6 @@ class HttpServerConfig:
     data_home: Path
     database_file: Path
     server_config_file: Path | None = None
-    role: str = GATEWAY_ROLE_COMPAT
     bind_host: str = "127.0.0.1"
     port: int = 8787
     max_workers: int = 2
@@ -156,6 +156,7 @@ class HttpServerConfig:
     download_center_upload_export_type: int = 3101
     download_center_download_export_type: int = 10086
     download_center_timeout_seconds: float = 15.0
+    role: str = GATEWAY_ROLE_COMPAT
 
     def validate(self, *, require_server_config_file: bool = True) -> None:
         parse_gateway_role(self.role)
@@ -575,11 +576,16 @@ class GatewayRoleProfile:
                 )
             return GATEWAY_ROLE_CONTROL_PLANE
 
-        forbidden = [
-            _label(name)
-            for name in CUSTOMER_EDGE_FORBIDDEN_FIELDS
-            if str(getattr(settings, name, "") or "").strip()
-        ]
+        file_values = _read_private_config_file(settings)
+        forbidden = []
+        for name in CUSTOMER_EDGE_FORBIDDEN_FIELDS:
+            label = _label(name)
+            env_key = env_names[name] if env_names and name in env_names else ""
+            # 同时核查生效配置与私有 production.env 原文，防止进程环境用空串覆盖磁盘残留中心密钥。
+            in_settings = bool(str(getattr(settings, name, "") or "").strip())
+            in_file = bool(env_key and str(file_values.get(env_key) or "").strip())
+            if in_settings or in_file:
+                forbidden.append(label)
         if forbidden:
             joined = ", ".join(sorted(forbidden))
             raise ValueError(
@@ -590,6 +596,7 @@ class GatewayRoleProfile:
         offending_model_keys = _detect_customer_edge_model_keys(
             settings=settings,
             environ=os.environ if environ is None else environ,
+            file_values=file_values,
         )
         if offending_model_keys:
             joined = ", ".join(offending_model_keys)
@@ -600,34 +607,53 @@ class GatewayRoleProfile:
         return GATEWAY_ROLE_CUSTOMER_EDGE
 
 
+def _read_private_config_file(settings: Any) -> dict[str, str | None]:
+    config_file = getattr(settings, "server_config_file", None)
+    if config_file is None:
+        return {}
+    config_path = Path(config_file)
+    if not config_path.is_file():
+        return {}
+    try:
+        validate_private_file(config_path)
+    except PrivatePathError as exc:
+        raise ValueError(str(exc)) from exc
+    return dict(dotenv_values(config_path, interpolate=False))
+
+
+def _same_directory(left: str, right: str) -> bool:
+    if not left.strip() or not right.strip():
+        return False
+    try:
+        left_path = Path(left.strip()).expanduser()
+        right_path = Path(right.strip()).expanduser()
+        if left_path.is_symlink() or right_path.is_symlink():
+            return False
+        return left_path.resolve() == right_path.resolve()
+    except OSError:
+        return False
+
+
 def _detect_customer_edge_model_keys(
     *,
     settings: Any,
     environ: Mapping[str, str],
+    file_values: Mapping[str, str | None] | None = None,
 ) -> tuple[str, ...]:
-    """静态核查进程环境与可读私有 ``server_config_file`` 是否存在外联模型 API Key 配置。
+    """静态核查进程环境、私有 ``server_config_file`` 与隐式/显式密钥目录是否存在模型 API Key。
 
-    仅返回违规键名集合，绝不返回或记录任何密钥明文。
+    仅返回违规键名/槽位标识集合，绝不返回或记录任何密钥明文。
     """
-    file_values: dict[str, str | None] = {}
-    config_file = getattr(settings, "server_config_file", None)
-    if config_file is not None:
-        config_path = Path(config_file)
-        if config_path.is_file():
-            try:
-                validate_private_file(config_path)
-            except PrivatePathError as exc:
-                raise ValueError(str(exc)) from exc
-            file_values = dict(dotenv_values(config_path, interpolate=False))
+    resolved_file_values = _read_private_config_file(settings) if file_values is None else dict(file_values)
 
     def _is_set(key: str) -> bool:
         env_raw = environ.get(key)
-        file_raw = file_values.get(key)
+        file_raw = resolved_file_values.get(key)
         return bool((env_raw or "").strip()) or bool((file_raw or "").strip())
 
     def _candidates(key: str) -> list[str]:
         found: list[str] = []
-        for raw in (environ.get(key), file_values.get(key)):
+        for raw in (environ.get(key), resolved_file_values.get(key)):
             text = (raw or "").strip()
             if text and text not in found:
                 found.append(text)
@@ -635,6 +661,19 @@ def _detect_customer_edge_model_keys(
 
     offending: set[str] = set()
     for key in CUSTOMER_EDGE_FORBIDDEN_MODEL_ENV_KEYS:
+        if key == "AIOPS_CODEX_KEY_DIR":
+            # 1) 私有 production.env 中显式配置 AIOPS_CODEX_KEY_DIR 一律拒绝；
+            if (resolved_file_values.get(key) or "").strip():
+                offending.add(key)
+                continue
+            # 2) 进程环境配置 AIOPS_CODEX_KEY_DIR 时：若与既有受管客户单元共享的
+            #    chat_dify_key_dir 相同路径（过渡迁移），放行目录变量本身并继续扫描目录内模型槽位文件；
+            #    若指向独立模型密钥目录，则直接拒绝。
+            env_dir = (environ.get(key) or "").strip()
+            dify_dir = str(getattr(settings, "chat_dify_key_dir", "") or "").strip()
+            if env_dir and not _same_directory(env_dir, dify_dir):
+                offending.add(key)
+            continue
         if _is_set(key):
             offending.add(key)
 
@@ -642,11 +681,16 @@ def _detect_customer_edge_model_keys(
         if _is_set(key_env_name):
             offending.add(key_env_name)
 
+    model_slots: set[str] = {"default", "aiops-api"}
+    for slot in _candidates("AIOPS_CODEX_KEY_SLOT"):
+        model_slots.add(slot)
+
     for providers_raw in _candidates("AIOPS_PROVIDERS"):
         for item in providers_raw.split(","):
             provider_name = item.strip()
             if not provider_name:
                 continue
+            model_slots.add(provider_name)
             suffix = provider_env_suffix(provider_name)
             direct_api_key = f"AIOPS_PROVIDER_{suffix}_API_KEY"
             if _is_set(direct_api_key):
@@ -654,6 +698,52 @@ def _detect_customer_edge_model_keys(
             for key_env_name in _candidates(f"AIOPS_PROVIDER_{suffix}_KEY_ENV"):
                 if _is_set(key_env_name):
                     offending.add(key_env_name)
+            for slot in _candidates(f"AIOPS_PROVIDER_{suffix}_KEY_SLOT"):
+                model_slots.add(slot)
+
+    # 扫描显式或隐式模型密钥目录（对齐 common/config.py::Settings._from_values 与 default_key_dir）
+    key_dirs: list[Path] = []
+
+    def _add_dir(raw: str | Path | None) -> None:
+        if raw is None:
+            return
+        text = str(raw).strip()
+        if not text:
+            return
+        candidate = Path(text).expanduser()
+        if candidate not in key_dirs:
+            key_dirs.append(candidate)
+
+    for raw in _candidates("AIOPS_CODEX_KEY_DIR"):
+        _add_dir(raw)
+    config_home = (
+        (environ.get("AIOPS_CONFIG_HOME") or "").strip()
+        or (resolved_file_values.get("AIOPS_CONFIG_HOME") or "").strip()
+        or (environ.get("AIOPS_HOME") or "").strip()
+        or (resolved_file_values.get("AIOPS_HOME") or "").strip()
+    )
+    if config_home:
+        _add_dir(Path(config_home) / "keys")
+    else:
+        xdg = (environ.get("XDG_CONFIG_HOME") or "").strip()
+        if xdg:
+            _add_dir(Path(xdg) / "keys")
+        elif environ is os.environ:
+            _add_dir(default_key_dir())
+    config_file = getattr(settings, "server_config_file", None)
+    if config_file is not None:
+        _add_dir(Path(config_file).expanduser().parent / "keys")
+
+    for directory in key_dirs:
+        if directory.is_symlink():
+            offending.add("AIOPS_CODEX_KEY_DIR")
+            continue
+        if not directory.is_dir():
+            continue
+        for slot in sorted(model_slots):
+            slot_path = directory / f"{slot}.key"
+            if slot_path.is_symlink() or slot_path.exists():
+                offending.add(f"AIOPS_CODEX_KEY_DIR({slot}.key)")
 
     return tuple(sorted(offending))
 

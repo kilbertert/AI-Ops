@@ -208,13 +208,6 @@ DERIVED_SETTING_FIELDS = frozenset(
 class GatewayServerSettings:
     data_home: Path
     database_file: Path
-    #: Gateway 双角色配置 Profile（ADR-0386）：
-    #: - ``compat``（默认）：100% 向后兼容现役 ``41`` / ``jiejia`` / ``95`` 启动校验行为；
-    #: - ``control-plane``：中心控制与 Dify 管理/编排网关，要求显式 ``environment``、
-    #:   至少一项中心管理面锚点配置与对项自洽，且拒绝 ``knowledge_delegation_file``；
-    #: - ``customer-edge``：客户边缘最小只读接入网关，要求显式 ``environment``，并在启动期
-    #:   fail-closed 断言零中心 Dify/RAGFlow 管理凭据、零多环境目录及零外联模型推理 API Key。
-    role: str = GATEWAY_ROLE_COMPAT
     bind_host: str = "127.0.0.1"
     port: int = 8787
     server_config_file: Path | None = None
@@ -477,6 +470,13 @@ class GatewayServerSettings:
     #: （41 的 journal 实测 0 行）。级别做成设置是因为调它是运维动作，
     #: 而为了改一个日志级别重新部署是错的代价。非法值在 `validate()` 里是**启动错误**。
     log_level: str = DEFAULT_LOG_LEVEL
+    #: Gateway 双角色配置 Profile（ADR-0386，置尾以保持位置参数向后兼容）：
+    #: - ``compat``（默认）：100% 向后兼容现役 ``41`` / ``jiejia`` / ``95`` 启动校验行为；
+    #: - ``control-plane``：中心控制与 Dify 管理/编排网关，要求显式 ``environment``、
+    #:   至少一项中心管理面锚点配置与对项自洽，且拒绝 ``knowledge_delegation_file``；
+    #: - ``customer-edge``：客户边缘最小只读接入网关，要求显式 ``environment``，并在启动期
+    #:   fail-closed 断言零中心 Dify/RAGFlow 管理凭据、零多环境目录及零外联模型推理 API Key。
+    role: str = GATEWAY_ROLE_COMPAT
 
     @classmethod
     def from_env(cls) -> GatewayServerSettings:

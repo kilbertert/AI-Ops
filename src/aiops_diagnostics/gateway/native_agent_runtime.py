@@ -78,6 +78,14 @@ def resolve_native_model_transport(
     override = getattr(runtime, "_native_model_transport", None)
     if callable(override):
         return override(spec)
+    gw_settings = getattr(runtime, "gateway_settings", None)
+    if getattr(gw_settings, "role", "") == "customer-edge":
+        raise ChatRunUnavailable(
+            "CUSTOMER_EDGE_MODEL_FORBIDDEN",
+            "客户边缘角色禁止直接外联模型推理",
+            http_status=403,
+            retryable=False,
+        )
     agent_settings = runtime.diagnostic_settings.agent
     provider_name = str(spec.model_options.get("provider") or "").strip() or None
     try:

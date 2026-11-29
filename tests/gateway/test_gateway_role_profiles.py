@@ -593,3 +593,171 @@ def test_customer_edge_rejects_world_readable_server_config_file(
 
     with pytest.raises(ValueError, match="644"):
         settings.validate()
+
+
+def test_customer_edge_rejects_empty_env_override_masking_center_secret_in_production_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """进程环境用空串覆盖中心密钥时，只要 production.env 磁盘原文仍含该密钥，边缘启动必须 fail-closed。"""
+    _clean_model_env(monkeypatch)
+    monkeypatch.setenv("AIOPS_CONFIG_HOME", str(tmp_path / "cfg"))
+    env_file = _private_env(
+        tmp_path,
+        "AIOPS_GATEWAY_ROLE=customer-edge\n"
+        "AIOPS_GATEWAY_ENVIRONMENT=jiejia\n"
+        "AIOPS_GATEWAY_COMPANY_JWT_KEY=jiejia-jwt\n"
+        "AIOPS_GATEWAY_COMPANY_SOURCE_KEY=" + ("J" * 24) + "\n"
+        "AIOPS_GATEWAY_DIFY_CONSOLE_API_KEY=center-secret-on-disk\n",
+    )
+    monkeypatch.setenv("AIOPS_GATEWAY_SERVER_CONFIG_FILE", str(env_file))
+    monkeypatch.setenv("AIOPS_GATEWAY_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("AIOPS_GATEWAY_DATABASE_FILE", str(tmp_path / "gateway.db"))
+    monkeypatch.setenv("AIOPS_GATEWAY_DIFY_CONSOLE_API_KEY", "")
+
+    loaded = GatewayServerSettings.from_env()
+    assert loaded.dify_console_api_key == ""
+    with pytest.raises(ValueError) as exc_info:
+        loaded.validate()
+    msg = str(exc_info.value)
+    assert "AIOPS_GATEWAY_DIFY_CONSOLE_API_KEY" in msg
+    assert "center-secret-on-disk" not in msg
+
+
+def test_customer_edge_rejects_implicit_default_model_key_file_under_config_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未设 AIOPS_CODEX_KEY_DIR 但 <AIOPS_CONFIG_HOME>/keys/default.key 残留时必须启动拒绝。"""
+    _clean_model_env(monkeypatch)
+    cfg_home = tmp_path / "cfg"
+    key_dir = cfg_home / "keys"
+    key_dir.mkdir(parents=True, mode=0o700)
+    default_key = key_dir / "default.key"
+    default_key.write_text("sk-implicit-secret-999\n", encoding="utf-8")
+    default_key.chmod(0o600)
+    monkeypatch.setenv("AIOPS_CONFIG_HOME", str(cfg_home))
+
+    settings = _settings(
+        tmp_path,
+        env_body="# edge\n",
+        role=GATEWAY_ROLE_CUSTOMER_EDGE,
+        environment="jiejia",
+        company_jwt_key="jiejia-jwt-key",
+        company_source_key="J" * 24,
+    )
+    with pytest.raises(ValueError) as exc_info:
+        settings.validate()
+    msg = str(exc_info.value)
+    assert "AIOPS_CODEX_KEY_DIR(default.key)" in msg
+    assert "sk-implicit-secret-999" not in msg
+
+
+def test_managed_customer_units_omit_codex_key_dir_and_legacy_shared_key_dir_migrates_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新客户机单元不再声明 AIOPS_CODEX_KEY_DIR；旧单元共享 Dify 目录无模型键时可切边缘角色。"""
+    from aiops_diagnostics.onboarding.container_registry import (
+        render_container_systemd_unit,
+        render_control_plane_systemd_unit,
+    )
+
+    edge_unit = render_container_systemd_unit("jiejia")
+    assert "AIOPS_CODEX_KEY_DIR" not in edge_unit
+    assert "AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR=/var/lib/aiops-access-jiejia/keys" in edge_unit
+    cp_unit = render_control_plane_systemd_unit("41")
+    assert "AIOPS_CODEX_KEY_DIR=/var/lib/aiops-41/keys" in cp_unit
+
+    # 模拟既有已部署客户机旧单元：同时注入 AIOPS_CODEX_KEY_DIR 与 AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR 指向同一目录
+    _clean_model_env(monkeypatch)
+    shared_keys = tmp_path / "keys"
+    shared_keys.mkdir(mode=0o700)
+    app_key = shared_keys / "11111111-2222-3333-4444-555555555555.key"
+    app_key.write_text("app-dify-key\n", encoding="utf-8")
+    app_key.chmod(0o600)
+    monkeypatch.setenv("AIOPS_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("AIOPS_CODEX_KEY_DIR", str(shared_keys))
+
+    settings = _settings(
+        tmp_path,
+        env_body="# legacy customer unit\n",
+        role=GATEWAY_ROLE_CUSTOMER_EDGE,
+        environment="jiejia",
+        company_jwt_key="jiejia-jwt-key",
+        company_source_key="J" * 24,
+        chat_dify_key_dir=str(shared_keys),
+    )
+    settings.validate()
+
+    # 若共享目录内残留模型槽位文件（default.key），仍必须 fail-closed 拦截
+    leaked = shared_keys / "default.key"
+    leaked.write_text("sk-leaked-in-shared\n", encoding="utf-8")
+    leaked.chmod(0o600)
+    with pytest.raises(ValueError, match=r"AIOPS_CODEX_KEY_DIR\(default\.key\)"):
+        settings.validate()
+
+
+def test_customer_edge_blocks_runtime_outbound_model_resolution_defense_in_depth(tmp_path: Path) -> None:
+    """运行时兜底：customer-edge 角色禁止解析原生模型凭据且运维分析跳过外联模型叙述轮。"""
+    from types import SimpleNamespace
+
+    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+    from aiops_diagnostics.gateway.native_agent_runtime import resolve_native_model_transport
+    from aiops_diagnostics.operator import ops_analysis_runner
+    from aiops_diagnostics.operator.ops_analysis import AnalysisAggregate
+    from aiops_diagnostics.publication.agent_spec import ENTRY_CONSUMER, AgentSpec
+
+    edge_runtime = SimpleNamespace(
+        gateway_settings=GatewayServerSettings(
+            data_home=tmp_path,
+            database_file=tmp_path / "gateway.db",
+            role=GATEWAY_ROLE_CUSTOMER_EDGE,
+            environment="jiejia",
+        ),
+        diagnostic_settings=SimpleNamespace(),
+    )
+    spec = AgentSpec(entry=ENTRY_CONSUMER, system_prompt="p", model="m", allowed_tools=("support",))
+    with pytest.raises(ChatRunUnavailable) as exc_info:
+        resolve_native_model_transport(edge_runtime, spec)
+    assert exc_info.value.code == "CUSTOMER_EDGE_MODEL_FORBIDDEN"
+    assert exc_info.value.http_status == 403
+
+    assert (
+        ops_analysis_runner.narrative_for(
+            edge_runtime,
+            "offline",
+            SimpleNamespace(),
+            {"language": "zh"},
+            runtime_mod=SimpleNamespace(),
+        )
+        is None
+    )
+    failure_result = ops_analysis_runner.analyze_with_narrative(
+        edge_runtime,
+        AnalysisAggregate(
+            total=10,
+            abnormal_ended=2,
+            normal_ended=8,
+            top_sites=(("站点1", 2),),
+        ),
+        SimpleNamespace(),
+        None,
+        "2026-11-01T00:00:00+08:00",
+        "2026-11-02T00:00:00+08:00",
+        "zh",
+        runtime_mod=SimpleNamespace(),
+    )
+    assert failure_result.get("narrative") is None
+
+
+def test_positional_constructor_compatibility_preserved_for_settings_and_http_group(tmp_path: Path) -> None:
+    """role 字段置于末尾，保持 GatewayServerSettings 与 HttpServerConfig 历史位置参数完全兼容。"""
+    from aiops_diagnostics.gateway.gateway_config_groups import HttpServerConfig
+
+    gw = GatewayServerSettings(tmp_path, tmp_path / "gateway.db", "127.0.0.1", 8787)
+    assert gw.bind_host == "127.0.0.1"
+    assert gw.port == 8787
+    assert gw.role == GATEWAY_ROLE_COMPAT
+
+    http = HttpServerConfig(tmp_path, tmp_path / "gateway.db", None, "0.0.0.0", 9000)
+    assert http.bind_host == "0.0.0.0"
+    assert http.port == 9000
+    assert http.role == GATEWAY_ROLE_COMPAT

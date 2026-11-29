@@ -166,7 +166,6 @@ class Installer:
             f"AIOPS_HOME={state}",
             f"AIOPS_DATA_HOME={state}",
             f"AIOPS_CONFIG_HOME={state}/config",
-            f"AIOPS_CODEX_KEY_DIR={state}/keys",
             f"AIOPS_AGENT_RUN_ROOT={state}/runs",
             f"AIOPS_GATEWAY_DATABASE_FILE={state}/gateway/gateway.db",
             f"AIOPS_GATEWAY_CHAT_ROUTE_BINDINGS_FILE={state}/gateway/gateway.db",
