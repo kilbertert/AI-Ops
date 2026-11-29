@@ -54,7 +54,7 @@ status: active
   1. **先发新版 Gateway（含 6 条新 `/v1/dify/management/{studio/apps,operator/*}` 端点）**：旧版 `aiops-dify-edge` 与 `aiops-dify-web` 仍可正常工作（仅在切换期原 Dify 管家旧预览按钮会因 `/v1/dify/trial*` 退役返回 404，建议与步骤 2 紧邻窗口发布）。
   2. **紧接着发新版 `aiops-dify-edge`（含独立工作台 SPA 与 `login-proxy` 会话直验）并同步更新 36 Nginx 片段（移除 `/__aiops/operator-preview*`）**：运营立即在 `/aiops/*` 获得双端统一「智能体工作台」与原生管家全闭环，且彻底脱离 Dify API 容器故障域。
   3. **最后滚动升级 `aiops-dify-web`（瘦身后的 14 补丁镜像）**：清理 Dify 内遗留的旧管家单模型劫持与日志入口。
-- **回滚与恢复条件**：因 Schema 维持 `VERSION = 4`、存量 UUID `app_id` 零变更且 `gateway_config.py` / `BridgeSettings` 保持向后兼容，任意组件均可独立通过既有制品回滚（Gateway 回退上一版本镜像 / `deploy-edge-image.sh --rollback` / `deploy-web-image.sh --rollback`）快速恢复。
+- **回滚与恢复条件**：Schema 仍为 `VERSION = 4`，存量 UUID `app_id` 不变，既有制品可回退且不需要数据库迁移。但制品可独立回退，不代表混合版本能恢复全部功能：新版 Edge 的 `/aiops/studio` 依赖新版 Gateway 的 `/v1/dify/management/studio/apps` 和 `/v1/dify/management/operator/*`，单独回退 Gateway 会让这些请求返回 404；单独回退 Edge 也不会让新版 Gateway 恢复已退役的 `/v1/dify/trial*`。若要恢复旧版管家预览入口，应协调回退 Gateway、Edge（含对应 36 Nginx 配置）和 Web 到匹配的旧版组合，再验证编辑、发布与预览；Edge / Web 的制品回退分别使用 `deploy-edge-image.sh --rollback` / `deploy-web-image.sh --rollback`。
 - **验收边界**：本阶段自动化验证覆盖后端/桥/前端 Vitest、AST 接缝锁、31 条暴露登记表集合相等、临时数据根 `verify-aiops-gateway` 及无 Dify 故障域隔离回归；**不替代** `41`/`36`/客户机真实部署后的线上端到端验收。
 
 ## 备选方案
