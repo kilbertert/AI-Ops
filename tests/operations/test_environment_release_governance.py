@@ -121,12 +121,9 @@ def test_release_tag_validation_and_git_annotated_collection(tmp_path: Path) -> 
     subprocess.run(["git", "commit", "-q", "-m", "unmerged"], cwd=repo, check=True)
     subprocess.run(["git", "tag", "-a", "v1.43.99", "-m", "unmerged"], cwd=repo, check=True)
 
-    collected = release_governance.collect_git_annotated_releases(
-        repo, pool_entries=[{"revision": base_rev, "python_minor": "3.12"}]
-    )
+    collected = release_governance.collect_git_annotated_releases(repo)
     assert [item["tag"] for item in collected] == ["v1.43.19"]
     assert collected[0]["revision"] == base_rev
-    assert collected[0]["pool_python_minors"] == ["3.12"]
     assert collected[0]["ingress_routes"] == ["GET /v1/faq/catalog"]
 
 
@@ -143,7 +140,6 @@ def test_dispatch_release_overview_guards_control_41_and_validates_inputs(tmp_pa
                 "summary": "health-v3 routes",
                 "ingress_routes": ["GET /v1/faq/catalog", "POST /v1/health-report-jobs"],
                 "ingress_sha256": "2" * 64,
-                "pool_python_minors": ["3.12"],
             },
             {
                 "tag": "v1.43.19",
