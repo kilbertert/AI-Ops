@@ -857,14 +857,52 @@ def test_runtime_tools_are_not_used_for_operator_trial(operator):
     assert f["state"]["calls"] == []
 
 
-def test_publish_retract_restore_use_operator_route_via_http(operator, monkeypatch):
+def test_publish_retract_restore_use_operator_route_via_http(operator, monkeypatch, tmp_path):
+    """通过现役受控管理路由 `/v1/dify/management/{publish,version}` 完成管家发布、撤回与恢复。"""
+    from dataclasses import asdict
+
+    from execution.test_node_capabilities import record_ready
+
+    from aiops_diagnostics.dify import self_service_identity as auth
     from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from aiops_diagnostics.dify.self_service import draft_fingerprint
+    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
 
     f = operator
     f["settings"].environment = "env-a"
     f["settings"].dify_publish_api_key = "publish-only-key"
     f["settings"].dify_console_base_url = "http://127.0.0.1:1"
     f["settings"].dify_console_api_key = "console-only-key"
+    secret = tmp_path / "model.json"
+    secret.write_text(
+        json.dumps(
+            {
+                "api_key": "fixture",
+                "endpoint_url": "https://model.example/v1",
+                "max_tokens_to_sample": "4096",
+                "function_calling_type": "tool_call",
+                "stream_function_calling": "supported",
+            }
+        )
+    )
+    secret.chmod(0o600)
+    profile = {
+        "id": "default",
+        "name": "标准管家",
+        "target": {k: v for k, v in asdict(f["target"]).items() if k not in {"app_id", "tenant_id"}},
+        "model": {
+            "plugin": "model@fixture",
+            "provider": "model/provider",
+            "name": "aiops-api",
+            "credential_file": str(secret),
+            "completion_params": {"max_tokens": 4096},
+        },
+    }
+    profiles_path = tmp_path / "profiles.json"
+    profiles_path.write_text(json.dumps({"schema": "operator-profiles/1", "profiles": [profile]}))
+    profiles_path.chmod(0o600)
+    f["settings"].operator_profiles_file = str(profiles_path)
+    record_ready(f["db"], f["target"].config_file)
     with DifyWorkspaces(f["db"])._connection(write=True) as c:
         c.execute(
             "INSERT INTO dify_workspaces "
@@ -872,19 +910,61 @@ def test_publish_retract_restore_use_operator_route_via_http(operator, monkeypat
             "VALUES (?,?,?,'ready',?,?)",
             ("TENANT-A", "env-a", "workspace", "2026-10-26", "2026-10-26"),
         )
-    head = {"Authorization": "Bearer publish-only-key"}
+    SelfServiceStore(f["db"]).register(
+        app_id=APP,
+        tenant_id="TENANT-A",
+        workspace_id="workspace",
+        agent_name="operator-node",
+        profile_id="default",
+        actor="fixture",
+        entry="operator",
+        environment="env-a",
+    )
+    caller = auth.ManagerIdentity("admin", "TENANT-A", False, "private")
+    monkeypatch.setattr(auth, "identity", lambda *_: caller)
+    head = {"Authorization": "Bearer publish-only-key", "X-AIOps-Console-Session": "session"}
     f["candidate"]["prompt"] = "SOP_TWO"
-    published = f["client"].post("/v1/dify/publish", headers=head, json={"app_id": APP})
+    mc = {
+        "pre_prompt": f["candidate"]["prompt"],
+        "model": {"name": "aiops-api"},
+        "agent_mode": {
+            "tools": [
+                {
+                    "tool_name": name,
+                    "provider_id": "provider-id",
+                    "provider_type": "api",
+                    "enabled": name in f["candidate"]["enabled"],
+                }
+                for name in operator_cpms.TOOL_NAMES
+            ]
+        },
+    }
+    f["ctx"].self_service.console = SimpleNamespace(_call=lambda *_: {"model_config": mc})
+    published = f["client"].post(
+        "/v1/dify/management/publish",
+        headers=head,
+        json={"app_id": APP, "revision": f["route"].route_revision, "draft": draft_fingerprint(mc)},
+    )
     assert published.status_code == 200, published.text
     current = chat_execution.select_binding(
         f["settings"], scope(), entry="operator", scenario=operator_cpms.SCENARIO
     )
     assert "SOP_TWO" in current.manifest_text
-    retracted = f["client"].post("/v1/dify/retract", headers=head, json={"app_id": APP})
+    retracted = f["client"].post(
+        "/v1/dify/management/version",
+        headers=head,
+        json={"app_id": APP, "revision": current.route_revision, "version_no": None},
+    )
     assert retracted.status_code == 200, retracted.text
     assert request(f["client"]).status_code == 410
     restored = f["client"].post(
-        "/v1/dify/restore", headers=head, json={"app_id": APP, "version_no": f["route"].agent_version_no}
+        "/v1/dify/management/version",
+        headers=head,
+        json={
+            "app_id": APP,
+            "revision": retracted.json()["revision"],
+            "version_no": f["route"].agent_version_no,
+        },
     )
     assert restored.status_code == 200, restored.text
     current = chat_execution.select_binding(

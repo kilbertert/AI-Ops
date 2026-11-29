@@ -11,7 +11,7 @@ from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStor
 from aiops_diagnostics.gateway import gateway_db
 
 
-@pytest.mark.parametrize("method", ["request", "get", "recent", "app", "apps", "consumer_target"])
+@pytest.mark.parametrize("method", ["app", "apps", "consumer_target"])
 def test_self_service_pure_reads_while_another_writer_holds_lease(tmp_path, method):
     path = tmp_path / "gateway.db"
     store = SelfServiceStore(path)
@@ -21,14 +21,7 @@ def test_self_service_pure_reads_while_another_writer_holds_lease(tmp_path, meth
             "entry,environment) VALUES('app','tenant','workspace','agent','profile','actor',"
             "'consumer','test')"
         )
-        db.execute(
-            "INSERT INTO operator_setup_jobs(id,actor,request_key,request_json,state,step,updated_at) "
-            "VALUES('job','actor','request','{}','pending','workspace',0)"
-        )
     args = {
-        "request": ("actor", "request"),
-        "get": ("job",),
-        "recent": ("actor",),
         "app": ("app",),
         "apps": (),
         "consumer_target": ("tenant", "test", "app"),
@@ -38,9 +31,7 @@ def test_self_service_pure_reads_while_another_writer_holds_lease(tmp_path, meth
         try:
             result = getattr(store, method)(*args[method])
             row = result[0] if isinstance(result, list) else result
-            assert row["app_id" if method in {"app", "apps", "consumer_target"} else "id"] == (
-                "app" if method in {"app", "apps", "consumer_target"} else "job"
-            )
+            assert row["app_id"] == "app"
         finally:
             holder.rollback()
 

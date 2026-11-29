@@ -143,34 +143,6 @@ class OperationsAnalysisRequest(BaseModel):
     window_end: datetime
 
 
-class OperatorPublishRequest(BaseModel):
-    """运营自助发布请求体：只接受已声明绑定的 ``app_id``。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    app_id: str = Field(min_length=1, max_length=64)
-
-
-class DifyPublishRequest(BaseModel):
-    """Dify 发布请求体：只接受已绑定 ``app_id``，其余配置由服务端登记表决定。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    app_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-
-
-class DifyRetractRequest(BaseModel):
-    """撤回一个已绑定 app 的正式版本；仅接受 ``app_id``。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    app_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-
-
-class DifyRestoreRequest(DifyPublishRequest):
-    version_no: int = Field(ge=1, strict=True)
-
-
 class OperatorPreviewTool(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

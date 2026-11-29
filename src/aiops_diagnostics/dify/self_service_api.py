@@ -50,28 +50,15 @@ class KnowledgeAccessRequest(AppRequest):
 def register(app, context):
     service = SelfService(context)
     context.self_service = service
-    service.store.recover()
     if context.settings.operator_profiles_file:
-        # 迁移现有应用的管理归属，不触碰版本或正式指针。
-        #
-        # **端/场景/环境/目标必须一起带过去。** 只写应用与 agent 名会让一条客户端登记落成
-        # `environment=''`、`targets_json='{}'`：目录里有这一行，而按
-        # `(租户, 环境)` 找客户端运行目标时找不到 —— 症状是"现役客户端应用在册但发布时说
-        # 它不受管"。管家行不受影响（它不按环境查目标），所以这个缺口只会在第一次纳管
-        # 客户端应用时出现。
-        #
-        # **端由注册表裁定，不由受管目录里的旧行裁定。** 2026-10-31 现场：一条客户端
-        # 应用的登记端是 operator、场景是管家的、`profile_id=''`；`service.managed()` 又
-        # 优先返回那行旧数据，于是纳管把错值原样写回去（`register` 对同端行只更新元数据）——
-        # 页面读客户端状态 `KeyError: ''`（500），双端开通报 `SETUP_SOURCE_NOT_PUBLISHED`。
-        # 这里是唯一能把那行改回来的地方，所以先 `repair_entry` 再 `register`。
+        # 仅对 `operator_apps` 尚未登记的历史绑定做幂等补齐（ADR-0375）；
+        # 已登记受管行不再在启动时反向覆盖，也不再反复触发 `repair_entry`。
         for binding in context.runtime.dify_app_registry.all():
+            if service.store.app(binding.app_id) is not None:
+                continue
             row = service.managed(binding.app_id)
             if not row:
                 continue
-            service.store.repair_entry(
-                row["app_id"], tenant_id=row["tenant_id"], entry=binding.business_entry
-            )
             entry = binding.business_entry
             service.store.register(
                 app_id=row["app_id"],

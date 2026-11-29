@@ -125,6 +125,15 @@ def test_decoupled_admin_console_bridge_and_web_patch_slimdown(tmp_path: Path) -
     publish_conf = (ROOT / "ops/dify-console-bridge/dify-console-publish.conf").read_text(encoding="utf-8")
     assert "location ^~ /aiops {" in publish_conf
     assert "proxy_set_header X-Request-Id $request_id;" in publish_conf
+    for retired_location in (
+        "location = /__aiops/publish",
+        "location = /__aiops/retract",
+        "location = /__aiops/restore",
+        "location = /__aiops/versions",
+        "location = /__aiops/trial",
+        "location = /__aiops/trial/result",
+    ):
+        assert retired_location not in publish_conf, f"已退役桥路由仍留在 Nginx 配置中: {retired_location}"
 
     login_conf = (ROOT / "ops/dify-login-proxy/dify-login-proxy.conf").read_text(encoding="utf-8")
     assert "proxy_set_header X-Request-Id $request_id;" in login_conf
@@ -326,7 +335,7 @@ if [[ "$*" == *"10118"* ]]; then
   echo "403"
   exit 0
 fi
-if [[ "$*" == *"10008/__aiops/publish"* ]]; then
+if [[ "$*" == *"10008/__aiops/manage"* ]]; then
   echo "403"
   exit 0
 fi

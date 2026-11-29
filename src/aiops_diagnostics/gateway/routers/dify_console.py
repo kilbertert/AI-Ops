@@ -1,16 +1,14 @@
-"""Dify 外部知识检索、发布/撤回/恢复、工作区解析与草稿试运行路由。"""
+"""Dify 外部知识检索、工作区解析与草稿试运行路由。"""
 
 from __future__ import annotations
 
 import contextlib
-import json
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, Request, status
 
-from aiops_diagnostics.consumer import consumer_intent, consumer_publication, consumer_trial
+from aiops_diagnostics.consumer import consumer_intent, consumer_trial
 from aiops_diagnostics.dify import self_service_config, self_service_identity
 from aiops_diagnostics.dify.dify_debug_identity import DifyIdentity
 from aiops_diagnostics.dify.dify_dsl_pull import DifyDslSource
@@ -24,20 +22,16 @@ from aiops_diagnostics.dify.dify_knowledge_api import (
 from aiops_diagnostics.dify.dify_trial import TrialInitiator, TrialRefused
 from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore
-from aiops_diagnostics.execution import chat_execution, chat_route_bindings, node_publication
+from aiops_diagnostics.execution import chat_execution, node_publication
 from aiops_diagnostics.gateway.dependencies import GatewayDeps, request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.schemas import (
-    DifyPublishRequest,
-    DifyRestoreRequest,
-    DifyRetractRequest,
     DifyTrialRequest,
     ManagedTrialRequest,
     ManagedTrialResultRequest,
-    OperatorPublishRequest,
     OperatorTrialCancelRequest,
 )
-from aiops_diagnostics.identity.scope_context import ScopeContext, is_operator_entry
+from aiops_diagnostics.identity.scope_context import ScopeContext
 from aiops_diagnostics.knowledge import knowledge_delegation
 from aiops_diagnostics.knowledge.knowledge_retrieval import (
     KnowledgeSearchUnavailable,
@@ -267,166 +261,6 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             for binding in bindings
         ]
         return {"knowledge_items": items, "total": len(items)}
-
-    @app.post("/v1/dify/publish")
-    def dify_publish(
-        payload: DifyPublishRequest,
-        _: None = Depends(deps.dify_publish_credential),  # noqa: B008
-        company_user_id: Annotated[str | None, Header(alias="X-AIOps-Initiator")] = None,
-        company_username: Annotated[str | None, Header(alias="X-AIOps-Initiator-Name")] = None,
-        dify_account_id: Annotated[str | None, Header(alias="X-AIOps-Dify-Account")] = None,
-    ) -> dict[str, Any]:
-        """将已绑定 Dify 应用当前内容冻结为新的正式发布版本。"""
-        return api._publish_bound_app(
-            context,
-            payload.app_id,
-            initiator=api._publish_initiator(company_user_id, company_username, dify_account_id),
-        )
-
-    @app.post("/v1/dify/retract")
-    def dify_retract(
-        payload: DifyRetractRequest,
-        _: None = Depends(deps.dify_publish_credential),  # noqa: B008
-        company_user_id: Annotated[str | None, Header(alias="X-AIOps-Initiator")] = None,
-        company_username: Annotated[str | None, Header(alias="X-AIOps-Initiator-Name")] = None,
-        dify_account_id: Annotated[str | None, Header(alias="X-AIOps-Dify-Account")] = None,
-    ) -> dict[str, Any]:
-        """撤回已绑定应用的正式版本并收敛在飞运行。"""
-        binding = next(
-            (item for item in context.runtime.dify_app_registry.all() if item.app_id == payload.app_id),
-            None,
-        )
-        initiator = api._publish_initiator(company_user_id, company_username, dify_account_id)
-        if binding is None:
-            api._record_publish_audit(
-                context,
-                app_id=payload.app_id,
-                action="refused",
-                reason_code="DIFY_APP_NOT_BOUND",
-                initiator=initiator,
-            )
-            raise StandardAPIError(
-                status.HTTP_404_NOT_FOUND, "DIFY_APP_NOT_BOUND", "app is not a bound agent source"
-            )
-        database = str(getattr(context.settings, "chat_route_bindings_file", "") or "")
-        environment = str(getattr(context.settings, "execution_environment", "") or "")
-        if not database or not environment:
-            raise StandardAPIError(
-                status.HTTP_404_NOT_FOUND,
-                "CHAT_ROUTE_BINDINGS_DISABLED",
-                "route bindings are not managed on this server",
-            )
-        store = chat_route_bindings.ChatRouteBindingStore(Path(database).expanduser().absolute())
-        entry = str(getattr(binding, "business_entry", "") or "consumer")
-        scenario = consumer_publication.route_scenario(context.settings, binding)
-        current = store.get(environment, binding.tenant_id, entry, scenario)
-        if current is None:
-            raise StandardAPIError(
-                status.HTTP_404_NOT_FOUND, "CHAT_ROUTE_BINDING_MISSING", "no route to retract"
-            )
-        if current.app_id != payload.app_id:
-            raise StandardAPIError(
-                status.HTTP_409_CONFLICT, "CHAT_ROUTE_BINDING_MISMATCH", "route names another app"
-            )
-        try:
-            retired = store.retract(
-                environment=environment,
-                tenant_id=binding.tenant_id,
-                entry=entry,
-                scenario=scenario,
-                expected_revision=current.revision,
-                updated_by=initiator[0] or initiator[1] or "",
-            )
-        except chat_route_bindings.RouteBindingError as exc:
-            raise StandardAPIError(status.HTTP_409_CONFLICT, exc.code, "route was not retracted") from exc
-        settled: dict[str, Any] = {"settled_runs": []}
-        with contextlib.suppress(Exception):
-            settled = context.runtime.settle_retracted_runs(route=current)
-        context.operator_cpms.retract(current)
-        api._record_publish_audit(
-            context,
-            app_id=payload.app_id,
-            action="retracted",
-            reason_code="",
-            binding=binding,
-            initiator=initiator,
-            version_no=current.agent_version_no,
-        )
-        return {
-            "app_id": payload.app_id,
-            "tenant_id": binding.tenant_id,
-            "state": retired.state,
-            "revision": retired.revision,
-            "version_no": current.agent_version_no,
-            "settled_runs": settled["settled_runs"],
-        }
-
-    @app.post("/v1/dify/restore")
-    def dify_restore(
-        payload: DifyRestoreRequest,
-        _: None = Depends(deps.dify_publish_credential),  # noqa: B008
-        initiator: Annotated[str | None, Header(alias="X-AIOps-Initiator")] = None,
-    ) -> dict[str, Any]:
-        try:
-            return api._restore_bound_app(
-                context, payload.app_id, payload.version_no, (initiator or "", "", "")
-            )
-        except StandardAPIError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 不可验证历史版本必须拒绝
-            raise StandardAPIError(409, "DIFY_VERSION_UNAVAILABLE", "version not available") from exc
-
-    @app.post("/v1/dify/versions")
-    def dify_versions(
-        payload: DifyPublishRequest,
-        _: None = Depends(deps.dify_publish_credential),  # noqa: B008
-    ) -> dict[str, Any]:
-        binding, row, workspace = api._managed_app_route(context, payload.app_id)
-        with context.agent_manager.store._connection() as connection:
-            rows = connection.execute(
-                "SELECT version_no, snapshot_json FROM agent_versions WHERE agent_id=? AND tenant_id=?",
-                (row.agent_id, binding.tenant_id),
-            ).fetchall()
-        versions = []
-        for version in rows:
-            snapshot = json.loads(version["snapshot_json"])
-            if snapshot.get("app_id") == payload.app_id and snapshot.get("workspace_id") == workspace:
-                versions.append({"version_no": version["version_no"]})
-        return {"app_id": payload.app_id, "versions": versions, "state": row.state}
-
-    @app.post("/v1/operator/publish")
-    def operator_publish(
-        payload: OperatorPublishRequest,
-        identity: tuple[ScopeContext, Any] = Depends(deps.operator_diagnosis_identity),  # noqa: B008
-        business_entry: Annotated[str | None, Header(alias="X-Business-Entry")] = None,
-    ) -> dict[str, Any]:
-        """运营通过已验证公司会话自助触发本租户绑定应用的发布。"""
-        caller, _decision = identity
-        if not is_operator_entry(business_entry):
-            raise StandardAPIError(
-                status.HTTP_403_FORBIDDEN,
-                "OPERATOR_ENTRY_REQUIRED",
-                "publishing requires the operator entry",
-            )
-        registered_name, configured = context.runtime._registered_agent(
-            caller.effective_tenant_id, "operator"
-        )
-        if not configured or registered_name is None:
-            raise StandardAPIError(
-                status.HTTP_404_NOT_FOUND,
-                "OPERATOR_NOT_BOUND",
-                "this tenant has no bound operator agent",
-            )
-        binding = context.runtime.dify_app_registry.lookup(caller.effective_tenant_id, "operator")
-        if binding is None or binding.app_id != payload.app_id:
-            raise StandardAPIError(
-                status.HTTP_404_NOT_FOUND, "DIFY_APP_NOT_BOUND", "app is not a bound agent source"
-            )
-        return api._publish_bound_app(
-            context,
-            payload.app_id,
-            initiator=(str(getattr(caller, "subject", None) and caller.subject.b_user_id or ""), "", ""),
-        )
 
     @app.get("/v1/dify/workspace")
     def dify_workspace(

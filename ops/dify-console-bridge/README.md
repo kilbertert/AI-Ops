@@ -5,9 +5,9 @@
 受限Dify服务API入口、正式用途及合并制品安装与恢复见[操作手册](../../docs/agents/shared-dify-https-fallback.md)。
 它不提供控制台或内部管理服务；是否已部署以交付回执为准。
 
-**这是什么**：为 Dify 控制台提供同源 `/__aiops/*` HTTP 发布桥服务（`publish`/`retract`/`restore`/`versions`/`trial`/`operator-preview`/`manage`/`knowledge-open`）及 `/aiops/*` 独立管理台静态托管（`services/aiops-console/`，ADR-0368）。编排页内嵌扩展组件位于 [`deploy/dify-36/web-patches/`](../../deploy/dify-36/web-patches/README.md)，不再使用 Nginx `sub_filter` 运行时 JS 注入（ADR-0366）。
+**这是什么**：为 Dify 控制台提供同源 `/__aiops/*` HTTP 管理桥服务（`manage`/`operator-preview`/`knowledge-open`/`knowledge-sync`）及 `/aiops/*` 独立管理台静态托管（`services/aiops-console/`，ADR-0368）。旧 `/__aiops/{publish,retract,restore,versions,trial,trial/result}` 路由与网关旧 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 已按 **ADR-0375** 退役，统一收敛至 `/__aiops/manage` → `/v1/dify/management/*`。编排页内嵌扩展组件位于 [`deploy/dify-36/web-patches/`](../../deploy/dify-36/web-patches/README.md)，不再使用 Nginx `sub_filter` 运行时 JS 注入（ADR-0366）。
 
-决定的论证在 **ADR-0021**、**ADR-0338** 与 **ADR-0366 ~ 0369**；后端桥独立位于 `services/dify-console-bridge/dify_console_bridge/`。
+决定的论证在 **ADR-0021**、**ADR-0338**、**ADR-0366 ~ 0369** 与 **ADR-0375**；后端桥独立位于 `services/dify-console-bridge/dify_console_bridge/`。
 本目录主要保留**边缘 Nginx 配置与服务 API 回退资产**。
 
 管家原生预览与受管发布条已直编进 `deploy/dify-36/web-patches/`（无需 Nginx 注入 JS）。更新后的 Python 桥及 `/__aiops/operator-preview` 路由需与前端镜像保持兼容；其 SSE 禁止代理缓冲，200秒代理超时覆盖180秒预览上限。详见[原生预览手册](../../docs/agents/operator-cpms/native-preview.md)。
@@ -82,36 +82,11 @@ AIOPS_CONSOLE_BRIDGE_LOGIN_PROXY_URL=http://127.0.0.1:10119
 | **配了，代理查不通** | **拒**（fail-closed） | **拒**（共享HTTP入口不能确认环境，不回落默认Gateway） |
 
 共享HTTP入口依ADR0276统一拒绝代理不可达，避免无法确认环境时使用默认Gateway。
-`submit_trial` 独立调用仍保留ADR0028的旧调试回落；它不是当前HTTP入口的故障合同。
-
-### 原来的两种含义（保留，仍未过时）
-
-**`AIOPS_CONSOLE_BRIDGE_LOGIN_PROXY_URL` 的两种含义要分清**（#780）：
-
-- **留空**：维持现状 —— 按固定工作区内的 owner/admin 放行。身份闭环上线前就是这个状态。
-- **填了但代理不可达**：**拒绝发布**（fail-closed）。不退回 owner/admin —— 那会让
-  "核对不通"悄悄变成"按旧规则放行"，而两者是完全不同的事。
-
-配上之后，桥把运营的 **Dify 会话**（也就是登录代理签出的那枚）交给代理核对，代理回
-「能不能发布」与审计用的发起人；桥把发起人转成 `X-AIOps-Initiator*` 头交给网关入账。
-
-**为什么桥走 `/v1/dify/publish`（共享密钥）而不是 `/v1/operator/publish`**：
-后者认的是「运营的**网关**会话」，而桥手上只有运营的**Dify** 会话 —— 两者换不通。
-桥的形态是 BFF：**先把“人”验明白，再以“机器”的身份把事做完**。校验次序为：
-
-1. 浏览器请求的 Origin 与配置的控制台 origin 一致，Cookie 与 CSRF 完整且相符。
-2. Dify 返回的工作区 ID 必须等于桥固定的工作区 ID；该 ID 必须与网关 DSL 导出的工作区配置一致。
-3. 该工作区中的角色默认只能是 owner/admin；能查看 app 不代表可以发布。
-4. Dify 在该工作区找到对应 app，随后网关确认它是已登记绑定的 app，才执行发布。
-
-Referer 只是请求上下文，用户能自行构造，不能代替授权。机器发布密钥覆盖哪些绑定由网关决定；桥没有公司租户级发布身份，不能宣称它继承了 `/v1/operator/publish` 的用户范围。权限默认限于固定工作区的 owner/admin，细粒度发布授权仍需另行设计。
-
-上游重定向不跟随；非预期结果、`refused`/`failed` 均不得报告发布成功。两条门最终复用同一个 `_publish_bound_app`，但凭据与授权模型不同。
+旧 `/__aiops/{publish,retract,restore,versions,trial,trial/result}` 及网关 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 已于 ADR-0375 退役，所有受管发布、版本回滚、撤回与客户端预览均通过 `/__aiops/manage` 转发至 `/v1/dify/management/*`（管家预览 `/__aiops/operator-preview` 保留至 P2 迁移独立工作台）。
 
 ## 失败的方向
 
-**注入不上 = 没有那颗按钮，控制台照常。** 挂靠靠 DOM 选择器，Dify 改版可能失效 ——
-那时按钮消失，但 Dify 本身不受影响，发布仍可用 `/v1/dify/publish` 或 CLI。
+**桥层异常 = 管理面板与预览不可用，Dify 控制台本身不受影响。** 所有发布、版本切回与撤回均走受控 `/__aiops/manage` → `/v1/dify/management/*` 或运维 CLI。
 
 ## 包路径迁移
 

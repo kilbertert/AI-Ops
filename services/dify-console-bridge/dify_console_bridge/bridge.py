@@ -1,9 +1,10 @@
-"""Dify 控制台里那颗「发布到 AI-Ops」按钮的**后端桥**（ADR-0021）。
+"""Dify 控制台同源后端桥（ADR-0021 / ADR-0368 / ADR-0375）。
 
 本模块保留 HTTP 入口（:class:`ConsolePublishBridgeHandler`、:func:`make_server`、
 :func:`main`）以及既有公共符号导出；配置/常量解析位于 :mod:`.config`，
-出站 HTTP 与身份/知识客户端位于 :mod:`.client`，发布/试运行/原生管家预览编排位于
-:mod:`.workflows`。
+出站 HTTP 与身份/知识客户端位于 :mod:`.client`，原生管家预览编排位于
+:mod:`.workflows`；旧 ``/__aiops/{publish,retract,restore,versions,trial,trial/result}``
+路由已按 ADR-0375 退役，受控管理统一走 ``/__aiops/manage``。
 """
 
 from __future__ import annotations
@@ -42,11 +43,9 @@ from . import client as _client
 from . import workflows as _workflows
 from .client import (
     _console_access_token_from_cookie,
-    _gateway_reason,
     _knowledge_open_payload,
     _knowledge_sync_payload,
     _request,
-    _workspace_for,
 )
 from .config import (
     _CONSOLE_ASSET_PREFIX,
@@ -55,17 +54,10 @@ from .config import (
     _KNOWLEDGE_OPEN_ROUTE,
     _KNOWLEDGE_SYNC_ROUTE,
     _LOGGER,
-    _PUBLISH_ROUTE,
-    _TRIAL_PAYLOAD_KEYS,
-    _TRIAL_RESULT_PAYLOAD_KEYS,
-    _TRIAL_RESULT_ROUTE,
-    _TRIAL_ROUTE,
     DEFAULT_ALLOWED_ROLES,
     DIFY_APP_PATH,
     DIFY_WORKSPACE_SUMMARY_PATH,
     KNOWN_ROLES,
-    MAX_REQUEST_BODY_BYTES,
-    MAX_TRIAL_BODY_BYTES,
     MAX_TRIAL_RESULT_TEXT,
     MAX_UPSTREAM_RESPONSE_BYTES,
     NATIVE_CANCEL_ROUTE,
@@ -73,13 +65,10 @@ from .config import (
     NATIVE_PREVIEW_ROUTE,
     NATIVE_TASK_PREFIX,
     NATIVE_TIMEOUT_SECONDS,
-    PUBLISH_PATH,
     TRIAL_PATH,
     TRIAL_TERMINAL_STATUSES,
     BridgeSettings,
     ConsolePublishError,
-    ConsolePublishResult,
-    TrialReport,
     _escape,
     _KnowledgeRefused,
     _origin_and_path,
@@ -90,7 +79,6 @@ from .config import (
     parse_allowed_roles,
 )
 from .workflows import (
-    _interpret_publish_outcome,
     _native_order,
     _native_refusal,
     _trial_report_text,
@@ -104,8 +92,6 @@ __all__ = [
     "DIFY_WORKSPACE_SUMMARY_PATH",
     "KNOWN_ROLES",
     "PLATFORM_USER_TYPE",
-    "MAX_REQUEST_BODY_BYTES",
-    "MAX_TRIAL_BODY_BYTES",
     "MAX_TRIAL_RESULT_TEXT",
     "MAX_UPSTREAM_RESPONSE_BYTES",
     "NATIVE_CANCEL_ROUTE",
@@ -113,18 +99,13 @@ __all__ = [
     "NATIVE_PREVIEW_ROUTE",
     "NATIVE_TASK_PREFIX",
     "NATIVE_TIMEOUT_SECONDS",
-    "PUBLISH_PATH",
     "TRIAL_PATH",
     "TRIAL_TERMINAL_STATUSES",
     "BridgeSettings",
     "ConsolePublishBridgeHandler",
     "ConsolePublishError",
-    "ConsolePublishResult",
     "ConsoleSession",
-    "TrialReport",
     "_Rejected",
-    "_gateway_reason",
-    "_interpret_publish_outcome",
     "_knowledge_open_payload",
     "_knowledge_sync_payload",
     "_native_cancel",
@@ -136,16 +117,12 @@ __all__ = [
     "_request",
     "_str_field",
     "_trial_report_text",
-    "_workspace_for",
     "app_id_from_referer",
     "console_session_from_headers",
     "main",
     "make_server",
     "normalize_origin",
     "parse_allowed_roles",
-    "publish_current_app",
-    "read_trial",
-    "submit_trial",
 ]
 
 
@@ -175,21 +152,6 @@ def _identity_and_publish_verdict_for_identity(
         timeout=timeout,
         request_fn=_request,
     )
-
-
-def publish_current_app(**kwargs: Any) -> ConsolePublishResult:
-    kwargs.setdefault("request_fn", _request)
-    return _workflows.publish_current_app(**kwargs)
-
-
-def submit_trial(**kwargs: Any) -> ConsolePublishResult:
-    kwargs.setdefault("request_fn", _request)
-    return _workflows.submit_trial(**kwargs)
-
-
-def read_trial(**kwargs: Any) -> TrialReport:
-    kwargs.setdefault("request_fn", _request)
-    return _workflows.read_trial(**kwargs)
 
 
 def _native_gateway(handler: Any, session: ConsoleSession, path: str, *, body=None):
@@ -332,6 +294,13 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的协议
         path = urllib.parse.urlsplit(self.path).path
         try:
+            if path not in {
+                "/__aiops/manage",
+                NATIVE_PREVIEW_ROUTE,
+                NATIVE_CANCEL_ROUTE,
+                _KNOWLEDGE_SYNC_ROUTE,
+            }:
+                raise _Rejected(404, "not found")
             self._select_environment()
             if path == "/__aiops/manage":
                 from .self_service_bridge import handle
@@ -344,47 +313,9 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
             if path == NATIVE_CANCEL_ROUTE:
                 _native_cancel(self)
                 return
-            if path == _TRIAL_ROUTE:
-                self._post_trial()
-                return
-            if path == _TRIAL_RESULT_ROUTE:
-                self._post_trial_result()
-                return
             if path == _KNOWLEDGE_SYNC_ROUTE:
                 self._post_knowledge_sync()
                 return
-            operations = {
-                _PUBLISH_ROUTE: "publish",
-                "/__aiops/retract": "retract",
-                "/__aiops/restore": "restore",
-                "/__aiops/versions": "versions",
-            }
-            if path not in operations:
-                raise _Rejected(404, "not found")
-            session, referer = self._check_browser_request()
-            version_no = None
-            if operations[path] == "restore":
-                payload = self._read_bounded_json(MAX_REQUEST_BODY_BYTES, frozenset({"version_no"}))
-                version_no = payload.get("version_no")
-                if type(version_no) is not int or version_no < 1:
-                    raise _Rejected(400, "请选择有效的历史版本")
-            else:
-                self._read_empty_body()
-            result = publish_current_app(
-                dify_base_url=self.settings.dify_base_url,
-                gateway_base_url=self.settings.gateway_base_url,
-                publish_key=self.settings.publish_key,
-                console_session=session,
-                console_origin=self.settings.console_origin,
-                workspace_id=self.settings.workspace_id,
-                referer=referer,
-                allowed_roles=self.settings.allowed_roles,
-                login_proxy_url=self.settings.login_proxy_url,
-                gateway_internal_token=self.settings.gateway_internal_token,
-                timeout=self.settings.timeout,
-                operation=operations[path],
-                version_no=version_no,
-            )
         except _Rejected as exc:
             if path.startswith("/__aiops/operator-preview"):
                 self._json(exc.status, {"code": "OPERATOR_PREVIEW_REJECTED", "message": exc.reason})
@@ -396,9 +327,8 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
                 self._json(502, {"code": "OPERATOR_PREVIEW_UNAVAILABLE", "message": "预览链路暂时不可用"})
                 return
             self.log_message("console publish bridge failed: %s", exc)
-            self._json(502, {"published": False, "reason": "发布链路暂时不可用，请稍后再试", "action": ""})
+            self._json(502, {"published": False, "reason": "管理链路暂时不可用，请稍后再试", "action": ""})
             return
-        self._json(result.status, result.public())
 
     def _select_environment(self):
         """唯一选址点：活动登录响应给环境与目录地址，服务凭据只从本地取。"""
@@ -510,77 +440,6 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
             return
         self.log_message("knowledge sync: tenant=%s changed=%s", tenant_id, changed)
         self._json(200, {"changed": changed, "created": changed})
-
-    def _post_trial(self) -> None:
-        """试运行提交（#781 / #782 的部署层）。"""
-        if not self.settings.trial_key:
-            raise _Rejected(404, "not found")
-        session, referer = self._check_browser_request()
-        app_id = app_id_from_referer(referer, console_origin=self.settings.console_origin)
-        if app_id is None:  # pragma: no cover - _check_browser_request 已保证
-            raise _Rejected(403, "无法确定当前是哪个智能体（请从编排页点这个按钮）")
-        payload = self._read_bounded_json(MAX_TRIAL_BODY_BYTES, _TRIAL_PAYLOAD_KEYS)
-        order_no, question = payload.get("order_no", ""), payload.get("question", "")
-        if (
-            not isinstance(order_no, str)
-            or not isinstance(question, str)
-            or len(question) > 4000
-            or not (order_no.strip() or question.strip())
-        ):
-            raise _Rejected(400, "请填写要试运行的问题或订单号")
-        if question.strip() and not order_no.strip():
-            order_no = _native_order(question)
-        try:
-            result = submit_trial(
-                gateway_base_url=self.settings.gateway_base_url,
-                trial_key=self.settings.trial_key,
-                app_id=app_id,
-                order_no=order_no.strip(),
-                question=question.strip(),
-                login_proxy_url=self.settings.login_proxy_url,
-                console_session=session,
-                timeout=self.settings.timeout,
-            )
-        except ConsolePublishError as exc:
-            self.log_message("console trial bridge failed: %s", exc)
-            self._json(502, {"submitted": False, "reason": "试运行链路暂时不可用，请稍后再试"})
-            return
-        self._json(
-            result.status,
-            {
-                "submitted": result.published,
-                "reason": result.reason,
-                "action": result.action,
-                **({"trial_id": result.trial_id} if result.trial_id else {}),
-            },
-        )
-
-    def _post_trial_result(self) -> None:
-        """读一次试运行的结果（结果面板那一条）。"""
-        if not self.settings.trial_key:
-            raise _Rejected(404, "not found")
-        session, referer = self._check_browser_request()
-        app_id = app_id_from_referer(referer, console_origin=self.settings.console_origin)
-        if app_id is None:  # pragma: no cover - _check_browser_request 已保证
-            raise _Rejected(403, "无法确定当前是哪个智能体（请从编排页点这个按钮）")
-        payload = self._read_bounded_json(MAX_TRIAL_BODY_BYTES, _TRIAL_RESULT_PAYLOAD_KEYS)
-        trial_id = payload.get("trial_id")
-        if not isinstance(trial_id, str) or not trial_id.strip():
-            raise _Rejected(400, "缺少 trial_id")
-        try:
-            report = read_trial(
-                gateway_base_url=self.settings.gateway_base_url,
-                trial_key=self.settings.trial_key,
-                trial_id=trial_id.strip(),
-                login_proxy_url=self.settings.login_proxy_url,
-                console_session=session,
-                timeout=self.settings.timeout,
-            )
-        except ConsolePublishError as exc:
-            self.log_message("console trial result bridge failed: %s", exc)
-            self._json(502, {"read": False, "reason": "试运行结果暂时读不到，请稍后再试"})
-            return
-        self._json(report.status, report.public())
 
     def _sse(self, event: dict) -> None:
         self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
@@ -727,37 +586,6 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
         if session is None:
             raise _Rejected(401, "Dify 登录凭据不完整，请重新登录后再试")
         return session, referer
-
-    def _read_empty_body(self) -> None:
-        """只允许空 body 或 ``{}``，有界读取。"""
-        if self._single_header("Transfer-Encoding") is not None:
-            raise _Rejected(400, "transfer encoding is not supported")
-        raw_length = self._single_header("Content-Length")
-        if raw_length is None:
-            length = 0
-        elif not raw_length.isascii() or not raw_length.isdecimal():
-            raise _Rejected(400, "invalid content length")
-        elif _CONTENT_LENGTH_RE.fullmatch(raw_length) is None:
-            raise _Rejected(413, "payload too large")
-        else:
-            length = int(raw_length)
-        if length > MAX_REQUEST_BODY_BYTES:
-            raise _Rejected(413, "payload too large")
-        if length == 0:
-            return
-        self.connection.settimeout(5.0)
-        try:
-            raw = self.rfile.read(length)
-        except (OSError, TimeoutError):
-            raise _Rejected(400, "incomplete request body") from None
-        if len(raw) != length:
-            raise _Rejected(400, "incomplete request body")
-        try:
-            payload = json.loads(raw)
-        except (ValueError, UnicodeError):
-            raise _Rejected(400, "invalid request body") from None
-        if payload != {}:
-            raise _Rejected(400, "request body must be empty")
 
     def _read_bounded_json(self, limit: int, allowed_keys: frozenset[str]) -> dict[str, Any]:
         """有界读一个 JSON object，且**只允许** ``allowed_keys`` 里的键。"""

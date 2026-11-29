@@ -1,270 +1,30 @@
-"""Dify 控制台发布、试运行与原生管家预览工作流编排。"""
+"""Dify 控制台原生管家预览工作流编排（旧发布/旧试运行流程已按 ADR-0375 退役）。"""
 
 from __future__ import annotations
 
 import contextlib
-import hmac
 import re
 import time as _time_module
-import urllib.parse
 import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from aiops_diagnostics.common import order_reference
 from aiops_diagnostics.common.http_auth import ConsoleSession
-from aiops_diagnostics.common.platform_constants import (
-    DIFY_PLATFORM_WORKSPACE_ID,
-    PLATFORM_USER_TYPE,
-)
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 
-from .client import (
-    RequestFn,
-    _gateway_reason,
-    _identity_and_publish_verdict,
-    _initiator_headers_for,
-    _request,
-    _workspace_for,
-)
+from .client import RequestFn, _request
 from .config import (
-    _LOGGER,
-    _PUBLISHED_ACTIONS,
-    _REFUSED_ACTIONS,
-    _REFUSED_NO_WORKSPACE,
-    _REFUSED_PUBLISH_PERMISSION,
-    _REFUSED_ROLE,
-    _REFUSED_SESSION,
-    _REFUSED_WORKSPACE,
-    _UNCONFIRMED,
-    DEFAULT_ALLOWED_ROLES,
-    DIFY_APP_PATH,
-    DIFY_WORKSPACE_SUMMARY_PATH,
     MAX_TRIAL_RESULT_TEXT,
     NATIVE_POLL_SECONDS,
     NATIVE_TASK_PREFIX,
     NATIVE_TIMEOUT_SECONDS,
-    PUBLISH_PATH,
     TRIAL_PATH,
     TRIAL_TERMINAL_STATUSES,
     ConsolePublishError,
-    ConsolePublishResult,
-    TrialReport,
     _Rejected,
-    _str_field,
     app_id_from_referer,
 )
-
-
-def _interpret_publish_outcome(outcome: Any, app_id: str) -> ConsolePublishResult:
-    """网关 2xx 的回答**逐字段**核对后才算成功（形状取自 ``_publish_bound_app``）。"""
-    action = _str_field(outcome, "action")
-    if _str_field(outcome, "app_id") != app_id:
-        _LOGGER.warning("console publish: gateway answer does not name the requested app")
-        return ConsolePublishResult(False, _UNCONFIRMED, status=502)
-    if action in _REFUSED_ACTIONS:
-        _LOGGER.info("console publish refused by publish gate: action=%s", action)
-        return ConsolePublishResult(False, "发布门拒绝了这次改动，请联系工程查看原因", status=409)
-    version = outcome.get("version_no")
-    if action not in _PUBLISHED_ACTIONS or type(version) is not int or version < 1:
-        _LOGGER.warning("console publish: gateway answer has an unexpected shape")
-        return ConsolePublishResult(False, _UNCONFIRMED, status=502)
-    if action == "unchanged":
-        return ConsolePublishResult(True, f"线上已是最新（版本 {version}），无需改动", action, status=200)
-    return ConsolePublishResult(True, f"已发布到线上（版本 {version}）", action, status=200)
-
-
-def publish_current_app(
-    *,
-    dify_base_url: str,
-    gateway_base_url: str,
-    publish_key: str,
-    console_session: ConsoleSession,
-    console_origin: str,
-    workspace_id: str,
-    referer: str | None,
-    allowed_roles: frozenset[str] = DEFAULT_ALLOWED_ROLES,
-    login_proxy_url: str = "",
-    gateway_internal_token: str = "",
-    timeout: float = 15.0,
-    operation: str = "publish",
-    version_no: int | None = None,
-    request_fn: RequestFn = _request,
-) -> ConsolePublishResult:
-    """运营点了按钮之后，这一层做的全部事情。顺序不能换。"""
-    app_id = app_id_from_referer(referer, console_origin=console_origin)
-    if app_id is None:
-        return ConsolePublishResult(False, "无法确定当前是哪个智能体（请从编排页点这个按钮）")
-
-    dify_base = dify_base_url.rstrip("/")
-    dify_headers = console_session.dify_headers()
-
-    http_status, summary = request_fn(
-        dify_base + DIFY_WORKSPACE_SUMMARY_PATH, headers=dify_headers, timeout=timeout
-    )
-    if not 200 <= http_status < 300:
-        return ConsolePublishResult(False, _REFUSED_SESSION)
-    role = _str_field(summary, "role")
-    current_workspace = _str_field(summary, "id")
-    if role is None or current_workspace is None:
-        _LOGGER.info("console publish refused: workspace summary has no role/id")
-        return ConsolePublishResult(False, _REFUSED_SESSION)
-    initiator_headers: dict[str, str] = {}
-    pinned_workspace = workspace_id
-    if login_proxy_url:
-        verdict = _identity_and_publish_verdict(
-            login_proxy_url,
-            console_session=console_session,
-            timeout=timeout,
-            request_fn=request_fn,
-        )
-        if verdict is None:
-            _LOGGER.info("console publish refused: publish-permission check unavailable")
-            return ConsolePublishResult(False, "暂时无法核对发布权限，请稍后重试")
-        initiator_headers, allowed = verdict
-        if not allowed:
-            _LOGGER.info("console publish refused: no company publish permission")
-            return ConsolePublishResult(False, _REFUSED_PUBLISH_PERMISSION)
-        if gateway_internal_token:
-            tenant_id = initiator_headers.get("X-AIOps-Initiator-Tenant", "")
-            if initiator_headers.get("X-AIOps-Initiator-Type", "").strip() == PLATFORM_USER_TYPE:
-                tenant_id = DIFY_PLATFORM_WORKSPACE_ID
-            resolved = _workspace_for(
-                gateway_base_url,
-                gateway_internal_token,
-                tenant_id=tenant_id,
-                timeout=timeout,
-            )
-            if resolved is None:
-                _LOGGER.info("console publish refused: the initiator's tenant has no workspace")
-                return ConsolePublishResult(False, _REFUSED_NO_WORKSPACE)
-            pinned_workspace = resolved
-    elif role not in allowed_roles:
-        _LOGGER.info("console publish refused: role %r not allowed", role[:32])
-        return ConsolePublishResult(False, _REFUSED_ROLE)
-
-    if not hmac.compare_digest(current_workspace.encode("utf-8"), pinned_workspace.encode("utf-8")):
-        _LOGGER.info("console publish refused: current workspace is not the pinned one")
-        return ConsolePublishResult(False, _REFUSED_WORKSPACE)
-
-    app_url = dify_base + DIFY_APP_PATH.format(app_id=urllib.parse.quote(app_id, safe=""))
-    http_status, app = request_fn(app_url, headers=dify_headers, timeout=timeout)
-    if not 200 <= http_status < 300 or _str_field(app, "id") != app_id:
-        return ConsolePublishResult(False, _REFUSED_SESSION)
-
-    http_status, outcome = request_fn(
-        gateway_base_url.rstrip("/")
-        + {
-            "publish": PUBLISH_PATH,
-            "retract": "/v1/dify/retract",
-            "restore": "/v1/dify/restore",
-            "versions": "/v1/dify/versions",
-        }[operation],
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {publish_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            **initiator_headers,
-        },
-        body={"app_id": app_id, **({"version_no": version_no} if operation == "restore" else {})},
-        timeout=timeout,
-    )
-    if not 200 <= http_status < 300:
-        error = outcome.get("error") if isinstance(outcome, Mapping) else None
-        code = (_str_field(error, "code") or "").strip()
-        _LOGGER.info("console publish refused by gateway: HTTP %s code=%s", http_status, code or "-")
-        return ConsolePublishResult(
-            False,
-            _gateway_reason(error, "发布未通过我们的发布门，请联系工程查看原因"),
-        )
-    if operation == "retract":
-        ok = (
-            isinstance(outcome, dict)
-            and outcome.get("app_id") == app_id
-            and outcome.get("state") == "retracted"
-        )
-        return ConsolePublishResult(
-            ok,
-            "已撤回正式版本" if ok else _UNCONFIRMED,
-            action="retracted" if ok else "",
-            status=200 if ok else 502,
-        )
-    if operation == "versions":
-        if not isinstance(outcome, dict) or outcome.get("app_id") != app_id:
-            return ConsolePublishResult(False, _UNCONFIRMED, status=502)
-        versions = outcome.get("versions")
-        if not isinstance(versions, list):
-            return ConsolePublishResult(False, _UNCONFIRMED, status=502)
-        return ConsolePublishResult(True, "可恢复的历史版本", status=200, versions=tuple(versions))
-    return _interpret_publish_outcome(outcome, app_id)
-
-
-def submit_trial(
-    *,
-    gateway_base_url: str,
-    trial_key: str,
-    app_id: str,
-    order_no: str,
-    question: str = "",
-    login_proxy_url: str = "",
-    console_session: ConsoleSession | None = None,
-    timeout: float = 15.0,
-    request_fn: RequestFn = _request,
-) -> ConsolePublishResult:
-    """把一次试运行**提交**给网关（#781 / #782 的部署层）。"""
-    initiator_headers = _initiator_headers_for(
-        login_proxy_url,
-        console_session=console_session,
-        timeout=timeout,
-        request_fn=request_fn,
-    )
-    if console_session is not None:
-        initiator_headers["X-AIOps-Console-Session"] = console_session.access_token
-    http_status, answer = request_fn(
-        gateway_base_url.rstrip("/") + TRIAL_PATH,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {trial_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            **initiator_headers,
-        },
-        body={"app_id": app_id, "order_no": order_no, **({"question": question} if question else {})},
-        timeout=timeout,
-    )
-    error = answer.get("error") if isinstance(answer, dict) else None
-    error_code = (_str_field(error, "code") or "").strip()
-    if http_status == 404:
-        if error_code == "DIFY_APP_NOT_BOUND":
-            return ConsolePublishResult(
-                False, "这个智能体没有登记成 AI-Ops 的绑定来源，无法试运行", status=404
-            )
-        if error_code == "ORDER_NOT_FOUND":
-            return ConsolePublishResult(
-                False,
-                "这张订单不在你的可见范围内（或不存在）。试运行只对你自己能看到的订单生效",
-                status=404,
-            )
-        return ConsolePublishResult(False, _UNCONFIRMED, status=502)
-    if http_status in {401, 403}:
-        return ConsolePublishResult(False, _gateway_reason(error, _UNCONFIRMED), status=502)
-    if http_status == 429:
-        return ConsolePublishResult(False, "已经有一次试运行在跑，请等它结束再试", status=429)
-    if not 200 <= http_status < 300 or not isinstance(answer, dict):
-        _LOGGER.warning("console trial: gateway answered status=%s", http_status)
-        return ConsolePublishResult(False, _UNCONFIRMED, status=502)
-    trial_id = _str_field(answer, "trial_id")
-    trial_status = _str_field(answer, "status")
-    if not trial_id or not trial_status:
-        _LOGGER.warning("console trial: gateway answer has an unexpected shape")
-        return ConsolePublishResult(False, _UNCONFIRMED, status=502)
-    return ConsolePublishResult(
-        True,
-        f"已提交试运行（{trial_id}），状态：{trial_status}",
-        trial_id=trial_id,
-        status=202,
-    )
 
 
 def _trial_report_text(answer: Mapping[str, Any], status_text: str) -> str:
@@ -299,58 +59,6 @@ def _trial_report_text(answer: Mapping[str, Any], status_text: str) -> str:
     return text[:MAX_TRIAL_RESULT_TEXT]
 
 
-def read_trial(
-    *,
-    gateway_base_url: str,
-    trial_key: str,
-    trial_id: str,
-    login_proxy_url: str = "",
-    console_session: ConsoleSession | None = None,
-    timeout: float = 15.0,
-    request_fn: RequestFn = _request,
-) -> TrialReport:
-    """把一次试运行的状态与结果读回来（结果面板那一条）。"""
-    if login_proxy_url and console_session is None:
-        return TrialReport(False, "会话缺失，无法核对身份", status=403)
-    initiator_headers = _initiator_headers_for(
-        login_proxy_url,
-        console_session=console_session,
-        timeout=timeout,
-        request_fn=request_fn,
-    )
-    if console_session is not None:
-        initiator_headers["X-AIOps-Console-Session"] = console_session.access_token
-    http_status, answer = request_fn(
-        gateway_base_url.rstrip("/") + f"{TRIAL_PATH}/{urllib.parse.quote(trial_id, safe='')}",
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {trial_key}",
-            "Accept": "application/json",
-            **initiator_headers,
-        },
-        timeout=timeout,
-    )
-    if http_status == 404:
-        return TrialReport(False, "读不到这次试运行（可能已过期，或不属于你的可见范围）", status=404)
-    if http_status in {401, 403}:
-        error = answer.get("error") if isinstance(answer, Mapping) else None
-        return TrialReport(False, _gateway_reason(error, _UNCONFIRMED), status=502)
-    if not 200 <= http_status < 300 or not isinstance(answer, dict):
-        _LOGGER.warning("console trial result: gateway answered status=%s", http_status)
-        return TrialReport(False, _UNCONFIRMED, status=502)
-    status_text = _str_field(answer, "status")
-    if not status_text:
-        _LOGGER.warning("console trial result: gateway answer has no status")
-        return TrialReport(False, _UNCONFIRMED, status=502)
-    return TrialReport(
-        True,
-        _trial_report_text(answer, status_text),
-        status=200,
-        job_status=status_text,
-        terminal=status_text in TRIAL_TERMINAL_STATUSES,
-    )
-
-
 def _native_session(handler: Any, *, request_fn: RequestFn = _request):
     if not handler.settings.trial_key or not handler.settings.login_proxy_url:
         raise _Rejected(404, "管家预览尚未启用")
@@ -370,7 +78,7 @@ def _native_gateway(
     handler: Any, session: ConsoleSession, path: str, *, body=None, request_fn: RequestFn = _request
 ):
     return request_fn(
-        handler.settings.gateway_base_url + "/v1/dify/trial" + path,
+        handler.settings.gateway_base_url + TRIAL_PATH + path,
         method="POST" if body is not None else "GET",
         headers={
             "Authorization": "Bearer " + handler.settings.trial_key,

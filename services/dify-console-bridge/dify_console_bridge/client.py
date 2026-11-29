@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import time as _time_module
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -25,15 +24,12 @@ from aiops_diagnostics.common.http_auth import (
 )
 
 from .config import (
-    _GATEWAY_REFUSALS,
     _LOGGER,
-    _MAX_REASON_CHARS,
     _PUBLISH_CHECK_PATH,
     MAX_UPSTREAM_RESPONSE_BYTES,
     ConsolePublishError,
     _KnowledgeRefused,
     _str_field,
-    _WorkspaceLookupFailed,
 )
 
 RequestFn = Callable[..., tuple[int, Any]]
@@ -114,54 +110,6 @@ def _request(
     return 200, payload
 
 
-def _gateway_reason(error: Any, fallback: str) -> str:
-    """把网关的 ``error`` 翻成一句运营能照着做的话，翻不出来就用 ``fallback``。"""
-    if not isinstance(error, Mapping):
-        return fallback
-    code = (_str_field(error, "code") or "").strip()
-    if code not in _GATEWAY_REFUSALS:
-        return fallback
-    written = _GATEWAY_REFUSALS[code]
-    if written:
-        return written
-    detail = (_str_field(error, "message") or "").strip()
-    if detail and not re.search(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b", detail):
-        return detail[:_MAX_REASON_CHARS]
-    return fallback
-
-
-def _workspace_for(
-    gateway_base_url: str, internal_token: str, *, tenant_id: str, timeout: float
-) -> str | None:
-    """问网关"这个租户的 workspace 是哪一个"（#884 / ADR-0067 的只读端点）。"""
-
-    def refused(failure: HttpFailure) -> Exception:
-        return _WorkspaceLookupFailed(f"{failure.status or failure.detail}")
-
-    try:
-        payload = request_json(
-            RequestSpec(
-                url=join_url(gateway_base_url, "/v1/dify/workspace", query={"tenant_id": tenant_id}),
-                headers=build_internal_token_headers(internal_token, 300, int(_time_module.time())),
-                timeout=timeout,
-            ),
-            mapping=ErrorMapping(
-                auth_rejected=refused,
-                http_error=refused,
-                unavailable=refused,
-                invalid_body=refused,
-                invalid_envelope=refused,
-            ),
-        )
-    except Exception as exc:  # noqa: BLE001 - 查不通一律按"不能确认"处置
-        _LOGGER.info("workspace lookup failed: %s: %s", type(exc).__name__, exc)
-        return None
-    workspace = str(payload.get("workspace_id") or "") if isinstance(payload, dict) else ""
-    if not workspace:
-        _LOGGER.info("workspace lookup returned no workspace_id: %r", payload)
-    return workspace or None
-
-
 def _identity_and_publish_verdict(
     login_proxy_url: str,
     *,
@@ -212,28 +160,6 @@ def _identity_and_publish_verdict_for_identity(
     return _identity_and_publish_verdict(
         login_proxy_url, console_session=console_session, timeout=timeout, request_fn=request_fn
     )
-
-
-def _initiator_headers_for(
-    login_proxy_url: str,
-    *,
-    console_session: ConsoleSession | None,
-    timeout: float,
-    request_fn: RequestFn = _request,
-) -> dict[str, str]:
-    """发起人身份的头，**提交与读结果共用这一处**。"""
-    if not login_proxy_url:
-        return {}
-    if console_session is None:  # pragma: no cover - 调用方保证成对给
-        return {}
-    verdict = _identity_and_publish_verdict(
-        login_proxy_url, console_session=console_session, timeout=timeout, request_fn=request_fn
-    )
-    if verdict is None:
-        _LOGGER.info("console trial: identity unavailable, falling back to the debug tenant")
-        return {}
-    identity_headers, _allowed = verdict
-    return identity_headers
 
 
 def _knowledge_sync_payload(

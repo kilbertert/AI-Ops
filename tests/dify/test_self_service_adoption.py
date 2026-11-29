@@ -161,3 +161,67 @@ def test_startup_adoption_keeps_the_entry_environment_and_targets(tmp_path, monk
     assert target and target["app_id"] == app and target["knowledge_base_ids"] == ["kb-own"]
     assert DifyAppBinding("TENANT-A", "consumer", app, "consumer-" + app).business_entry == "consumer"
     assert SelfService is not None
+
+
+def test_startup_adoption_skips_already_registered_operator_apps_without_overwrite(tmp_path, monkeypatch):
+    """已登记在 `operator_apps` 的应用在启动时不再反向覆盖，也不再触发 `repair_entry`（ADR-0375）。"""
+    from aiops_diagnostics.dify import self_service_api
+    from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
+    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+
+    app = "cccccccc-1111-2222-3333-444444444444"
+    db = SelfServiceStore(tmp_path / "db")
+    db.register(
+        app_id=app,
+        tenant_id="TENANT-A",
+        workspace_id="workspace-original",
+        agent_name="consumer-" + app,
+        profile_id="",
+        actor="creator",
+        entry="consumer",
+        environment="env-a",
+        targets={"knowledge_base_ids": ["kb-keep"], "live_order_status": True},
+    )
+
+    def _forbid_repair(*_args, **_kwargs):
+        raise AssertionError("startup adoption must not call repair_entry on registered rows")
+
+    monkeypatch.setattr(db, "repair_entry", _forbid_repair)
+
+    context = SimpleNamespace(
+        settings=SimpleNamespace(
+            database_file=tmp_path / "db",
+            operator_profiles_file="profiles.json",
+            execution_environment="env-a",
+            environment="verify",
+            dify_console_base_url="https://dify.invalid",
+            dify_console_api_key="console",
+        ),
+        runtime=SimpleNamespace(
+            dify_app_registry=SimpleNamespace(
+                all=lambda: (DifyAppBinding("TENANT-A", "consumer", app, "stale-name"),)
+            )
+        ),
+    )
+
+    class Service:
+        def __init__(self, _context):
+            self.store = db
+            self.routes = SimpleNamespace(all=lambda: ())
+
+        def managed(self, _app_id):
+            raise AssertionError("startup adoption must skip already-registered app_id before managed()")
+
+    class App:
+        def _decorator(self, *_args, **_kwargs):
+            return lambda fn: fn
+
+        get = post = _decorator
+        exception_handler = middleware = _decorator
+
+    monkeypatch.setattr(self_service_api, "SelfService", Service)
+    self_service_api.register(App(), context)
+    row = db.app(app) or {}
+    assert row["workspace_id"] == "workspace-original"
+    assert row["agent_name"] == "consumer-" + app
+    assert '"kb-keep"' in str(row["targets_json"])

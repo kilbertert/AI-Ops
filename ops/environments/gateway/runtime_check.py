@@ -71,7 +71,6 @@ def check(
             rows += [
                 ("agent_runs", "state", ("issued", "running")),
                 ("chat_dify_runs", "state", ("running", "running")),
-                ("operator_setup_jobs", "state", ("pending", "running")),
             ]
             for table, column, active in rows:
                 physical = table

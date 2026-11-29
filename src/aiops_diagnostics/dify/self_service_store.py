@@ -1,4 +1,4 @@
-"""开通操作与受管应用目录；正式指针仍由 chat_route_bindings 管理。
+"""受管应用目录（``operator_apps``）；正式指针仍由 ``chat_route_bindings`` 管理。
 
 目录这一层从「每租户每端一个管家」扩到「受管应用可属于任一端」：`operator_apps` 加
 `entry`/`scenario`/`environment`/`targets_json` 四列，表名与主键都不动。改名的收益是零
@@ -7,13 +7,15 @@
 `targets_json` 是**客户端的可发布能力**（知识库选择与只读开关）。放在目录行上而不是
 另一张表，是因为它和「这个应用属于哪个客户哪一端」是同一个事实：分开存就会出现
 「目录里有行、目标没有」这种半张纸的状态。
+
+旧版 ``operator_setup_jobs`` 异步开通任务流已按 ADR-0372 / ADR-0375 彻底退役；
+为保障现役 ``v1.44.1`` 零风险回滚，``gateway_schema.py`` 维持 ``VERSION = 4`` 且保留静态表定义，
+本模块不再提供该表的队列读写方法。
 """
 
 from __future__ import annotations
 
 import json
-import time
-import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -46,121 +48,6 @@ class SelfServiceStore:
         # 默认写租约兼容外部写调用；纯 SELECT 显式选择读连接。
         with gateway_db.connection(self.path, write=write) as connection:
             yield connection
-
-    def recover(self):
-        with self.connection() as db:
-            db.execute(
-                "UPDATE operator_setup_jobs SET state='failed',step='knowledge',"
-                "error_code='SETUP_KNOWLEDGE_REQUIRED' "
-                "WHERE state='completed' AND json_extract(resources_json,'$.knowledge_ready') IS NOT 1"
-            )
-            db.execute(
-                "UPDATE operator_setup_jobs SET state='failed',error_code='SETUP_INTERRUPTED',"
-                "lease_until=0,lease_owner='' WHERE state IN ('pending','running')"
-            )
-
-    def create(self, actor: str, request_key: str, request: dict) -> dict:
-        encoded = json.dumps(request, ensure_ascii=False, sort_keys=True)
-        with self.connection() as db:
-            # 租约由 LEASE 在连接入口持有——这里不再需要手动 BEGIN。
-            row = db.execute(
-                "SELECT * FROM operator_setup_jobs WHERE actor=? AND request_key=?", (actor, request_key)
-            ).fetchone()
-            if row:
-                if row["request_json"] != encoded:
-                    raise SetupConflict("SETUP_REQUEST_CHANGED")
-                return dict(row)
-            active_count = db.execute(
-                "SELECT count(*) FROM operator_setup_jobs WHERE state IN ('pending','running')"
-            ).fetchone()[0]
-            if active_count >= 20:
-                raise SetupConflict("SETUP_BUSY")
-            # 同一客户的外部资源准备串行；不同客户不互相阻塞。
-            for active in db.execute(
-                "SELECT * FROM operator_setup_jobs WHERE state IN ('pending','running')"
-            ):
-                if json.loads(active["request_json"])["tenant_id"] == request["tenant_id"]:
-                    raise SetupConflict("SETUP_TENANT_BUSY")
-            job_id = str(uuid.uuid4())
-            db.execute(
-                "INSERT INTO operator_setup_jobs(id,actor,request_key,request_json,state,step,updated_at) "
-                "VALUES(?,?,?,?,'pending','workspace',?)",
-                (job_id, actor, request_key, encoded, time.time()),
-            )
-        created = self.get(job_id)
-        if created is None:  # pragma: no cover - 刚提交就读不到只可能是文件被换掉
-            raise SetupConflict("SETUP_JOB_MISSING")
-        return created
-
-    def request(self, actor: str, request_key: str) -> dict | None:
-        with self.connection(write=False) as db:
-            row = db.execute(
-                "SELECT * FROM operator_setup_jobs WHERE actor=? AND request_key=?", (actor, request_key)
-            ).fetchone()
-        return dict(row) if row else None
-
-    def pending(self, job_id):
-        with self.connection() as db:
-            db.execute(
-                "UPDATE operator_setup_jobs SET state='pending',error_code='' "
-                "WHERE id=? AND (state IN ('failed','partial') OR (state='running' AND lease_until<?))",
-                (job_id, time.time()),
-            )
-
-    def get(self, job_id: str) -> dict | None:
-        with self.connection(write=False) as db:
-            row = db.execute("SELECT * FROM operator_setup_jobs WHERE id=?", (job_id,)).fetchone()
-        return dict(row) if row else None
-
-    def recent(self, actor: str) -> list[dict]:
-        with self.connection(write=False) as db:
-            return [
-                dict(r)
-                for r in db.execute(
-                    "SELECT * FROM operator_setup_jobs WHERE actor=? ORDER BY updated_at DESC LIMIT 20",
-                    (actor,),
-                )
-            ]
-
-    def claim(self, job_id: str, owner: str) -> bool:
-        with self.connection() as db:
-            # 租约由 LEASE 在连接入口持有——这里不再需要手动 BEGIN。
-            row = db.execute("SELECT * FROM operator_setup_jobs WHERE id=?", (job_id,)).fetchone()
-            if row is None or row["state"] == "completed" or row["lease_until"] > time.time():
-                return False
-            tenant = json.loads(row["request_json"])["tenant_id"]
-            others = db.execute(
-                "SELECT request_json FROM operator_setup_jobs WHERE id!=? AND lease_until>?",
-                (job_id, time.time()),
-            )
-            if any(json.loads(r[0])["tenant_id"] == tenant for r in others):
-                return False
-            db.execute(
-                "UPDATE operator_setup_jobs SET state='running',error_code='',lease_owner=?,"
-                "lease_until=?,updated_at=? WHERE id=?",
-                (owner, time.time() + 600, time.time(), job_id),
-            )
-        return True
-
-    def save(self, job_id: str, owner: str, *, step: str, resources: dict, state="running", error=""):
-        with self.connection() as db:
-            count = db.execute(
-                "UPDATE operator_setup_jobs SET step=?,resources_json=?,state=?,error_code=?,"
-                "lease_until=?,updated_at=? WHERE id=? AND lease_owner=? AND lease_until>?",
-                (
-                    step,
-                    json.dumps(resources, ensure_ascii=False),
-                    state,
-                    error,
-                    time.time() + 600 if state == "running" else 0,
-                    time.time(),
-                    job_id,
-                    owner,
-                    time.time(),
-                ),
-            ).rowcount
-            if count != 1:
-                raise SetupConflict("SETUP_LEASE_LOST")
 
     def app(self, app_id: str) -> dict | None:
         with self.connection(write=False) as db:
@@ -338,7 +225,6 @@ class SelfServiceStore:
             active_rows += [
                 ("agent_runs", "state", ("issued", "running")),
                 ("chat_dify_runs", "state", ("running", "running")),
-                ("operator_setup_jobs", "state", ("pending", "running")),
             ]
             for table, column, active in active_rows:
                 if db.execute(f"SELECT 1 FROM {table} WHERE {column} IN (?,?) LIMIT 1", active).fetchone():
@@ -455,59 +341,3 @@ class SelfServiceStore:
                 self.register(**app, actor="environment-runtime", connection=db)
             verify()
             return True
-
-
-#: 逐端公开状态的字段白名单。多给字段就是把内部资源 ID 顺手交给页面；
-#: 少给字段页面就只能猜。这里逐字列出，不做 `dict(row)` 透传。
-_ENTRY_FIELDS = (
-    "app_id",
-    "version_no",
-    "published",
-    "draft_only",
-    "knowledge",
-    "channel",
-    "channel_note",
-    "state",
-    "error_code",
-    # 失败时的定位信息：步骤名是代码里的固定字面量，种类是异常类名。
-    # 异常**正文**不在这里 —— 它可能含上游原文（URL、id、凭据片段）。
-    "failed_step",
-    "failure_kind",
-)
-
-
-def public_entry(row: dict | None) -> dict:
-    body = {key: (row or {}).get(key) for key in _ENTRY_FIELDS}
-    body["published"] = bool(body["published"])
-    body["draft_only"] = bool(body["draft_only"])
-    body["version_no"] = body["version_no"] or None
-    return body
-
-
-def public_job(row: dict) -> dict:
-    request, resources = json.loads(row["request_json"]), json.loads(row["resources_json"])
-    entries = {
-        entry: public_entry((resources.get("entries") or {}).get(entry))
-        for entry in request.get("entries") or ["operator"]
-    }
-    return {
-        "id": row["id"],
-        "state": (
-            "failed" if row["state"] == "running" and row["lease_until"] < time.time() else row["state"]
-        ),
-        "step": row["step"],
-        "tenant_name": request["tenant_name"],
-        "name": request["name"],
-        "scope": request.get("scope", "operator"),
-        "entries": entries,
-        # 顶层三个字段继续镜像管家端（没有管家端时镜像第一个已选端），既有页面与既有
-        # 契约不改也能跑；读取方一律优先读 `entries`。
-        "app_id": resources.get("app_id"),
-        "workspace_id": resources.get("workspace_id"),
-        "version_no": resources.get("version_no"),
-        "published": resources.get("published", False),
-        "error_code": row["error_code"],
-        # 作业级失败的定位信息（两端都没走到时才有值；逐端失败看 `entries`）。
-        "failed_step": resources.get("failed_step"),
-        "failure_kind": resources.get("failure_kind"),
-    }

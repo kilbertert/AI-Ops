@@ -12,7 +12,7 @@ from aiops_diagnostics.execution import chat_execution
 from consumer.test_consumer_chat_service import ask, configure, done
 from consumer.test_consumer_knowledge_flow import Workflow
 from consumer.test_consumer_knowledge_flow import ask as ask_knowledge
-from consumer.test_consumer_publication import Console, prepare, publish
+from consumer.test_consumer_publication import Console, prepare, publish, retract
 
 
 def test_file_binding_survives_an_empty_management_store(tmp_path, monkeypatch):
@@ -27,8 +27,6 @@ def test_file_binding_survives_an_empty_management_store(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("stage", ["before_read", "after_read", "completed"])
 def test_publication_keeps_pinned_answer_but_retraction_refuses_it(tmp_path, monkeypatch, stage):
-    from consumer.test_consumer_publication import APP, PUBLISH
-
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         prepare(env, monkeypatch, tmp_path)
         monkeypatch.setattr(Console, "draft", copy.deepcopy(Console.draft))
@@ -55,9 +53,7 @@ def test_publication_keeps_pinned_answer_but_retraction_refuses_it(tmp_path, mon
         if stage == "completed":
             next_version()
         assert done(env, qa).json()["result"] == final.json()["result"]
-        assert (
-            env["client"].post("/v1/dify/retract", headers=PUBLISH, json={"app_id": APP}).status_code == 200
-        )
+        assert retract(env).status_code == 200
         assert done(env, qa).status_code == 410
 
 

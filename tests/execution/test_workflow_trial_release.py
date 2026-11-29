@@ -90,8 +90,15 @@ def live_trial(tmp_path, monkeypatch):
 
 
 def retract(f):
-    result = f["client"].post("/v1/dify/retract", headers=PUBLISH_HEADERS, json={"app_id": APP})
-    assert result.status_code == 200, result.text
+    route = f["route"]
+    f["routes"].retract(
+        environment=route.environment,
+        tenant_id=route.tenant_id,
+        entry=route.entry,
+        scenario=route.scenario,
+        expected_revision=route.revision,
+    )
+    f["runtime"].settle_retracted_runs(route=route)
 
 
 @pytest.mark.parametrize(

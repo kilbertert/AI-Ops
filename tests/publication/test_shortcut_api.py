@@ -1557,3 +1557,124 @@ def test_the_artifact_answers_when_nobody_published_an_opening(tmp_path: Path) -
     assert body["opening_source"] == "artifact"
     assert body["suggested_questions"] == list(AGENT_STARTERS.suggested["zh"])
     assert body["suggested_source"] == "artifact"
+
+
+def test_starters_prefer_active_chat_route_bindings_without_dify_app_registry(tmp_path: Path) -> None:
+    """ADR-0375：优先读当前环境 active 的 chat_route_bindings，撤回后不回退旧注册表。"""
+    from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding, DifyAppRegistry
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+    from aiops_diagnostics.publication.agent_content import AGENT_STARTERS
+    from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentManager, AgentStore
+
+    db = tmp_path / "gateway.db"
+    store = AgentStore(db)
+    routes = ChatRouteBindingStore(db)
+    registry = DifyAppRegistry(db)
+
+    class _Knowledge:
+        def validate(self, tenant_id: str, knowledge_base_ids: tuple[str, ...]) -> None:
+            return None
+
+    manager = AgentManager(store, knowledge_resolver=_Knowledge(), allowed_models=("aiops-api",))
+    context = ScopeContext.build(
+        caller=SubjectRecord(b_user_id="c:T-1", c_user_id="T-1", tenant_id="T-1"),
+        subject=SubjectRecord(b_user_id="c:T-1", c_user_id="T-1", tenant_id="T-1"),
+        delegated=False,
+        effective_tenant_id="T-1",
+        data_scope=DataScope(type="self"),
+        roles=frozenset({"ROLE_AGENT_ADMIN"}),
+        permissions=frozenset({"aiops:agents:manage"}),
+    )
+    route_agent = manager.create(
+        context,
+        name="路由客服",
+        description="",
+        config=AgentConfig(
+            agent_type="customer",
+            prompt="正文",
+            knowledge_base_ids=("kb-a",),
+            model="aiops-api",
+            output_contract="blocks-v1",
+            opening_statement="来自路由真源的开场白",
+            suggested_questions=("路由问题一",),
+        ),
+    )
+    route_ver = manager.publish(context, route_agent.agent_id, expected_revision=route_agent.revision)
+
+    legacy_agent = manager.create(
+        context,
+        name="旧注册表客服",
+        description="",
+        config=AgentConfig(
+            agent_type="customer",
+            prompt="正文",
+            knowledge_base_ids=("kb-a",),
+            model="aiops-api",
+            output_contract="blocks-v1",
+            opening_statement="旧注册表开场白",
+            suggested_questions=("旧问题",),
+        ),
+    )
+    manager.publish(context, legacy_agent.agent_id, expected_revision=legacy_agent.revision)
+
+    class _RuntimeWithStore:
+        def __init__(self) -> None:
+            self.agent_store = store
+            self.dify_app_registry = registry
+
+        def shutdown(self) -> None:
+            pass
+
+    settings = GatewayServerSettings(
+        data_home=tmp_path,
+        database_file=db,
+        server_config_file=tmp_path / "production.env",
+        chat_route_bindings_file=str(db),
+        execution_environment="jiejia",
+    )
+    settings.server_config_file.write_text("# test\n", encoding="utf-8")
+    app = create_gateway_app(
+        settings=settings,
+        store=GatewayStore(db),
+        runtime=_RuntimeWithStore(),  # type: ignore[arg-type]
+        caller_resolver=_Caller(),
+        order_authorizer=lambda: None,  # type: ignore[arg-type]
+        platform_resolver=PlatformIdentityResolver(_Directory()),
+        faq_catalog=FAQCatalog.bundled(),
+    )
+    # 故意先保持 dify_app_registry 为空，验证无注册表也能直接命中 active chat_route_bindings
+    routes.publish(
+        environment="jiejia",
+        tenant_id="T-1",
+        entry="consumer",
+        scenario="consumer_service",
+        engine="dify",
+        agent_id=route_agent.agent_id,
+        agent_version_no=route_ver.version_no,
+        app_id="11111111-2222-3333-4444-555555555555",
+        expected_revision=0,
+    )
+    client = TestClient(app)
+    headers = {**_HEADERS, "X-Business-Entry": "consumer"}
+
+    zh = client.get("/v1/assistant/starters", headers=headers).json()
+    assert zh["opening"] == "来自路由真源的开场白"
+    assert zh["opening_source"] == "dify"
+    assert zh["suggested_questions"] == ["路由问题一"]
+    assert zh["suggested_source"] == "dify"
+
+    # 即使旧注册表里也有行，仍优先采用 active chat_route_bindings；撤回路由后回退制品而不回退旧注册表。
+    registry.put(DifyAppBinding("T-1", "consumer", "22222222-2222-3333-4444-555555555555", "旧注册表客服"))
+    zh_priority = client.get("/v1/assistant/starters", headers=headers).json()
+    assert zh_priority["opening"] == "来自路由真源的开场白"
+
+    routes.retract(
+        environment="jiejia",
+        tenant_id="T-1",
+        entry="consumer",
+        scenario="consumer_service",
+        expected_revision=1,
+    )
+    zh_retracted = client.get("/v1/assistant/starters", headers=headers).json()
+    assert zh_retracted["opening"] == AGENT_STARTERS.opening["zh"]
+    assert zh_retracted["opening_source"] == "artifact"
