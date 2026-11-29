@@ -745,7 +745,10 @@ def test_customer_edge_blocks_runtime_outbound_model_resolution_defense_in_depth
         "zh",
         runtime_mod=SimpleNamespace(),
     )
-    assert failure_result.get("narrative") is None
+    assert failure_result["counts"] == {"total": 10, "abnormal_ended": 2, "normal_ended": 8}
+    assert failure_result["failure_rate"] == 0.2
+    assert failure_result["main_cause"] is None
+    assert failure_result["recommendation"] is None
 
 
 def test_positional_constructor_compatibility_preserved_for_settings_and_http_group(tmp_path: Path) -> None:

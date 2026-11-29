@@ -156,8 +156,8 @@ class Installer:
     def command(self, *args, **kwargs):
         return probe.command(*args, **kwargs)
 
-    def environment_args(self, state, config=None):
-        return [
+    def environment_args(self, state, config=None, *, include_legacy_codex_key_dir=False):
+        args = [
             "/usr/bin/env",
             "-i",
             "PATH=/usr/bin:/bin",
@@ -166,18 +166,28 @@ class Installer:
             f"AIOPS_HOME={state}",
             f"AIOPS_DATA_HOME={state}",
             f"AIOPS_CONFIG_HOME={state}/config",
-            f"AIOPS_AGENT_RUN_ROOT={state}/runs",
-            f"AIOPS_GATEWAY_DATABASE_FILE={state}/gateway/gateway.db",
-            f"AIOPS_GATEWAY_CHAT_ROUTE_BINDINGS_FILE={state}/gateway/gateway.db",
-            f"AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR={state}/keys",
-            f"AIOPS_GATEWAY_SERVER_CONFIG_FILE={config or self.config / 'production.env'}",
-            f"AIOPS_GATEWAY_ENVIRONMENT={self.environment}",
         ]
+        if include_legacy_codex_key_dir:
+            args.append(f"AIOPS_CODEX_KEY_DIR={state}/keys")
+        args.extend(
+            [
+                f"AIOPS_AGENT_RUN_ROOT={state}/runs",
+                f"AIOPS_GATEWAY_DATABASE_FILE={state}/gateway/gateway.db",
+                f"AIOPS_GATEWAY_CHAT_ROUTE_BINDINGS_FILE={state}/gateway/gateway.db",
+                f"AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR={state}/keys",
+                f"AIOPS_GATEWAY_SERVER_CONFIG_FILE={config or self.config / 'production.env'}",
+                f"AIOPS_GATEWAY_ENVIRONMENT={self.environment}",
+            ]
+        )
+        return args
 
-    def unit_text(self):
+    def unit_text(self, *, include_legacy_codex_key_dir=False):
         command = " ".join(
             [
-                *self.environment_args(self.state),
+                *self.environment_args(
+                    self.state,
+                    include_legacy_codex_key_dir=include_legacy_codex_key_dir,
+                ),
                 str(self.root / "current/venv/bin/aiops-gateway"),
                 "serve",
                 "--host",
@@ -298,7 +308,10 @@ WantedBy=multi-user.target
             trusted(self.state, owner=self.account.pw_uid, private=True)
         if self.unit.exists() or self.unit.is_symlink():
             trusted(self.unit)
-            if self.unit.read_text() != self.unit_text():
+            if self.unit.read_text() not in {
+                self.unit_text(),
+                self.unit_text(include_legacy_codex_key_dir=True),
+            }:
                 raise ValueError("unit ownership drift")
             if self.command("systemctl", "show", self.name, "-p", "DropInPaths", "--value"):
                 raise ValueError("unit overrides require separate delivery")
