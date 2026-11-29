@@ -756,8 +756,8 @@ def test_expired_unclaimed_run_does_not_block_and_unexpired_issued_blocks(tmp_pa
 def test_restored_older_consumer_version_migrates_and_post_cutover_old_env_restore_is_refused(tmp_path):
     """回归 Devin #1/#2：回退至旧版的现役消费者路由可迁移与恢复；迁移后禁止把路由回指旧环境快照。"""
     from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-    from aiops_diagnostics.dify.dify_dsl_pull import SyncOutcome
     from aiops_diagnostics.gateway import gateway_api
+    from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome
 
     seed = _seed_legacy_gateway_db(tmp_path)
     db = seed["db"]

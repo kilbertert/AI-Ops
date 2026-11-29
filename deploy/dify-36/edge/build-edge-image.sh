@@ -43,8 +43,7 @@ import dify_login_proxy.__main__
 from dify_login_proxy import company, core, environments, provision, server, service
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from aiops_diagnostics.onboarding.registry import EnvironmentRegistry
-from aiops_diagnostics.dify.dify_inner_api import DifyInnerApi
-from aiops_diagnostics.dify.dify_workspace_directory import GatewayWorkspaceClient
+from aiops_diagnostics.dify import DifyInnerApi, GatewayWorkspaceClient
 print("smoke login-proxy ok")
 '
 

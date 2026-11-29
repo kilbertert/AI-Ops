@@ -28,8 +28,7 @@ from aiops_diagnostics.common.private_files import (
     validate_private_file,
     write_private_text,
 )
-from aiops_diagnostics.dify import self_service_identity as auth
-from aiops_diagnostics.dify.self_service_store import SetupConflict
+from aiops_diagnostics.dify import SetupConflict
 from aiops_diagnostics.onboarding import (
     artifact_pool,
     db_remediation,
@@ -43,6 +42,7 @@ from aiops_diagnostics.onboarding import (
     wizard_runtime,
     wizard_validation,
 )
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
 #: 必须与控制台桥 ``_WIZARD_ACTIONS`` 保持严格一致的 18 项动作白名单。
 SUPPORTED_WIZARD_ACTIONS = frozenset(

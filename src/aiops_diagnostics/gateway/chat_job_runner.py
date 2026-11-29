@@ -14,7 +14,13 @@ import threading
 from typing import Any
 
 from aiops_diagnostics.conversation.conversation_store import TurnCompletionMetadata
-from aiops_diagnostics.dify.dify_run_store import DifyRunSpec
+from aiops_diagnostics.dify import (
+    DifyRunSpec,
+    DifyRunStore,
+    DifyWorkflowClient,
+    DifyWorkflowError,
+    load_workflow_key,
+)
 from aiops_diagnostics.execution.agent_runs import scope_to_json
 from aiops_diagnostics.identity.scope_context import ScopeContext
 
@@ -39,8 +45,7 @@ def execute_chat_dify_qa(
     2. 存在同一轮的取数记录；
     3. 输出能适配成 blocks，且订单号与本次冻结的订单一致。
     """
-    from aiops_diagnostics.dify import dify_chat_workflow
-    from aiops_diagnostics.dify.dify_run_store import DifyRunStore
+    # DifyWorkflowClient / DifyRunStore / load_workflow_key 已从 aiops_diagnostics.dify 门面导入
     from aiops_diagnostics.execution import chat_data_grant, chat_execution
 
     dify_store = DifyRunStore(runtime.store.path)
@@ -51,7 +56,7 @@ def execute_chat_dify_qa(
         return
     run_id: str | None = None
     try:
-        workflow_key = dify_chat_workflow.load_workflow_key(binding.workflow_key_file)
+        workflow_key = load_workflow_key(binding.workflow_key_file)
         token, grant = grant_store.issue(
             scope_fingerprint=context.scope_fingerprint,
             order_no=order_no,
@@ -81,7 +86,7 @@ def execute_chat_dify_qa(
         if registration.cancelled:
             runtime._settle_dify_cancelled(dify_store, grant_store, run_id, qa_id)
             return
-        client = dify_chat_workflow.DifyWorkflowClient(
+        client = DifyWorkflowClient(
             str(runtime.gateway_settings.dify_chat_base_url),
             timeout_seconds=chat_data_grant.GRANT_TTL_SECONDS - 30,
         )
@@ -139,7 +144,7 @@ def execute_chat_dify_qa(
         runtime._settle_dify_failed(dify_store, grant_store, run_id, qa_id, exc.code, detail=str(exc))
         _LOGGER.warning("chat dify route rejected: %s: %s", exc.code, exc)
         return
-    except dify_chat_workflow.DifyWorkflowError as exc:
+    except DifyWorkflowError as exc:
         runtime._settle_dify_failed(dify_store, grant_store, run_id, qa_id, exc.code)
         _LOGGER.warning("chat dify route failed: %s: %s", exc.code, exc)
         return
@@ -199,8 +204,7 @@ def settle_dify_cancelled(
 
 def settle_retracted_runs(runtime: Any, *, route: Any) -> dict[str, Any]:
     """收敛撤回时冻结的路由代次；之后发布或恢复的任务不属于本次操作。"""
-    from aiops_diagnostics.dify import dify_chat_workflow
-    from aiops_diagnostics.dify.dify_run_store import DifyRunStore
+    # DifyWorkflowClient / DifyRunStore / load_workflow_key 已从 aiops_diagnostics.dify 门面导入
     from aiops_diagnostics.execution import chat_data_grant
 
     store = DifyRunStore(runtime.store.path)
@@ -227,8 +231,8 @@ def settle_retracted_runs(runtime: Any, *, route: Any) -> dict[str, Any]:
             runtime._interrupt_registered_turn(registration)
         elif run.task_id and run.kind == "chat" and run.app_id == route.app_id:
             with contextlib.suppress(Exception):
-                dify_chat_workflow.DifyWorkflowClient(runtime.gateway_settings.dify_chat_base_url).stop(
-                    workflow_key=dify_chat_workflow.load_workflow_key(route.workflow_key_ref),
+                DifyWorkflowClient(runtime.gateway_settings.dify_chat_base_url).stop(
+                    workflow_key=load_workflow_key(route.workflow_key_ref),
                     task_id=run.task_id,
                     user=f"aiops:{run.grant_id}",
                 )
@@ -264,7 +268,8 @@ def release_dify_answer(
 ) -> dict[str, Any]:
     """把 Dify 的输出适配成原 blocks 形状，并对本轮快照做完整性校验。"""
     from aiops_diagnostics.consumer.presentation import status_answer
-    from aiops_diagnostics.dify.dify_run_store import DifyRunStore
+
+    # DifyRunStore 已从 aiops_diagnostics.dify 门面导入
     from aiops_diagnostics.execution import chat_data_grant
     from aiops_diagnostics.execution import chat_execution as _chat
 

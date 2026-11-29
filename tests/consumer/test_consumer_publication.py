@@ -93,7 +93,9 @@ def prepare(env, monkeypatch, tmp_path):
     context.agent_manager.publish(admin_context("TENANT-A"), agent.agent_id, expected_revision=agent.revision)
     runtime.dify_app_registry.put(DifyAppBinding("TENANT-A", "consumer", APP, "WF01"))
     Console.versions, Console.publishes = {}, 0
-    monkeypatch.setattr("aiops_diagnostics.dify.dify_dsl_pull.DifyDslClient", Console)
+    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyDslClient", Console)
+    monkeypatch.setattr("aiops_diagnostics.gateway.dify_publish_ops.DifyDslClient", Console)
+    monkeypatch.setattr("aiops_diagnostics.publication.dify_dsl_sync.DifyDslClient", Console)
     return runtime, kb, content, ChatRouteBindingStore(env["db"])
 
 
@@ -114,7 +116,7 @@ def publish(env, app_id: str = APP):
 
     from aiops_diagnostics.consumer import consumer_documents, consumer_knowledge, consumer_publication
     from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
-    from aiops_diagnostics.dify import dify_dsl_pull as pull
+    from aiops_diagnostics.publication import dify_dsl_sync as pull
     from aiops_diagnostics.publication.route_advancement import advance_route_binding
 
     context = env["app"].state.gateway
@@ -210,7 +212,7 @@ def restore(env, version_no: int, app_id: str = APP):
     from pathlib import Path
 
     from aiops_diagnostics.consumer import consumer_publication
-    from aiops_diagnostics.dify.dify_dsl_pull import SyncOutcome
+    from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome
     from aiops_diagnostics.publication.route_advancement import advance_route_binding
 
     context = env["app"].state.gateway

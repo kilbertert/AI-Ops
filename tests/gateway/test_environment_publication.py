@@ -568,7 +568,6 @@ def test_central_publication_freezes_real_template_and_reconciles_unique_key(val
     import yaml
 
     from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
-    from aiops_diagnostics.dify import dify_console_admin, dify_dsl_pull
     from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
     from aiops_diagnostics.knowledge import knowledge_delegation
     from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
@@ -634,8 +633,8 @@ def test_central_publication_freezes_real_template_and_reconciles_unique_key(val
         def published_workflow_id(self):
             return "fixed-workflow"
 
-    monkeypatch.setattr(dify_console_admin, "DifyConsoleAdmin", Console)
-    monkeypatch.setattr(dify_dsl_pull, "DifyDslClient", Dsl)
+    monkeypatch.setattr(publication, "DifyConsoleAdmin", Console)
+    monkeypatch.setattr(publication, "DifyDslClient", Dsl)
     request["steps"]["capacity"] = {"state": "passed", "observed_at": time.time(), "runs": ["c", "o", "f"]}
     # 计划窗不得传进发行物：发行期限按签发时刻给链尾余量（ADR-0315），
     # 远端 stage/verify/activate 与 trial 加载都复核它——继承计划窗会把它
@@ -1291,7 +1290,7 @@ def test_stale_capacity_gates_first_mint_but_intent_marker_allows_resume(validat
     import yaml
 
     from aiops_diagnostics.common.private_files import write_private_text
-    from aiops_diagnostics.dify import dify_console_admin, dify_dsl_pull
+    from aiops_diagnostics.dify import workflow_content
     from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
     from aiops_diagnostics.onboarding import publication
 
@@ -1350,8 +1349,8 @@ def test_stale_capacity_gates_first_mint_but_intent_marker_allows_resume(validat
         def published_workflow_id(self):
             return "fixed-workflow"
 
-    monkeypatch.setattr(dify_console_admin, "DifyConsoleAdmin", Console)
-    monkeypatch.setattr(dify_dsl_pull, "DifyDslClient", Dsl)
+    monkeypatch.setattr(publication, "DifyConsoleAdmin", Console)
+    monkeypatch.setattr(publication, "DifyDslClient", Dsl)
     stale = time.time() - 3600
     request["steps"]["capacity"] = {"state": "passed", "observed_at": stale, "runs": ["c", "o", "f"]}
     readiness = {
@@ -1375,7 +1374,7 @@ def test_stale_capacity_gates_first_mint_but_intent_marker_allows_resume(validat
                 "tenant_id": spec["tenant_id"],
                 "workspace_id": spec["consumer"]["workspace_id"],
                 "app_id": spec["consumer"]["app_id"],
-                "workflow": dify_dsl_pull.workflow_content(yaml.safe_dump(exported)),
+                "workflow": workflow_content(yaml.safe_dump(exported)),
             },
             sort_keys=True,
         ),
@@ -1399,7 +1398,6 @@ def test_same_tenant_consumer_residue_in_workspace_does_not_block_publish(valida
 
     import yaml
 
-    from aiops_diagnostics.dify import dify_console_admin, dify_dsl_pull
     from aiops_diagnostics.dify.self_service_store import SelfServiceStore
     from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
     from aiops_diagnostics.onboarding import publication
@@ -1459,8 +1457,8 @@ def test_same_tenant_consumer_residue_in_workspace_does_not_block_publish(valida
         def published_workflow_id(self):
             return "fixed-workflow"
 
-    monkeypatch.setattr(dify_console_admin, "DifyConsoleAdmin", Console)
-    monkeypatch.setattr(dify_dsl_pull, "DifyDslClient", Dsl)
+    monkeypatch.setattr(publication, "DifyConsoleAdmin", Console)
+    monkeypatch.setattr(publication, "DifyDslClient", Dsl)
     request["steps"]["capacity"] = {"state": "passed", "observed_at": time.time(), "runs": ["c", "o", "f"]}
     readiness = {
         "operator_manifest": "frozen",
@@ -1496,7 +1494,6 @@ def test_foreign_consumer_in_workspace_still_blocks_publish(validated, monkeypat
 
     import yaml
 
-    from aiops_diagnostics.dify import dify_console_admin, dify_dsl_pull
     from aiops_diagnostics.dify.self_service_store import SelfServiceStore
     from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
     from aiops_diagnostics.onboarding import publication
@@ -1552,8 +1549,8 @@ def test_foreign_consumer_in_workspace_still_blocks_publish(validated, monkeypat
         def published_workflow_id(self):
             return "fixed-workflow"
 
-    monkeypatch.setattr(dify_console_admin, "DifyConsoleAdmin", Console)
-    monkeypatch.setattr(dify_dsl_pull, "DifyDslClient", Dsl)
+    monkeypatch.setattr(publication, "DifyConsoleAdmin", Console)
+    monkeypatch.setattr(publication, "DifyDslClient", Dsl)
     request["steps"]["capacity"] = {"state": "passed", "observed_at": time.time(), "runs": ["c", "o", "f"]}
     readiness = {
         "operator_manifest": "frozen",

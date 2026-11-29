@@ -12,8 +12,15 @@ from pathlib import Path
 from typing import Any
 
 from aiops_diagnostics.consumer import consumer_knowledge
-from aiops_diagnostics.dify.dify_trial import TrialInitiator
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError
+from aiops_diagnostics.dify import (
+    DifyAppBinding,
+    DifyDslClient,
+    DifyDslSource,
+    DifyWorkspaceError,
+    SelfServiceStore,
+    TrialInitiator,
+    workflow_content,
+)
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.identity.order_identity import order_identifier_candidates
@@ -116,8 +123,7 @@ def _managed_app_route(context: Any, app_id: str):
 
 def _managed_app_draft(context: Any, app_id: str):
     """受管但还没成为正式版的副本：给试用一条**合成**路由，不写任何指针。"""
-    from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    # DifyAppBinding / SelfServiceStore 已从 aiops_diagnostics.dify 门面导入
     from aiops_diagnostics.execution.chat_route_bindings import RouteBinding
 
     row = SelfServiceStore(context.settings.database_file).app(app_id)
@@ -162,8 +168,7 @@ def _tenant_in_scope(record_tenant: object, allowed_tenant: object) -> bool:
 def _workflow_trial_draft(
     context: Any, app_id: str, run_context: ScopeContext, question="check order status", selected_order=""
 ):
-    from aiops_diagnostics.dify.dify_dsl_pull import DifyDslClient, DifyDslSource
-    from aiops_diagnostics.dify.dify_workflow_trial import WorkflowTrial
+    from aiops_diagnostics.execution.dify_workflow_trial import WorkflowTrial
 
     try:
         binding, row, workspace = _managed_app_route(context, app_id)
@@ -195,7 +200,7 @@ def _workflow_trial_draft(
         from aiops_diagnostics.consumer.agent_contract import publication_settings
         from aiops_diagnostics.consumer.consumer_publication import frozen_settings, target_for
         from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
-        from aiops_diagnostics.dify.dify_dsl_pull import workflow_content
+        # workflow_content 已从 aiops_diagnostics.dify 门面导入
 
         target = target_for(context.settings, binding)
         if target is None:
@@ -230,6 +235,6 @@ def _publish_allowlist(configured: tuple[str, ...], settings: Any) -> tuple[str,
     profiles_file = getattr(settings, "operator_profiles_file", "")
     if not profiles_file:
         return configured
-    from aiops_diagnostics.dify.self_service_config import approved_model_names
+    from aiops_diagnostics.onboarding.self_service_config import approved_model_names
 
     return tuple(dict.fromkeys([*configured, *approved_model_names(settings)]))

@@ -8,19 +8,21 @@ from unittest.mock import MagicMock
 import pytest
 import yaml
 
-from aiops_diagnostics.dify.dify_dsl_pull import (
+from aiops_diagnostics.dify import (
     DifyDslAuthRejected,
     DifyDslClient,
     DifyDslMalformed,
     DifyDslSource,
     DifyDslUnreachable,
     DifyDslVersionUnsupported,
+)
+from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
+from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentManager, AgentNotFound, AgentStore
+from aiops_diagnostics.publication.dify_dsl_sync import (
     converge_agent_draft,
     map_dsl_to_config,
     pull_agent_draft,
 )
-from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
-from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentManager, AgentNotFound, AgentStore
 
 FIXTURES = Path(__file__).parents[1] / "fixtures"
 #: A real export pulled from the Dify instance on host 36 (#579) through the
@@ -465,7 +467,7 @@ def _with_external_dataset(dataset_id: str = "df0f1d4a-3d6e-404e-9656-c88da6df3d
 
 def test_a_declared_dataset_is_translated_through_the_registry() -> None:
     """**桥的作用**：Dify 的 dataset UUID 经句柄翻译成**我们的**知识库 id。"""
-    from aiops_diagnostics.dify.dify_dsl_pull import _resolve_declared_datasets
+    from aiops_diagnostics.dify.dify_dsl_mapping import _resolve_declared_datasets
 
     client = _FakeConsole({"df0f1d4a-x": "kb-canary"})
     registry = {"kb-canary": _Binding("T-1", ("kb-aaa", "kb-bbb"))}
@@ -476,7 +478,7 @@ def test_a_declared_dataset_is_translated_through_the_registry() -> None:
 
 def test_an_unregistered_handle_is_refused_not_guessed() -> None:
     """句柄不在登记表 ⇒ **拒**（绝不猜它属于哪个租户）。"""
-    from aiops_diagnostics.dify.dify_dsl_pull import _resolve_declared_datasets
+    from aiops_diagnostics.dify.dify_dsl_mapping import _resolve_declared_datasets
 
     client = _FakeConsole({"df-x": "kb-nobody-registered"})
     with pytest.raises(DifyDslMalformed, match="没有它|登记"):
@@ -485,7 +487,7 @@ def test_an_unregistered_handle_is_refused_not_guessed() -> None:
 
 def test_a_dataset_registered_to_another_tenant_is_refused() -> None:
     """登记行属于**另一个租户** ⇒ 拒（防把别人的知识库挂上来）。"""
-    from aiops_diagnostics.dify.dify_dsl_pull import _resolve_declared_datasets
+    from aiops_diagnostics.dify.dify_dsl_mapping import _resolve_declared_datasets
 
     client = _FakeConsole({"df-x": "kb-canary"})
     registry = {"kb-canary": _Binding("T-OTHER", ("kb-aaa",))}
@@ -495,7 +497,7 @@ def test_a_dataset_registered_to_another_tenant_is_refused() -> None:
 
 def test_a_native_dataset_is_refused() -> None:
     """原生 dataset（没有句柄）⇒ 拒，且消息点明原因。"""
-    from aiops_diagnostics.dify.dify_dsl_pull import _resolve_declared_datasets
+    from aiops_diagnostics.dify.dify_dsl_mapping import _resolve_declared_datasets
 
     client = _FakeConsole({})  # 任何 id 都拿不到句柄
     with pytest.raises(DifyDslMalformed):
@@ -504,7 +506,7 @@ def test_a_native_dataset_is_refused() -> None:
 
 def test_the_mapper_calls_the_resolver_only_when_a_dataset_is_declared() -> None:
     """**没有声明 dataset ⇒ 完全不碰解析器**（"没声明"与"声明了"必须可区分）。"""
-    from aiops_diagnostics.dify.dify_dsl_pull import map_dsl_to_config
+    from aiops_diagnostics.publication.dify_dsl_sync import map_dsl_to_config
 
     calls: list[tuple[str, ...]] = []
 
@@ -523,7 +525,7 @@ def test_the_mapper_calls_the_resolver_only_when_a_dataset_is_declared() -> None
 
 def test_a_declared_dataset_with_no_resolver_still_refuses() -> None:
     """**不给解析器**（旧行为）⇒ 声明了 dataset 仍旧拒，绝不静默搬运 UUID。"""
-    from aiops_diagnostics.dify.dify_dsl_pull import map_dsl_to_config
+    from aiops_diagnostics.publication.dify_dsl_sync import map_dsl_to_config
 
     with pytest.raises(DifyDslMalformed, match="id 空间"):
         map_dsl_to_config(_with_external_dataset(), agent_type="customer")
@@ -545,7 +547,7 @@ def test_a_declared_tool_is_refused_rather_than_silently_ignored() -> None:
     """
     import yaml
 
-    from aiops_diagnostics.dify.dify_dsl_pull import DifyDslMalformed
+    from aiops_diagnostics.dify import DifyDslMalformed
 
     doc = yaml.safe_load(REAL_DSL)
     doc["model_config"]["agent_mode"] = {
@@ -626,7 +628,7 @@ def test_the_production_export_shape_yields_the_dataset_id() -> None:
     它为什么能潜伏至今：两个 fixture 的 `dataset_configs` **连 `datasets` 键都没有**，
     所以这条分支**一次都没被执行过** —— 所有现有用例走的都是"什么都没声明"那条早返回。
     """
-    from aiops_diagnostics.dify.dify_dsl_pull import _declared_dataset_ids
+    from aiops_diagnostics.dify.dify_dsl_mapping import _declared_dataset_ids
 
     model_config = yaml.safe_load(_PRODUCTION_DATASET_CONFIGS)
     assert _declared_dataset_ids(model_config) == ("a7a8aad3-d7bf-4765-babd-f9984dcd1d7b",)
@@ -670,7 +672,7 @@ def _with_tools(decl: str) -> str:
 
 def test_the_production_tool_shape_is_read_as_dify_identities() -> None:
     """**实测形状**：Dify 的工具身份是 ``provider_id/tool_name``，不是我们的 ToolName。"""
-    from aiops_diagnostics.dify.dify_dsl_pull import _declared_tools
+    from aiops_diagnostics.dify.dify_dsl_mapping import _declared_tools
 
     mc = yaml.safe_load(_PRODUCTION_TOOLS_DECLARATION)
     (entry,) = _declared_tools(mc)
@@ -726,7 +728,7 @@ def test_a_dataset_from_another_workspace_is_refused_not_read_as_no_knowledge(mo
     """
     import urllib.error
 
-    from aiops_diagnostics.dify.dify_dsl_pull import DIFY_DATASET_PATH
+    from aiops_diagnostics.dify import DIFY_DATASET_PATH
 
     OLD_UUID = "a7a8aad3-d7bf-4765-babd-f9984dcd1d7b"  # 旧 workspace 里那个
     seen: dict[str, str] = {}

@@ -10,9 +10,9 @@ import pytest
 from dify.test_self_service import managed  # noqa: F401
 from operations.test_operator_cpms import operator  # noqa: F401
 
-from aiops_diagnostics.dify.self_service_identity import SetupRefused
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig
 from aiops_diagnostics.execution.node_capabilities import record
+from aiops_diagnostics.onboarding.self_service_identity import SetupRefused
 
 
 def record_ready(database, config_path):

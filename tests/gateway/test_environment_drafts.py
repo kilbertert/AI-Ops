@@ -198,8 +198,8 @@ def test_cli_can_bootstrap_management_and_cannot_silently_select_second_director
 def test_real_gateway_management_bootstraps_without_operator_profiles(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
-    from aiops_diagnostics.dify import self_service_identity as auth
     from aiops_diagnostics.gateway.gateway_api import create_gateway_app
+    from aiops_diagnostics.onboarding import self_service_identity as auth
 
     path = initialize(tmp_path)
     config = tmp_path / "production.env"

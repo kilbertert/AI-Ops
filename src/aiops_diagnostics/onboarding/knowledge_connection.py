@@ -4,9 +4,20 @@ import hashlib
 import time
 from types import SimpleNamespace
 
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiError, ConsoleApiSettings, DifyConsoleAdmin
-from aiops_diagnostics.dify.dify_ensure_workspace import EnsureError, reconcile_by_name
-from aiops_diagnostics.dify.knowledge_connection import PATH, ensure
+from aiops_diagnostics.dify import (
+    KNOWLEDGE_CONNECTION_PATH as PATH,
+)
+from aiops_diagnostics.dify import (
+    ConsoleApiError,
+    ConsoleApiSettings,
+    DifyConsoleAdmin,
+    DifyWorkspaces,
+    EnsureError,
+    reconcile_by_name,
+)
+from aiops_diagnostics.dify import (
+    ensure_knowledge_connection as ensure,
+)
 from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
 from aiops_diagnostics.onboarding import candidate_knowledge as candidate
 from aiops_diagnostics.onboarding import tasks
@@ -65,7 +76,7 @@ def run(context, path, reference, payload):
         )
         if len(rows) != 1:
             raise ConsoleApiError("DIFY_KNOWLEDGE_CONNECTION_UNCONFIRMED", "工作区未确认")
-        from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+        # DifyWorkspaces 已从 aiops_diagnostics.dify 门面导入
 
         ws = DifyWorkspaces(settings.database_file)
         if (

@@ -134,7 +134,7 @@ def _workspace_for(workspaces: Any, tenant_id: str, environment: str) -> str:
     解析函数的四个码（``UNRESOLVED`` / ``CREATING`` / ``FAILED`` / ``UNKNOWN``）在这里
     全部原样上抛：它们各自对应不同的下一步，合成一句话就把那个区别丢了。
     """
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError
+    from aiops_diagnostics.dify import DifyWorkspaceError
 
     try:
         return workspaces.resolve(tenant_id, environment)

@@ -21,9 +21,9 @@ from typing import Any
 
 import pytest
 
-from aiops_diagnostics.dify.dify_workflow_trial import WorkflowTrial
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+from aiops_diagnostics.execution.dify_workflow_trial import WorkflowTrial
 from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
 
 
@@ -151,10 +151,14 @@ def _trial_env(tmp_path: Path, monkeypatch, *, engine_fail: bool = False):
 
     admin = _Admin()
     engine = _Engine(fail=engine_fail)
-    monkeypatch.setattr("aiops_diagnostics.dify.dify_workflow_trial.DifyConsoleAdmin", lambda settings: admin)
-    monkeypatch.setattr("aiops_diagnostics.dify.dify_workflow_trial.DifyWorkflowClient", lambda base: engine)
     monkeypatch.setattr(
-        "aiops_diagnostics.dify.dify_workflow_trial.DifyDslClient",
+        "aiops_diagnostics.execution.dify_workflow_trial.DifyConsoleAdmin", lambda settings: admin
+    )
+    monkeypatch.setattr(
+        "aiops_diagnostics.execution.dify_workflow_trial.DifyWorkflowClient", lambda base: engine
+    )
+    monkeypatch.setattr(
+        "aiops_diagnostics.execution.dify_workflow_trial.DifyDslClient",
         type(
             "C",
             (),
@@ -172,7 +176,7 @@ def _trial_env(tmp_path: Path, monkeypatch, *, engine_fail: bool = False):
 
 
 def _draft(route: Any) -> WorkflowTrial:
-    from aiops_diagnostics.dify.dify_dsl_pull import DifyDslSource
+    from aiops_diagnostics.dify import DifyDslSource
 
     return WorkflowTrial(
         "app:\n  mode: workflow\nworkflow:\n  graph:\n    nodes: []\n    edges: []\n",

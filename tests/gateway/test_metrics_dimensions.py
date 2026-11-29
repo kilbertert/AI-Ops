@@ -232,7 +232,7 @@ def test_a_null_retrieval_status_is_rejected_at_validation_not_at_sqlite(tmp_pat
 #: 压根不写指标行 —— 它与 #799 的其余部分分开，见该 issue 的评论。
 BARE_LITERAL_ALLOWED = {
     ("consumer/consumer_trial.py", "trial"),
-    ("dify/dify_workflow_trial.py", "trial"),
+    ("execution/dify_workflow_trial.py", "trial"),
     ("gateway/gateway_runtime.py", "qa"),
     ("gateway/gateway_api.py", "qa"),
 }

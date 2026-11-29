@@ -202,7 +202,7 @@ def test_publication_refuses_broader_authority(change):
 
 def test_new_tenant_copy_replaces_agent_library_and_bootstraps_model():
     from aiops_diagnostics.consumer.consumer_publication import answer_model, answer_prompt
-    from aiops_diagnostics.dify.self_service_prepare import consumer_source_ids, rebind_knowledge
+    from aiops_diagnostics.onboarding.self_service_prepare import consumer_source_ids, rebind_knowledge
 
     document = {"workflow": candidate()}
     assert consumer_source_ids(document) == ("kb-own",)
@@ -226,7 +226,7 @@ def test_legacy_protocol_is_not_silently_retained_by_agent_migration():
 
 def test_new_tenant_installs_source_agent_and_tool_versions():
     from aiops_diagnostics.consumer.agent_contract import AGENT_PLUGIN
-    from aiops_diagnostics.dify.self_service_prepare import consumer_models, consumer_plugins
+    from aiops_diagnostics.onboarding.self_service_prepare import consumer_models, consumer_plugins
 
     flow = candidate()
     model = flow["graph"]["nodes"][1]["data"]["agent_parameters"]["model"]["value"]

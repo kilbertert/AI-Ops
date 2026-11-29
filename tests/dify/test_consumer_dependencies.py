@@ -11,8 +11,8 @@ import pytest
 
 from aiops_diagnostics.consumer.consumer_tool_grants import ConsumerToolGrants, ConsumerToolRefused
 from aiops_diagnostics.consumer.knowledge_access import ConsumerEndpoints, approved_endpoint
-from aiops_diagnostics.dify import self_service_prepare as prepare
-from aiops_diagnostics.dify.self_service_identity import SetupRefused
+from aiops_diagnostics.onboarding import self_service_prepare as prepare
+from aiops_diagnostics.onboarding.self_service_identity import SetupRefused
 
 
 def settings(tmp_path, **overrides):

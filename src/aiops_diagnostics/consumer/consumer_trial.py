@@ -13,11 +13,18 @@ from dataclasses import dataclass, replace
 
 from aiops_diagnostics.consumer import legacy_callbacks
 from aiops_diagnostics.consumer.consumer_knowledge import _binding_identity
-from aiops_diagnostics.dify.dify_chatflow import DifyChatflowClient
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
-from aiops_diagnostics.dify.dify_dsl_pull import DifyDslClient, workflow_content
-from aiops_diagnostics.dify.dify_run_store import DifyRunSpec, still_valid
-from aiops_diagnostics.dify.dify_trial import TrialResult
+from aiops_diagnostics.dify import (
+    IMPORT_NAMESPACE,
+    ConsoleApiSettings,
+    DifyChatflowClient,
+    DifyConsoleAdmin,
+    DifyDslClient,
+    DifyRunSpec,
+    SelfServiceStore,
+    TrialResult,
+    still_valid,
+    workflow_content,
+)
 from aiops_diagnostics.execution.agent_runs import scope_to_json
 from aiops_diagnostics.execution.chat_data_grant import DataGrantStore
 from aiops_diagnostics.execution.chat_execution import ChatBinding
@@ -52,7 +59,7 @@ class ConsumerTrial:
         if self.authorize:
             self.authorize()
         if self.draft:
-            from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+            # already imported via public dify facade
 
             row = SelfServiceStore(settings.database_file).app(self.route.app_id)
             if (
@@ -100,7 +107,7 @@ class ConsumerTrial:
                 if self.candidate is not None:
                     from uuid import UUID, uuid5
 
-                    from aiops_diagnostics.dify.self_service_prepare import IMPORT_NAMESPACE
+                    # IMPORT_NAMESPACE imported via public dify facade
 
                     request_id = str(UUID(trial_id.removeprefix("tr_")))
                     app_id = str(uuid5(UUID(IMPORT_NAMESPACE), self.source.workspace_id + ":" + request_id))

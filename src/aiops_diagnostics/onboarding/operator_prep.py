@@ -6,11 +6,16 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
-from aiops_diagnostics.dify import self_service_config, self_service_prepare
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiError, ConsoleApiSettings, DifyConsoleAdmin
-from aiops_diagnostics.dify.dify_dsl_pull import _declared_dataset_ids
-from aiops_diagnostics.dify.self_service_identity import SetupRefused
-from aiops_diagnostics.onboarding import candidate_knowledge, tasks
+from aiops_diagnostics.dify import (
+    ConsoleApiError,
+    ConsoleApiSettings,
+    DifyConsoleAdmin,
+    SetupRefused,
+)
+from aiops_diagnostics.dify import (
+    declared_dataset_ids as _declared_dataset_ids,
+)
+from aiops_diagnostics.onboarding import candidate_knowledge, self_service_config, self_service_prepare, tasks
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
 from aiops_diagnostics.onboarding.knowledge_connection import binding as connection_binding
 from aiops_diagnostics.operator import operator_agent, operator_tools

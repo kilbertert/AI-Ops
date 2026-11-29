@@ -79,7 +79,7 @@ def _build_endpoints(remote: str) -> list[tuple[str, object]]:
         canonical_provider_base_url,
     )
     from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
-    from aiops_diagnostics.dify.dify_dsl_pull import DifyDslClient, DifyDslSource
+    from aiops_diagnostics.dify import DifyDslClient, DifyDslSource
     from aiops_diagnostics.identity.caller_auth import IntrospectionSettings
     from aiops_diagnostics.identity.company_token_auth import CompanyTokenSettings
     from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient

@@ -3,13 +3,13 @@
 import json
 import time
 
-from aiops_diagnostics.dify.self_service_identity import SetupRefused
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
 from aiops_diagnostics.onboarding import context as environment_management
 from aiops_diagnostics.onboarding import drafts, plans, tasks
 from aiops_diagnostics.onboarding import operator_prep as environment_operator
 from aiops_diagnostics.onboarding.candidate_knowledge import connection_binding
+from aiops_diagnostics.onboarding.self_service_identity import SetupRefused
 
 ACTION = "candidate-prepare"
 STEPS = (

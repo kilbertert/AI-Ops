@@ -6,7 +6,8 @@ import pytest
 from operations.test_operator_cpms import operator  # noqa: F401
 
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
-from aiops_diagnostics.dify import self_service_api, service_keys
+from aiops_diagnostics.dify import service_keys
+from aiops_diagnostics.gateway.routers import dify_management as self_service_api
 from dify.test_dual_entry import TARGET, Dsl, dual  # noqa: F401
 
 

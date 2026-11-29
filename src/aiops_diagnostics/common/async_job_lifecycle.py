@@ -168,11 +168,14 @@ def claim_guard(profile: JobProfile) -> tuple[str, tuple[str, ...]]:
     return f"status IN ({placeholders})", ordered
 
 
+#: 三张异步作业表（按截止时间与在途检查顺序固定，供 store 与受管目录共享）。
+JOB_TABLES: tuple[str, ...] = ("health_report_jobs", "async_jobs", "assistant_questions")
+
 #: The tables this module will render SQL for. An allowlist rather than a
 #: free-form name: the renderer interpolates the table into the statement, and a
 #: name that came from anywhere else would be an injection surface. Every caller
 #: today passes a literal, and this keeps it that way.
-_TABLES = frozenset({"health_report_jobs", "async_jobs", "assistant_questions"})
+_TABLES = frozenset(JOB_TABLES)
 
 
 @dataclass(frozen=True, slots=True)

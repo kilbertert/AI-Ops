@@ -1444,7 +1444,7 @@ def test_the_pull_path_reads_the_opening_but_still_not_the_suggested_questions()
     import json
     from pathlib import Path as _Path
 
-    from aiops_diagnostics.dify.dify_dsl_pull import map_dsl_to_config
+    from aiops_diagnostics.publication.dify_dsl_sync import map_dsl_to_config
 
     dsl = (_Path(__file__).parents[1] / "fixtures" / "dify-app-chat.dsl.yml").read_text(encoding="utf-8")
     assert "opening_statement" in dsl and "suggested_questions" in dsl, "固件里应该有这两个字段"

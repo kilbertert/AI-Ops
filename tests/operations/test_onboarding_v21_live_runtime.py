@@ -22,7 +22,6 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from aiops_diagnostics.dify import self_service_identity as auth
 from aiops_diagnostics.dify.self_service_store import SetupConflict
 from aiops_diagnostics.onboarding import (
     host_enrollment,
@@ -31,6 +30,7 @@ from aiops_diagnostics.onboarding import (
     wizard_dispatch,
     wizard_runtime,
 )
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
 
 def _fake_keygen(priv_path: Path, comment: str) -> tuple[str, str]:

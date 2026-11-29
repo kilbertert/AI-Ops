@@ -28,7 +28,7 @@ from typing import Any
 
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
-from aiops_diagnostics.dify.dify_chat_workflow import WORKFLOW_ID_PATTERN
+from aiops_diagnostics.dify import WORKFLOW_ID_PATTERN
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.gateway.deployment_environment import canonical_environment

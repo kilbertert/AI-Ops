@@ -98,10 +98,9 @@ def test_startup_adoption_keeps_the_entry_environment_and_targets(tmp_path, monk
     在册，但发布时说它不受管"。管家行不按环境查目标，所以这个缺口只在客户端出现。
     """
     from aiops_diagnostics.consumer.consumer_publication import managed_target
-    from aiops_diagnostics.dify import self_service_api
-    from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-    from aiops_diagnostics.dify.self_service import SelfService
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import DifyAppBinding, SelfServiceStore
+    from aiops_diagnostics.gateway.routers import dify_management as self_service_api
+    from aiops_diagnostics.onboarding.managed_apps import SelfService
 
     app = "bbbbbbbb-1111-2222-3333-444444444444"
     db = SelfServiceStore(tmp_path / "db")
@@ -165,9 +164,8 @@ def test_startup_adoption_keeps_the_entry_environment_and_targets(tmp_path, monk
 
 def test_startup_adoption_skips_already_registered_operator_apps_without_overwrite(tmp_path, monkeypatch):
     """已登记在 `operator_apps` 的应用在启动时不再反向覆盖，也不再触发 `repair_entry`（ADR-0375）。"""
-    from aiops_diagnostics.dify import self_service_api
-    from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import DifyAppBinding, SelfServiceStore
+    from aiops_diagnostics.gateway.routers import dify_management as self_service_api
 
     app = "cccccccc-1111-2222-3333-444444444444"
     db = SelfServiceStore(tmp_path / "db")

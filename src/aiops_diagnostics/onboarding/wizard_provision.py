@@ -34,15 +34,19 @@ from aiops_diagnostics.consumer import agent_contract as flow
 from aiops_diagnostics.consumer import consumer_documents
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants, catalogue_token
 from aiops_diagnostics.dify import (
-    dify_ensure_workspace,
-    dify_inner_api,
-    knowledge_connection,
-    self_service_prepare,
-    service_keys,
+    KNOWLEDGE_CONNECTION_PATH,
+    ConsoleApiError,
+    ConsoleApiSettings,
+    DifyConsoleAdmin,
+    DifyInnerApi,
+    DifyWorkspaceError,
+    DifyWorkspaces,
+    InnerApiSettings,
+    SelfServiceStore,
+    ensure_knowledge_connection,
+    ensure_service_key,
+    ensure_workspace,
 )
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiError, ConsoleApiSettings, DifyConsoleAdmin
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError, DifyWorkspaces
-from aiops_diagnostics.dify.self_service_store import SelfServiceStore
 from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.execution.chat_route_bindings import ENGINE_DIFY, ENGINE_NODE, ChatRouteBindingStore
 from aiops_diagnostics.gateway import gateway_schema
@@ -61,6 +65,7 @@ from aiops_diagnostics.onboarding import (
     infra_orchestrator,
     operator_prep,
     registry,
+    self_service_prepare,
     wizard_runtime,
 )
 from aiops_diagnostics.operator import operator_agent, operator_tools
@@ -497,13 +502,11 @@ def prepare_control_plane_bundle(
     if not dify_db:
         raise WizardProvisionError("ENVIRONMENT_WIZARD_DIFY_DB_REQUIRED")
     dify_db_path = Path(dify_db)
-    ws_outcome = dify_ensure_workspace.ensure_workspace(
+    ws_outcome = ensure_workspace(
         tenant_id=tenant_id,
         environment=env,
         workspaces=DifyWorkspaces(dify_db_path),
-        inner=dify_inner_api.DifyInnerApi(
-            dify_inner_api.InnerApiSettings(settings.dify_inner_api_base_url, settings.dify_inner_api_key)
-        ),
+        inner=DifyInnerApi(InnerApiSettings(settings.dify_inner_api_base_url, settings.dify_inner_api_key)),
         console_base_url=settings.dify_console_base_url,
         console_api_key=settings.dify_console_api_key,
         company=tenant_name,
@@ -514,7 +517,7 @@ def prepare_control_plane_bundle(
     )
 
     scope_con = (env, tenant_id, workspace_id, consumer_kb_id)
-    existing_conns = console._call(workspace_id, knowledge_connection.PATH)
+    existing_conns = console._call(workspace_id, KNOWLEDGE_CONNECTION_PATH)
     conn_name = (
         f"aiops-kb-{hashlib.sha256(candidate_knowledge.knowledge_id(scope_con).encode()).hexdigest()[:31]}"
     )
@@ -532,7 +535,7 @@ def prepare_control_plane_bundle(
         dify_external_knowledge_api_id=conn_id,
         dify_knowledge_api_key=candidate_knowledge.token(internal_secret, scope_con),
     )
-    knowledge_connection.ensure(
+    ensure_knowledge_connection(
         console, workspace_id, conn_settings, pending=pending_conn, save=lambda: None, name=conn_name
     )
 
@@ -662,10 +665,10 @@ def prepare_control_plane_bundle(
     ensure_private_directory(ctrl_key_dir)
 
     op_key_file = Path(
-        service_keys.ensure(console, ctrl_key_dir, workspace_id, op_app_id, database=dify_db_path)
+        ensure_service_key(console, ctrl_key_dir, workspace_id, op_app_id, database=dify_db_path)
     )
     con_key_file = Path(
-        service_keys.ensure(console, ctrl_key_dir, workspace_id, con_app_id, database=dify_db_path)
+        ensure_service_key(console, ctrl_key_dir, workspace_id, con_app_id, database=dify_db_path)
     )
     for app_id, src_key in ((op_app_id, op_key_file), (con_app_id, con_key_file)):
         dst_key = staging_keys / f"{app_id}.key"

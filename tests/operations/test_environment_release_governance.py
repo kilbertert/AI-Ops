@@ -17,7 +17,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from aiops_diagnostics.dify import self_service_identity as auth
 from aiops_diagnostics.onboarding import (
     host_enrollment,
     registry,
@@ -27,6 +26,7 @@ from aiops_diagnostics.onboarding import (
     wizard_jobs,
     wizard_worker,
 )
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
 
 def _setup_registry_with_jiejia(tmp_path: Path) -> tuple[Path, Path]:

@@ -12,9 +12,12 @@ from aiops_diagnostics.common.bounded_http import (
     request_json,
 )
 from aiops_diagnostics.common.config import Settings
-from aiops_diagnostics.dify.dify_trial import TrialInitiator, build_trial_scope
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
-from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+from aiops_diagnostics.dify import (
+    DifyWorkspaces,
+    SelfServiceStore,
+    TrialInitiator,
+    build_trial_scope,
+)
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.node_capabilities import require_compatible
 from aiops_diagnostics.execution.node_publication import all_targets

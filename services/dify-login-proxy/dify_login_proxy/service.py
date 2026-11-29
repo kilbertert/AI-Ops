@@ -534,7 +534,7 @@ class LoginService:
         target_workspaces: tuple[str, ...] = ()
         workspace_lookup_error: Exception | None = None
         if self.workspace_directory is not None:
-            from aiops_diagnostics.dify.dify_workspace_directory import WorkspaceUnavailable
+            from aiops_diagnostics.dify import WorkspaceUnavailable
 
             # **平台账号落到本环境可用工作区**（#882 / ADR-0373）。`type=-1` 的账号不属于任何
             # 单一 `sys_organ`，在当前环境内可加入该环境平台及全部已启用租户工作区，但严禁跨环境混排。
@@ -665,7 +665,7 @@ class LoginService:
                 workspace_joined = True
             else:
                 # 成员加入失败不能伪装登录成功；保留映射供下一次重试。
-                from aiops_diagnostics.dify.dify_workspace_directory import join_account
+                from aiops_diagnostics.dify import join_account
 
                 outcome = join_account(
                     inner=self.inner_api,

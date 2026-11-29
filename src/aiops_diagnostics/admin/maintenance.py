@@ -162,7 +162,7 @@ def reconcile(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="只输出计划，零写入")] = False,
 ) -> None:
     """按环境清单收敛 gateway agent（幂等；走 AgentManager 生产代码路径）。"""
-    from aiops_diagnostics.dify.dify_app_registry import DifyAppRegistry
+    from aiops_diagnostics.dify import DifyAppRegistry
     from aiops_diagnostics.publication.agent_debug import KbBindingResolver, KbServiceKnowledgeClient
     from aiops_diagnostics.publication.agent_lifecycle import (
         AgentManager,

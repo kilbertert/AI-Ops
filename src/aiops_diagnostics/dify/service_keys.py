@@ -44,14 +44,21 @@ from aiops_diagnostics.common.private_files import (
     protect_private_file,
     write_private_text,
 )
+from aiops_diagnostics.common.setup_errors import SetupRefused as SetupRefused
 from aiops_diagnostics.dify.dify_chat_workflow import load_workflow_key
-from aiops_diagnostics.execution.chat_execution import key_file_for_app
 from aiops_diagnostics.gateway import gateway_db, gateway_schema
-
-from .self_service_identity import SetupRefused
 
 #: Dify 1.17.1 `BaseApiKeyListResource.max_keys`。超过即 400 `max_keys_exceeded`。
 MAX_KEYS = 10
+
+
+def key_file_for_app(key_dir: str | Path, app_id: str) -> str:
+    """一个 Dify app 的 Service API 凭据文件：``<key_dir>/<app_id>.key``。
+
+    发布**不搬运凭据**：那是运维预置的 0600 文件，发布只按 ``app_id`` 推出它的路径。
+    这样"发布"这个过程从头到尾不需要读到密钥 —— 也就没有把它写进表的可能。
+    """
+    return str(Path(str(key_dir)).expanduser().absolute() / f"{app_id}.key")
 
 
 def key_path(key_dir: str | Path, app_id: str) -> Path:

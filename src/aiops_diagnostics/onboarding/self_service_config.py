@@ -5,8 +5,7 @@ import re
 from pathlib import Path
 
 from aiops_diagnostics.common.private_files import validate_private_file
-
-from .self_service_store import SelfServiceStore
+from aiops_diagnostics.dify import DifyAppBinding, DifyAppRegistry, SelfServiceStore
 
 
 def approved_model_names(settings) -> tuple[str, ...]:
@@ -52,13 +51,13 @@ def profiles(settings):
         target = row["target"]
         if target["entry"] != "operator" or target["environment"] != settings.execution_environment:
             raise ValueError("profile environment mismatch")
-        from aiops_diagnostics.execution import execution_manifest
+        from aiops_diagnostics.execution.execution_manifest import load as load_execution_manifest
 
         node_config = Path(target["config_file"])
         validate_private_file(node_config)
         if json.loads(node_config.read_text())["environment"] != target["environment"]:
             raise ValueError("node profile environment mismatch")
-        if execution_manifest.load(target["manifest_file"]) is None:
+        if load_execution_manifest(target["manifest_file"]) is None:
             raise ValueError("profile manifest missing")
         consumer_models = row.get("consumer_models", [])
         if not isinstance(consumer_models, list) or len(consumer_models) > 20:
@@ -87,8 +86,6 @@ def profiles(settings):
 
 
 def app_binding(settings, app_id):
-    from .dify_app_registry import DifyAppBinding, DifyAppRegistry
-
     if getattr(settings, "operator_profiles_file", ""):
         row = SelfServiceStore(settings.database_file).app(app_id)
         # 只有管家行才是 operator 绑定。客户端行也住在这张表里，把它的 app_id 当成

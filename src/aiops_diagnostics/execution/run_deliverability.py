@@ -23,7 +23,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from aiops_diagnostics.common.scalar_rules import now_utc
+from aiops_diagnostics.common.scalar_rules import window_expired
 
 #: 成功态。与 `agent_runs.SUCCEEDED`、`dify_run_store.SUCCEEDED` 同值：
 #: 两条运行表各自定义状态名，本模块只做判据，不改状态机。
@@ -44,7 +44,7 @@ class _Result(_Windowed, Protocol):
 
 def expired(record: _Windowed, *, now: datetime | None = None) -> bool:
     """这条记录的 180 秒窗口是否已经关闭（`expires_at <= now`）。"""
-    return record.expires_at <= (now or now_utc())
+    return window_expired(record.expires_at, now=now)
 
 
 def deliverable(run: _Result, *, now: datetime | None = None) -> bool:

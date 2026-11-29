@@ -6,7 +6,13 @@ import hmac
 import json
 import sqlite3
 
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces, _identifier
+from aiops_diagnostics.dify import (
+    DifyWorkspaces,
+    dify_records,
+)
+from aiops_diagnostics.dify import (
+    normalize_workspace_identifier as _identifier,
+)
 from aiops_diagnostics.gateway.deployment_environment import canonical_environment
 from aiops_diagnostics.knowledge.tenant_scope import knowledge_tenant
 from aiops_diagnostics.onboarding.drafts import REFERENCE_PATTERN
@@ -150,7 +156,7 @@ def catalogue(context, scope):
 
 
 def retrieve(context, scope, request):
-    from aiops_diagnostics.dify.dify_knowledge_api import dify_records
+    # dify_records 已从 aiops_diagnostics.dify 门面导入
     from aiops_diagnostics.knowledge.knowledge_retrieval import (
         KnowledgeSearchUnavailable,
         normalize_search_response,

@@ -510,7 +510,7 @@ def _require_workflow_trial_result(
             except ValueError as exc:
                 raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "所选知识库授权已变化") from exc
         if trial.get("trial_managed_draft"):
-            from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+            from aiops_diagnostics.dify import SelfServiceStore
 
             source = SelfServiceStore(context.settings.database_file).app(
                 trial.get("trial_source_app_id", "")

@@ -16,7 +16,7 @@ from typing import Any
 from aiops_diagnostics.common.i18n import rendering_language
 from aiops_diagnostics.consumer.consumer_binding import deliverable_binding, identity, require_pinned
 from aiops_diagnostics.consumer.presentation import COMPOSED_LANGUAGES
-from aiops_diagnostics.dify.dify_run_store import still_valid
+from aiops_diagnostics.dify import still_valid
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.run_deliverability import deliverable
 

@@ -20,6 +20,9 @@ from aiops_diagnostics.common.async_job_lifecycle import (
     QUESTION,
     expire_statements,
 )
+from aiops_diagnostics.common.async_job_lifecycle import (
+    JOB_TABLES as JOB_TABLES,
+)
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES
 from aiops_diagnostics.common.private_files import ensure_private_directory, protect_private_file
 from aiops_diagnostics.common.redaction import ERROR_TEXT_LIMIT, redact_text
@@ -73,12 +76,6 @@ ASSISTANT_QUESTION_RESTART_ERROR_CODE = "QA_INTERRUPTED_BY_RESTART"
 ASSISTANT_QUESTION_RESTART_ERROR_MESSAGE = (
     "the gateway restarted while this question was still being answered"
 )
-
-
-#: The three asynchronous job tables, in the order their deadlines run. Named
-#: here rather than imported from `async_job_lifecycle` so the sweep helper and
-#: the counting helper cannot drift over which tables are "jobs".
-JOB_TABLES = ("health_report_jobs", "async_jobs", "assistant_questions")
 
 
 class GatewayStore:

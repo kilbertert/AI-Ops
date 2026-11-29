@@ -10,7 +10,7 @@ from typing import Any
 import yaml
 
 from aiops_diagnostics.common.private_files import validate_private_file
-from aiops_diagnostics.dify.dify_dsl_pull import DifyDslClient, SyncOutcome
+from aiops_diagnostics.dify import DifyDslClient
 from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore, RouteBindingError
@@ -20,6 +20,7 @@ from aiops_diagnostics.identity.order_visibility import (
     visible_orders,
 )
 from aiops_diagnostics.publication.agent_lifecycle import config_from_snapshot
+from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome
 
 
 class NodeRouteConflict(ValueError):
@@ -87,7 +88,7 @@ def validate_target(row):
 
 
 def managed_target(settings, profile_id, app_id, tenant_id):
-    from aiops_diagnostics.dify.self_service_config import profiles
+    from aiops_diagnostics.onboarding.self_service_config import profiles
 
     row = NodeTarget(app_id=app_id, tenant_id=tenant_id, **profiles(settings)[profile_id]["target"])
     validate_target(row)
@@ -98,8 +99,8 @@ def all_targets(settings):
     legacy = targets(settings.chat_node_targets_file)
     if not getattr(settings, "operator_profiles_file", ""):
         return legacy
-    from aiops_diagnostics.dify.self_service_config import profiles
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import SelfServiceStore
+    from aiops_diagnostics.onboarding.self_service_config import profiles
 
     configured = profiles(settings)
     for profile in configured.values():
@@ -395,7 +396,7 @@ class NodeTrial:
     def execute(self, runtime: Any, trial_id: str, scope: Any, order: str, language: str):
         from dataclasses import replace
 
-        from aiops_diagnostics.dify.dify_trial import TrialResult
+        from aiops_diagnostics.dify import TrialResult
         from aiops_diagnostics.execution import chat_execution
 
         binding = chat_execution.binding_for_key(runtime.gateway_settings, self.route.key)

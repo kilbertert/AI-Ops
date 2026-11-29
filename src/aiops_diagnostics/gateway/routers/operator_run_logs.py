@@ -5,8 +5,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from aiops_diagnostics.execution.operator_run_logs import read_runs
-
-from . import self_service_identity as auth
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
 
 class LogPage(BaseModel):

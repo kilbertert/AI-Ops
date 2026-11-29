@@ -27,7 +27,7 @@ def record(database, config, node, payload):
 
 
 def require_compatible(database, target, manifest):
-    from aiops_diagnostics.dify.self_service_identity import SetupRefused
+    from aiops_diagnostics.common.setup_errors import SetupRefused
     from aiops_diagnostics.operator import operator_tools
     from aiops_diagnostics.operator.operator_cpms import OBJECT_CONTRACT, TOOL_CONTRACT
 

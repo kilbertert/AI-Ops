@@ -59,7 +59,7 @@ def _route_binding_version(context: Any, tenant_id: str, entry: str) -> tuple[st
     """
     from pathlib import Path
 
-    from aiops_diagnostics.dify import dual_entry
+    from aiops_diagnostics.dify import DUAL_ENTRIES, entry_scenario
     from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 
     settings = getattr(context, "settings", None)
@@ -74,8 +74,8 @@ def _route_binding_version(context: Any, tenant_id: str, entry: str) -> tuple[st
         return "absent", None
     routes = ChatRouteBindingStore(db_path)
     primary = None
-    if entry in dual_entry.ENTRIES:
-        primary = routes.get(environment, tenant_id, entry, dual_entry.scenario(entry))
+    if entry in DUAL_ENTRIES:
+        primary = routes.get(environment, tenant_id, entry, entry_scenario(entry))
     if primary is not None:
         if primary.active and primary.agent_id and primary.agent_version_no:
             return "active", (primary.agent_id, primary.agent_version_no)

@@ -13,7 +13,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from aiops_diagnostics.dify.dify_workspaces import DIFY_PLATFORM_WORKSPACE_ID
+from aiops_diagnostics.dify import DIFY_PLATFORM_WORKSPACE_ID
 from aiops_diagnostics.execution import node_capabilities
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import drafts, registry

@@ -24,7 +24,7 @@ from aiops_diagnostics.common.private_files import (
     protect_private_file,
     validate_private_file,
 )
-from aiops_diagnostics.dify import dual_entry
+from aiops_diagnostics.dify.dual_entry import scenario as _entry_scenario
 from aiops_diagnostics.gateway import gateway_db, gateway_schema
 
 
@@ -106,7 +106,7 @@ class SelfServiceStore:
         而不是让任意 `register` 调用改端。改动范围只有端与场景；`profile_id` 由调用方随后用
         `register` 覆盖。
         """
-        scenario = dual_entry.scenario(entry)
+        scenario = _entry_scenario(entry)
         with self.connection() as db:
             # 租约由 LEASE 在连接入口持有——这里不再需要手动 BEGIN。
             row = db.execute("SELECT tenant_id,entry FROM operator_apps WHERE app_id=?", (app_id,)).fetchone()
@@ -142,8 +142,8 @@ class SelfServiceStore:
         targets=None,
         connection=None,
     ):
-        scenario = scenario or dual_entry.scenario(entry)
-        if scenario != dual_entry.scenario(entry):
+        scenario = scenario or _entry_scenario(entry)
+        if scenario != _entry_scenario(entry):
             raise SetupConflict("SETUP_APP_CONFLICT")
         #: 判"同一条登记"的字段。**`created_by` 不在里面**：它是"谁先登记的"，
         #: 不是这条登记的身份。启动时的纳管（`managed-adoption`）会对已经在册的应用再
@@ -219,7 +219,7 @@ class SelfServiceStore:
             if observe_only:
                 db.execute("BEGIN")
             verify()
-            from aiops_diagnostics.gateway.gateway_store import JOB_TABLES
+            from aiops_diagnostics.common.async_job_lifecycle import JOB_TABLES
 
             active_rows = [(t, "status", ("queued", "running")) for t in JOB_TABLES]
             active_rows += [
@@ -285,7 +285,7 @@ class SelfServiceStore:
                         or prior["workspace_id"] != workspace
                         or prior["agent_name"] != app["entry"] + "-" + prior["app_id"]
                         or prior["profile_id"] != app["profile_id"]
-                        or prior["scenario"] != dual_entry.scenario(app["entry"])
+                        or prior["scenario"] != _entry_scenario(app["entry"])
                     ):
                         raise SetupConflict("SETUP_APP_CONFLICT")
                     if prior is not None:
@@ -318,7 +318,7 @@ class SelfServiceStore:
                     or row["revision"] != 1
                     or json.loads(row["targets_json"]) != app["targets"]
                     or row["created_by"] != "environment-runtime"
-                    or row["scenario"] != dual_entry.scenario(app["entry"])
+                    or row["scenario"] != _entry_scenario(app["entry"])
                 ):
                     raise SetupConflict("SETUP_APP_CONFLICT")
                 existing_apps.append(row)

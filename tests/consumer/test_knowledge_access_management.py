@@ -4,7 +4,7 @@ from dify.test_dual_entry import dual  # noqa: F401
 from operations.test_operator_cpms import operator  # noqa: F401
 
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
-from aiops_diagnostics.dify import self_service_identity as auth
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
 
 def test_customer_can_enable_and_revoke_own_library_only(dual, monkeypatch):  # noqa: F811

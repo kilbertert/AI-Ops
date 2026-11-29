@@ -29,8 +29,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc, parse_stored_time
-from aiops_diagnostics.execution.run_deliverability import expired
+from aiops_diagnostics.common.scalar_rules import (
+    format_stored_time,
+    now_utc,
+    parse_stored_time,
+    window_expired,
+)
 from aiops_diagnostics.gateway import gateway_db, gateway_schema
 
 #: 与 `agent_runs` 同一口径：180 秒，不因为重试或轮询而延长。
@@ -121,7 +125,7 @@ def still_valid(run: DifyRun, *, now: datetime | None = None) -> bool:
     注意 `get()` 的过期收敛只把 `running` 改成 `expired`，一条 **succeeded** 的记录
     过了 180 秒仍然是 `succeeded` —— 所以窗口必须单独判，不能指望行状态。
     """
-    return not expired(run, now=now)
+    return not window_expired(run.expires_at, now=now)
 
 
 def _ts(value: str | None) -> datetime | None:

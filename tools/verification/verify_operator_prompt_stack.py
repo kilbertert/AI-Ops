@@ -72,10 +72,13 @@ def verify_operator(root, base, env, setup, check):
     from dify_console_bridge.bridge import BridgeSettings, make_server
     from operations.test_operator_cpms import environment
 
-    from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-    from aiops_diagnostics.dify.dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
-    from aiops_diagnostics.dify.dify_dsl_pull import DifyDslClient
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from aiops_diagnostics.dify import (
+        ConsoleApiSettings,
+        DifyAppBinding,
+        DifyConsoleAdmin,
+        DifyDslClient,
+        DifyWorkspaces,
+    )
     from aiops_diagnostics.execution import node_publication
     from aiops_diagnostics.operator import operator_cpms, operator_tools
     from aiops_diagnostics.operator.ops_provider import ensure_node_provider
@@ -184,8 +187,8 @@ def verify_operator(root, base, env, setup, check):
             )
             profiles.chmod(0o600)
             settings.operator_profiles_file = str(profiles)
-            from aiops_diagnostics.dify import self_service_identity
-            from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+            from aiops_diagnostics.dify import SelfServiceStore
+            from aiops_diagnostics.onboarding import self_service_identity
 
             SelfServiceStore(f["db"]).register(
                 app_id=app_id,
@@ -254,8 +257,8 @@ def verify_operator(root, base, env, setup, check):
                 result.check_returncode()
 
             patch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-            from aiops_diagnostics.dify.self_service import SelfService, draft_fingerprint
-            from aiops_diagnostics.dify.self_service_identity import ManagerIdentity
+            from aiops_diagnostics.onboarding.managed_apps import SelfService, draft_fingerprint
+            from aiops_diagnostics.onboarding.self_service_identity import ManagerIdentity
 
             service = SelfService(f["app"].state.gateway)
             mc = service.console._call(workspace, "/console/api/apps/" + app_id)["model_config"]

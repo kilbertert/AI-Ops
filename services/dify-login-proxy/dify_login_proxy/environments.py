@@ -185,7 +185,7 @@ class LoginEnvironments:
             control_settings = control_entry[0]
         if not control_settings.gateway_url or not control_settings.gateway_internal_token:
             return
-        from aiops_diagnostics.dify.dify_workspace_directory import GatewayWorkspaceClient
+        from aiops_diagnostics.dify import GatewayWorkspaceClient
         from aiops_diagnostics.onboarding import registry as env_registry
 
         client = GatewayWorkspaceClient(

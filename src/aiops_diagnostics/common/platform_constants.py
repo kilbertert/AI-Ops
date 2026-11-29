@@ -13,3 +13,30 @@ DIFY_PLATFORM_WORKSPACE_ID = "platform"
 
 #: 公司用户体系中平台管理员的 ``sys_user.type`` 字符串值。
 PLATFORM_USER_TYPE = "-1"
+
+#: 受管 Dify 应用导入幂等请求 ID 的固定 UUIDv5 命名空间。
+DIFY_IMPORT_NAMESPACE = "6e5a60f0-9495-4c43-a714-d954c2609aeb"
+
+#: 自动登记的 ``knowledge_id`` 前缀与分隔符（#925 / #1000），跨知识检索与 Dify 数据集同步共用。
+AUTO_KNOWLEDGE_PREFIX = "tenant-"
+AUTO_KNOWLEDGE_SEPARATOR = ":"
+
+
+def auto_knowledge_id(tenant_id: str, dataset_id: str = "") -> str:
+    """派生租户或单库级别的稳定外部知识库标识。"""
+    base = f"{AUTO_KNOWLEDGE_PREFIX}{tenant_id}"
+    return f"{base}{AUTO_KNOWLEDGE_SEPARATOR}{dataset_id}" if dataset_id else base
+
+
+def parse_auto_knowledge_id(knowledge_id: str) -> tuple[str, str] | None:
+    """解析派生 ``knowledge_id`` 为 ``(tenant_id, dataset_id)``；非派生形式返回 ``None``。"""
+    if not knowledge_id.startswith(AUTO_KNOWLEDGE_PREFIX):
+        return None
+    tenant_id, separator, dataset_id = knowledge_id[len(AUTO_KNOWLEDGE_PREFIX) :].partition(
+        AUTO_KNOWLEDGE_SEPARATOR
+    )
+    if not tenant_id:
+        return None
+    if separator and not dataset_id:
+        return None
+    return tenant_id, dataset_id

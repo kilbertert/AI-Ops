@@ -23,20 +23,23 @@ import yaml
 
 from aiops_diagnostics.consumer import consumer_documents, consumer_publication
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants, audience, require_owned
-from aiops_diagnostics.dify import dual_entry, service_keys
-from aiops_diagnostics.dify import self_service_identity as auth
-from aiops_diagnostics.dify.dify_dsl_pull import (
+from aiops_diagnostics.dify import (
     DifyDslClient,
     DifyDslSource,
-    _declared_dataset_ids,
+    SetupConflict,
+    ensure_service_key,
+    entry_readiness,
     workflow_content,
 )
-from aiops_diagnostics.dify.self_service_store import SetupConflict
+from aiops_diagnostics.dify import (
+    declared_dataset_ids as _declared_dataset_ids,
+)
 from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
 from aiops_diagnostics.onboarding import host_enrollment
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
-_AGENT_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "onboarding/host_release_agent.py"
+_AGENT_SCRIPT_PATH = Path(__file__).resolve().parent / "host_release_agent.py"
 
 
 def _host_agent_source() -> str:
@@ -214,7 +217,7 @@ def remote_status(service: Any, caller: Any, row: dict[str, Any]) -> dict[str, A
     except Exception:  # noqa: BLE001
         model = ""
     try:
-        from aiops_diagnostics.dify import self_service_prepare as prepare
+        from aiops_diagnostics.onboarding import self_service_prepare as prepare
 
         source = DifyDslSource(
             service.settings.dify_console_base_url,
@@ -248,9 +251,7 @@ def remote_status(service: Any, caller: Any, row: dict[str, Any]) -> dict[str, A
         "channel": channel_obj["state"],
         "channel_note": channel_obj["note"],
         "draft_sha256": draft_sha256,
-        "readiness": dual_entry.readiness(
-            {"app_id": app_id, "published": published, "state": ""}, channel_obj
-        ),
+        "readiness": entry_readiness({"app_id": app_id, "published": published, "state": ""}, channel_obj),
     }
 
 
@@ -387,7 +388,7 @@ def remote_publish(
 
     # consumer publish
     from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
-    from aiops_diagnostics.dify import self_service_prepare as prepare
+    from aiops_diagnostics.onboarding import self_service_prepare as prepare
 
     document = yaml.safe_load(DifyDslClient(source).export_dsl())
     workflow = workflow_content(yaml.safe_dump(document, allow_unicode=True))
@@ -427,7 +428,7 @@ def remote_publish(
 
     key_content = ""
     if service.settings.chat_dify_key_dir:
-        key_ref = service_keys.ensure(
+        key_ref = ensure_service_key(
             service.console,
             service.settings.chat_dify_key_dir,
             workspace_id,

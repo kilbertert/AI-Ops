@@ -16,10 +16,10 @@ from fastapi.testclient import TestClient
 
 from aiops_diagnostics.common.http_auth import build_internal_token_headers
 from aiops_diagnostics.common.private_files import write_private_text
-from aiops_diagnostics.dify import self_service_identity as auth
 from aiops_diagnostics.dify.self_service_store import SetupConflict
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import drafts, management, plans, registry, tasks
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
 ADMIN = ("control", "platform", "admin")
 

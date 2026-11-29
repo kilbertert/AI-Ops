@@ -3,17 +3,20 @@
 import hashlib
 import json
 import os
-import re
 from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiops_diagnostics.common.private_files import validate_private_directory, validate_private_file
-from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
+from aiops_diagnostics.common.scalar_rules import (
+    REFERENCE_PATTERN as REFERENCE_PATTERN,
+)
+from aiops_diagnostics.common.scalar_rules import (
+    format_stored_time,
+    now_utc,
+)
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import registry
-
-REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def validate(body):

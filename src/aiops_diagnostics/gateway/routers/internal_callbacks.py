@@ -19,8 +19,11 @@ from aiops_diagnostics.consumer import (
 )
 from aiops_diagnostics.consumer.knowledge_access import catalogue_workspace
 from aiops_diagnostics.data.charging_status import ChargingStatusError
-from aiops_diagnostics.dify import dify_run_store
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError
+from aiops_diagnostics.dify import (
+    DIFY_RUN_RUNNING,
+    DIFY_RUN_SUCCEEDED,
+    DifyWorkspaceError,
+)
 from aiops_diagnostics.execution import (
     chat_data_grant,
     chat_execution,
@@ -553,7 +556,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             raise StandardAPIError(401, "GRANT_SCOPE_MISMATCH", "data grant refused")
         api._require_dify_grant_visible(context, run)
         latest = runs.get(run.run_id)
-        if latest is None or latest.state not in {dify_run_store.RUNNING, dify_run_store.SUCCEEDED}:
+        if latest is None or latest.state not in {DIFY_RUN_RUNNING, DIFY_RUN_SUCCEEDED}:
             raise StandardAPIError(403, "DIFY_RUN_NOT_ACTIVE", "dify run is not active")
         try:
             current = chat_data_grant.usable(grants.by_id(grant.grant_id))
@@ -578,7 +581,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         except chat_data_grant.DataGrantError as exc:
             raise StandardAPIError(401, exc.code, "data grant refused") from exc
         latest_now = runs.get(run.run_id)
-        if latest_now is None or latest_now.state != dify_run_store.RUNNING:
+        if latest_now is None or latest_now.state != DIFY_RUN_RUNNING:
             raise StandardAPIError(403, "DIFY_RUN_NOT_ACTIVE", "dify run is not active")
         api._require_dify_binding_current(context, run)
         runs.store_snapshot(run.run_id, snapshot)

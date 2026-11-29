@@ -2,10 +2,13 @@
 
 import time
 
-from aiops_diagnostics.dify import self_service_prepare as prepare
-from aiops_diagnostics.dify.dify_ensure_workspace import EnsureError, reconcile_by_name
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError, DifyWorkspaces
-from aiops_diagnostics.dify.self_service_identity import SetupRefused
+from aiops_diagnostics.dify import (
+    DifyWorkspaceError,
+    DifyWorkspaces,
+    EnsureError,
+    SetupRefused,
+    reconcile_by_name,
+)
 from aiops_diagnostics.knowledge.kb_onboarding import (
     KbAdminClient,
     OnboardError,
@@ -14,6 +17,7 @@ from aiops_diagnostics.knowledge.kb_onboarding import (
 )
 from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
 from aiops_diagnostics.knowledge.tenant_scope import knowledge_tenant
+from aiops_diagnostics.onboarding import self_service_prepare as prepare
 from aiops_diagnostics.onboarding import tasks
 
 
