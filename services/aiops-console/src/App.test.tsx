@@ -123,6 +123,7 @@ describe('AI-Ops Standalone Console', () => {
 
   afterEach(() => {
     cleanup()
+    window.sessionStorage.clear()
     vi.unstubAllGlobals()
   })
 
@@ -348,5 +349,232 @@ describe('AI-Ops Standalone Console', () => {
     await waitFor(() => {
       expect(screen.getByText('进入工作区')).toBeTruthy()
     })
+  })
+
+  it('supports keyboard tab navigation and config tab edit, reset, and save lifecycle', async () => {
+    const savedBodies: Record<string, unknown>[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+        if (body.action === 'environment-drafts') {
+          return new Response(JSON.stringify(mockCatalogue), { status: 200 })
+        }
+        if (body.action === 'environment-wizard' && body.wizard_action === 'release_overview') {
+          return new Response(JSON.stringify(mockReleases), { status: 200 })
+        }
+        if (body.action === 'environment-draft-save') {
+          savedBodies.push(body)
+          return new Response(JSON.stringify({ revision: 2 }), { status: 200 })
+        }
+        if (body.action === 'environment-overview') {
+          return new Response(JSON.stringify(mockCatalogue.overview), { status: 200 })
+        }
+        return new Response(JSON.stringify({ tasks: [], sources: [], plans: [] }), { status: 200 })
+      }),
+    )
+
+    window.history.pushState(null, '', '/aiops/environments')
+    render(<App />)
+
+    const onboardTab = await waitFor(() => {
+      const tab = document.getElementById('aiops-tab-onboard')
+      expect(tab).toBeTruthy()
+      return tab!
+    })
+    expect(onboardTab.getAttribute('role')).toBe('tab')
+    expect(onboardTab.getAttribute('aria-selected')).toBe('true')
+    expect(onboardTab.getAttribute('aria-controls')).toBe('aiops-panel-onboard')
+    expect(document.getElementById('aiops-panel-onboard')?.getAttribute('role')).toBe('tabpanel')
+
+    // 键盘右键依次切换：onboard -> releases -> config
+    fireEvent.keyDown(onboardTab, { key: 'ArrowRight' })
+    const releasesTab = document.getElementById('aiops-tab-releases')!
+    await waitFor(() => {
+      expect(releasesTab.getAttribute('aria-selected')).toBe('true')
+    })
+
+    fireEvent.keyDown(releasesTab, { key: 'ArrowRight' })
+    const configTab = document.getElementById('aiops-tab-config')!
+    await waitFor(() => {
+      expect(configTab.getAttribute('aria-selected')).toBe('true')
+      expect(document.getElementById('aiops-panel-config')?.getAttribute('aria-labelledby')).toBe(
+        'aiops-tab-config',
+      )
+    })
+
+    // 键盘左键返回 releases，再点击切回「连接配置」
+    fireEvent.keyDown(configTab, { key: 'ArrowLeft' })
+    await waitFor(() => {
+      expect(releasesTab.getAttribute('aria-selected')).toBe('true')
+    })
+    fireEvent.click(configTab)
+
+    const nameInput = (await screen.findByLabelText('环境名称')) as HTMLInputElement
+    expect(nameInput.value).toBe('捷佳四轮国内充电')
+
+    // 修改草稿后显示未保存标记与「还原修改」
+    fireEvent.change(nameInput, { target: { value: '捷佳四轮更新版' } })
+    expect(screen.getByText('存在未保存修改')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '还原修改' }))
+    expect(nameInput.value).toBe('捷佳四轮国内充电')
+    expect(screen.queryByRole('button', { name: '还原修改' })).toBeNull()
+
+    // 再次修改并提交保存草稿
+    fireEvent.change(nameInput, { target: { value: '捷佳四轮新草稿' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存草稿' }))
+    await waitFor(() => {
+      expect(screen.getByText('草稿已保存，当前生效设置未改变。')).toBeTruthy()
+    })
+    expect(savedBodies).toHaveLength(1)
+    expect((savedBodies[0]?.draft as { name?: string })?.name).toBe('捷佳四轮新草稿')
+  })
+
+  it('renders ops tab nodes, environment overview table, and filters tasks', async () => {
+    const opsCatalogue = {
+      ...mockCatalogue,
+      overview: {
+        ...mockCatalogue.overview,
+        environments: [
+          {
+            ...mockCatalogue.overview.environments[0],
+            is_control: true,
+            nodes: [
+              {
+                source: 'heartbeat',
+                node_id: 'node-41',
+                status: 'online',
+                observed_at: 1795690000,
+                age_seconds: 5,
+                version: '1.43.23',
+                tool_contract: 'v1',
+                schemas: ['qumall'],
+                tools_compatible: true,
+                available_tools: ['cpms_order_detail'],
+              },
+            ],
+          },
+        ],
+      },
+    }
+    const mockTasks = [
+      {
+        id: 'task-onboard-1',
+        action: 'tenant-onboard',
+        tenant_id: '2001',
+        environment: 'jiejia',
+        plan_id: 'plan-1',
+        state: 'observed',
+        cancel_requested: false,
+        error_code: '',
+        result: { ready_to_publish: true, validation_task_id: 'task-val-1', stages: [] },
+      },
+      {
+        id: 'task-preflight-1',
+        action: 'site-preflight',
+        environment: 'jiejia',
+        plan_id: 'plan-1',
+        state: 'observed',
+        cancel_requested: false,
+        error_code: '',
+        result: {},
+      },
+    ]
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+        if (body.action === 'environment-drafts') {
+          return new Response(JSON.stringify(opsCatalogue), { status: 200 })
+        }
+        if (body.action === 'environment-task') {
+          return new Response(JSON.stringify({ tasks: mockTasks }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ tasks: [], sources: [], plans: [] }), { status: 200 })
+      }),
+    )
+
+    window.history.pushState(null, '', '/aiops/environments')
+    render(<App />)
+
+    await waitFor(() => {
+      expect(document.getElementById('aiops-tab-ops')).toBeTruthy()
+    })
+    fireEvent.click(document.getElementById('aiops-tab-ops')!)
+
+    await waitFor(() => {
+      expect(document.getElementById('aiops-panel-ops')?.getAttribute('role')).toBe('tabpanel')
+      expect(screen.getByText('运行节点与工具')).toBeTruthy()
+      expect(screen.getByText('node-41')).toBeTruthy()
+      expect(screen.getByText('1 个工具兼容')).toBeTruthy()
+      expect(screen.getByText('环境总览')).toBeTruthy()
+      expect(screen.getByText('共 2 条')).toBeTruthy()
+    })
+
+    // 切换任务筛选：一键开通与发布 vs 单步与核验
+    const lifecycleBtn = screen.getByRole('button', { name: '一键开通与发布 (1)' })
+    fireEvent.click(lifecycleBtn)
+    expect(lifecycleBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByText('task-onboard-1')).toBeTruthy()
+    expect(screen.queryByText('task-preflight-1')).toBeNull()
+
+    const singleBtn = screen.getByRole('button', { name: '单步与核验 (1)' })
+    fireEvent.click(singleBtn)
+    expect(singleBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByText('task-preflight-1')).toBeTruthy()
+    expect(screen.queryByText('task-onboard-1')).toBeNull()
+  })
+
+  it('triggers infra_provision directly in onboarding wizard Step 3 without retired pool status call', async () => {
+    const wizardActions: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+        if (body.action === 'environment-drafts') {
+          return new Response(JSON.stringify(mockCatalogue), { status: 200 })
+        }
+        if (body.action === 'environment-wizard') {
+          wizardActions.push(String(body.wizard_action || ''))
+          if (body.wizard_action === 'infra_provision') {
+            return new Response(
+              JSON.stringify({
+                job_id: 'job-infra-1',
+                state: 'completed',
+                environment: 'acme',
+                passed: true,
+                failed_step: '',
+                steps: [{ step: 'live_probe', state: 'passed', anon_assistant_status: 401, upms_tenant_list_status: 200 }],
+              }),
+              { status: 200 },
+            )
+          }
+        }
+        return new Response(JSON.stringify({ tasks: [], sources: [], plans: [] }), { status: 200 })
+      }),
+    )
+
+    window.history.pushState(null, '', '/aiops/environments')
+    render(<App />)
+
+    fireEvent.click(await screen.findByRole('button', { name: '5 步自助开通向导' }))
+    fireEvent.change(screen.getByLabelText('环境代号'), { target: { value: 'acme' } })
+    fireEvent.change(screen.getByLabelText('服务器公网 IP'), { target: { value: '203.0.113.10' } })
+    fireEvent.change(screen.getByLabelText('客户 API 域名'), {
+      target: { value: 'api.acme.example.com' },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /3\. 基建与部署/ }))
+    expect(screen.queryByText(/控制面离线制品池已就绪条目数/)).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '一键配套周边基建并探活' }))
+    await waitFor(() => {
+      expect(
+        screen.getByText('白名单、专属执行节点、客户机冷装、双 Nginx 扩展与即刻探活已全部通过！'),
+      ).toBeTruthy()
+    })
+
+    expect(wizardActions).toEqual(['infra_provision'])
   })
 })

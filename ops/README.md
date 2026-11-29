@@ -1,14 +1,14 @@
 # 运维入口与适用边界
 
-更新：2026-11-05。运行版本、启用与验收见[交付索引](../docs/agents/current-delivery-state.md)，
+更新：2026-11-29。运行版本、启用与验收见[交付索引](../docs/agents/current-delivery-state.md)，
 本页只说明方法入口。部署与读取主机沿用项目声明及库外受控清单，不从历史记录猜地址或凭据。
 
 | 任务 | 现役方法 |
 |---|---|
-| 新环境最小模块候选预演 | [制品与预演](environments/gateway/README.md)：按目标Python离线包、临时双实例；不切流量 |
+| 客户机 Gateway 容器分发与历史 V1 预演边界 | [Gateway 分发与预演](environments/gateway/README.md)：阿里云 ACR OCI `@sha256` 容器镜像（唯一主路线，ADR-0363）；历史离线 wheelhouse 制品池与 `build.sh` 已按 [ADR-0379](../docs/adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md) 退役，仅保留 V1 候选审计契约 |
 | Gateway部署、依赖升级、恢复、只读现场核对 | [环境手册](../docs/agents/env-41-runbook.md)、[依赖升级](../docs/agents/env-41-dependency-update.md) |
 | Dify控制台连接预检与预览恢复 | [连接手册](../docs/agents/operator-cpms/dify-console-preflight.md)：HTTPS或已登记隧道回环地址；部署与启动均校验 |
-| Dify/节点配套交付 | [Dify资产](../deploy/dify-36/README.md)、[节点资产](../deploy/node-runtime/README.md) |
+| Dify/节点配套交付 | [Dify 36 架构总览](../deploy/dify-36/ARCHITECTURE.md)、[Dify资产](../deploy/dify-36/README.md)、[节点资产](../deploy/node-runtime/README.md) |
 | 平台按客户开通两端与知识空间 | [自助开通](../docs/agents/operator-cpms/self-service.md)、[业务环境清单](../docs/agents/operator-cpms/business-environments-catalogue.md) |
 | 消费者编辑、试用、发布与恢复 | [正式发布手册](../docs/agents/consumer-wf01/live-release.md) |
 | 管家协议/路由迁移和恢复 | [迁移手册](../docs/agents/operator-route-migration.md) |
@@ -73,7 +73,7 @@ Nginx仍清空消费者/运营身份头，只透传本次grant。未匹配的后
 
 ## 当前组件交付边界
 
-Gateway标准CD不自动发布应用、不重建Java节点/Dify网页/插件，也不更新手机安装包。
+Gateway标准CD（`.github/workflows/cd.yml`）覆盖 41 控制面部署、GitHub Release 说明与阿里云 ACR 客户机 Gateway OCI 镜像推送，不自动升级已上线客户环境、不自动发布应用、不重建Java节点/插件，也不更新手机安装包；36 宿主 Dify 边缘侧边车/独立管理台与 Dify Web 前端分别走独立 ACR 镜像流水线并按[Dify 36 架构总览](../deploy/dify-36/ARCHITECTURE.md)受控切换。
 节点协议、工具声明与回调须配套；应用正式版、草稿、Service key与知识索引分别核对。
 客服callback6插件升级、原模型tool_call与原生最终轮行为见[插件手册](../docs/agents/consumer-wf01/knowledge-picker-deploy.md)
 及[架构](../docs/system-architecture.md)。本阶段完整核对与未验范围见[任务台账](../docs/reviews/2026-11-05-architecture-stage-closeout.md)。

@@ -1,8 +1,9 @@
-"""V2 自助开通向导 13 项动作统一派发层（ADR-0358）。
+"""V2 自助开通向导与 Day-2 版本治理 17 项动作统一派发层（ADR-0358 / ADR-0361 / ADR-0379）。
 
-将 ``/v1/dify/management/environment-wizard`` 的全部 13 个受控 ``wizard_action``
-与底层 P0/P1 模块（主机双模式引导、自动发现、二次确认白名单修库、离线制品池、
-基建编排、内置知识库上传、免 JSON 三能力自验、发布后公网 HTTPS 4 项冒烟）
+将 ``/v1/dify/management/environment-wizard`` 的全部 17 个受控 ``wizard_action``
+与底层 P0/P1 及版本治理模块（主机双模式引导、自动发现、二次确认白名单修库、
+基建编排、内置知识库上传、免 JSON 三能力自验、发布后公网 HTTPS 4 项冒烟、
+基于 OCI 容器镜像的版本目录与无损升降级）
 统一收敛在一处无环薄派发层中，严格守卫：
 - 显式目录授权（含单环境/全局范围边界 ``allowed``）；
 - 每动作精确字段白名单（拒绝多余或未知键）；
@@ -30,7 +31,6 @@ from aiops_diagnostics.common.private_files import (
 )
 from aiops_diagnostics.dify import SetupConflict
 from aiops_diagnostics.onboarding import (
-    artifact_pool,
     db_remediation,
     discovery,
     host_enrollment,
@@ -44,7 +44,7 @@ from aiops_diagnostics.onboarding import (
 )
 from aiops_diagnostics.onboarding import self_service_identity as auth
 
-#: 必须与控制台桥 ``_WIZARD_ACTIONS`` 保持严格一致的 18 项动作白名单。
+#: 必须与控制台桥 ``_WIZARD_ACTIONS`` 保持严格一致的 17 项动作白名单。
 SUPPORTED_WIZARD_ACTIONS = frozenset(
     {
         "host_status",
@@ -53,7 +53,6 @@ SUPPORTED_WIZARD_ACTIONS = frozenset(
         "host_revoke",
         "discover",
         "db_remediate",
-        "artifact_pool_status",
         "infra_provision",
         "infra_status",
         "kb_upload",
@@ -873,7 +872,7 @@ def dispatch_wizard(
     path_fn: Callable[[Any], str],
     identity_fn: Callable[[Any, Any], tuple[str, str, str]],
 ) -> dict[str, Any]:
-    """V2 自助开通向导统一入口（ADR-0358）：覆盖全部 13 项白名单动作。"""
+    """V2 自助开通向导统一入口（ADR-0358 / ADR-0361 / ADR-0379）：覆盖全部 17 项白名单动作。"""
     caller, _, allowed = access_fn(context, session)
     if not isinstance(payload, dict) or set(payload) - {"wizard_action", "wizard_payload"}:
         raise auth.SetupRefused("ENVIRONMENT_WIZARD_INVALID")
@@ -901,12 +900,6 @@ def dispatch_wizard(
             return _dispatch_discover(wp, path, identity, hooks)
         if action == "db_remediate":
             return _dispatch_db_remediate(wp, path, identity, hooks)
-        if action == "artifact_pool_status":
-            if set(wp) != {"environment"}:
-                raise artifact_pool.ArtifactPoolRefused("ENVIRONMENT_WIZARD_INVALID")
-            assets_pool = Path(path).resolve().parent.parent / "onboarding-assets" / "artifact-pool.json"
-            pool_path = assets_pool if assets_pool.is_file() else (Path(path).parent / "artifact-pool.json")
-            return artifact_pool.list_pool_status(pool_path)
         if action in {"infra_provision", "infra_status"}:
             return _dispatch_infra(action, wp, path, identity, hooks)
         if action in {"kb_upload", "kb_install_starter_faq"}:
@@ -928,7 +921,6 @@ def dispatch_wizard(
     except (
         discovery.DiscoveryRefused,
         db_remediation.RemediationRefused,
-        artifact_pool.ArtifactPoolRefused,
         infra_orchestrator.InfraProvisionRefused,
         release_governance.ReleaseGovernanceRefused,
         wizard_validation.WizardValidationRefused,

@@ -112,7 +112,6 @@ _WIZARD_ACTIONS = frozenset(
         "host_revoke",
         "discover",
         "db_remediate",
-        "artifact_pool_status",
         "infra_provision",
         "infra_status",
         "kb_upload",

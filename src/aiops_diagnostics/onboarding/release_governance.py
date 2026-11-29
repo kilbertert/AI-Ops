@@ -22,7 +22,6 @@ from aiops_diagnostics.common.private_files import (
     write_private_text,
 )
 from aiops_diagnostics.onboarding import (
-    artifact_pool,
     container_registry,
     host_enrollment,
     registry,
@@ -55,9 +54,7 @@ def assets_dir_for_registry(registry_path: str | Path) -> Path:
     prod_assets = Path("/var/lib/aiops-41/onboarding-assets")
     if resolved == Path("/etc/aiops-41/registry/registry.json") and prod_assets.is_dir():
         return prod_assets
-    if (resolved.parent / "release-catalog.json").is_file() or (
-        resolved.parent / "artifact-pool.json"
-    ).is_file():
+    if (resolved.parent / "release-catalog.json").is_file():
         return resolved.parent
     return onboarding_assets if onboarding_assets.parent.name == "aiops-41" else resolved.parent
 
@@ -68,13 +65,6 @@ def _catalog_path(assets_dir: Path) -> Path:
 
 def _env_states_path(assets_dir: Path) -> Path:
     return assets_dir / "environment-releases.json"
-
-
-def _pool_path(registry_path: str | Path, assets_dir: Path) -> Path:
-    candidate = assets_dir / "artifact-pool.json"
-    if candidate.is_file():
-        return candidate
-    return Path(registry_path).resolve().parent / "artifact-pool.json"
 
 
 def load_release_catalog(assets_dir: Path) -> dict[str, Any]:
@@ -112,13 +102,6 @@ def save_release_catalog(assets_dir: Path, entries: list[dict[str, Any]]) -> dic
         routes = [str(r).strip() for r in (clean.get("ingress_routes") or []) if str(r).strip()]
         clean["ingress_routes"] = routes
         clean["ingress_sha256"] = str(clean.get("ingress_sha256") or "")
-        clean["pool_python_minors"] = sorted(
-            {
-                str(m).strip()
-                for m in (clean.get("pool_python_minors") or [])
-                if str(m).strip() in artifact_pool.SUPPORTED_PYTHON_MINORS
-            }
-        )
         raw_img_ref = str(clean.get("image_ref") or "").strip()
         if raw_img_ref and container_registry.is_valid_image_ref(raw_img_ref):
             reg_host, reg_repo, img_digest = container_registry.validate_image_ref(raw_img_ref)
@@ -242,7 +225,6 @@ def _git_output(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]
 def collect_git_annotated_releases(
     repo_root: Path,
     *,
-    pool_entries: list[dict[str, Any]] | None = None,
     image_entries: dict[str, dict[str, Any]] | None = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
@@ -250,15 +232,6 @@ def collect_git_annotated_releases(
     tag_proc = _git_output(repo_root, "tag", "-l", "v*", "--sort=-v:refname")
     if tag_proc.returncode != 0:
         return []
-
-    pool_by_rev: dict[str, set[str]] = {}
-    for entry in pool_entries or []:
-        if not isinstance(entry, dict):
-            continue
-        rev_key = str(entry.get("revision") or "").strip().lower()
-        minor = str(entry.get("python_minor") or "").strip()
-        if rev_key and minor in artifact_pool.SUPPORTED_PYTHON_MINORS:
-            pool_by_rev.setdefault(rev_key, set()).add(minor)
 
     releases: list[dict[str, Any]] = []
     for raw_tag in tag_proc.stdout.splitlines():
@@ -312,7 +285,6 @@ def collect_git_annotated_releases(
                 "summary": summary,
                 "ingress_routes": ingress_routes,
                 "ingress_sha256": ingress_sha256,
-                "pool_python_minors": sorted(pool_by_rev.get(revision, set())),
                 "image_ref": clean_img["image_ref"] if clean_img else "",
                 "image_digest": clean_img["image_digest"] if clean_img else "",
                 "image_repo": clean_img["image_repo"] if clean_img else "",
@@ -355,8 +327,6 @@ def build_release_overview(
     states_doc = load_environment_release_states(resolved_assets)
     env_state = dict(states_doc.get("environments", {}).get(env) or {})
 
-    pool_by_rev: dict[str, set[str]] = {}
-
     enrolled = False
     if identity is not None:
         host_status = host_enrollment.get_host_status(registry_path, identity, env)
@@ -382,7 +352,6 @@ def build_release_overview(
     catalog_entries: list[dict[str, Any]] = []
     for entry in catalog_doc.get("entries") or []:
         rev = str(entry.get("revision") or "")
-        minors = sorted(set(entry.get("pool_python_minors") or []) | pool_by_rev.get(rev, set()))
         diff = compute_ingress_diff(
             current_routes,
             entry.get("ingress_routes") or [],
@@ -403,7 +372,6 @@ def build_release_overview(
                 "summary": entry.get("summary") or "",
                 "ingress_routes": list(entry.get("ingress_routes") or []),
                 "ingress_diff": diff,
-                "pool_python_minors": minors,
                 "image_ref": img_ref if img_ready else "",
                 "image_digest": str(entry.get("image_digest") or "") if img_ready else "",
                 "image_repo": str(entry.get("image_repo") or "") if img_ready else "",

@@ -50,7 +50,7 @@ consumer/ 下的 `environment_*` 模块均已改名迁入，旧路径不再存�
   「安装过」不证明「可服务」。发布（D43）是把已验证冻结内容推成现役的独立决定，
   与安装、登记、验证各步分开，绝不在同一动作里暗合。
 - **执行端在 dev-host，不在目标**。命令面只有一个 `environment-task-worker` oneshot
-  （dev-host 用户 timer `aiops-site-preflight` 定期拉起），内部按任务动作分派到
+  （dev-host 侧单次/受控轮询入口；原 `ops/` 下 `aiops-site-preflight` 模板已按 ADR-0379 退役），内部按任务动作分派到
   `task_ssh_runner`/`validation_ssh_runner`/`publication_ssh_runner` 三个模块，经
   `dev-host exec`（SSH）发出；站点⇄安装两条认领面按持久游标**严格交替**（ADR-0326）——
   固定优先级任一侧先手都会饿死另一侧（checking 登记与 reconcile 都跳过计划窗、永不自终态）。

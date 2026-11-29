@@ -1,12 +1,12 @@
-"""V2 自助开通向导全链路 FastAPI 路由契约与安全边界测试（ADR-0358）。
+"""V2 自助开通向导全链路 FastAPI 路由契约与安全边界测试（ADR-0358 / ADR-0379）。
 
 拦截的具体错误：
-1. `/v1/dify/management/environment-wizard` 13 项白名单动作任一项出现越权放行、多余键放行、
+1. `/v1/dify/management/environment-wizard` 17 项白名单动作任一项出现越权放行、多余键放行、
    未引导主机越步执行或凭据回显/落盘；
 2. `/v1/internal/environment-bootstrap/script/{token}` 与 `/callback` 出现明文令牌落盘、
    二次重放成功或指纹漂移未返 409；
 3. `db_remediate` 绕过二次确认框、摘要校验或静态白名单；
-4. `kb_upload` 接受超限/路径穿越/非法 base64，`artifact_pool_status` 泄露服务端绝对路径。
+4. `kb_upload` 接受超限/路径穿越/非法 base64，或已退役动作 `artifact_pool_status` 未被拒绝。
 """
 
 from __future__ import annotations
@@ -16,19 +16,27 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from dify_console_bridge import self_service_bridge
 from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from aiops_diagnostics.dify.self_service_store import SetupConflict
 from aiops_diagnostics.onboarding import (
-    artifact_pool,
     discovery,
     management,
     registry,
     wizard_dispatch,
 )
 from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.onboarding.infra_orchestrator import (
+    InfraProvisionRefused,
+    plan_egress_allowlist,
+    plan_execution_node,
+    provision_environment_infra,
+    render_customer_nginx_extensions,
+)
 
 
 def _fake_keygen(priv_path: Path, comment: str) -> tuple[str, str]:
@@ -375,28 +383,14 @@ def test_wizard_full_13_action_end_to_end_and_security_guards(tmp_path: Path, mo
     assert audit_file.exists()
     assert (audit_file.stat().st_mode & 0o777) == 0o600
 
-    # 5. artifact_pool_status（绝不泄露服务端绝对路径）
-    app_tar = tmp_path / "app.tar.gz"
-    inst_tar = tmp_path / "inst.tar.gz"
-    app_tar.write_bytes(b"app-archive-bytes")
-    inst_tar.write_bytes(b"inst-archive-bytes")
-    app_tar.chmod(0o600)
-    inst_tar.chmod(0o600)
-    artifact_pool.register_pool_entry(
-        reg_path.parent / "artifact-pool.json",
-        revision="a" * 40,
-        python_minor="3.12",
-        app_archive=app_tar,
-        installer_archive=inst_tar,
-    )
+    # 5. 已退役的 artifact_pool_status 必须被明确拒绝（ADR-0379）
     r_pool = client.post(
         "/v1/dify/management/environment-wizard",
         headers=_admin_headers(),
         json={"wizard_action": "artifact_pool_status", "wizard_payload": {"environment": "jiejia"}},
     )
-    assert r_pool.status_code == 200
-    assert r_pool.json()["count"] == 1
-    assert str(tmp_path) not in r_pool.text
+    assert r_pool.status_code == 400
+    assert r_pool.json()["error"]["code"] == "ENVIRONMENT_WIZARD_ACTION_UNSUPPORTED"
 
     # 6. infra_provision 与 infra_status
     r_infra = client.post(
@@ -638,26 +632,94 @@ def test_mode_b_bootstrap_http_routes_single_use_and_replay_410(tmp_path: Path, 
     assert r_bad_types.json()["error"]["code"] == "ENVIRONMENT_WIZARD_INVALID"
 
 
-def test_artifact_pool_status_prefers_onboarding_assets_sibling(tmp_path: Path, monkeypatch) -> None:
-    client, reg_path = _build_wizard_app(tmp_path, monkeypatch=monkeypatch)
-    pool_file = reg_path.parent.parent / "onboarding-assets" / "artifact-pool.json"
-    app_tar = tmp_path / "app.tar.gz"
-    inst_tar = tmp_path / "inst.tar.gz"
-    app_tar.write_bytes(b"app")
-    inst_tar.write_bytes(b"inst")
-    app_tar.chmod(0o600)
-    inst_tar.chmod(0o600)
-    artifact_pool.register_pool_entry(
-        pool_file,
-        revision="a" * 40,
-        python_minor="3.12",
-        app_archive=app_tar,
-        installer_archive=inst_tar,
-    )
+def test_retired_artifact_pool_status_is_rejected_by_dispatch_and_bridge(tmp_path: Path, monkeypatch) -> None:
+    """离线制品池退役后，派发层与控制台桥均必须拒绝 artifact_pool_status（ADR-0379）。"""
+    client, _ = _build_wizard_app(tmp_path, monkeypatch=monkeypatch)
     res = client.post(
         "/v1/dify/management/environment-wizard",
         headers=_admin_headers(),
         json={"wizard_action": "artifact_pool_status", "wizard_payload": {"environment": "jiejia"}},
     )
-    assert res.status_code == 200
-    assert res.json()["count"] == 1
+    assert res.status_code == 400
+    assert res.json()["error"]["code"] == "ENVIRONMENT_WIZARD_ACTION_UNSUPPORTED"
+
+    class _BridgeRejected(Exception):
+        def __init__(self, status: int, message: str) -> None:
+            super().__init__(message)
+            self.status = status
+
+    assert "artifact_pool_status" not in self_service_bridge._WIZARD_ACTIONS
+    with pytest.raises(_BridgeRejected) as exc_info:
+        self_service_bridge._validate_payload(
+            "environment-wizard",
+            {"wizard_action": "artifact_pool_status", "wizard_payload": {"environment": "jiejia"}},
+            SimpleNamespace(),
+            _BridgeRejected,
+        )
+    assert exc_info.value.status == 400
+
+
+def test_infra_orchestrator_enforces_validation_and_live_probe_contract() -> None:
+    with pytest.raises(InfraProvisionRefused, match="INVALID_IP"):
+        plan_egress_allowlist("jiejia", "not-an-ip")
+    with pytest.raises(InfraProvisionRefused, match="HTTPS_REQUIRED"):
+        plan_execution_node("jiejia", gateway_url="http://api.juxichongdian.cn")
+
+    nginx = render_customer_nginx_extensions(
+        "jiejia",
+        api_domain="api.juxichongdian.cn",
+        allow_sources=["47.110.1.1"],
+    )
+    assert "return 405;" in nginx["files"]["aiops-user-ingress.conf"]
+    assert "allow 47.110.1.1;" in nginx["files"]["aiops-tool-ingress.conf"]
+    assert nginx["auth_snippet_mode"] == "0600"
+
+    # 全绿路径
+    ok_res = provision_environment_infra(
+        "jiejia",
+        egress_ip="8.148.223.139",
+        api_domain="api.juxichongdian.cn",
+        gateway_url="https://api.juxichongdian.cn",
+        allow_sources=["47.110.1.1"],
+        allowlist_runner=lambda p: {"ok": True},
+        node_runner=lambda p: {"ok": True},
+        nginx_runner=lambda p: {"ok": True},
+        live_probe=lambda url: {"anon_assistant_status": 401, "upms_tenant_list_status": 200},
+    )
+    assert ok_res["passed"] is True
+    assert [s["step"] for s in ok_res["steps"]] == [
+        "allowlist",
+        "execution_node",
+        "customer_nginx",
+        "live_probe",
+    ]
+
+    # Nginx 失败立即阻断且不继续探活
+    probe_called = {"n": 0}
+    ng_fail = provision_environment_infra(
+        "jiejia",
+        egress_ip="8.148.223.139",
+        api_domain="api.juxichongdian.cn",
+        gateway_url="https://api.juxichongdian.cn",
+        allowlist_runner=lambda p: {"ok": True},
+        node_runner=lambda p: {"ok": True},
+        nginx_runner=lambda p: {"ok": False, "rolled_back": True, "reason": "NGINX_TEST_FAILED"},
+        live_probe=lambda url: probe_called.__setitem__("n", 1) or {},
+    )
+    assert ng_fail["passed"] is False
+    assert ng_fail["failed_step"] == "customer_nginx"
+    assert probe_called["n"] == 0
+
+    # 匿名非 401 探活失败阻断
+    probe_fail = provision_environment_infra(
+        "jiejia",
+        egress_ip="8.148.223.139",
+        api_domain="api.juxichongdian.cn",
+        gateway_url="https://api.juxichongdian.cn",
+        allowlist_runner=lambda p: {"ok": True},
+        node_runner=lambda p: {"ok": True},
+        nginx_runner=lambda p: {"ok": True},
+        live_probe=lambda url: {"anon_assistant_status": 200, "upms_tenant_list_status": 200},
+    )
+    assert probe_fail["passed"] is False
+    assert probe_fail["failed_step"] == "live_probe"
