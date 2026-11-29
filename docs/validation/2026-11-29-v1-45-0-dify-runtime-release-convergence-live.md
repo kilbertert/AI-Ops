@@ -1,0 +1,48 @@
+# v1.45.0 Dify 控制台收敛、发版链简化与运行态升级多机生产部署及线上非破坏性验收回执（2026-11-29）
+
+- **适用版本**：
+  - 发布标签与修订：`v1.45.0` @ `origin/main` `1108f1fd0df692e71c240fb5b07e13ababe87afd`（PR [#1858](https://github.com/kilbertert/AI-Ops/pull/1858)，GitHub Release [`v1.45.0`](https://github.com/kilbertert/AI-Ops/releases/tag/v1.45.0)）。
+  - 本批次纳入变更与 ADR：
+    - Dify 暴露面收敛与控制台主客关系反转（P0–P2）：PR [#1843](https://github.com/kilbertert/AI-Ops/pull/1843)（[ADR-0375](../adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md)）、[#1844](https://github.com/kilbertert/AI-Ops/pull/1844)（[ADR-0376](../adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md)）、[#1845](https://github.com/kilbertert/AI-Ops/pull/1845) & [#1847](https://github.com/kilbertert/AI-Ops/pull/1847)（[ADR-0377](../adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md)）。
+    - 发版链简化与部署排空守卫（S1–S4）：PR [#1848](https://github.com/kilbertert/AI-Ops/pull/1848)（[ADR-0379](../adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md)）、[#1849](https://github.com/kilbertert/AI-Ops/pull/1849)（[ADR-0380](../adr/0380-unify-remote-app-publication-via-container-store-bundle.md)）、[#1850](https://github.com/kilbertert/AI-Ops/pull/1850)（[ADR-0381](../adr/0381-automate-tool-ingress-sync-and-declare-tool-schema-probes.md)）、[#1851](https://github.com/kilbertert/AI-Ops/pull/1851) & [#1855](https://github.com/kilbertert/AI-Ops/pull/1855)（[ADR-0382](../adr/0382-in-flight-graceful-drain-control-plane-oci-mode-and-release-prep.md)）。
+    - 运行态治理、原生受控执行器与双角色配置 Profile（P1–P4）：PR [#1852](https://github.com/kilbertert/AI-Ops/pull/1852)（[ADR-0383](../adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md)）、[#1853](https://github.com/kilbertert/AI-Ops/pull/1853)（[ADR-0384](../adr/0384-turn-guard-capability-seam-and-domain-layer-isolation.md)）、[#1854](https://github.com/kilbertert/AI-Ops/pull/1854) & [#1856](https://github.com/kilbertert/AI-Ops/pull/1856)（[ADR-0385](../adr/0385-unified-declarative-agent-spec-and-scoped-agent-runner.md)）、[#1857](https://github.com/kilbertert/AI-Ops/pull/1857)（[ADR-0386](../adr/0386-gateway-dual-role-configuration-profiles.md)）。
+- **适用环境**：生产控制面与网关宿主机 `41`（`aiops-41`，内网 `172.18.0.1:8788` / 公网 `https://api.mall.qushiyun.com`）、Dify 控制台宿主机 `36`（`yidong-36`，公网 `https://dify.ranlei.work`），并核验独立客户环境 `jiejia`（`aiops-environment-node@jiejia.service` 与公网 `https://api.juxichongdian.cn`）零扰动。
+- **只读与验收边界声明**：全程未修改业务库、客户机容器与生产数据；Gateway 保持 `business_mutations: disabled`；本文档仅证明标准发布流水线、多机不可变产物滚动上线、已退役路由下线与未登录/匿名鉴权守卫等**非破坏性线上契约与探针验证**成立，**`business_accuracy="unconfirmed"`**，不替代真实登录态浏览器交互测试、真实大模型诊断问答回放或工程师人工业务准确率签收。
+
+## 一、部署前只读核验与回滚备份
+
+| 主机 / 核验项 | 基线与核验结果 | 备份路径与完整性校验 |
+|---|---|---|
+| `41` Gateway 版本与在飞排空前置 | 升级前 `GET http://172.18.0.1:8788/health` 返回 `1.44.1+d7f6eb1f9537`；以只读 URI `file:/var/lib/aiops-41/gateway/gateway.db?mode=ro` 查询 4 张重启敏感表：`agent_runs`（`issued`/`running`）=`0`、`async_jobs`（`queued`/`running`）=`0`、`assistant_questions`（`queued`/`running`）=`0`、`health_report_jobs`（`queued`/`running`）=`0` | 在线 SQLite `.backup()` 备份至 `/var/backups/aiops-41/pre-v1.45.0-20261129T113358Z/gateway.db`（`0640 root:aiops41`，`19,636,224 B`，`PRAGMA integrity_check=ok`，SHA-256 `e5dc7abaea483e6b62ece3b3d4f4ed5611d264688548b7e41e3522b072d6851e`）；确认原库目录 `/var/lib/aiops-41/gateway/` 及其 `-wal`/`-shm` 仍由 `aiops41:aiops41` 持有、无污染 |
+| `41` C 端现役绑定 `callback_version`（ADR-0383） | 查询 `chat_route_bindings WHERE state='active'` 共 5 条有效绑定，其中 2 条 `scenario='consumer_service'`（租户 `1941847786056323072` `v2` 与租户 `1942105476598861824` `v36`）对应 `agent_versions` 冻结快照均为 `callback_version == 6`，无历史 `v1–5` 现役绑定 | 同上数据库一致性备份 |
+| `36` 容器镜像基线与宿主 Nginx 片段 | `deploy-web-1` 基线 `@sha256:6d336b70c22ba8cf0b3fa1ab12db10bebdb96e1177e1822cf0eadc3d35853a53`；`aiops-dify-console-bridge` 与 `aiops-dify-login-proxy` 基线均为 `@sha256:f59c3915d7dbd3aea8a5a48f584f8182b53796e2ee1e506e0241df7c2573dad6`；三容器 `RestartCount=0` | 备份 `/www/server/panel/vhost/nginx/snippets/dify-console-publish.conf` 至 `/var/backups/aiops-36/pre-v1.45.0-20261129T113406Z/dify-console-publish.conf.bak`（原文件 SHA-256 `693ab4feacf12da1cee86f1fa50f04c7dfe189e30e26bc201762f146028a305c`，目录 `0700 root:root`） |
+
+## 二、标准发布工作流与不可变产物清单
+
+| 工作流 / 组件 | Actions Run ID 与结果 | 不可变制品摘要 / 变更事实 |
+|---|---|---|
+| `cd.yml`（`41` Gateway + `v1.45.0` Tag/Release + 客户机 OCI） | [`46257912754`](https://github.com/kilbertert/AI-Ops/actions/runs/46257912754) — **3/3 job `SUCCESS`**（`deploy-41` 1m30s、`release-notes` 20s、`release-gateway-image` 53s） | 41 滚动升级至 `1.45.0+1108f1fd0df6`；创建注释标签与 Release [`v1.45.0`](https://github.com/kilbertert/AI-Ops/releases/tag/v1.45.0)；推送客户机镜像 `qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@sha256:b0a35fbfe868013e223ed6400687f8a68f59fd9a781a8c187843607bf0bffe2b` 并上传 `gateway-image.json` |
+| `release-dify-edge-image.yml`（`36` 双侧边车与 `/aiops/*` SPA） | [`46258185718`](https://github.com/kilbertert/AI-Ops/actions/runs/46258185718) — **`SUCCESS`**（40s，绑定 `1108f1fd0df6` 与 `release_tag=v1.45.0`） | `qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-dify-edge@sha256:db92aee07cf14a05336e84ff2bb3f1b9d96d99ac7efa69b62823c987e209e19b`，自动上传 `dify-edge-image.json` 至 `v1.45.0` Release |
+| `release-dify-web-image.yml`（`36` Dify Web 前端） | 首次针对 `1108f1fd` 触发的 [`46258175910`](https://github.com/kilbertert/AI-Ops/actions/runs/46258175910) 于 4.5m 完成补丁与镜像构建，但在 `ubuntu-latest` → `cn-hangzhou` ACR 跨海 `docker push` 阶段超过 `timeout-minutes: 30`（30m14s）被取消；采用同源树成功构建 [`46227106735`](https://github.com/kilbertert/AI-Ops/actions/runs/46227106735)（PR [#1845](https://github.com/kilbertert/AI-Ops/pull/1845) `3b6762f31e2214943179a5bc0a0ee81581d8d188`，5m25s **`SUCCESS`**） | 经 `git rev-parse` 核验 `3b6762f3:deploy/dify-36/web-patches` 与 `1108f1fd:deploy/dify-36/web-patches` 树哈希完全一致（`24281ce218f33197fda3ecad9cf7b14d48f89b20`，`git diff` 为空）；部署不可变摘要 `qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-dify-web@sha256:46fe3189d6d8a4fc02076e426c3ff6130a0c3b7cc7b7f8bbb740534f008e9273`，并将对应 `dify-web-image.json` 元数据同步上传至 `v1.45.0` Release |
+| `36` 滚动部署与宿主 Nginx 片段同步 | ① `deploy-web-image.sh` 退出码 `0` → ② `deploy-edge-image.sh --service all` 输出 `DEPLOY_EDGE_OK` → ③ `dev-host write` 携 `--if-sha256` 与 `--artifact-sha256` 同步 `ops/dify-console-bridge/dify-console-publish.conf` | 宿主 `/www/server/panel/vhost/nginx/snippets/dify-console-publish.conf` 权限 `0644 root:root`（`2,306 B`），新 SHA-256 **`b2e263a8c44af24848270ad1a2e20a40804d3fbcea840c733fdc926225121bf5`**；`/usr/bin/nginx -t` 通过并执行 `/usr/bin/nginx -s reload` 生效（已补记至 [`deploy/manual-deploys.md`](../../deploy/manual-deploys.md)）；`deploy-api-1`/`worker`/`nginx` 容器零重建 |
+
+## 三、多环境线上非破坏性实测结果（脱敏）
+
+> **探测来源说明**：本开发机位于海外网络，直连部分国内域名（`api.mall.qushiyun.com`、`dify.ranlei.work`）存在跨境超时或 TLS `Connection reset by peer`；以下公网 HTTPS 实测均在境内宿主机（`36` / `41`）发起真实 TLS 公网请求完成，并辅以 `41` 内网与 `36` 容器状态核验。
+
+| 环境与检查项 | 请求与目标 | 实测响应 / 状态 | 判定 |
+|---|---|---|---|
+| `41` 内网健康与版本 | `GET http://172.18.0.1:8788/health` | `HTTP 200`，`{"ok":true,"service":"aiops-gateway","version":"1.45.0+1108f1fd0df6","api_version":"v1","platform":"linux","business_mutations":"disabled"}`；`aiops-gateway-41.service` `active (running)`（`MainPID=531905`） | 通过 |
+| `41` 已退役 Dify / 试运行路由（ADR-0375 / ADR-0377） | `POST /v1/dify/{publish,retract,restore,versions,trial,trial/result}`、`GET /v1/dify/{versions,trial/result}`、`POST /v1/operator/publish` | 全部 9 组请求返回 **`HTTP 404`**（`{"detail":"Not Found"}`） | 通过 |
+| `41` 新受控管理 / 工作台路由鉴权守卫 | 无管理凭据 `POST /v1/dify/management/{studio/apps,operator/studio,run-logs}`（`application/json`） | 全部 3 条路由返回 **`HTTP 403`**（`{"error":{"code":"SETUP_CREDENTIAL_REQUIRED"}}`，非 `404`/`500`） | 通过 |
+| `41` 公网入口（`https://api.mall.qushiyun.com`） | 经 `36` 跨机请求 `GET /v1/openapi.json`；无令牌 `POST /v1/assistant/questions`（携 `X-Business-Entry: operator` 与默认 `consumer`） | `GET /v1/openapi.json` → **`HTTP 200`**（`55,074 B`）；`operator` 无令牌 → **`HTTP 401 ACCESS_TOKEN_REQUIRED`**；默认 `consumer` 无会话 → **`HTTP 401 INVALID_ACCESS_TOKEN`** | 通过 |
+| `36` 容器运行与镜像摘要一致性 | `docker inspect` 核对 `deploy-web-1`、`aiops-dify-console-bridge`、`aiops-dify-login-proxy` | 3 只容器全部 `Status=running`、`Running=true`、`RestartCount=0`；`RepoDigests` 与本次目标 Web（`@sha256:46fe3189...`）/ Edge（`@sha256:db92aee0...`）摘要逐字一致；`deploy-api-1`/`worker`/`nginx` 维持原运行时长未重启 | 通过 |
+| `36` 公网入口与控制台重定向（`https://dify.ranlei.work`） | `GET /signin`、未登录 `GET /aiops/environments` 与 `GET /aiops/studio` | `/signin` → **`HTTP 200`**；`/aiops/environments` → **`HTTP 307`**（跳 `/signin?redirect=%2Faiops%2Fenvironments`）；`/aiops/studio` → **`HTTP 307`**（跳 `/signin?redirect=%2Faiops%2Fstudio`） | 通过 |
+| `36` 管理桥鉴权与退役桥路由收敛 | 未登录 `POST /__aiops/manage`；`POST`/`GET /__aiops/{publish,trial,operator-preview}` | `POST /__aiops/manage` → **`HTTP 403`** JSON（`{"published": false, "reason": "请从Dify控制台操作", "action": ""}`），响应头含单枚 `x-request-id` 与 `cache-control: no-store`；3 条已退役桥路由 `POST`/`GET` 全部返回 **`HTTP 404`**（零 `502`，不再转发至桥接） | 通过 |
+| `jiejia` 独立客户环境零扰动 | `41` 检查 `aiops-environment-node@jiejia.service`；公网 `POST https://api.juxichongdian.cn/v1/assistant/questions`（无令牌） | `aiops-environment-node@jiejia.service` 维持 **`active (exited)`**（自 `2026-11-27 10:48:41 CST` 未重启）；公网 `operator` 无令牌 → **`HTTP 401 ACCESS_TOKEN_REQUIRED`**（默认 `consumer` 无会话 → `HTTP 401 INVALID_ACCESS_TOKEN`）；未触碰客户机容器 | 通过 |
+
+## 四、未宣称范围与后续说明
+
+- **`business_accuracy="unconfirmed"`**：本回执仅验证多机生产上线、不可变制品摘要一致性、退役路由 `404` 收敛、管理/公开入口鉴权守卫与 `jiejia` 零扰动；**不宣称**已人工验收业务诊断准确率。
+- **未执行范围**：未在本次窗口内执行真实账号登录 `/aiops/studio` 浏览器端到端点击编辑/预览、未执行真实大模型问答运行，也未将 `jiejia` 客户机或 `95` 环境升级至 `v1.45.0`（`v1.45.0` 客户机 OCI 镜像已就绪于 ACR，待按各环境排期经 `/aiops/environments` 自主升级）。
+- **配置平滑过渡**：`41` 与现役客户机维持默认 `AIOPS_GATEWAY_ROLE=compat` 与 `engine="dify"`/`"node"` 现役绑定，尚未切换 `control-plane`/`customer-edge` 或 `engine="native"` 生产租户绑定。
