@@ -2228,10 +2228,15 @@ def test_truncated_model_turn_rejected_and_model_options_forwarded(tmp_path: Pat
     assert captured_kwargs[0]["top_p"] == 0.9
     assert captured_kwargs[0]["seed"] == 42
     assert list(captured_kwargs[0]["stop_sequences"]) == ["END"]
-    # 失败后已流出的 message_delta 必须被清除，不得重放泄漏
+    # 失败后已流出的 message_delta 必须被清除，不得重放泄漏；且 run_failed 的 seq 严格大于被清 delta
     events = qa_events.list_after("qa_trunc", 0)
     assert all(e["event"] != "message_delta" for e in events)
-    assert any(e["event"] == "run_failed" for e in events)
+    failed_events = [e for e in events if e["event"] == "run_failed"]
+    assert len(failed_events) == 1
+    # 至少有 run_started (1) + message_delta (2) 被发射，因此 run_failed 的 seq 须 >= 3（未复用 delta 序号）
+    assert failed_events[0]["seq"] >= 3
+    resumed = qa_events.list_after("qa_trunc", after_seq=failed_events[0]["seq"] - 1)
+    assert [e["event"] for e in resumed] == ["run_failed"]
 
     # 3. history_runs 依赖链持久化进 run.snapshot，供 authorize_readback 逐轮复核
     run_store = AgentRunStore(db)
@@ -2486,8 +2491,20 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
         r_native = routes.get("env-a", "TENANT-A", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
         assert r_native is not None and r_native.engine == "native"
 
-        # 3. 原生客服路径带 photo_id 显式返回 400 NATIVE_PHOTO_UNSUPPORTED（不静默丢图）
+        # 3. 原生客服路径上传图片拒接（404 PHOTO_UNAVAILABLE），
+        #    且携带 photo_id 提问返回 400 NATIVE_PHOTO_UNSUPPORTED
         settings.consumer_chatflow_enabled = True
+        upload_resp = env["client"].post(
+            "/v1/assistant/photos",
+            headers={
+                "Authorization": "Bearer token-a",
+                "X-Business-Entry": "consumer",
+                "Content-Type": "image/png",
+            },
+            content=b"fake-png",
+        )
+        assert upload_resp.status_code == 404, upload_resp.text
+        assert upload_resp.json()["error"]["code"] == "PHOTO_UNAVAILABLE"
         photo_resp = env["client"].post(
             "/v1/assistant/questions",
             headers={"Authorization": "Bearer token-a", "X-Business-Entry": "consumer"},
@@ -2496,7 +2513,30 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
         assert photo_resp.status_code == 400, photo_resp.text
         assert photo_resp.json()["error"]["code"] == "NATIVE_PHOTO_UNSUPPORTED"
 
-        # 4. 经同一 HTTP 端点秒级回滚回 dify
+        # 3b. 原生客服处于 active 时，普通发布未改稿（action='unchanged'）须保留 native 引擎与修订号
+        advance_route_binding(
+            context,
+            SyncOutcome(
+                "TENANT-A",
+                "consumer",
+                app_id,
+                "WF01",
+                "unchanged",
+                v1.version_no,
+                workflow_id="22222222-3333-4444-5555-666666666666",
+                agent_id=agent.agent_id,
+                route_scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+            ),
+            DifyAppBinding("TENANT-A", "consumer", app_id, "WF01"),
+            initiator=("manager", "", ""),
+            expected_revision=r_native.revision,
+        )
+        r_still_native = routes.get("env-a", "TENANT-A", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
+        assert r_still_native is not None
+        assert r_still_native.engine == "native"
+        assert r_still_native.revision == r_native.revision
+
+        # 4. 经同一 HTTP 端点秒级回滚回 dify（且 Dify 保留 photo_enabled=True）
         to_dify = env["client"].post(
             "/v1/dify/management/version",
             headers=headers,
@@ -2510,6 +2550,10 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
         assert to_dify.status_code == 200, to_dify.text
         r_dify = routes.get("env-a", "TENANT-A", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
         assert r_dify is not None and r_dify.engine == "dify"
+        dify_binding = chat_execution.binding_for_key(
+            settings, f"{chat_execution.SCENARIO_CONSUMER_SERVICE}:env-a:TENANT-A"
+        )
+        assert dify_binding is not None and dify_binding.photo_enabled is True
 
 
 def test_trial_binding_prefers_active_native_operator_route_over_legacy_node_profile(tmp_path: Path) -> None:
@@ -2593,3 +2637,235 @@ def test_trial_binding_prefers_active_native_operator_route_over_legacy_node_pro
     assert tb.route_revision == r1.revision
     assert tb.agent_spec is not None
     assert chat_execution.binding_for_key(settings, tb.key) == tb
+
+
+def test_spec_only_backfill_never_reactivates_retracted_routes(tmp_path: Path) -> None:
+    """撤回后未改稿仅补录 agent_spec，客服与管家两条发布推进均须拒绝重新上线并保持撤回态。"""
+    from aiops_diagnostics.execution import execution_manifest, node_publication
+    from aiops_diagnostics.gateway.errors import StandardAPIError
+    from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
+    from aiops_diagnostics.publication.agent_manifest import admin_context
+
+    db = tmp_path / "gateway.db"
+    gateway_schema.ensure(db)
+    store = AgentStore(db)
+    manager = AgentManager(store, allowed_models=("qwen3-32b",))
+    routes = ChatRouteBindingStore(db)
+    admin = admin_context("T1")
+
+    # 1. 管家端：V1 无 agent_spec 且路由已撤回 -> 仅补录 agent_spec 生成 V2，advance 必须拒接并保持停用
+    manifest_text = json.dumps(
+        {
+            "schema": "operator-agent/1",
+            "name": "OP-RET",
+            "history_policy": execution_manifest.AGENT_HISTORY,
+            "model": {
+                "model_key": "qwen3-32b",
+                "provider_key": "qwen",
+                "adapter_key": "openai",
+                "endpoint": "http://127.0.0.1:9999/v1",
+            },
+            "model_options": {},
+            "system_messages": ["你是管家助手"],
+            "tools": [
+                {
+                    "name": "cpms_order_detail",
+                    "description": "detail",
+                    "input_schema": json.dumps({"type": "object", "properties": {}}),
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    op_app_id = "44444444-5555-6666-7777-888888888888"
+    op_cfg = AgentConfig(
+        agent_type="operations",
+        prompt="你是管家助手",
+        knowledge_base_ids=(),
+        model="qwen3-32b",
+        output_contract="diagnosis-v1",
+    )
+    op_agent = manager.create(admin, name="OP-RET", description="", config=op_cfg)
+    op_v1 = store.publish(
+        op_agent.agent_id,
+        "T1",
+        op_agent.revision,
+        {
+            "kind": "node-sop",
+            "node_manifest": manifest_text,
+            "app_id": op_app_id,
+            "workspace_id": "ws-1",
+            "name": "OP-RET",
+            "description": "",
+            **op_cfg.to_dict(),
+        },
+        published_by="pre-upgrade",
+    )
+    cfg_file = tmp_path / "node-config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "schema": "aiops-agent-run-config/1",
+                "environment": "test",
+                "snail_base_url": "http://127.0.0.1:8080",
+                "snail_app_id": op_app_id,
+                "snail_app_token": "app-token-test",
+                "snail_agent_id": 1,
+                "snail_open_id": "open-id-test",
+                "expected_node_id": "node-1",
+                "nodes": [
+                    {
+                        "node_id": "node-1",
+                        "environment": "test",
+                        "active": True,
+                        "token_sha256": hashlib.sha256(b"tok").hexdigest(),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_file.chmod(0o600)
+    r_op = routes.publish(
+        environment="test",
+        tenant_id="T1",
+        entry="operator",
+        scenario=operator_cpms.SCENARIO,
+        engine="node",
+        agent_id=op_agent.agent_id,
+        agent_version_no=op_v1.version_no,
+        app_id=op_app_id,
+        node_config_file=str(cfg_file),
+    )
+    r_op_ret = routes.retract(
+        environment="test",
+        tenant_id="T1",
+        entry="operator",
+        scenario=operator_cpms.SCENARIO,
+        expected_revision=r_op.revision,
+    )
+    op_binding = DifyAppBinding("T1", "operator", op_app_id, "OP-RET")
+    op_outcome = node_publication.publish_frozen(manager, admin, op_binding, "ws-1", manifest_text, op_cfg)
+    assert op_outcome.action == "synced" and op_outcome.version_no == 2
+    settings = GatewayServerSettings(
+        data_home=tmp_path,
+        database_file=db,
+        execution_environment="test",
+        chat_route_bindings_file=str(db),
+    )
+    fake_ctx = SimpleNamespace(settings=settings, agent_manager=manager)
+    target = node_publication.NodeTarget(
+        app_id=op_app_id,
+        tenant_id="T1",
+        environment="test",
+        config_file=str(cfg_file),
+        manifest_file="",
+        entry="operator",
+    )
+    with pytest.raises(node_publication.NodeRouteConflict, match="retracted"):
+        node_publication.advance(fake_ctx, op_outcome, op_binding, target, r_op_ret.revision)
+    still_op = routes.get("test", "T1", "operator", operator_cpms.SCENARIO)
+    assert still_op is not None and still_op.active is False
+
+    # 2. 客服端：V1 无 agent_spec 且路由已撤回 -> 补录 agent_spec 生成 V2（业务内容未变），
+    #    advance_route_binding 须拒绝重新上线并保持撤回态
+    c_app_id = "55555555-6666-7777-8888-999999999999"
+    c_cfg = AgentConfig(
+        agent_type="customer",
+        prompt="c",
+        knowledge_base_ids=("kb-1",),
+        model="qwen3-32b",
+        output_contract="blocks-v1",
+    )
+    c_agent = manager.create(admin, name="CS-RET", description="", config=c_cfg)
+    c_service = {
+        "callback_version": 6,
+        "live_order_status": True,
+        "live_billing_record": True,
+        "photo_enabled": False,
+        "knowledge_base_ids": ["kb-1"],
+        "content": {
+            "schema": "aiops-consumer-live/1",
+            "state": "published",
+            "tenant_id": "T1",
+            "environment": "test",
+        },
+    }
+    wf_body = {"nodes": [{"id": "n1"}]}
+    c_v1 = store.publish(
+        c_agent.agent_id,
+        "T1",
+        c_agent.revision,
+        {
+            "app_id": c_app_id,
+            "workspace_id": "ws-1",
+            "workflow_id": "wf-1",
+            "workflow": wf_body,
+            "consumer_service": c_service,
+        },
+        published_by="pre-upgrade",
+    )
+    r_c = routes.publish(
+        environment="test",
+        tenant_id="T1",
+        entry="consumer",
+        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+        engine="dify",
+        agent_id=c_agent.agent_id,
+        agent_version_no=c_v1.version_no,
+        app_id=c_app_id,
+        workflow_id="wf-1",
+        workflow_key_ref=c_app_id,
+    )
+    r_c_ret = routes.retract(
+        environment="test",
+        tenant_id="T1",
+        entry="consumer",
+        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+        expected_revision=r_c.revision,
+    )
+    c_cur = store.get(c_agent.agent_id, "T1")
+    assert c_cur is not None
+    c_draft = store.fork_draft(c_agent.agent_id, "T1", c_cur.revision)
+    c_v2 = store.publish(
+        c_agent.agent_id,
+        "T1",
+        c_draft.revision,
+        {
+            "app_id": c_app_id,
+            "workspace_id": "ws-1",
+            "workflow_id": "wf-2",
+            "workflow": wf_body,
+            "consumer_service": c_service,
+            "agent_spec": _consumer_spec(kb_ids=("kb-1",)).to_dict(),
+        },
+        published_by="backfill",
+    )
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir(exist_ok=True)
+    key_file = key_dir / f"{c_app_id}.key"
+    key_file.write_text("k")
+    key_file.chmod(0o600)
+    settings.chat_dify_key_dir = str(key_dir)
+    settings.dify_chat_base_url = "http://127.0.0.1:1"
+    with pytest.raises(StandardAPIError) as c_exc:
+        advance_route_binding(
+            fake_ctx,
+            SyncOutcome(
+                "T1",
+                "consumer",
+                c_app_id,
+                "CS-RET",
+                "synced",
+                c_v2.version_no,
+                workflow_id="wf-2",
+                agent_id=c_agent.agent_id,
+                route_scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+            ),
+            DifyAppBinding("T1", "consumer", c_app_id, "CS-RET"),
+            initiator=("ops", "", ""),
+            expected_revision=r_c_ret.revision,
+        )
+    assert c_exc.value.code == "ROUTE_BINDING_RETRACTED"
+    still_c = routes.get("test", "T1", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
+    assert still_c is not None and still_c.active is False

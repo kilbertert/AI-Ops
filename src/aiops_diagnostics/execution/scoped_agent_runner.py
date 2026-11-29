@@ -800,12 +800,13 @@ class ScopedAgentRunner:
                     agent_run_store.revoke(current_run.run_id, "cancelled_by_caller")
             if qa_events is not None and qa_id:
                 with contextlib.suppress(Exception):
-                    if hasattr(qa_events, "purge_streamed_deltas"):
-                        qa_events.purge_streamed_deltas(qa_id)
                     if not qa_events.has_terminal_event(qa_id):
                         qa_events.append(
                             qa_id, "run_cancelled", {"status": "cancelled", "elapsed_ms": elapsed_ms}
                         )
+                    # 先落终态帧再清除 delta，保证终态 seq 严格大于所有已发出的流式序号，不破坏续传游标。
+                    if hasattr(qa_events, "purge_streamed_deltas"):
+                        qa_events.purge_streamed_deltas(qa_id)
             return RunnerResult(
                 status="cancelled",
                 answer=None,
@@ -836,8 +837,6 @@ class ScopedAgentRunner:
                         agent_run_store.refuse(current_run.run_id, code)
             if qa_events is not None and qa_id:
                 with contextlib.suppress(Exception):
-                    if hasattr(qa_events, "purge_streamed_deltas"):
-                        qa_events.purge_streamed_deltas(qa_id)
                     if not qa_events.has_terminal_event(qa_id):
                         qa_events.append(
                             qa_id,
@@ -848,6 +847,9 @@ class ScopedAgentRunner:
                                 "error": {"code": code, "message": code, "retryable": retryable},
                             },
                         )
+                    # 先落终态帧再清除 delta，保证终态 seq 严格大于所有已发出的流式序号，不破坏续传游标。
+                    if hasattr(qa_events, "purge_streamed_deltas"):
+                        qa_events.purge_streamed_deltas(qa_id)
             return RunnerResult(
                 status="failed",
                 answer=None,

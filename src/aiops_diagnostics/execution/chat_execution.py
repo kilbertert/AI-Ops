@@ -499,7 +499,6 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
                         or content_snapshot.get("state") != "published"
                     ):
                         raise ChatBindingError("native consumer content scope mismatch")
-                photo_enabled = bool(frozen.get("photo_enabled", False))
                 if type(frozen.get("callback_version")) is int:
                     callback_version = frozen["callback_version"]
             binding = replace(
@@ -594,7 +593,6 @@ def binding_for_version(path: str | Path, row, version_no: int, key_dir: str = "
         if isinstance(frozen, dict):
             if isinstance(frozen.get("content"), dict):
                 content_snapshot = frozen["content"]
-            photo_enabled = bool(frozen.get("photo_enabled", False))
             if type(frozen.get("callback_version")) is int:
                 callback_version = frozen["callback_version"]
         binding = ChatBinding(

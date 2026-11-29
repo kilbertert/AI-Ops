@@ -147,7 +147,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 batch = await run_in_threadpool(context.qa_events.list_after, qa_id, after_seq=cursor)
                 suppress_body = str(current_qa.get("status") or "") in {
                     QUESTION.failed,
-                    QUESTION.cancelled,
+                    "cancelled",
                     QUESTION.expired,
                 }
                 for item in batch:
@@ -171,7 +171,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                     tail = await run_in_threadpool(context.qa_events.list_after, qa_id, after_seq=cursor)
                     suppress_tail = str(current_qa.get("status") or "") in {
                         QUESTION.failed,
-                        QUESTION.cancelled,
+                        "cancelled",
                         QUESTION.expired,
                     }
                     for item in tail:

@@ -419,14 +419,41 @@ def advance(
     previous = store.get(target.environment, binding.tenant_id, target.entry, target.scenario)
     if previous and previous.revision != revision:
         raise NodeRouteConflict("node route revision changed")
+    from aiops_diagnostics.publication.agent_lifecycle import AgentError, AgentStore
+
+    agent_store = (
+        context.agent_manager.store if getattr(context, "agent_manager", None) else AgentStore(store.path)
+    )
+    new_snap: dict[str, Any] | None = None
+    if outcome.agent_id and outcome.version_no:
+        try:
+            loaded = agent_store.version(outcome.agent_id, binding.tenant_id, outcome.version_no).snapshot
+            if isinstance(loaded, dict):
+                new_snap = loaded
+        except AgentError:
+            new_snap = None
+    effective_engine = "node"
+    if (
+        previous is not None
+        and previous.active
+        and previous.engine == "native"
+        and previous.agent_id == outcome.agent_id
+        and previous.app_id == binding.app_id
+        and isinstance(new_snap, dict)
+        and isinstance(new_snap.get("agent_spec"), dict)
+    ):
+        # 活动原生路由在普通发布时保留 native 引擎，不因未改稿重发或日常改稿悄悄切回 Java node。
+        effective_engine = "native"
     if (
         outcome.action == "unchanged"
         and previous
         and previous.agent_id == outcome.agent_id
         and previous.agent_version_no == outcome.version_no
         and previous.app_id == binding.app_id
-        and previous.engine == "node"
-        and previous.node_config_file == target.config_file
+        and (
+            previous.engine == "native"
+            or (previous.engine == "node" and previous.node_config_file == target.config_file)
+        )
     ):
         # **已撤回的版本不能被"再发一次"复活。**
         #
@@ -441,17 +468,34 @@ def advance(
         if previous.active:
             return
         raise NodeRouteConflict("node route retracted")
+    if (
+        previous is not None
+        and not previous.active
+        and previous.agent_id == outcome.agent_id
+        and previous.app_id == binding.app_id
+        and isinstance(new_snap, dict)
+    ):
+        try:
+            retracted_snap = agent_store.version(
+                previous.agent_id, binding.tenant_id, previous.agent_version_no
+            ).snapshot
+        except AgentError:
+            retracted_snap = None
+        if isinstance(retracted_snap, dict) and new_snap.get("node_manifest") == retracted_snap.get(
+            "node_manifest"
+        ):
+            raise NodeRouteConflict("node route retracted")
     try:
         store.publish(
             environment=target.environment,
             tenant_id=binding.tenant_id,
             entry=target.entry,
             scenario=target.scenario,
-            engine="node",
+            engine=effective_engine,
             agent_id=outcome.agent_id,
             agent_version_no=outcome.version_no,
             app_id=binding.app_id,
-            node_config_file=target.config_file,
+            node_config_file=target.config_file if effective_engine == "node" else "",
             expected_revision=revision,
             source_agent_name=binding.agent_name if register_source else "",
         )

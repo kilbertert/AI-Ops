@@ -55,7 +55,7 @@ def advance_route_binding(
     *,
     initiator: tuple[str, str, str],
     expected_revision: int | None = None,
-    engine: str = "dify",
+    engine: str | None = None,
 ) -> None:
     """发布成功之后，把（环境，租户，入口，场景）的正式指针推到这一版。
 
@@ -67,16 +67,20 @@ def advance_route_binding(
     * 已有发布者在本轮期间改过指针（`revision` 变化）：CAS 失败，不覆盖别人的发布。
 
     ``engine == "native"``（ADR-0385）支持按租户/版本显式启用原生运行器，跳过 Dify
-    ``workflow_id``/``workflow_key_ref`` 强制要求，并校验冻结快照中的 ``agent_spec``。
+    ``workflow_id``/``workflow_key_ref`` 强制要求，并校验冻结快照中的 ``agent_spec``；
+    ``engine is None`` 表示常规发布（若当前活动路由已是 ``native`` 且新快照仍含有效 ``agent_spec``，
+    则保留 ``native``，不悄悄退回 ``dify``）。
     """
     database = str(getattr(context.settings, "chat_route_bindings_file", "") or "")
     environment = str(getattr(context.settings, "execution_environment", "") or "")
     if not database or not environment:
         return
-    if engine not in {chat_execution.ENGINE_DIFY, chat_execution.ENGINE_NATIVE}:
+    requested_engine = engine
+    resolved_default = requested_engine if requested_engine is not None else chat_execution.ENGINE_DIFY
+    if resolved_default not in {chat_execution.ENGINE_DIFY, chat_execution.ENGINE_NATIVE}:
         raise StandardAPIError(status.HTTP_400_BAD_REQUEST, "ROUTE_ENGINE_UNKNOWN", "unknown engine")
     workflow_id = str(getattr(outcome, "workflow_id", "") or "")
-    if engine == chat_execution.ENGINE_DIFY and not workflow_id:
+    if resolved_default == chat_execution.ENGINE_DIFY and not workflow_id:
         return
     version_no = outcome.version_no
     if not isinstance(version_no, int):
@@ -99,7 +103,7 @@ def advance_route_binding(
         if entry == "operator"
         else route_scenario(context.settings, binding)
     )
-    if engine == chat_execution.ENGINE_DIFY:
+    if resolved_default == chat_execution.ENGINE_DIFY:
         if not key_dir:
             raise StandardAPIError(
                 status.HTTP_409_CONFLICT,
@@ -120,7 +124,8 @@ def advance_route_binding(
         )
     snapshot: Any = None
     if (
-        scenario == chat_execution.SCENARIO_CONSUMER_SERVICE or engine == chat_execution.ENGINE_NATIVE
+        scenario == chat_execution.SCENARIO_CONSUMER_SERVICE
+        or resolved_default == chat_execution.ENGINE_NATIVE
     ) and getattr(context, "agent_manager", None):
         from aiops_diagnostics.publication.agent_lifecycle import AgentError
 
@@ -134,7 +139,7 @@ def advance_route_binding(
                 "CONSUMER_VERSION_UNAVAILABLE",
                 "selected version is unavailable",
             ) from exc
-    if engine == chat_execution.ENGINE_NATIVE and snapshot is not None:
+    if resolved_default == chat_execution.ENGINE_NATIVE and snapshot is not None:
         from aiops_diagnostics.publication.agent_spec import AgentSpecError, extract_from_snapshot
 
         try:
@@ -153,7 +158,7 @@ def advance_route_binding(
             )
     if scenario == chat_execution.SCENARIO_CONSUMER_SERVICE and isinstance(snapshot, dict):
         frozen = snapshot.get("consumer_service")
-        if engine == chat_execution.ENGINE_DIFY or isinstance(frozen, dict):
+        if resolved_default == chat_execution.ENGINE_DIFY or isinstance(frozen, dict):
             from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
 
             callback_version = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
@@ -181,13 +186,30 @@ def advance_route_binding(
 
     store = ChatRouteBindingStore(Path(database).expanduser().absolute())
     existing = store.get(environment, binding.tenant_id, entry, scenario)
+    effective_engine = resolved_default
+    if (
+        requested_engine is None
+        and existing is not None
+        and existing.active
+        and existing.engine == chat_execution.ENGINE_NATIVE
+        and existing.app_id == binding.app_id
+        and existing.agent_id == outcome.agent_id
+        and isinstance(snapshot, dict)
+        and isinstance(snapshot.get("agent_spec"), dict)
+    ):
+        # 活动原生路由在常规发布（未显式指定 engine）时保留 native 引擎，
+        # 避免未改稿重发或日常改稿悄悄退回旧引擎。
+        effective_engine = chat_execution.ENGINE_NATIVE
     if (
         outcome.action == "unchanged"
         and existing is not None
-        and existing.engine == engine
         and existing.agent_id == outcome.agent_id
         and existing.agent_version_no == version_no
-        and existing.workflow_id == workflow_id
+        and (
+            existing.engine == effective_engine
+            or (not existing.active and existing.engine == chat_execution.ENGINE_NATIVE)
+        )
+        and (effective_engine == chat_execution.ENGINE_NATIVE or existing.workflow_id == workflow_id)
     ):
         if expected_revision is not None and existing.revision != expected_revision:
             raise StandardAPIError(409, "ROUTE_BINDING_CONFLICT", "route binding moved")
@@ -198,6 +220,34 @@ def advance_route_binding(
             "ROUTE_BINDING_RETRACTED",
             "该版本已撤回；要重新上线请用「恢复历史版本」",
         )
+    if (
+        existing is not None
+        and not existing.active
+        and existing.agent_id == outcome.agent_id
+        and existing.app_id == binding.app_id
+        and isinstance(snapshot, dict)
+        and getattr(context, "agent_manager", None)
+    ):
+        from aiops_diagnostics.publication.agent_lifecycle import AgentError
+
+        try:
+            retracted_snap = context.agent_manager.store.version(
+                existing.agent_id, binding.tenant_id, existing.agent_version_no
+            ).snapshot
+        except AgentError:
+            retracted_snap = None
+        if (
+            isinstance(retracted_snap, dict)
+            and snapshot.get("workflow") == retracted_snap.get("workflow")
+            and snapshot.get("consumer_service") == retracted_snap.get("consumer_service")
+        ):
+            if expected_revision is not None and existing.revision != expected_revision:
+                raise StandardAPIError(409, "ROUTE_BINDING_CONFLICT", "route binding moved")
+            raise StandardAPIError(
+                status.HTTP_409_CONFLICT,
+                "ROUTE_BINDING_RETRACTED",
+                "该版本已撤回；要重新上线请用「恢复历史版本」",
+            )
     if expected_revision is None:
         raise StandardAPIError(503, "ROUTE_BINDING_UNAVAILABLE", "initial route revision unavailable")
     try:
@@ -206,13 +256,13 @@ def advance_route_binding(
             tenant_id=binding.tenant_id,
             entry=entry,
             scenario=scenario,
-            engine=engine,
+            engine=effective_engine,
             agent_id=outcome.agent_id,
             agent_version_no=version_no,
             app_id=binding.app_id,
             workflow_id=workflow_id,
             workflow_key_ref=_key_ref_for(key_dir, binding.app_id)
-            if engine == chat_execution.ENGINE_DIFY
+            if effective_engine == chat_execution.ENGINE_DIFY
             else "",
             expected_revision=expected_revision,
             updated_by=initiator[0] or initiator[1] or "",
