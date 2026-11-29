@@ -90,7 +90,7 @@ def _seed_legacy_gateway_db(tmp_path: Path) -> dict:
         "model": {"provider": "openai", "name": "gpt"},
         "workflow": {"nodes": ["a"]},
         "consumer_service": {
-            "callback_version": 5,
+            "callback_version": 6,
             "photo_enabled": True,
             "live_order_status": True,
             "live_billing_record": True,
@@ -863,7 +863,7 @@ def test_verify_bindings_rejects_static_bindings_file_collision_before_commit(tm
                     "knowledge_base_ids": ["kb-active-1"],
                     "live_order_status": True,
                     "live_billing_record": True,
-                    "callback_version": 5,
+                    "callback_version": 6,
                 }
             ]
         ),

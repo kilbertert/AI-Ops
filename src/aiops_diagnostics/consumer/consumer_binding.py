@@ -27,12 +27,10 @@ def digest(path: str) -> str:
 
 
 def identity(binding) -> str:
-    """绑定的指纹：字段 + 文案文件内容。旧发布版保持原值（代码升级不让历史答案失效）。"""
+    """绑定的指纹：字段 + 文案文件内容。"""
     from dataclasses import asdict
 
     fields = asdict(binding)
-    if fields.get("callback_version") == 1:
-        fields.pop("callback_version")
     return hashlib.sha256(
         (json.dumps(fields, sort_keys=True) + digest(binding.content_file)).encode()
     ).hexdigest()

@@ -32,27 +32,6 @@ class Client:
 
 
 def configure(env, monkeypatch):
-    # 既有生命周期测试使用确定性分类替身；语义质量由独立真实模型语料验收。
-    from aiops_diagnostics.consumer.billing import is_billing_question
-    from aiops_diagnostics.consumer.presentation import asks_latest_order, is_order_status_question
-
-    def classify(_runtime, question, **kwargs):
-        intent = (
-            "billing_record"
-            if is_billing_question(question)
-            else "order_status"
-            if is_order_status_question(question)
-            else "knowledge"
-        )
-        return {
-            "intent": intent,
-            "order_reference": "latest" if asks_latest_order(question) else "explicit",
-            "uses_context": bool(kwargs.get("previous_question")),
-        }
-
-    monkeypatch.setattr(
-        "aiops_diagnostics.gateway.gateway_runtime.GatewayRuntime.classify_consumer", classify
-    )
     Client.calls = []
     Client.stops = []
     Client.before = None
@@ -65,6 +44,7 @@ def configure(env, monkeypatch):
         agent_id="agt_12345678",
         agent_version_no=1,
         app_id="11111111-2222-3333-4444-555555555555",
+        callback_version=6,
     )
     env["bindings"].write_text(json.dumps(document))
 
@@ -98,7 +78,9 @@ def test_original_api_creates_and_reuses_a_scope_bound_conversation(tmp_path, mo
         assert second.status_code == 202, second.text
         assert done(env, second.json()["qa_id"]).json()["status"] == "completed"
         assert Client.calls[0]["conversation_id"] == ""
-        assert Client.calls[1]["conversation_id"]
+        assert Client.calls[1]["conversation_id"] == ""
+        history_ctx = json.loads(Client.calls[1]["inputs"]["conversation_context"])["history"]
+        assert len(history_ctx) == 1 and history_ctx[0]["question"] == "怎么开始充电？"
         assert Client.calls[0]["user"] == Client.calls[1]["user"]
         assert not any(
             "token-a" in json.dumps({k: v for k, v in c.items() if k != "on_started"}) for c in Client.calls
@@ -180,7 +162,7 @@ def test_same_version_changed_credential_reference_refuses_old_results(tmp_path,
         data["bindings"][0]["workflow_key_file"] = str(another)
         env["bindings"].write_text(json.dumps(data))
         assert done(env, first["qa_id"]).status_code == 410
-        assert ask(env, conversation=first["conversation_id"]).status_code == 409
+        assert ask(env, conversation=first["conversation_id"]).status_code == 410
 
 
 def test_expired_result_is_not_delivered_from_qa_or_conversation(tmp_path, monkeypatch):
@@ -214,8 +196,15 @@ def test_failed_upstream_never_falls_back_or_reuses_failed_conversation(tmp_path
         Client.before = failure
         first = ask(env).json()
         assert done(env, first["qa_id"]).json()["status"] == "failed"
-        assert ask(env, conversation=first["conversation_id"]).status_code == 409
-        assert len(Client.calls) == 1 and env["upstream"].calls == 0
+        assert env["upstream"].calls == 0
+        # v6 失败轮次不会写入已验证历史，续问时上游上下文为空且不回落直连上游。
+        Client.before = None
+        second = ask(env, conversation=first["conversation_id"])
+        assert second.status_code == 202
+        assert done(env, second.json()["qa_id"]).json()["status"] == "completed"
+        assert Client.calls[-1]["conversation_id"] == ""
+        assert json.loads(Client.calls[-1]["inputs"]["conversation_context"])["history"] == []
+        assert len(Client.calls) == 2 and env["upstream"].calls == 0
 
 
 def test_thai_and_khmer_start_a_chatflow(tmp_path, monkeypatch):

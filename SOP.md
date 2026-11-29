@@ -1,4 +1,11 @@
 # 充电桩问题排查标准作业SOP（完整版）
+
+> [!IMPORTANT]
+> **文档定位与权威边界（ADR-0378）**：
+> - 本文档为**人工 DBA / 二线运维与开发排障的底层参考手册**，包含 AI 智能体**尚未开放**的底层数据源与操作（如硬件上报交易报文 `tx_data`、Redis 同步队列 `third.order.sync.queue` 及人工直连数据库 SQL 排查）。
+> - **现役 AI 管家智能体的行为契约、受控工具分工、缺口标注与只读边界，唯一以 [`src/aiops_diagnostics/operator/operator_sop.md`](src/aiops_diagnostics/operator/operator_sop.md) 为权威**；确定性状态码与金额/清分核验实现分别位于 `src/aiops_diagnostics/data/order_status.py`、`src/aiops_diagnostics/operator/order_billing.py` 与 `src/aiops_diagnostics/operator/order_settlement.py`（由 `tests/operations/test_sop_domain_alignment.py` 锁定口径对齐）。
+> - 严禁直接把本文档中的直连 SQL 或未开放字段当成现役 AI 工具已具备的能力。
+
 ## 文档说明
 1. 文档用途：充电桩订单异常、计费错误、设备停机、通讯故障统一标准化排查流程，适用于开发、运维、售后人员
 2. 数据源：MySQL业务库`cloud_charging_pile`、TDengine时序库（设备实时状态+原始报文）

@@ -50,11 +50,10 @@ SEMANTIC（对应semantic-routing.feature）：一次性Gateway/真Dify/合成�
 随后令前轮过期并在原conversation_id问明确新问题，应再次取数、旧GET410；退出自动清理本次栈。
 组件反例覆盖分类故障、非法结构、他人订单、多单、分类/提交期间过期，必须无业务或FAQ回落。
 
-SEMANTIC-MODEL：经授权、具有现用provider配置的受控环境；
-`uv run python tools/verification/verify_consumer_intent.py --config <受控配置> --out <仓库外新报告>`。
-执行semantic-cases.jsonl固定17句，每句一次，记录模型/源码摘要/耗时与判断。
-非取数意图不以order_reference评分，因为它不会参与选单；此判据不放松intent要求。
-不得用合成模型的接线结果代替本项；报告不包含密钥，原件保留在私有目录。
+SEMANTIC-MODEL：旧互斥意图分类器及独立语义分类验证入口已按 ADR-0378 退役，
+现役 `callback_version=6` 客服流程由 Agent 工具选择与 `tools/verification/verify_consumer_chatflow.py` 承载。
+在经授权、具有现用 provider 配置的受控环境中执行对话验证时，不得用合成模型的接线结果代替真实模型验证；
+报告不包含密钥，原件保留在私有目录。
 
 CPMS-NODES（cpms-nodes.feature）：先组件红灯验证三种回调范围、缓存交错、旧版兼容，
 再用一次性Gateway/真Dify/合成依赖从原App入口驱动知识、口语状态、账务三个问题。

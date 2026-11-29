@@ -10,7 +10,6 @@ import pytest
 from common.source_ast_cache import iter_python_files, parse_source_ast
 from consumer.test_consumer_chat_service import Client, configure, done
 from consumer.test_consumer_live_context import wire
-from consumer.test_consumer_semantic_routing import semantic
 from dify.test_dify_trial import ORDER, TRIAL_KEY, _client
 from execution.test_app_runtime_dify_entry import HEADERS, ORDER_A, dify_chat
 
@@ -46,8 +45,16 @@ RETIRED_MODULES = frozenset(
     ]
 )
 
+#: ADR-0378 退役的 C 端 v1–5 历史回调与外置意图分类器子模块。
+RETIRED_SUBMODULES = frozenset(
+    [
+        "consumer.legacy_callbacks",
+        "consumer.consumer_intent",
+    ]
+)
 
-@pytest.mark.parametrize("module", sorted(RETIRED_MODULES))
+
+@pytest.mark.parametrize("module", sorted(RETIRED_MODULES | RETIRED_SUBMODULES))
 def test_retired_modules_are_not_installed(module):
     assert importlib.util.find_spec("aiops_diagnostics." + module) is None
 
@@ -61,13 +68,20 @@ def test_current_code_does_not_import_retired_modules():
                 if isinstance(node, ast.Import):
                     names = [alias.name for alias in node.names]
                 elif isinstance(node, ast.ImportFrom):
-                    names = [node.module or ""]
-                    if node.module == "aiops_diagnostics":
-                        names = [f"aiops_diagnostics.{alias.name}" for alias in node.names]
+                    base = node.module or ""
+                    names = [base]
+                    if base:
+                        names.extend(f"{base}.{alias.name}" for alias in node.names)
                 else:
                     continue
                 for name in names:
-                    if name.startswith("aiops_diagnostics.") and name.split(".")[1] in RETIRED_MODULES:
+                    if not name.startswith("aiops_diagnostics."):
+                        continue
+                    parts = name.split(".")
+                    is_retired = (len(parts) >= 2 and parts[1] in RETIRED_MODULES) or (
+                        len(parts) >= 3 and f"{parts[1]}.{parts[2]}" in RETIRED_SUBMODULES
+                    )
+                    if is_retired:
                         offenders.append(f"{path.relative_to(root)}:{node.lineno}: {name}")
     assert not offenders, "\n".join(offenders)
 
@@ -144,8 +158,7 @@ def test_retired_routes_are_absent(tmp_path, method, path):
 
 def test_consumer_order_shortcut_uses_its_workflow(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        runtime, _ = wire(env, monkeypatch, tmp_path)
-        semantic(runtime, monkeypatch, "order_status", "explicit")
+        wire(env, monkeypatch, tmp_path)
         response = env["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,

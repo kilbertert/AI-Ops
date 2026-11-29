@@ -1005,6 +1005,13 @@ def cmd_app_change_version(payload: dict[str, Any]) -> dict[str, Any]:
         ):
             conn.execute("ROLLBACK")
             return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+        if entry == "consumer":
+            min_cb = int(payload.get("min_callback_version") or 6)
+            frozen = snap.get("consumer_service")
+            cb_ver = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
+            if type(cb_ver) is not int or cb_ver < min_cb:
+                conn.execute("ROLLBACK")
+                return {"ok": False, "conflict": "CONSUMER_VERSION_UPGRADE_REQUIRED"}
         workflow_id = str(snap.get("workflow_id") or route_row["workflow_id"] or "")
         conn.execute(
             "UPDATE chat_route_bindings "

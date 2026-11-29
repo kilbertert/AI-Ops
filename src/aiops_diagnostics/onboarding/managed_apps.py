@@ -972,7 +972,15 @@ class SelfService:
                 if snapshot.get("app_id") != app_id or snapshot.get("workspace_id") != row["workspace_id"]:
                     raise auth.SetupRefused("SETUP_VERSION_MISMATCH")
                 if current.entry == "consumer":
+                    from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+
                     frozen = snapshot.get("consumer_service")
+                    callback_version = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
+                    if (
+                        type(callback_version) is not int
+                        or callback_version < MIN_SERVICEABLE_CALLBACK_VERSION
+                    ):
+                        raise SetupConflict("CONSUMER_VERSION_UPGRADE_REQUIRED")
                     content = frozen.get("content") if isinstance(frozen, dict) else None
                     if isinstance(content, dict) and content.get("environment") not in (
                         None,

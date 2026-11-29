@@ -709,6 +709,8 @@ def remote_change_version(
     revision: int,
     version: int | None = None,
 ) -> dict[str, Any]:
+    from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+
     env = str(row["environment"])
     tenant_id = str(row["tenant_id"])
     app_id = str(row["app_id"])
@@ -727,9 +729,14 @@ def remote_change_version(
                 "expected_revision": revision,
                 "version_no": version,
                 "actor": caller.user_id,
+                "min_callback_version": MIN_SERVICEABLE_CALLBACK_VERSION,
             },
         )
     )
+    if entry == "consumer" and version is not None and "callback_version" in outcome:
+        cb_ver = outcome.get("callback_version")
+        if type(cb_ver) is not int or cb_ver < MIN_SERVICEABLE_CALLBACK_VERSION:
+            raise SetupConflict("CONSUMER_VERSION_UPGRADE_REQUIRED")
     service.context.store.record_publish_audit(
         app_id=app_id,
         action=str(outcome.get("action") or ("retracted" if version is None else "restored")),

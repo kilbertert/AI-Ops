@@ -99,7 +99,7 @@ LTA-CSMS运行工件已安装，目标工作区及双端应用已登记（原D32
 | 客户AI开通与知识 | 既有客户失败续跑、凭据持久化与隔离有证据；不是新环境自动开通或任意租户资料质量验收 | [开通回执](../validation/2026-11-06-onboarding-deployed-receipt.md)、[知识验收](../validation/2026-10-29-dify-knowledge-live.md)、[手册](operator-cpms/self-service.md) |
 | 手机/页面入口 | 原APK自由单轮有证据；#1353连续会话与#1422Markdown呈现仍待新版包。管家首页入口已撤回，聊天路由保留 | [客服回执](../validation/2026-11-05-consumer-agent-production-closeout.md)、[入口撤回](../validation/2026-11-03-operator-h5-entry-withdrawal.md) |
 | 退役与历史数据 | 旧Python运行时、诊断/设备CLI与宣传路径已退役；客户案例数据行停用，前端硬编码仍有偏差；不恢复旧入口 | [运行时回执](../validation/2026-10-29-runtime-retirement-live.md)、[案例回执](../validation/2026-11-14-case-exploration-retired.md)、[退役边界](../runtime-retirement.md) |
-| 持久化与交付 | schema 已随 #1716 `af3f6bfe` 升级至 `VERSION=3`（41 `1.40.4+af3f6bfef98e`，含升级前 `.backup()` 快照与 `integrity` 复核）；历史阶段2及运行日志迁移回执保留；不把CI/镜像同步当运行验收 | [抽屉上线回执](../validation/2026-11-25-operator-ai-drawer-live.md)、[schema阶段2回执](../validation/2026-11-11-gateway-schema-live-receipt.md)、[Actions手册](actions-delivery.md) |
+| 持久化与交付 | schema 曾随 #1716 `af3f6bfe` 升级至 `VERSION=3`（41 `1.40.4+af3f6bfef98e`，含升级前 `.backup()` 快照与 `integrity` 复核）；**订正**：源码与现役持久化 schema 已按 [ADR-0340](../adr/0340-async-jobs-schema-v4-and-docs-archival.md) 升级至 `VERSION=4`（`standard_diagnoses` 原子更名为 `async_jobs`，`gateway_schema.py` 维持 `VERSION=4` 零改动）；历史阶段2及运行日志迁移回执保留；不把CI/镜像同步当运行验收 | [抽屉上线回执](../validation/2026-11-25-operator-ai-drawer-live.md)、[schema阶段2回执](../validation/2026-11-11-gateway-schema-live-receipt.md)、[ADR0340](../adr/0340-async-jobs-schema-v4-and-docs-archival.md)、[Actions手册](actions-delivery.md) |
 
 人工语义准确率、长期稳定性、生产在途发布竞争、原生APK/IPA和全面多语言质量仍未整体验收。
 产品样例、双租户权限/发布矩阵和费用语义继续在对应Issue中跟踪，不以关闭票据代替验收。

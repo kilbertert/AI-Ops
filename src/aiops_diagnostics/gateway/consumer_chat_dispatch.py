@@ -22,12 +22,11 @@ from fastapi.responses import JSONResponse
 
 from aiops_diagnostics import __version__
 from aiops_diagnostics.common.config import Settings
-from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE, rendering_language
+from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file, write_private_text
 from aiops_diagnostics.consumer import consumer_knowledge
 from aiops_diagnostics.consumer import knowledge_access as consumer_knowledge_selection
 from aiops_diagnostics.consumer.presentation import (
-    COMPOSED_LANGUAGES,
     asks_latest_order,
     status_answer,
 )
@@ -197,22 +196,6 @@ def _consumer_order_chat_via_node(
                 if conversation
                 else {}
             ),
-        },
-    )
-
-
-def _consumer_intent_clarification(code, language):
-    from aiops_diagnostics.consumer.consumer_intent import message
-
-    return JSONResponse(
-        status_code=200,
-        headers={"Cache-Control": "no-store"},
-        content={
-            "type": "clarification",
-            "code": "CONSUMER_" + code.upper(),
-            "missing_fields": ["order_no"] if code == "order" else [],
-            "message": message(code, language),
-            "language": language,
         },
     )
 
@@ -499,7 +482,7 @@ def _require_workflow_trial_result(
             _require_visible_order(
                 context, caller, trial["order_no"], order_authorization_fn=order_authorization_fn
             )
-        if not located.order_no and report.get("callback_version", 1) >= 3:
+        if not located.order_no:
             try:
                 consumer_knowledge_selection.require_owned(
                     report.get("knowledge_base_ids", []),
@@ -719,20 +702,6 @@ def _require_current_chat_order(context, caller, qa, request, *, hooks: ChatDisp
         run = context.dify_run_store.by_qa(qa["qa_id"])
         if run and run.scope_fingerprint == caller.scope_fingerprint:
             qa["language"] = run.language
-            result = qa.get("result") or {}
-            evidence = context.dify_run_store.context(run.run_id) or {}
-            if qa["status"] == "completed" and (
-                (
-                    evidence.get("candidates")
-                    and evidence.get("mode") != "documents"
-                    and result.get("retrieval_status") == "found"
-                    and not evidence.get("live_snapshot")
-                )
-                or (evidence.get("live_snapshot") and evidence.get("answer_language_version") != 2)
-            ):
-                qa["language"] = rendering_language(COMPOSED_LANGUAGES, run.language)
-                if run.language == "zh-Hant" and run.data_kind == "status" and evidence.get("live_snapshot"):
-                    qa["language"] = "zh-Hant"
         if run and (run.order_no or run.data_kind == "agent"):
             authenticated_chat_order_reader(
                 context, caller, request, authenticate_caller_fn=hooks.authenticate_caller

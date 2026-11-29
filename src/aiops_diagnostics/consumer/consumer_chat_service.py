@@ -1,12 +1,17 @@
-"""WF01 原聊天作业接线：复用会话锁、Dify记录与最终放行，默认无登记不启用。"""
+"""WF01 原聊天作业接线：复用会话锁、Dify记录与最终放行，默认无登记不启用。
+
+按 ADR-0378 仅支持 ``callback_version == 6`` 官方 Agent 编排；旧版 v1–5 历史回调已退役。
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from typing import Any
 
-from aiops_diagnostics.consumer import legacy_callbacks
+from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+from aiops_diagnostics.consumer import consumer_agent
 from aiops_diagnostics.consumer.consumer_binding import deliverable_binding, require_pinned
 from aiops_diagnostics.conversation.conversation_store import TurnCompletionMetadata
 from aiops_diagnostics.dify import (
@@ -46,6 +51,16 @@ def current(runtime, caller, binding):
     return selected
 
 
+def _require_serviceable_callback(binding: Any) -> None:
+    if binding.callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+        raise chat_execution.ChatRunUnavailable(
+            "CONSUMER_VERSION_UPGRADE_REQUIRED",
+            f"consumer callback_version < {MIN_SERVICEABLE_CALLBACK_VERSION} is retired; "
+            f"please upgrade to v{MIN_SERVICEABLE_CALLBACK_VERSION}",
+            http_status=409,
+        )
+
+
 def start(
     runtime,
     caller,
@@ -56,39 +71,23 @@ def start(
     registration,
     language,
     order_no="",
-    data_kind="status",
+    data_kind="agent",
     photo_id="",
     uses_context=True,
     expected_previous_qa_id=None,
 ):
+    del data_kind, uses_context, expected_previous_qa_id
     from aiops_diagnostics.consumer import consumer_knowledge
 
     current(runtime, caller, binding)
+    _require_serviceable_callback(binding)
     if binding.content_file or binding.content_snapshot is not None:
         consumer_knowledge.binding_content(binding, caller)
-    agent_context = None
+    agent_context = consumer_agent.conversation_context(
+        runtime, caller, conversation, registration.conversation_turn[2], order_no
+    )
+    data_kind = "agent"
     upstream = ""
-    if binding.callback_version == 6:
-        from aiops_diagnostics.consumer import consumer_agent
-
-        agent_context = consumer_agent.conversation_context(
-            runtime, caller, conversation, registration.conversation_turn[2], order_no
-        )
-        data_kind = "agent"
-    else:
-        upstream = legacy_callbacks.resolve_legacy_upstream(
-            runtime,
-            caller,
-            binding,
-            conversation,
-            order_no=order_no,
-            photo_id=photo_id,
-            uses_context=uses_context,
-            expected_previous_qa_id=expected_previous_qa_id,
-            language=language,
-            fingerprint_fn=fingerprint,
-            require_result_fn=require_result,
-        )
     image = (
         runtime.consumer_photos.take(photo_id, caller.scope_fingerprint, fingerprint(binding))
         if photo_id
@@ -214,69 +213,46 @@ def execute(runtime, caller, qa, question, binding, upstream, registration, lang
             or latest.binding_digest != fingerprint(binding)
         ):
             raise ValueError("run ended during upload")
-        if binding.callback_version == 6:
-            import json
-
-            from aiops_diagnostics.consumer import consumer_agent
-
-            consumer_agent.require_evidence(runtime, caller, binding, store.context(run_id))
-            inputs = {
-                "language": language,
-                "data_grant": token,
-                "conversation_context": json.dumps(store.context(run_id)["conversation"], ensure_ascii=False),
-            }
-        else:
-            inputs = legacy_callbacks.build_legacy_inputs(
-                latest, binding, language=language, uploaded=uploaded, token=token
-            )
+        _require_serviceable_callback(binding)
+        consumer_agent.require_evidence(runtime, caller, binding, store.context(run_id))
+        inputs = {
+            "language": language,
+            "data_grant": token,
+            "conversation_context": json.dumps(store.context(run_id)["conversation"], ensure_ascii=False),
+        }
         reply = client.run(
             key=key,
             workflow_id=binding.workflow_id,
             user=user,
             query=question,
             inputs=inputs,
-            **({"agent_final_node": "answer"} if binding.callback_version == 6 else {}),
+            agent_final_node="answer",
             **({"photo_id": uploaded} if uploaded else {}),
             conversation_id=upstream,
             on_started=started,
         )
-        if binding.callback_version == 6:
-            require_pinned(runtime, caller, binding)
-            run = store.get(run_id)
-            if (
-                registration.cancelled
-                or run is None
-                or run.state != "running"
-                or not still_valid(run)
-                or run.binding_digest != fingerprint(binding)
-            ):
-                raise ValueError("run is no longer active")
-            from aiops_diagnostics.consumer import consumer_agent
-
-            context = store.context(run_id)
-            consumer_agent.require_evidence(runtime, caller, binding, context)
-            answer = consumer_agent.final_answer(reply.answer, context, language=language, question=question)
-        else:
-            legacy_callbacks.verify_legacy_post_reply(
-                runtime,
-                caller,
-                binding,
-                store,
-                run_id,
-                latest,
-                registration,
-                fingerprint_fn=fingerprint,
-            )
-            answer = legacy_callbacks.build_legacy_answer(
-                runtime,
-                caller,
-                binding,
-                store,
-                run_id,
-                reply.answer,
-                language,
-                copy_pack_fn=copy_pack,
-            )
+        require_pinned(runtime, caller, binding)
+        run = store.get(run_id)
+        if (
+            registration.cancelled
+            or run is None
+            or run.state != "running"
+            or not still_valid(run)
+            or run.binding_digest != fingerprint(binding)
+        ):
+            raise ValueError("run is no longer active")
+        context = store.context(run_id)
+        consumer_agent.require_evidence(runtime, caller, binding, context)
+        run = store.get(run_id)
+        if (
+            registration.cancelled
+            or run is None
+            or run.state != "running"
+            or not still_valid(run)
+            or run.binding_digest != fingerprint(binding)
+        ):
+            raise ValueError("run is no longer active")
+        answer = consumer_agent.final_answer(reply.answer, context, language=language, question=question)
         if not store.store_snapshot(run_id, answer) or not store.succeed(run_id):
             raise ValueError("result could not be committed")
         require_pinned(runtime, caller, binding)
@@ -331,56 +307,12 @@ def require_result(runtime, caller, qa):
         raise chat_execution.ChatRunUnavailable(
             "CHATFLOW_BINDING_CHANGED", "chatflow binding changed", http_status=410
         )
-    if binding.callback_version == 6:
-        from aiops_diagnostics.consumer import consumer_agent
-
-        require_pinned(runtime, caller, binding)
-        consumer_agent.require_evidence(runtime, caller, binding, runtime.dify_run_store.context(run.run_id))
-        if not deliverable(run):
-            raise chat_execution.ChatRunUnavailable(
-                "CHATFLOW_RESULT_EXPIRED", "chatflow result expired", http_status=410
-            )
-        if runtime.dify_run_store.snapshot(run.run_id) != qa.get("result"):
-            raise chat_execution.ChatRunUnavailable(
-                "CHATFLOW_EVIDENCE_UNAVAILABLE", "answer evidence differs"
-            )
-        return
-    legacy_callbacks.require_legacy_result(runtime, caller, binding, run, qa, copy_pack_fn=copy_pack)
-
-
-def copy_pack(runtime, caller, context, language):
-    """本轮该用哪一版文案。
-
-    `context` 里钉着 `copy_version`（生成时写入）；没有这个键的是历史答复 ——
-    它们按内置文案渲染，和引入文案包之前逐字相同。
-    """
-    from aiops_diagnostics.consumer.presentation import resolve_copy_pack
-
-    return resolve_copy_pack(
-        runtime.store,
-        caller.effective_tenant_id,
-        version=(context or {}).get("copy_version"),
-        language=language,
-    )
-
-
-def previous_context(runtime, caller, binding, conversation):
-    """过期结果不作语义上下文，但也不使整个会话失效。"""
-
-    if not conversation:
-        return None, ""
-    run = runtime.dify_run_store.latest_conversation_run(
-        conversation["conversation_id"], caller.scope_fingerprint
-    )
-    if not run or not deliverable(run) or run.binding_digest != fingerprint(binding):
-        return None, ""
-    qa = runtime.store.get_assistant_question(run.qa_id, caller.scope_fingerprint)
-    if not qa or qa["status"] != "completed":
-        return None, ""
-    try:
-        require_result(runtime, caller, qa)
-    except chat_execution.ChatRunUnavailable as exc:
-        if exc.code == "KNOWLEDGE_SELECTION_UNAVAILABLE":
-            return None, ""
-        raise
-    return run, qa["question"]
+    _require_serviceable_callback(binding)
+    require_pinned(runtime, caller, binding)
+    consumer_agent.require_evidence(runtime, caller, binding, runtime.dify_run_store.context(run.run_id))
+    if not deliverable(run):
+        raise chat_execution.ChatRunUnavailable(
+            "CHATFLOW_RESULT_EXPIRED", "chatflow result expired", http_status=410
+        )
+    if runtime.dify_run_store.snapshot(run.run_id) != qa.get("result"):
+        raise chat_execution.ChatRunUnavailable("CHATFLOW_EVIDENCE_UNAVAILABLE", "answer evidence differs")

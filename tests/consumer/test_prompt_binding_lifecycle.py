@@ -33,7 +33,9 @@ def test_publication_keeps_pinned_answer_but_retraction_refuses_it(tmp_path, mon
         assert publish(env).status_code == 200
 
         def next_version():
-            Console.draft["nodes"][0]["data"]["prompt"] = "SECOND_STYLE"
+            Console.draft["graph"]["nodes"][1]["data"]["agent_parameters"]["instruction"]["value"] += (
+                "\nSECOND_STYLE"
+            )
             response = publish(env)
             assert response.status_code == 200, response.text
 

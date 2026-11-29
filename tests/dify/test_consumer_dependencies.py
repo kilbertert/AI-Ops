@@ -460,14 +460,17 @@ def test_copy_removes_source_workspace_credential_reference():
     from dify.test_dual_entry import source_document
 
     doc = source_document()
-    node = next(
-        n["data"]
-        for n in doc["workflow"]["graph"]["nodes"]
-        if n["data"].get("tool_name") == "consumer_knowledge"
+    agent_node = next(
+        n["data"] for n in doc["workflow"]["graph"]["nodes"] if n["data"].get("type") == "agent"
     )
-    node["credential_id"] = "source-workspace-private-credential"
+    tool = next(
+        t
+        for t in agent_node["agent_parameters"]["tools"]["value"]
+        if t.get("tool_name") == "consumer_knowledge"
+    )
+    tool["credential_id"] = "source-workspace-private-credential"
     prepare.rebind_knowledge(doc, ["customer-library"])
-    assert "credential_id" not in node
+    assert "credential_id" not in tool
 
 
 def test_already_default_credential_is_not_toggled_off():

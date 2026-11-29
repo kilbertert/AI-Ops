@@ -1,4 +1,4 @@
-"""真实Dify曾把中文资料直接复制给蒙古语用户，不能只断言language字段。"""
+"""非中文语种不得直接泄露中文正文，同时保留被引用中文资料标题。"""
 
 import json
 import runpy
@@ -6,34 +6,16 @@ from pathlib import Path
 
 import pytest
 import yaml
-from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
 
-from consumer.test_consumer_chat_service import done
-from consumer.test_consumer_live_documents import document_fixture
+from aiops_diagnostics.common.answer_language import AnswerSurface, answer_chinese_leak
+from aiops_diagnostics.consumer.consumer_documents import answer_selection
+from aiops_diagnostics.consumer.consumer_knowledge import notice
+from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 
 
-def test_chinese_model_answer_is_not_delivered_as_mongolian(tmp_path, monkeypatch):
-    with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        _, _, rows, _, _ = document_fixture(env, monkeypatch, tmp_path)
-        rows.append(
-            {
-                "knowledge_base_id": "kb-own",
-                "doc_id": "new",
-                "chunk_id": "new",
-                "docnm_kwd": "充电操作.md",
-                "content": "请按设备提示启动。",
-                "score": 0.95,
-            }
-        )
-        response = env["client"].post(
-            "/v1/assistant/questions",
-            headers={**HEADERS, "Accept-Language": "mn"},
-            json={"question": "怎么开始充电？"},
-        )
-        assert response.status_code == 202
-        result = done(env, response.json()["qa_id"]).json()
-        assert result["status"] == "failed"
-        assert result.get("result") is None
+def test_chinese_notice_is_not_delivered_as_mongolian():
+    with pytest.raises(ChatRunUnavailable, match="notice language differs"):
+        notice("clarify", "请按设备提示启动。", "mn", {})
 
 
 def test_live_prompt_names_languages_and_repeats_preference_after_context():
@@ -58,8 +40,6 @@ def test_live_prompt_names_languages_and_repeats_preference_after_context():
     ],
 )
 def test_translated_answer_keeps_original_chinese_reference_name(language, text):
-    from aiops_diagnostics.consumer.legacy_callbacks import final_answer
-
     context = {
         "mode": "documents",
         "status": "found",
@@ -72,20 +52,17 @@ def test_translated_answer_keeps_original_chinese_reference_name(language, text)
             }
         ],
     }
-    result = final_answer(
+    _, result = answer_selection(
         json.dumps({"kind": "knowledge", "answer": text, "reference_ids": ["source-1"]}),
         context,
-        language,
-        {},
     )
+    surface = AnswerSurface.from_public_blocks(result["blocks"], retrieved_titles=["充电操作.md"])
+    assert not answer_chinese_leak(surface, language)
     assert result["blocks"][0]["text"] == text
     assert result["blocks"][1]["title"] == "充电操作.md"
 
 
-def test_only_cited_resource_name_is_exempt_inside_translated_prose():
-    from aiops_diagnostics.consumer.legacy_callbacks import final_answer
-    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
-
+def test_only_cited_resource_name_is_exempt_on_reference_blocks():
     context = {
         "mode": "documents",
         "status": "found",
@@ -104,14 +81,20 @@ def test_only_cited_resource_name_is_exempt_inside_translated_prose():
             },
         ],
     }
-    text = "Дэлгэрэнгүйг 充电操作.md файлаас үзнэ үү."
-    raw = {"kind": "knowledge", "answer": text, "reference_ids": ["source-1"]}
-    assert final_answer(json.dumps(raw), context, "mn", {})["blocks"][0]["text"] == text
+    translated = "Цэнэглэгчийн зааврыг дагана уу."
+    raw = {"kind": "knowledge", "answer": translated, "reference_ids": ["source-1"]}
+    _, result = answer_selection(json.dumps(raw), context)
+    surface = AnswerSurface.from_public_blocks(result["blocks"], retrieved_titles=["充电操作.md"])
+    assert not answer_chinese_leak(surface, "mn")
+    # 未被检索/引用的中文资源名或正文里的中文片段必须被检出。
+    unretrieved_surface = AnswerSurface.from_public_blocks(result["blocks"], retrieved_titles=["退款说明.md"])
+    assert answer_chinese_leak(unretrieved_surface, "mn")
     for bad in (
-        text + " 未引用的中文。",
+        translated + " 未引用的中文。",
         "Дэлгэрэнгүйг 退款说明.md файлаас үзнэ үү.",
         "充电操作.md",
         "《充电操作.md》",
     ):
-        with pytest.raises(ChatRunUnavailable, match="answer language differs"):
-            final_answer(json.dumps({**raw, "answer": bad}), context, "mn", {})
+        _, bad_result = answer_selection(json.dumps({**raw, "answer": bad}), context)
+        bad_surface = AnswerSurface.from_public_blocks(bad_result["blocks"], retrieved_titles=["充电操作.md"])
+        assert answer_chinese_leak(bad_surface, "mn"), bad

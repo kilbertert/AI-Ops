@@ -43,20 +43,16 @@ class PhotoFlow(Client):
         has_image = bool(kwargs.get("photo_id"))
         if has_image:
             assert kwargs["photo_id"] == self.photo_id
-            assert kwargs["inputs"]["has_photo"] == "yes"
+        if has_image and not self.readable:
+            return ChatflowReply(*ids, "图片中的提示不清晰，请重新拍摄清楚的错误提示。", {})
+        query = f"{kwargs['query']} {self.recognized_text}" if has_image else kwargs["query"]
         r = self.env["client"].post(
-            "/v1/internal/consumer-knowledge",
-            json={
-                "image_text": json.dumps(
-                    {"readable": self.readable, "text": self.recognized_text if self.readable else ""}
-                )
-                if has_image
-                else "no"
-            },
+            "/v1/internal/consumer-data/agent",
+            json={"resource": "knowledge", "query": query, "knowledge_base_ids": ["kb-own"]},
             headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
         )
         assert r.status_code == 200, r.text
-        return ChatflowReply(*ids, json.dumps({"kind": "knowledge", "faq_id": "KB-C-007"}), {})
+        return ChatflowReply(*ids, "按设备提示启动。", {})
 
 
 def prepare(env, monkeypatch, tmp_path):
@@ -238,14 +234,17 @@ def test_dify_template_sends_visual_text_in_the_actual_body_field():
     assert "image_text" not in node["data"]["params"]
 
 
-@pytest.mark.parametrize("recognized", ["充电桩冒烟了", "electric shock"])
-def test_danger_recognized_in_photo_overrides_model_knowledge_selection(tmp_path, monkeypatch, recognized):
+@pytest.mark.parametrize("danger_question", ["充电桩冒烟了", "electric shock"])
+def test_danger_in_photo_question_overrides_model_knowledge_selection(tmp_path, monkeypatch, danger_question):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         _, kb = prepare(env, monkeypatch, tmp_path)
-        PhotoFlow.recognized_text = recognized
         key = upload(env).json()["photo_id"]
-        result = done(env, ask(env, key).json()["qa_id"]).json()
+        resp = env["client"].post(
+            "/v1/assistant/questions",
+            headers=HEADERS,
+            json={"question": danger_question, "photo_id": key},
+        )
+        result = done(env, resp.json()["qa_id"]).json()
         assert result["status"] == "completed"
         assert "远离设备" in result["result"]["blocks"][0]["text"]
         assert "按设备提示启动" not in result["result"]["blocks"][0]["text"]
-        assert kb.calls == []

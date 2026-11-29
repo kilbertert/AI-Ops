@@ -1,11 +1,12 @@
-"""知识回调与答案必须同一轮，安全/人工不等待模型。"""
+"""知识回调与答案必须同一轮，安全指导与取数凭据按 v6 Agent 合同执行。"""
 
 import json
+import uuid
 
 import pytest
 from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
 
-from aiops_diagnostics.consumer import legacy_callbacks
+from aiops_diagnostics.consumer.consumer_agent import final_answer
 from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
 from aiops_diagnostics.execution.chat_data_grant import DataGrantStore
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
@@ -23,6 +24,9 @@ class Knowledge:
     def for_tenant(self, tenant):
         assert tenant == "TENANT-A"
         return self
+
+    def list_knowledge_bases(self):
+        return [{"knowledge_base_id": "kb-own", "name": "对客知识"}]
 
     def search(self, ids, query, top_k):
         self.calls.append((ids, query, top_k))
@@ -47,17 +51,11 @@ class Knowledge:
 def setup(env, monkeypatch, tmp_path):
     configure(env, monkeypatch)
     body = {
-        "schema": "aiops-consumer-reviewed/1",
+        "schema": "aiops-consumer-live/1",
         "state": "published",
         "tenant_id": "TENANT-A",
         "environment": "env-a",
-        "entries": {
-            "KB-C-007": {
-                "state": "approved",
-                "title": "开始充电",
-                "answers": {"zh": "按设备提示启动。", "en": "Follow the charger instructions."},
-            }
-        },
+        "entries": {},
         "support": {"zh": {"label": "官方客服", "url": "https://support.example.test/"}},
     }
     path = tmp_path / "reviewed.json"
@@ -70,9 +68,7 @@ def setup(env, monkeypatch, tmp_path):
     kb = Knowledge()
     runtime.kb_search_client = kb
     runtime.media_signer = MediaResourceSigner("s" * 32)
-    # 这个库是"已经发布给消费者用"的那一个：按新契约它必须有显式的对客授权行，
-    # 否则发布契约与检索都会把它当内部资料（`tests/consumer/test_consumer_knowledge_grants.py`
-    # 覆盖内部库被拒的负例）。
+    # 必须显式授予对客知识库分发授权（tests/consumer/test_consumer_knowledge_grants.py 覆盖内部库拒访）。
     from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 
     settings = env["app"].state.gateway.settings
@@ -88,35 +84,30 @@ class Workflow(Client):
     extra = {}
     after = None
     env = None
+    reply_text = "按设备提示启动。"
 
     def run(self, **kwargs):
-        import uuid
-
         self.calls.append(kwargs)
         ids = [str(uuid.uuid4()) for _ in range(4)]
         kwargs["on_started"](*ids)
         Workflow.token = kwargs["inputs"]["data_grant"]
         r = self.env["client"].post(
-            "/v1/internal/consumer-knowledge",
+            "/v1/internal/consumer-data/agent",
             headers={"Authorization": "Bearer " + self.token},
-            json={},
+            json={
+                "resource": "knowledge",
+                "query": kwargs["query"],
+                "knowledge_base_ids": ["kb-own"],
+            },
         )
-        assert r.status_code == 200, r.text
-        self.result = r.json()
-        again = self.env["client"].post(
-            "/v1/internal/consumer-knowledge",
-            headers={"Authorization": "Bearer " + self.token},
-            json={},
-        )
-        assert again.json() == r.json()
+        if r.status_code == 200:
+            self.result = r.json()
+        else:
+            self.result = {"status": "error", "http_status": r.status_code}
         if Workflow.after:
             Workflow.after()
-        answer = (
-            {"kind": "knowledge", "faq_id": "KB-C-007"}
-            if r.json()["candidates"]
-            else {"kind": r.json()["status"], "faq_id": ""}
-        )
-        return ChatflowReply(*ids, json.dumps(answer), {})
+        text = self.reply_text if self.result.get("status") == "found" else "暂无适用资料。"
+        return ChatflowReply(*ids, text, {})
 
 
 def ask(env):
@@ -128,6 +119,7 @@ def wire(env, monkeypatch):
     Workflow.after = None
     Workflow.extra = {}
     Workflow.token = ""
+    Workflow.reply_text = "按设备提示启动。"
     monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Workflow)
 
 
@@ -143,12 +135,13 @@ def test_workflow_retrieves_once_and_returns_only_the_approved_answer(tmp_path, 
         assert result.json()["result"]["blocks"][0]["text"] == "按设备提示启动。"
         assert len(kb.calls) == 1 and kb.calls[0][0] == ("kb-own",)
         assert DataGrantStore(runtime.store.path).by_token(Workflow.token).state == "revoked"
-        response = env["client"].post(
-            "/v1/internal/consumer-knowledge",
-            headers={"Authorization": "Bearer " + Workflow.token},
-            json={"image_text": ""},
-        )
-        assert response.status_code == 401
+        for path in ("/v1/internal/consumer-data/agent", "/v1/internal/consumer-knowledge"):
+            response = env["client"].post(
+                path,
+                headers={"Authorization": "Bearer " + Workflow.token},
+                json={"resource": "knowledge", "query": "test", "knowledge_base_ids": ["kb-own"]},
+            )
+            assert response.status_code == 401
 
 
 @pytest.mark.parametrize("mode", ["empty", "fail"])
@@ -179,7 +172,10 @@ def test_read_cancelled_inside_search_is_not_released(tmp_path, monkeypatch):
         result = done(env, ask(env).json()["qa_id"])
         assert result.json()["status"] == "cancelled"
         run = runtime.dify_run_store.by_qa(result.json()["qa_id"])
-        assert runtime.dify_run_store.context(run.run_id) is None
+        assert run.state == "cancelled"
+        assert runtime.dify_run_store.snapshot(run.run_id) is None
+        calls = (runtime.dify_run_store.context(run.run_id) or {}).get("calls", [])
+        assert all(call.get("result") is None for call in calls)
 
 
 def test_content_change_after_retrieval_refuses_answer(tmp_path, monkeypatch):
@@ -195,29 +191,54 @@ def test_content_change_after_retrieval_refuses_answer(tmp_path, monkeypatch):
         assert result["status"] == "failed" and result.get("result") is None
 
 
-def test_safety_and_human_return_before_dify_or_knowledge(tmp_path, monkeypatch):
+def test_safety_overrides_model_text_and_support_tool_provides_official_link(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         _, kb, _ = setup(env, monkeypatch, tmp_path)
-        for text in ["充电桩冒烟了", "我要转人工客服"]:
-            r = env["client"].post("/v1/assistant/questions", headers=HEADERS, json={"question": text})
-            assert r.status_code == 200 and r.json()["type"] == "clarification"
-            assert "https://support.example.test/" in r.json()["message"]
-            assert "已转接" not in r.json()["message"]
-        assert not Client.calls and not kb.calls
+
+        class SupportAgent(Client):
+            def run(self, **kwargs):
+                ids = [str(uuid.uuid4()) for _ in range(4)]
+                kwargs["on_started"](*ids)
+                if "人工" in kwargs["query"]:
+                    r = env["client"].post(
+                        "/v1/internal/consumer-data/agent",
+                        headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
+                        json={"resource": "support"},
+                    )
+                    assert r.status_code == 200, r.text
+                    return ChatflowReply(*ids, "请通过官方入口联系客服。", {})
+                return ChatflowReply(*ids, "正常操作即可。", {})
+
+        monkeypatch.setattr(
+            "aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", SupportAgent
+        )
+        danger = env["client"].post(
+            "/v1/assistant/questions", headers=HEADERS, json={"question": "充电桩冒烟了"}
+        )
+        assert danger.status_code == 202, danger.text
+        danger_result = done(env, danger.json()["qa_id"]).json()["result"]["blocks"][0]["text"]
+        assert "远离设备" in danger_result and "正常操作" not in danger_result
+
+        human = env["client"].post(
+            "/v1/assistant/questions", headers=HEADERS, json={"question": "我要转人工客服"}
+        )
+        assert human.status_code == 202, human.text
+        human_blocks = "\n".join(
+            b["text"] for b in done(env, human.json()["qa_id"]).json()["result"]["blocks"]
+        )
+        assert "https://support.example.test/" in human_blocks
+        assert "已转接" not in human_blocks
+        assert not kb.calls
 
 
-def test_unretrieved_faq_and_extra_model_claims_are_rejected():
-    context = {
-        "status": "found",
-        "candidates": [{"faq_id": "KB-C-007", "answer": "已审核答案", "reference_id": "r1", "title": "操作"}],
-    }
-    for raw in [
-        {"kind": "knowledge", "faq_id": "KB-C-009"},
-        {"kind": "knowledge", "faq_id": "KB-C-007", "answer": "已经退款"},
-        {"kind": "stop_session", "faq_id": ""},
+def test_unverified_links_and_incomplete_tools_are_rejected():
+    for raw, context in [
+        ("请点击 https://invented.example.test/refund", {"calls": []}),
+        ("已为您查询", {"calls": [{"tool": "knowledge", "result": None}]}),
+        ("", {"calls": []}),
     ]:
         with pytest.raises(ChatRunUnavailable):
-            legacy_callbacks.final_answer(json.dumps(raw), context, "zh", {})
+            final_answer(raw, context, language="zh")
 
 
 def test_other_grant_kind_cannot_read_knowledge_and_no_grant_is_rejected(tmp_path, monkeypatch):
@@ -231,24 +252,23 @@ def test_other_grant_kind_cannot_read_knowledge_and_no_grant_is_rejected(tmp_pat
             qa_id="qa_other",
             workflow_id="11111111-2222-3333-4444-555555555555",
         )
-        assert env["client"].post("/v1/internal/consumer-knowledge").status_code == 401
-        response = env["client"].post(
-            "/v1/internal/consumer-knowledge", headers={"Authorization": "Bearer " + token}
-        )
-        assert response.status_code == 403 and kb.calls == []
+        for path in ("/v1/internal/consumer-knowledge", "/v1/internal/consumer-data/agent"):
+            assert env["client"].post(path).status_code == 401
+            response = env["client"].post(
+                path,
+                headers={"Authorization": "Bearer " + token},
+                json={"resource": "knowledge", "query": "test", "knowledge_base_ids": ["kb-own"]},
+            )
+            assert response.status_code == 403 and kb.calls == []
 
 
-def test_draft_content_refuses_normal_qa_but_safety_still_works(tmp_path, monkeypatch):
+def test_draft_content_refuses_normal_qa(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         _, kb, path = setup(env, monkeypatch, tmp_path)
         body = json.loads(path.read_text())
         body["state"] = "draft"
         path.write_text(json.dumps(body))
         assert ask(env).status_code == 503
-        response = env["client"].post(
-            "/v1/assistant/questions", headers=HEADERS, json={"question": "有火花，无法提供订单号"}
-        )
-        assert response.status_code == 200 and "远离" in response.json()["message"]
         assert Client.calls == [] and kb.calls == []
 
 
@@ -263,15 +283,7 @@ def test_same_path_changed_content_invalidates_completed_qa(tmp_path, monkeypatc
 
 
 def test_data_grant_is_already_revoked_when_the_result_becomes_visible(tmp_path, monkeypatch):
-    """终态可读的那一刻，取数凭据必须已经失效。
-
-    反过来（先写 completed、再撤销凭据）会留下一个窗口：任何按状态轮询的读方 ——
-    回读接口、验收脚本、客户端 —— 都可能看到"结果已交付，而这次请求的凭据仍然可用"。
-    这条用例把观察点钉在**写终态的那一次调用**上，所以它不依赖调度时序。
-    2026-10-30 的 CI 在同一份代码上时而看到 `revoked`、时而看到 `consumed`，就是这个窗口。
-    """
-    from aiops_diagnostics.execution.chat_data_grant import DataGrantStore
-
+    """终态可读的那一刻，取数凭据必须已经失效。"""
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, _, _ = setup(env, monkeypatch, tmp_path)
         wire(env, monkeypatch)

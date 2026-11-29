@@ -294,10 +294,10 @@ def test_the_enumeration_covers_every_finalisation_point() -> None:
     inferred, so that removing the guard from it turns this test red instead of
     quietly shrinking the coverage it claims.
 
-    ``consumer_knowledge`` + ``legacy_callbacks`` carry those **two** consumer
-    exit points (``notice`` in ``consumer_knowledge.py`` and legacy v1–5
-    ``final_answer`` in ``legacy_callbacks.py``), so the point count stays
-    three while the legacy exit is cleanly quarantined into its own module.
+    ``consumer_knowledge`` carries the consumer notice exit point
+    (``notice`` in ``consumer_knowledge.py``) after ADR-0378 retired
+    ``legacy_callbacks.py``; ``ops_analysis.py`` carries the operator prose
+    card exit point, so the exact count is two.
 
     It stays one module at #698 on purpose. The offline and fault-code cards are
     two more cards on the same surface, and they finalise through the **same**
@@ -309,10 +309,9 @@ def test_the_enumeration_covers_every_finalisation_point() -> None:
 
     assert {name for name, _ in sites} == {
         "consumer_knowledge.py",
-        "legacy_callbacks.py",
         "ops_analysis.py",
     }
-    assert len(sites) == 3, sites
+    assert len(sites) == 2, sites
 
 
 # --------------------------------------------------------------------------

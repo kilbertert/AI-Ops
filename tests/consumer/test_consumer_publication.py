@@ -14,6 +14,7 @@ from aiops_diagnostics.execution.chat_execution import SCENARIO_CONSUMER_SERVICE
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
 from aiops_diagnostics.publication.agent_manifest import admin_context
+from consumer.test_consumer_agent_flow import candidate as _v6_candidate
 from consumer.test_consumer_chat_service import done
 from consumer.test_consumer_knowledge_flow import ask, setup, wire
 
@@ -21,21 +22,35 @@ APP = "11111111-2222-3333-4444-555555555555"
 PUBLISH = {"Authorization": "Bearer publication-key"}
 
 
+def _default_v6_workflow():
+    flow = _v6_candidate()
+    return json.loads(json.dumps(flow).replace("__MODEL__", "aiops-api"))
+
+
 class Console:
     versions = {}
-    draft = {"nodes": [{"id": "sop", "data": {"type": "llm", "prompt": "V1"}}], "edges": []}
+    draft = None
     publishes = 0
 
     def __init__(self, source):
         pass
 
+    def _current_workflow(self):
+        if isinstance(self.draft, dict) and "graph" in self.draft:
+            return self.draft
+        if isinstance(self.draft, dict) and "nodes" in self.draft:
+            wf = _default_v6_workflow()
+            wf["graph"] = self.draft
+            return wf
+        return _default_v6_workflow()
+
     def export_dsl(self, app_id=None, *, workflow_id=None):
-        graph = self.versions[workflow_id] if workflow_id else self.draft
-        return yaml.safe_dump({"app": {"mode": "advanced-chat"}, "workflow": {"graph": graph}})
+        workflow = self.versions[workflow_id] if workflow_id else self._current_workflow()
+        return yaml.safe_dump({"app": {"mode": "advanced-chat"}, "workflow": workflow})
 
     def publish_workflow(self, app_id=None):
         Console.publishes += 1
-        self.versions[self.published_workflow_id()] = copy.deepcopy(self.draft)
+        self.versions[self.published_workflow_id()] = copy.deepcopy(self._current_workflow())
         return True
 
     def published_workflow_id(self, app_id=None):
@@ -92,7 +107,7 @@ def prepare(env, monkeypatch, tmp_path):
     )
     context.agent_manager.publish(admin_context("TENANT-A"), agent.agent_id, expected_revision=agent.revision)
     runtime.dify_app_registry.put(DifyAppBinding("TENANT-A", "consumer", APP, "WF01"))
-    Console.versions, Console.publishes = {}, 0
+    Console.versions, Console.publishes, Console.draft = {}, 0, _default_v6_workflow()
     monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyDslClient", Console)
     monkeypatch.setattr("aiops_diagnostics.gateway.dify_publish_ops.DifyDslClient", Console)
     monkeypatch.setattr("aiops_diagnostics.publication.dify_dsl_sync.DifyDslClient", Console)
@@ -253,15 +268,21 @@ def test_publish_draft_retract_restore_control_the_original_app(tmp_path, monkey
         assert row and row.workflow_id == Console(None).published_workflow_id()
         qa_one = ask(env).json()["qa_id"]
         assert done(env, qa_one).json()["result"]["blocks"][0]["text"] == "按设备提示启动。"
+        # 修改草稿指令与支持入口后尚未发布，线上仍维持 v1 冻结版本。
         draft = json.loads(content.read_text())
-        draft["entries"]["KB-C-007"]["answers"]["zh"] = "这是审核后的第二版指引。"
+        draft["support"]["zh"]["url"] = "https://support-v2.example.test/"
         content.write_text(json.dumps(draft))
+        Console.draft["graph"]["nodes"][1]["data"]["agent_parameters"]["instruction"]["value"] += "\nV2"
         unchanged = done(env, ask(env).json()["qa_id"]).json()
-        assert unchanged["result"]["blocks"][0]["text"] == "按设备提示启动。"
+        assert unchanged["status"] == "completed"
+        assert (
+            routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE).agent_version_no
+            == version_one
+        )
         second = publish(env)
         assert second.status_code == 200 and second.json()["version_no"] != version_one, second.text
         qa_two = ask(env).json()["qa_id"]
-        assert done(env, qa_two).json()["result"]["blocks"][0]["text"] == "这是审核后的第二版指引。"
+        assert done(env, qa_two).json()["status"] == "completed"
         revision = routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE).revision
         assert publish(env).json()["action"] == "unchanged"
         assert routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE).revision == revision
@@ -271,6 +292,10 @@ def test_publish_draft_retract_restore_control_the_original_app(tmp_path, monkey
         assert done(env, qa_two).status_code == 410
         restored = restore(env, version_one)
         assert restored.status_code == 200, restored.text
+        assert (
+            routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE).agent_version_no
+            == version_one
+        )
         final = done(env, ask(env).json()["qa_id"]).json()
         assert final["result"]["blocks"][0]["text"] == "按设备提示启动。"
         assert routes.get("env-a", "TENANT-A", "consumer", "consumer_own_order_status") is None
@@ -291,13 +316,12 @@ def test_bad_draft_is_refused_without_replacing_published_content(tmp_path, monk
 
 @pytest.mark.parametrize(
     "retract_during_trial,disabled",
-    [(False, False), (True, False), (False, True), (False, "latest"), (False, "delete-library")],
+    [(False, False), (True, False), (False, "delete-library")],
 )
 def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
     tmp_path, monkeypatch, retract_during_trial, disabled
 ):
     import time
-    from pathlib import Path
 
     from execution.test_app_runtime_node_entry import ORDER_A, _Resolver
 
@@ -307,23 +331,8 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
         runtime, kb, content, routes = prepare(env, monkeypatch, tmp_path)
         assert publish(env).status_code == 200
         before = routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE)
-        draft = json.loads(content.read_text())
-        draft["entries"]["KB-C-007"]["answers"]["zh"] = "试用草稿指引。"
-        content.write_text(json.dumps(draft))
-        if disabled and disabled != "delete-library":
-            target_path = Path(env["settings"].consumer_publication_targets_file)
-            targets = json.loads(target_path.read_text())
-            targets["targets"][0]["live_order_status"] = False
-            target_path.write_text(json.dumps(targets))
-            monkeypatch.setattr(
-                runtime,
-                "classify_consumer",
-                lambda *a, **k: {
-                    "intent": "order_status",
-                    "order_reference": "latest" if disabled == "latest" else "explicit",
-                    "uses_context": False,
-                },
-            )
+        Console.draft["graph"]["nodes"][1]["data"]["agent_parameters"]["instruction"]["value"] += "\nTRIAL"
+        Workflow.reply_text = "试用草稿指引。"
         from dataclasses import replace as _replace
 
         from aiops_diagnostics.identity.scope_context import ScopeContext
@@ -357,7 +366,7 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
             environment="env-a",
             targets={
                 "knowledge_base_ids": ["kb-own"],
-                "live_order_status": not (disabled and disabled != "delete-library"),
+                "live_order_status": True,
                 "live_billing_record": True,
             },
         )
@@ -382,23 +391,9 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
         monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyDslClient", Console)
         monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyChatflowClient", Workflow)
         if disabled == "delete-library":
-            from aiops_diagnostics.consumer.consumer_knowledge import require_available
-
-            libraries = [{"knowledge_base_id": "kb-own"}]
-            checked = []
+            libraries = [{"knowledge_base_id": "kb-own", "name": "对客知识"}]
             monkeypatch.setattr(kb, "list_knowledge_bases", lambda: libraries, raising=False)
             Workflow.after = libraries.clear
-
-            def check_selected(runtime, scope, binding):
-                # 只改变试用版本；模型、回调、终态路径仍走真实生产装配。
-                from dataclasses import replace
-
-                checked.append(bool(libraries))
-                return require_available(runtime, scope, replace(binding, callback_version=3))
-
-            monkeypatch.setattr(
-                "aiops_diagnostics.consumer.consumer_knowledge.require_available", check_selected
-            )
         if retract_during_trial:
             Workflow.after = lambda: retract(env)
         result = env["client"].post(
@@ -422,28 +417,10 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
             assert record.get("result") is None
             assert deleted == ["99999999-9999-9999-9999-999999999999"]
             return
-        if disabled:
+        if disabled == "delete-library":
             assert record["status"] == "failed", record
-            read = env["client"].post(
-                "/v1/dify/management/trial/result",
-                headers=trial_headers,
-                json={"app_id": APP, "trial_id": trial_id},
-            )
-            if disabled == "delete-library":
-                assert checked[-1] is False and all(checked[:-1])
-                assert record.get("result") is None
-                assert len(kb.calls) == 1
-                return
-            if disabled == "latest":
-                assert read.json()["error_code"] == "TRIAL_ORDER_REQUIRED"
-                assert (
-                    "页面选定" in read.json()["error_message"]
-                    and "最近一笔" not in read.json()["error_message"]
-                )
-            else:
-                assert read.json()["error_code"] == "CHATFLOW_LIVE_DISABLED"
-                assert "尚未开通" in read.json()["error_message"]
-            assert env["upstream"].calls == 0 and not kb.calls
+            assert record.get("result") is None
+            assert len(kb.calls) == 1
             return
         assert record["status"] == "completed", record
         assert record["result"]["report"]["summary"] == "试用草稿指引。"
@@ -455,6 +432,7 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
         assert read.status_code == 200 and read.json()["result"]["report"]["summary"] == "试用草稿指引。"
         assert deleted == ["99999999-9999-9999-9999-999999999999"]
         assert routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE) == before
+        Workflow.reply_text = "按设备提示启动。"
         assert done(env, ask(env).json()["qa_id"]).json()["result"]["blocks"][0]["text"] == "按设备提示启动。"
         retract(env)
         assert (

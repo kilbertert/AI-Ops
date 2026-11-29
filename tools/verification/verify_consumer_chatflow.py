@@ -145,24 +145,6 @@ class Model(BaseHTTPRequestHandler):
                 answer = json.dumps(selected, ensure_ascii=False)
         if any("仅识别图片" in str(m.get("content")) for m in messages):
             answer = json.dumps({"readable": True, "text": "Startup failed."})
-        if body.get("response_format", {}).get("json_schema", {}).get("name") == "consumer_intent":
-            # 固定合成输入只证明传输接线，语义质量由真实供应商语料另验。
-            query = json.loads(messages[-1]["content"])
-            question = query["question"]
-            intent, reference = {
-                "我上一个订单现在是什么情况": ("order_status", "latest"),
-                "看看选定这单的情况": ("order_status", "explicit"),
-                "订单号: ORDER-3001": ("order_status", "explicit"),
-                "帮我查看最新的订单的情况": ("order_status", "latest"),
-                "查询我的最新订单退款记录": ("billing_record", "latest"),
-            }.get(question, ("knowledge", "none"))
-            answer = json.dumps(
-                {
-                    "intent": intent,
-                    "order_reference": reference,
-                    "uses_context": bool(query["previous_question"]) and intent == "knowledge",
-                }
-            )
         if body.get("stream"):
             chunk = {
                 "id": "chatcmpl-test",

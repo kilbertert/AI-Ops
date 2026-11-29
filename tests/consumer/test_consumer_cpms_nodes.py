@@ -1,6 +1,5 @@
-"""独立节点必须决定实际业务调用；错误能力连缓存也不释放。"""
+"""历史 v1–5 独立回调已按 ADR-0378 退役，现役统一走 /v1/internal/consumer-data/agent。"""
 
-import json
 import uuid
 
 import pytest
@@ -11,93 +10,48 @@ from consumer.test_consumer_chat_service import Client, done
 from consumer.test_consumer_live_context import ask, wire
 
 
-def split(env):
-    doc = json.loads(env["bindings"].read_text())
-    doc["bindings"][0]["callback_version"] = 2
-    env["bindings"].write_text(json.dumps(doc))
-
-
 @pytest.mark.parametrize(
-    "question,capability", [("我上一个订单现在是什么情况", "status"), ("怎么开始充电？", "knowledge")]
+    "legacy_path",
+    [
+        "/v1/internal/consumer-knowledge",
+        "/v1/internal/consumer-data/knowledge",
+        "/v1/internal/consumer-data/status",
+        "/v1/internal/consumer-data/billing",
+    ],
 )
-def test_real_callback_is_selected_by_frozen_capability(tmp_path, monkeypatch, question, capability):
+def test_retired_legacy_callbacks_reject_even_with_valid_v6_grant(tmp_path, monkeypatch, legacy_path):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        runtime, kb = wire(env, monkeypatch, tmp_path)
-        split(env)
-        monkeypatch.setattr(
-            runtime,
-            "classify_consumer",
-            lambda *a, **k: {
-                "intent": "order_status" if capability == "status" else "knowledge",
-                "order_reference": "latest" if capability == "status" else "none",
-                "uses_context": False,
-            },
-        )
+        _, kb = wire(env, monkeypatch, tmp_path)
+        observed = []
 
-        class Flow(Client):
+        class AgentFlow(Client):
             def run(self, **kwargs):
                 ids = [str(uuid.uuid4()) for _ in range(4)]
                 kwargs["on_started"](*ids)
-                assert kwargs["inputs"]["data_kind"] == capability
                 headers = {"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]}
-                paths = ["/v1/internal/consumer-knowledge"] + [
-                    f"/v1/internal/consumer-data/{kind}"
-                    for kind in ("status", "billing", "knowledge")
-                    if kind != capability
-                ]
-                for path in paths:
-                    r = env["client"].post(path, headers=headers)
-                    assert r.status_code == 403, r.text
-                    assert r.json()["error"]["code"] == "GRANT_CAPABILITY_MISMATCH"
-                assert not kb.calls and env["upstream"].calls == 0
-                path = "/v1/internal/consumer-data/" + capability
-                r = env["client"].post(path, headers=headers)
-                assert r.status_code == 200, r.text
-                assert env["client"].post(path, headers=headers).json() == r.json()
-                for wrong in paths:
-                    assert env["client"].post(wrong, headers=headers).status_code == 403
-                return ChatflowReply(
-                    *ids,
-                    json.dumps(
-                        {
-                            "kind": "realtime" if capability == "status" else "knowledge",
-                            "faq_id": "" if capability == "status" else "KB-C-007",
-                        }
-                    ),
-                    {},
+                # 缺失/无效凭据返回 401，有效 v6 凭据访问旧回调一律拒返 403 GRANT_CAPABILITY_MISMATCH。
+                assert env["client"].post(legacy_path).status_code == 401
+                assert (
+                    env["client"]
+                    .post(legacy_path, headers={"Authorization": "Bearer unknown-token"})
+                    .status_code
+                    == 401
                 )
+                r = env["client"].post(legacy_path, headers=headers)
+                observed.append((r.status_code, r.json()["error"]["code"]))
+                assert not kb.calls and env["upstream"].calls == 0
+                ok = env["client"].post(
+                    "/v1/internal/consumer-data/agent",
+                    headers=headers,
+                    json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": ["kb-own"]},
+                )
+                assert ok.status_code == 200, ok.text
+                return ChatflowReply(*ids, "按设备提示启动。", {})
 
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Flow)
-        response = ask(env, question)
+        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", AgentFlow)
+        response = ask(env, "怎么开始充电？")
         assert response.status_code == 202, response.text
-        result = done(env, response.json()["qa_id"]).json()
-        assert result["status"] == "completed", result
-        assert env["upstream"].calls == (1 if capability == "status" else 0)
-        assert len(kb.calls) == (0 if capability == "status" else 1)
-
-
-def test_legacy_binding_keeps_its_fingerprint_and_old_callback(tmp_path, monkeypatch):
-    import hashlib
-    from dataclasses import asdict
-
-    from execution.test_app_runtime_node_entry import _Resolver
-
-    from aiops_diagnostics.consumer.consumer_knowledge import _binding_identity, digest
-    from aiops_diagnostics.execution.chat_execution import select_binding
-
-    with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        runtime, kb = wire(env, monkeypatch, tmp_path)
-        document = json.loads(env["bindings"].read_text())
-        document["bindings"][0].pop("callback_version")
-        env["bindings"].write_text(json.dumps(document))
-        caller = _Resolver().resolve("token-a", required_scope="aiops:orders:read")
-        binding = select_binding(env["settings"], caller, scenario="consumer_service")
-        fields = asdict(binding)
-        fields.pop("callback_version")
-        expected = hashlib.sha256(
-            (json.dumps(fields, sort_keys=True) + digest(binding.content_file)).encode()
-        ).hexdigest()
-        assert _binding_identity(binding) == expected
-        first = ask(env).json()
-        assert done(env, first["qa_id"]).json()["status"] == "completed"
-        assert env["upstream"].calls == 1 and not kb.calls
+        final = done(env, response.json()["qa_id"]).json()
+        assert final["status"] == "completed", final
+        assert observed == [(403, "GRANT_CAPABILITY_MISMATCH")]
+        assert len(kb.calls) == 1 and env["upstream"].calls == 0

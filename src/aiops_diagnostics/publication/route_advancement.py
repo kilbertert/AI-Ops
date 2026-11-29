@@ -123,6 +123,16 @@ def advance_route_binding(
                 "selected consumer version is unavailable",
             ) from exc
         frozen = snapshot.get("consumer_service") if isinstance(snapshot, dict) else None
+        from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+
+        callback_version = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
+        if type(callback_version) is not int or callback_version < MIN_SERVICEABLE_CALLBACK_VERSION:
+            raise StandardAPIError(
+                status.HTTP_409_CONFLICT,
+                "CONSUMER_VERSION_UPGRADE_REQUIRED",
+                f"consumer callback_version < {MIN_SERVICEABLE_CALLBACK_VERSION} is retired; "
+                "upgrade and publish a v6 workflow instead",
+            )
         content = frozen.get("content") if isinstance(frozen, dict) else None
         if isinstance(content, dict) and content.get("environment") not in (None, environment):
             raise StandardAPIError(

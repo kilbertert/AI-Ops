@@ -1,5 +1,5 @@
 ---
-description: "消费者客服链（callback_version=6 硬闸）：Dify 官方 Agent 提议工具调用与正文、五类资源+原子预算 8、grant 六元组复核+取数前后重验、SSE 身份四元组与最终回答抽取规则、自然正文+程序附加来源/媒体与 URL 闸（ADR-0250）、发布顺序先撤 grant 后 completed、conversation_id 续会话、试用范围限制、旧 callback<6 冻结、登记准入 TENANT_ENVIRONMENT_NOT_ENABLED/CONSUMER_TARGET_CHANGED"
+description: "消费者客服链（MIN_SERVICEABLE_CALLBACK_VERSION=6 硬闸，ADR-0378）：Dify 官方 Agent 提议工具调用与正文、五类资源+原子预算 8、grant 六元组复核+取数前后重验、SSE 身份四元组与最终回答抽取规则、自然正文+程序附加来源/媒体与 URL 闸（ADR-0250）、发布顺序先撤 grant 后 completed、conversation_id 续会话、试用范围限制、历史 v1–5 只读可查但禁止恢复激活（409 CONSUMER_VERSION_UPGRADE_REQUIRED）、登记准入 TENANT_ENVIRONMENT_NOT_ENABLED/CONSUMER_TARGET_CHANGED"
 kind: architecture
 relations:
   requires:
@@ -21,12 +21,10 @@ code:
     - src/aiops_diagnostics/consumer/knowledge_access.py
     - src/aiops_diagnostics/consumer/consumer_knowledge.py
     - src/aiops_diagnostics/consumer/presentation.py
-    - src/aiops_diagnostics/consumer/legacy_callbacks.py
     - src/aiops_diagnostics/consumer/consumer_publication.py
     - src/aiops_diagnostics/consumer/consumer_trial.py
     - src/aiops_diagnostics/consumer/consumer_tool_grants.py
     - src/aiops_diagnostics/consumer/consumer_facts.py
-    - src/aiops_diagnostics/consumer/consumer_intent.py
     - src/aiops_diagnostics/consumer/consumer_photo.py
     - src/aiops_diagnostics/consumer/presentation.json
     - src/aiops_diagnostics/gateway/consumer_chat_dispatch.py
@@ -44,7 +42,7 @@ code:
 
 ## 协议硬闸与历史
 
-- `callback_version=6` 是硬闸：其他版本一律 `CHATFLOW_BINDING_CHANGED`（`consumer_agent.py`）。v1–5 历史回调、旧版试运行与旧版结构化答复解析已隔离至 `legacy_callbacks.py`，仅用于显式已发布历史版本恢复，**不是**现役 v6 主路径（合同从 `docs/runtime-retirement.md`+ADR-0232 恢复）。
+- `MIN_SERVICEABLE_CALLBACK_VERSION = 6` 是全链路硬闸（ADR-0378）：`agent_contract.py` 发布与试运行仅接受 v6 Agent 编排图，`chat_execution.py` 绑定/快照合法集合收敛为 `{6}`；旧 `legacy_callbacks.py`、`consumer_intent.py` 与 `GatewayRuntime.classify_consumer` 已物理退役，历史 v1–5 版本仅通过 `versions()` 只读可查，尝试恢复为正式 active 路由显式返回 `409 CONSUMER_VERSION_UPGRADE_REQUIRED`。多语言提示文案 `consumer_clarification_message` / `trial_message` 已收拢至 `presentation.py`。
 - 历史两轮有界：`completed_context(before, limit=6)` 最多 6 个已完成回合且**每回合再授权**（见 [conversation/conversation-store](../conversation/conversation-store.mdx)）；序列化为 `question[:2000]`/`answer[:4000]` 装进 32,000 字符 `conversation_context`，标 `historical_results_are_not_current:true`。
 
 ## 工具面与预算
@@ -112,5 +110,5 @@ manage桥不转发Accept-Language，英文预览用既有Gateway受管trial入�
 - `src/aiops_diagnostics/dify/dify_run_store.py`（运行账、180s、原子预算）
 - `src/aiops_diagnostics/consumer/agent_contract.py`（v6 编排图契约与构成块常量）
 - `src/aiops_diagnostics/consumer/consumer_tool_grants.py`（C 端 CPMS 授权、冻结 base_url 漂移复核、证据写前重验）
+- `src/aiops_diagnostics/consumer/presentation.py`（答复渲染、多语言文案包及 `consumer_clarification_message` / `trial_message`）
 - `src/aiops_diagnostics/gateway/consumer_chat_dispatch.py`（C 端分发与回读守卫、`_consumer_mall_payment` 降级快照读）
-- `src/aiops_diagnostics/consumer/legacy_callbacks.py`（callback_version 1–5 历史隔离区）

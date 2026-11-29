@@ -41,6 +41,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file
 from aiops_diagnostics.data.order_status import KNOWN_STATUS_CODES, StatusRole, role_of
 from aiops_diagnostics.dify import key_file_for_app as key_file_for_app
@@ -156,7 +157,7 @@ class ChatBinding:
     live_order_status: bool = False
     live_billing_record: bool = False
     photo_enabled: bool = False
-    callback_version: int = 1
+    callback_version: int = MIN_SERVICEABLE_CALLBACK_VERSION
 
     @property
     def key(self) -> str:
@@ -268,8 +269,8 @@ def _parse_binding(row: object) -> ChatBinding:
         photo = row.get("photo_enabled", False)
         if type(photo) is not bool or (photo and not content):
             raise ChatBindingError("photos require reviewed content")
-        callback_version = row.get("callback_version", 1)
-        if type(callback_version) is not int or callback_version not in {1, 2, 3, 4, 5, 6}:
+        callback_version = row.get("callback_version")
+        if type(callback_version) is not int or callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
             raise ChatBindingError("unsupported consumer callback version")
         return ChatBinding(
             callback_version=callback_version,
@@ -368,8 +369,8 @@ def validate_consumer_snapshot(
         or frozen["content"].get("state") != "published"
         or type(frozen.get("live_order_status")) is not bool
         or type(frozen.get("live_billing_record")) is not bool
-        or type(frozen.get("callback_version", 1)) is not int
-        or frozen.get("callback_version", 1) not in {1, 2, 3, 4, 5, 6}
+        or type(frozen.get("callback_version")) is not int
+        or frozen.get("callback_version") != MIN_SERVICEABLE_CALLBACK_VERSION
         or type(frozen.get("photo_enabled", False)) is not bool
     ):
         raise ChatBindingError("consumer publication has no frozen content")
@@ -426,7 +427,7 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
             )
             binding = replace(
                 binding,
-                callback_version=frozen.get("callback_version", 1),
+                callback_version=frozen["callback_version"],
                 photo_enabled=frozen.get("photo_enabled", False),
                 content_snapshot=frozen["content"],
                 knowledge_base_ids=tuple(frozen["knowledge_base_ids"]),
@@ -478,6 +479,8 @@ def binding_for_version(path: str | Path, row, version_no: int, key_dir: str = "
         or not isinstance(frozen, dict)
         or not isinstance(frozen.get("content"), dict)
         or not isinstance(frozen.get("knowledge_base_ids"), list)
+        or type(frozen.get("callback_version")) is not int
+        or frozen.get("callback_version") != MIN_SERVICEABLE_CALLBACK_VERSION
     ):
         raise ChatBindingError("pinned publication version is unavailable")
     binding = ChatBinding(
@@ -494,7 +497,7 @@ def binding_for_version(path: str | Path, row, version_no: int, key_dir: str = "
         agent_id=row.agent_id,
         app_id=snapshot["app_id"],
         route_revision=row.revision,
-        callback_version=frozen.get("callback_version", 1),
+        callback_version=frozen["callback_version"],
         photo_enabled=frozen.get("photo_enabled", False),
         content_snapshot=frozen["content"],
         knowledge_base_ids=tuple(frozen["knowledge_base_ids"]),

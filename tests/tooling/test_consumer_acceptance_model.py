@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from aiops_diagnostics.consumer.legacy_callbacks import final_answer
+from aiops_diagnostics.consumer.consumer_documents import answer_selection
 
 
 @pytest.mark.parametrize("source", ["cpms.chargingInfo", "cpms.orderDetail"])
@@ -39,7 +39,8 @@ def test_acceptance_model_uses_fact_segments(source):
         )
         with urllib.request.urlopen(request, timeout=5) as response:
             raw = json.load(response)["choices"][0]["message"]["content"]
-        answer = final_answer(raw, context, "zh", None)
+        kind, answer = answer_selection(raw, context, language="zh", contract="slots")
+        assert kind == "realtime" and answer is not None
         assert "ORDER-3001" in answer["blocks"][0]["text"]
         if source == "cpms.orderDetail":
             assert "27.36" in answer["blocks"][0]["text"]

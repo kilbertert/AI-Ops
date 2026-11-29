@@ -205,7 +205,7 @@ def test_original_consumer_read_chain_and_media_use_exact_environment(central):
             agent_version_no=1,
             app_id="app-" + env,
             knowledge_base_ids=("library",),
-            callback_version=5,
+            callback_version=6,
             content_file="",
             environment=env,
             content_snapshot={
