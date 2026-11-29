@@ -707,3 +707,441 @@ step_failed() { exit 1; }
     assert calls.read_text().splitlines() == ["group", "owner"]
     assert ancestor.stat().st_mode & 0o777 == 0o700
     assert (backup / "refs").stat().st_mode & 0o777 == 0o777 & ~int(mask, 8)
+
+
+# --------------------------------------------------------------------------
+# Stage 4：在飞任务排空门（--force-drain / --rollback-to）与受控 OCI 切换模式
+# --------------------------------------------------------------------------
+
+VALID_OCI_IMAGE = (
+    "qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway"
+    "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+
+def _render_deploy_dry_run(*args: str, extra_env: dict[str, str] | None = None) -> tuple[int, str, str, str]:
+    """用 dev-host 替身运行 `deploy-41.sh --dry-run`，返回 (rc, stdout, stderr, remote_block)。"""
+    stub_dir = DEV_HOST_STUB_DIR
+    env = {
+        **os.environ,
+        "PATH": f"{stub_dir}:/home/claude/miniconda3/bin:{os.environ.get('PATH', '')}",
+        "DEV_HOST_REGISTRY": str(stub_dir / "hosts.toml"),
+    }
+    # 隔离调用方可能残留的排空环境变量，避免宿主机环境污染断言。
+    env.pop("FORCE_DRAIN", None)
+    env.pop("DRAIN_TIMEOUT_SEC", None)
+    if extra_env:
+        env.update(extra_env)
+    result = _run_bounded(
+        ["bash", str(DEPLOY_DIR / "deploy-41.sh"), *args, "--dry-run"],
+        cwd=REPO_ROOT,
+        timeout=300,
+        env=env,
+    )
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    block = ""
+    if result.returncode == 0:
+        lines = stdout.split("\n")
+        start = next(i for i, line in enumerate(lines) if line.startswith("dev-host exec"))
+        end = next(i for i, line in enumerate(lines) if "dry run 结束" in line)
+        block = "\n".join(lines[start + 1 : end])
+    return result.returncode, stdout, stderr, block
+
+
+def _assert_bash_parses(script_text: str) -> None:
+    checked = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["bash", "-n", "/dev/stdin"], input=script_text, capture_output=True, text=True, check=False
+    )
+    assert checked.returncode == 0, f"生成的远端块语法错误：{checked.stderr}"
+
+
+@pytest.mark.skipif(
+    not (DEV_HOST_STUB_DIR / "dev-host").is_file(),
+    reason="dev-host 替身缺失（tests/fixtures/dev-host-stub）",
+)
+def test_standard_commit_dry_run_includes_in_flight_drain_guard_and_parses() -> None:
+    """默认 `--commit` 必须在替换源码与重启服务前注入只读在飞排空门，且远端块通过 `bash -n`。"""
+    rc, stdout, stderr, block = _render_deploy_dry_run("--commit", "HEAD")
+    assert rc == 0, f"dry-run 失败：\n{stdout}\n{stderr}"
+    _assert_bash_parses(block)
+
+    assert "runuser -u aiops41 -- /opt/aiops-41/.venv/bin/python - 45 <<'PYDRAIN'" in block
+    assert "?mode=ro" in block
+    assert "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued', 'running')" in block
+    assert "SELECT COUNT(*) FROM async_jobs WHERE status IN ('queued', 'running')" in block
+    assert "in-flight-drain=refused" in block
+    assert block.index("PYDRAIN") < block.index("rsync -a --delete /tmp/sync-check/aiops_diagnostics/")
+    assert block.index("PYDRAIN") < block.index("systemctl restart aiops-gateway-41.service")
+
+    rc2, stdout2, stderr2, block2 = _render_deploy_dry_run(
+        "--commit", "HEAD", extra_env={"DRAIN_TIMEOUT_SEC": "12"}
+    )
+    assert rc2 == 0, f"自定义 DRAIN_TIMEOUT_SEC 失败：\n{stdout2}\n{stderr2}"
+    _assert_bash_parses(block2)
+    assert "runuser -u aiops41 -- /opt/aiops-41/.venv/bin/python - 12 <<'PYDRAIN'" in block2
+
+
+@pytest.mark.skipif(
+    not (DEV_HOST_STUB_DIR / "dev-host").is_file(),
+    reason="dev-host 替身缺失（tests/fixtures/dev-host-stub）",
+)
+@pytest.mark.parametrize(
+    ("cli_args", "extra_env", "expected_reason"),
+    [
+        (["--commit", "HEAD", "--force-drain"], {}, "force-drain"),
+        (["--commit", "HEAD"], {"FORCE_DRAIN": "1"}, "force-drain"),
+        (["--rollback-to", "HEAD"], {}, "rollback-to"),
+    ],
+)
+def test_force_drain_and_rollback_skip_in_flight_drain_guard(
+    cli_args: list[str], extra_env: dict[str, str], expected_reason: str
+) -> None:
+    """`--force-drain`、`FORCE_DRAIN=1` 与 `--rollback-to` 均跳过排空等待，远端块仍通过 `bash -n`。"""
+    rc, stdout, stderr, block = _render_deploy_dry_run(*cli_args, extra_env=extra_env)
+    assert rc == 0, f"dry-run 失败：\n{stdout}\n{stderr}"
+    _assert_bash_parses(block)
+
+    assert "PYDRAIN" not in block
+    assert "in-flight-drain=refused" not in block
+    assert f"in-flight-drain=skipped reason={expected_reason}" in block
+
+
+@pytest.mark.skipif(
+    not (DEV_HOST_STUB_DIR / "dev-host").is_file(),
+    reason="dev-host 替身缺失（tests/fixtures/dev-host-stub）",
+)
+def test_in_flight_drain_guard_executes_against_real_gateway_schema(tmp_path: Path) -> None:
+    """用 `gateway_schema.ensure()` 真表执行渲染后的排空块，校验放行、排空、超时拒绝与冷库放行。"""
+    import sqlite3
+    import threading
+    import time
+    from contextlib import closing
+
+    from aiops_diagnostics.gateway import gateway_schema
+
+    def _extract_drain_block(timeout_sec: int) -> str:
+        rc, stdout, stderr, block = _render_deploy_dry_run(
+            "--commit", "HEAD", extra_env={"DRAIN_TIMEOUT_SEC": str(timeout_sec)}
+        )
+        assert rc == 0, f"dry-run 失败：\n{stdout}\n{stderr}"
+        start = block.index("# 重启前在飞任务排空检查")
+        end = block.index("rsync -a --delete /tmp/sync-check/aiops_diagnostics/", start)
+        snippet = block[start:end]
+        snippet = snippet.replace(
+            "runuser -u aiops41 -- /opt/aiops-41/.venv/bin/python",
+            shlex.quote(sys.executable),
+        )
+        return snippet
+
+    def _run_drain(
+        snippet: str, *, env_file: Path, cleanup_target: Path, marker: Path
+    ) -> subprocess.CompletedProcess[str]:
+        tar_path = cleanup_target.parent / "fake.tar.gz"
+        tar_path.write_text("tar", encoding="utf-8")
+        cleanup_target.mkdir(parents=True, exist_ok=True)
+        patched = re.sub(
+            r"rm -rf /tmp/sync-check /tmp/aiops-sync-[0-9a-f]+\.tar\.gz",
+            f"rm -rf {shlex.quote(str(cleanup_target))} {shlex.quote(str(tar_path))}",
+            snippet,
+        )
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("AIOPS_")},
+            "AIOPS_GATEWAY_ENV_FILE": str(env_file),
+            "AIOPS_DRAIN_POLL_INTERVAL": "0.05",
+        }
+        return subprocess.run(  # noqa: S603 - fixed argv, no shell
+            ["bash", "-eu"],
+            input=f"mutate_rc=0\n{patched}\ntouch {shlex.quote(str(marker))}\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def _insert_agent_run(db: Path, run_id: str, state: str) -> None:
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_runs (
+                    run_id, scope_fingerprint, scope_json, order_no, operation,
+                    environment, app_id, agent_id, expected_node_id, state,
+                    gateway_version, created_at, expires_at
+                ) VALUES (?, 'fp', '{}', 'ORD-1', 'diag', '41', 'app1', 'agent1',
+                          'node1', ?, '1.0.0', '2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')
+                """,
+                (run_id, state),
+            )
+            conn.commit()
+
+    def _insert_async_job(db: Path, diag_id: str, status: str) -> None:
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                """
+                INSERT INTO async_jobs (
+                    diagnosis_id, scope_fingerprint, order_no, question, status,
+                    created_at, updated_at, deadline_at
+                ) VALUES (?, 'fp', 'ORD-1', 'q', ?, '2026-11-29T00:00:00Z',
+                          '2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')
+                """,
+                (diag_id, status),
+            )
+            conn.commit()
+
+    drain_zero = _extract_drain_block(0)
+
+    # 1) 真实 schema，仅终态记录 -> 立即放行且以只读模式打开（不额外生成 WAL/SHM）
+    db_idle = tmp_path / "idle" / "gateway.db"
+    gateway_schema.ensure(db_idle)
+    _insert_agent_run(db_idle, "run-done", "completed")
+    _insert_async_job(db_idle, "diag-done", "completed")
+    env_idle = tmp_path / "idle.env"
+    env_idle.write_text(f"AIOPS_GATEWAY_DATABASE_FILE={db_idle}\n", encoding="utf-8")
+    marker_idle = tmp_path / "idle-mutated"
+    res_idle = _run_drain(
+        drain_zero, env_file=env_idle, cleanup_target=tmp_path / "sync-idle", marker=marker_idle
+    )
+    assert res_idle.returncode == 0, res_idle.stdout + res_idle.stderr
+    assert "in-flight-drain=passed" in res_idle.stdout
+    assert marker_idle.exists()
+
+    # 2) 活跃 agent_runs（state='running'）超时 -> 拒绝，清理临时目录，绝不触碰生产
+    db_run = tmp_path / "active-run" / "gateway.db"
+    gateway_schema.ensure(db_run)
+    _insert_agent_run(db_run, "run-live", "running")
+    env_run = tmp_path / "run.env"
+    env_run.write_text(f"AIOPS_GATEWAY_DATABASE_FILE={db_run}\n", encoding="utf-8")
+    sync_run = tmp_path / "sync-run"
+    marker_run = tmp_path / "run-mutated"
+    res_run = _run_drain(drain_zero, env_file=env_run, cleanup_target=sync_run, marker=marker_run)
+    assert res_run.returncode == 1, res_run.stdout + res_run.stderr
+    assert "in-flight-drain=refused" in res_run.stdout
+    assert "agent_runs=1" in res_run.stdout
+    assert not marker_run.exists(), "排空拒绝后不应继续替换源码或重启服务"
+    assert not sync_run.exists(), "排空拒绝后应清理临时同步目录"
+
+    # 3) 活跃 async_jobs（status='queued'）超时 -> 拒绝
+    db_job = tmp_path / "active-job" / "gateway.db"
+    gateway_schema.ensure(db_job)
+    _insert_async_job(db_job, "diag-live", "queued")
+    env_job = tmp_path / "job.env"
+    env_job.write_text(f"AIOPS_GATEWAY_DATABASE_FILE={db_job}\n", encoding="utf-8")
+    marker_job = tmp_path / "job-mutated"
+    res_job = _run_drain(
+        drain_zero, env_file=env_job, cleanup_target=tmp_path / "sync-job", marker=marker_job
+    )
+    assert res_job.returncode == 1, res_job.stdout + res_job.stderr
+    assert "in-flight-drain=refused" in res_job.stdout
+    assert "async_jobs=1" in res_job.stdout
+    assert not marker_job.exists()
+
+    # 3b) 活跃 assistant_questions（status='running'）超时 -> 拒绝（防 QA_INTERRUPTED_BY_RESTART）
+    db_qa = tmp_path / "active-qa" / "gateway.db"
+    gateway_schema.ensure(db_qa)
+    with closing(sqlite3.connect(db_qa)) as conn:
+        conn.execute(
+            """
+            INSERT INTO assistant_questions (
+                qa_id, scope_fingerprint, question, status,
+                created_at, updated_at, deadline_at
+            ) VALUES ('qa-live', 'fp', 'q', 'running',
+                      '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')
+            """
+        )
+        conn.commit()
+    env_qa = tmp_path / "qa.env"
+    env_qa.write_text(f"AIOPS_GATEWAY_DATABASE_FILE={db_qa}\n", encoding="utf-8")
+    marker_qa = tmp_path / "qa-mutated"
+    res_qa = _run_drain(drain_zero, env_file=env_qa, cleanup_target=tmp_path / "sync-qa", marker=marker_qa)
+    assert res_qa.returncode == 1, res_qa.stdout + res_qa.stderr
+    assert "in-flight-drain=refused" in res_qa.stdout
+    assert "assistant_questions=1" in res_qa.stdout
+    assert not marker_qa.exists()
+
+    # 4) 轮询窗口内在飞任务收敛为终态 -> 排空成功并放行
+    drain_wait = _extract_drain_block(3)
+    db_conv = tmp_path / "converge" / "gateway.db"
+    gateway_schema.ensure(db_conv)
+    _insert_agent_run(db_conv, "run-draining", "issued")
+    env_conv = tmp_path / "conv.env"
+    env_conv.write_text(f"AIOPS_GATEWAY_DATABASE_FILE={db_conv}\n", encoding="utf-8")
+    marker_conv = tmp_path / "conv-mutated"
+
+    def _finish_soon() -> None:
+        time.sleep(0.15)
+        with closing(sqlite3.connect(db_conv)) as conn:
+            conn.execute("UPDATE agent_runs SET state = 'completed' WHERE run_id = 'run-draining'")
+            conn.commit()
+
+    worker = threading.Thread(target=_finish_soon, daemon=True)
+    worker.start()
+    res_conv = _run_drain(
+        drain_wait, env_file=env_conv, cleanup_target=tmp_path / "sync-conv", marker=marker_conv
+    )
+    worker.join(timeout=5)
+    assert res_conv.returncode == 0, res_conv.stdout + res_conv.stderr
+    assert "in-flight-drain=passed" in res_conv.stdout
+    assert marker_conv.exists()
+
+    # 5) 缺失数据库或空库缺表（冷初始化 / stub）-> 打印清晰信息并安全放行
+    env_missing = tmp_path / "missing.env"
+    env_missing.write_text(
+        f"AIOPS_GATEWAY_DATABASE_FILE={tmp_path / 'does-not-exist.db'}\n", encoding="utf-8"
+    )
+    marker_missing = tmp_path / "missing-mutated"
+    res_missing = _run_drain(
+        drain_zero, env_file=env_missing, cleanup_target=tmp_path / "sync-missing", marker=marker_missing
+    )
+    assert res_missing.returncode == 0, res_missing.stdout + res_missing.stderr
+    assert "reason=db-unreadable" in res_missing.stdout
+    assert marker_missing.exists()
+
+    db_empty = tmp_path / "empty.db"
+    with closing(sqlite3.connect(db_empty)) as conn:
+        conn.execute("CREATE TABLE unrelated (id INTEGER)")
+        conn.commit()
+    env_empty = tmp_path / "empty.env"
+    env_empty.write_text(f"AIOPS_GATEWAY_DATABASE_FILE={db_empty}\n", encoding="utf-8")
+    marker_empty = tmp_path / "empty-mutated"
+    res_empty = _run_drain(
+        drain_zero, env_file=env_empty, cleanup_target=tmp_path / "sync-empty", marker=marker_empty
+    )
+    assert res_empty.returncode == 0, res_empty.stdout + res_empty.stderr
+    assert "missing=agent_runs,async_jobs,assistant_questions" in res_empty.stdout
+    assert not Path(f"{db_empty}-wal").exists()
+    assert not Path(f"{db_empty}-shm").exists()
+    assert marker_empty.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        "",
+        "qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway:latest",
+        "qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway",
+        f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway:v1.0.0@sha256:{'a' * 64}",
+        "qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@sha256:0123456789abcdef",
+        f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@sha256:{'A' * 64}",
+        f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@sha256:{'a' * 64};id",
+        f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/$(id)/aiops-gateway@sha256:{'a' * 64}",
+        f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@sha256:{'a' * 64} --evil",
+        f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@sha256:{'a' * 64}\nid",
+        f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/../aiops-gateway@sha256:{'a' * 64}",
+        f"aiops-gateway@sha256:{'a' * 64}",
+    ],
+)
+def test_oci_image_rejects_invalid_and_injection_references(bad_ref: str) -> None:
+    """`--oci-image` 必须拒绝 `:latest`、缺 `@sha256`、大小写/长度非法以及空白/shell 元字符注入。"""
+    result = _run(DEPLOY_DIR / "deploy-41.sh", "--commit", "HEAD", "--oci-image", bad_ref, "--dry-run")
+    assert result.returncode != 0, f"非法镜像引用未被拒绝：{bad_ref!r}\n{result.stdout}"
+    assert "非法的 --oci-image" in result.stderr
+
+
+def test_oci_image_requires_commit_or_rollback_and_validates_drain_env() -> None:
+    """`--oci-image` 只能配合 `--commit` 或 `--rollback-to`，且排空环境变量必须合法。"""
+    only_oci = _run(DEPLOY_DIR / "deploy-41.sh", "--oci-image", VALID_OCI_IMAGE, "--dry-run")
+    assert only_oci.returncode != 0
+    assert "必须给 --commit" in only_oci.stderr
+
+    bad_timeout = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["bash", str(DEPLOY_DIR / "deploy-41.sh"), "--commit", "HEAD", "--dry-run"],
+        env={**os.environ, "DRAIN_TIMEOUT_SEC": "not-a-number"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_timeout.returncode != 0
+    assert "DRAIN_TIMEOUT_SEC" in bad_timeout.stderr
+
+    bad_force = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["bash", str(DEPLOY_DIR / "deploy-41.sh"), "--commit", "HEAD", "--dry-run"],
+        env={**os.environ, "FORCE_DRAIN": "yes"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_force.returncode != 0
+    assert "FORCE_DRAIN" in bad_force.stderr
+
+
+@pytest.mark.skipif(
+    not (DEV_HOST_STUB_DIR / "dev-host").is_file(),
+    reason="dev-host 替身缺失（tests/fixtures/dev-host-stub）",
+)
+def test_oci_image_dry_run_renders_valid_remote_block_without_tarball() -> None:
+    """合法 `--oci-image` 渲染独立 OCI 远端块：不上传 tarball、过 `bash -n`、含排空与回滚。"""
+    rc, stdout, stderr, block = _render_deploy_dry_run("--commit", "HEAD", "--oci-image", VALID_OCI_IMAGE)
+    assert rc == 0, f"OCI dry-run 失败：\n{stdout}\n{stderr}"
+    _assert_bash_parses(block)
+
+    assert "dev-host cp " not in stdout, "OCI 模式不应上传 src/ tarball"
+    assert f"OCI_IMAGE={VALID_OCI_IMAGE}" in stdout
+    assert "container.env" in stdout
+    assert "container.env.bak" in stdout
+
+    assert f"OCI_IMAGE='{VALID_OCI_IMAGE}'" in block
+    assert "docker pull" in block
+    assert "oci-version-check=passed" in block
+    assert "PYDRAIN" in block
+    assert "in-flight-drain=refused" in block
+    assert "container.env.bak" in block
+    assert block.count("health_version()") == 1
+    assert "mutate_rc" in block
+    assert "rollback=restored" in block
+    assert "rollback=also-failed" in block
+
+    # 带端口号的私有仓库同样接受并渲染合法远端块
+    with_port = f"registry.internal:5000/release/aiops-gateway@sha256:{'f' * 64}"
+    rc_port, stdout_port, stderr_port, block_port = _render_deploy_dry_run(
+        "--commit", "HEAD", "--oci-image", with_port
+    )
+    assert rc_port == 0, f"带端口 OCI dry-run 失败：\n{stdout_port}\n{stderr_port}"
+    _assert_bash_parses(block_port)
+    assert f"OCI_IMAGE='{with_port}'" in block_port
+
+    # OCI 模式 + --force-drain 与 --rollback-to 均跳过排空且通过 bash -n
+    for extra_args, reason in (
+        (["--commit", "HEAD", "--oci-image", VALID_OCI_IMAGE, "--force-drain"], "force-drain"),
+        (["--rollback-to", "HEAD", "--oci-image", VALID_OCI_IMAGE], "rollback-to"),
+    ):
+        rc2, stdout2, stderr2, block2 = _render_deploy_dry_run(*extra_args)
+        assert rc2 == 0, f"OCI {extra_args} 失败：\n{stdout2}\n{stderr2}"
+        _assert_bash_parses(block2)
+        assert "PYDRAIN" not in block2
+        assert f"in-flight-drain=skipped reason={reason}" in block2
+
+
+@pytest.mark.skipif(
+    not (DEV_HOST_STUB_DIR / "dev-host").is_file(),
+    reason="dev-host 替身缺失（tests/fixtures/dev-host-stub）",
+)
+def test_oci_container_env_writer_atomically_updates_image_ref(tmp_path: Path) -> None:
+    """从 OCI 渲染块抽取真实 `PYCTR` 脚本执行，验证原子更新 `IMAGE_REF` 且保留既有键。"""
+    rc, stdout, stderr, block = _render_deploy_dry_run("--commit", "HEAD", "--oci-image", VALID_OCI_IMAGE)
+    assert rc == 0, f"OCI dry-run 失败：\n{stdout}\n{stderr}"
+    match = re.search(r"<<'PYCTR'.*?\n(.*?)\nPYCTR\n", block, re.DOTALL)
+    assert match is not None, "OCI 远端块缺少 PYCTR heredoc"
+    pyctr = match.group(1)
+
+    env_path = tmp_path / "container.env"
+    env_path.write_text(
+        "ENV_NAME=41\nIMAGE_REF=old-registry/repo@sha256:old\nCUSTOM_FLAG=keep-me\nLOCAL_PORT=8788\n",
+        encoding="utf-8",
+    )
+    run = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [sys.executable, "-", str(env_path), VALID_OCI_IMAGE, "1001", "1001"],
+        input=pyctr,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    assert f"IMAGE_REF={VALID_OCI_IMAGE}" in lines
+    assert "CUSTOM_FLAG=keep-me" in lines
+    assert "RUN_UID=1001" in lines
+    assert "RUN_GID=1001" in lines
+    assert sum(1 for line in lines if line.startswith("IMAGE_REF=")) == 1
+    assert not (tmp_path / ".container.env.next").exists()
+    assert env_path.stat().st_mode & 0o777 == 0o644
