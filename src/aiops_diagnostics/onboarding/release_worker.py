@@ -636,7 +636,11 @@ def execute_environment_upgrade_job(
         return _fail(
             3,
             err_code,
-            {"rolled_back_automatically": "IN_FLIGHT_JOBS_ACTIVE" not in err_code},
+            {
+                "rolled_back_automatically": not any(
+                    marker in err_code for marker in ("IN_FLIGHT_JOBS_ACTIVE", "IN_FLIGHT_DRAIN_FAILED")
+                )
+            },
         )
     _update(3, "passed", "")
 

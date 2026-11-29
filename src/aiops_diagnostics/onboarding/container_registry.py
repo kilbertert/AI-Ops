@@ -206,7 +206,16 @@ def render_container_systemd_unit(env: str) -> str:
 
 
 def render_control_plane_systemd_unit(env: str = "41") -> str:
-    """生成控制面 Gateway（默认 41）同构平铺 OCI 容器 systemd unit（ADR-0382）。"""
+    """生成控制面 Gateway（默认 41）同构平铺 OCI 容器 systemd unit（ADR-0382）。
+
+    双平面运行边界：
+    - 容器内进程（`host_enrollment` / `wizard_runtime` / `remote_app_management`）所需的
+      `ssh` / `scp` / `ssh-keygen` / `ssh-keyscan` 由 `ops/environments/gateway/Dockerfile`
+      内置 `openssh-client` 提供，并由 `deploy/deploy-41.sh --oci-image` 切换前强制核验；
+      客户机主机登记与私钥目录随 `/var/lib/aiops-41:rw` 挂载进容器。
+    - 异步 `wizard_jobs` 执行器（`wizard_worker.py` / `dev-host`）运行在开发宿主
+      `aiops-admin environment-task-worker`，不进入服务宿主 `41` 容器。
+    """
     env_clean = env.strip().lower()
     if not _ENV_ID_RE.fullmatch(env_clean):
         raise ContainerRegistryRefused("ENVIRONMENT_WIZARD_INVALID")

@@ -28,6 +28,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONNOUSERSITE=1
 
+# 客户机 SSH 数据隧道（data/sources.py）与 41 控制面进程内客户主机登记/应用包发布
+# （host_enrollment.py / remote_app_management.py）均直接调用 OpenSSH 客户端原语。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN python -m venv /opt/aiops/venv
 
 # 第一层：锁定第三方依赖底座（uv.lock 不变时跨版本完全复用）

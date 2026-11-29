@@ -150,10 +150,36 @@ def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool
     return any(len(row) > 1 and row[1] == column for row in rows)
 
 
+_IN_FLIGHT_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("agent_runs", "state", "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued', 'running')"),
+    ("async_jobs", "status", "SELECT COUNT(*) FROM async_jobs WHERE status IN ('queued', 'running')"),
+    (
+        "assistant_questions",
+        "status",
+        "SELECT COUNT(*) FROM assistant_questions WHERE status IN ('queued', 'running')",
+    ),
+    (
+        "health_report_jobs",
+        "status",
+        "SELECT COUNT(*) FROM health_report_jobs WHERE status IN ('queued', 'running')",
+    ),
+)
+
+
+def _zero_in_flight_counts() -> dict[str, int]:
+    return {
+        "agent_runs": 0,
+        "async_jobs": 0,
+        "assistant_questions": 0,
+        "health_report_jobs": 0,
+        "total": 0,
+    }
+
+
 def _count_in_flight_jobs(db_path: Path) -> dict[str, int]:
-    """以只读 URI（?mode=ro）统计在飞诊断任务数；库或表缺失时安全返回 0，绝不写库。"""
+    """以只读 URI（?mode=ro）统计全部重启受影响在飞任务数；库或表缺失返回 0，锁冲突向上抛出。"""
     if not db_path.is_file():
-        return {"agent_runs": 0, "async_jobs": 0, "total": 0}
+        return _zero_in_flight_counts()
     wal_path = Path(f"{db_path}-wal")
     shm_path = Path(f"{db_path}-shm")
     # 当 -wal 与 -shm 均不存在（库已干净 checkpoint 且空闲）时附带 immutable=1，
@@ -169,28 +195,35 @@ def _count_in_flight_jobs(db_path: Path) -> dict[str, int]:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        agent_runs = 0
-        async_jobs = 0
-        if "agent_runs" in tables and _table_has_column(conn, "agent_runs", "state"):
-            row = conn.execute(
-                "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued', 'running')"
-            ).fetchone()
-            agent_runs = int(row[0]) if row else 0
-        if "async_jobs" in tables and _table_has_column(conn, "async_jobs", "status"):
-            row = conn.execute(
-                "SELECT COUNT(*) FROM async_jobs WHERE status IN ('queued', 'running')"
-            ).fetchone()
-            async_jobs = int(row[0]) if row else 0
-        return {
-            "agent_runs": agent_runs,
-            "async_jobs": async_jobs,
-            "total": agent_runs + async_jobs,
-        }
-    except sqlite3.OperationalError:
-        return {"agent_runs": 0, "async_jobs": 0, "total": 0}
+        counts = _zero_in_flight_counts()
+        for table, column, sql in _IN_FLIGHT_SPECS:
+            if table in tables and _table_has_column(conn, table, column):
+                try:
+                    row = conn.execute(sql).fetchone()
+                    counts[table] = int(row[0]) if row else 0
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc).lower():
+                        counts[table] = 0
+                    else:
+                        raise
+        counts["total"] = (
+            counts["agent_runs"]
+            + counts["async_jobs"]
+            + counts["assistant_questions"]
+            + counts["health_report_jobs"]
+        )
+        return counts
     finally:
         if conn is not None:
             conn.close()
+
+
+def _is_sqlite_busy_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg:
+        return True
+    code = getattr(exc, "sqlite_errorcode", 0)
+    return isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 def _wait_for_drain(
@@ -199,18 +232,30 @@ def _wait_for_drain(
     timeout_sec: float = 45.0,
     poll_interval: float = 1.0,
 ) -> dict[str, int]:
-    """在有界窗口内只读轮询等待在飞诊断任务归零，超时返回最后观测到的活跃任务计数。"""
+    """在有界窗口内只读轮询等待在飞任务归零；遇 SQLite 锁竞争在窗口内重试，超时 fail-closed。"""
     timeout = max(0.0, float(timeout_sec))
     interval = max(0.001, float(poll_interval))
     deadline = time.monotonic() + timeout
-    counts = _count_in_flight_jobs(db_path)
-    while counts["total"] > 0:
+    while True:
+        try:
+            counts = _count_in_flight_jobs(db_path)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "unable to open" in msg and not db_path.is_file():
+                return _zero_in_flight_counts()
+            if _is_sqlite_busy_error(exc):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("IN_FLIGHT_JOBS_ACTIVE:db_locked=1") from exc
+                time.sleep(min(interval, remaining))
+                continue
+            raise RuntimeError(f"IN_FLIGHT_DRAIN_FAILED:{exc}") from exc
+        if counts["total"] == 0:
+            return counts
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            break
+            return counts
         time.sleep(min(interval, remaining))
-        counts = _count_in_flight_jobs(db_path)
-    return counts
 
 
 def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
@@ -402,20 +447,32 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
     drain_timeout_sec = float(payload.get("drain_timeout_sec", 45))
     drain_poll_interval = float(payload.get("drain_poll_interval", 1.0))
 
+    def _abort_before_switch() -> None:
+        if nginx_changed and _restore_nginx_backup(bak_dir, env, api_domain):
+            nb = _nginx_bin()
+            subprocess.run([nb, "-t"], check=False)
+            subprocess.run([nb, "-s", "reload"], check=False)
+        shutil.rmtree(stage, ignore_errors=True)
+
     if not force_drain:
-        in_flight = _wait_for_drain(
-            _var_root(env) / "gateway" / "gateway.db",
-            timeout_sec=drain_timeout_sec,
-            poll_interval=drain_poll_interval,
-        )
-        if in_flight["total"] > 0:
-            if nginx_changed:
-                _restore_nginx_backup(bak_dir, env, api_domain)
-            shutil.rmtree(stage, ignore_errors=True)
-            raise RuntimeError(
-                f"IN_FLIGHT_JOBS_ACTIVE:agent_runs={in_flight['agent_runs']},"
-                f"async_jobs={in_flight['async_jobs']}"
+        try:
+            in_flight = _wait_for_drain(
+                _var_root(env) / "gateway" / "gateway.db",
+                timeout_sec=drain_timeout_sec,
+                poll_interval=drain_poll_interval,
             )
+        except RuntimeError:
+            _abort_before_switch()
+            raise
+        if in_flight["total"] > 0:
+            _abort_before_switch()
+            detail = (
+                f"IN_FLIGHT_JOBS_ACTIVE:agent_runs={in_flight['agent_runs']},"
+                + f"async_jobs={in_flight['async_jobs']},"
+                + f"assistant_questions={in_flight['assistant_questions']},"
+                + f"health_report_jobs={in_flight['health_report_jobs']}"
+            )
+            raise RuntimeError(detail)
 
     root = _opt_root(env)
     svc = f"aiops-access-{env}.service"

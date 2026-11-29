@@ -1267,14 +1267,21 @@ def test_host_release_agent_in_flight_drain_guard_and_force_drain(
     db_path = gw_dir / "gateway.db"
 
     # 1. 库文件不存在与空库缺表时安全返回 0 且绝不创建库/WAL/SHM
-    assert agent._count_in_flight_jobs(db_path) == {"agent_runs": 0, "async_jobs": 0, "total": 0}
+    zero_counts = {
+        "agent_runs": 0,
+        "async_jobs": 0,
+        "assistant_questions": 0,
+        "health_report_jobs": 0,
+        "total": 0,
+    }
+    assert agent._count_in_flight_jobs(db_path) == zero_counts
     assert not db_path.exists()
 
     empty_db = tmp_path / "empty.db"
     sqlite3.connect(empty_db).close()
-    assert agent._count_in_flight_jobs(empty_db) == {"agent_runs": 0, "async_jobs": 0, "total": 0}
+    assert agent._count_in_flight_jobs(empty_db) == zero_counts
 
-    # 2. 按真实 gateway_schema.ensure() 建库：agent_runs 用 state 列，async_jobs 用 status 列
+    # 2. 按真实 gateway_schema.ensure() 建库：agent_runs 用 state 列，其余 3 表用 status 列
     gateway_schema.ensure(db_path)
     init_conn = sqlite3.connect(db_path)
     try:
@@ -1285,10 +1292,10 @@ def test_host_release_agent_in_flight_drain_guard_and_force_drain(
         init_conn.close()
     # 空闲已 checkpoint 时只读探测必须返回 0 且不产生 WAL/SHM 侧文件
     assert sorted(p.name for p in gw_dir.iterdir()) == ["gateway.db"]
-    assert agent._count_in_flight_jobs(db_path) == {"agent_runs": 0, "async_jobs": 0, "total": 0}
+    assert agent._count_in_flight_jobs(db_path) == zero_counts
     assert sorted(p.name for p in gw_dir.iterdir()) == ["gateway.db"]
 
-    # 3. 写入真实在飞记录（含活跃写连接未 checkpoint WAL）：核对 agent_runs.state 与 async_jobs.status
+    # 3. 写入真实在飞记录（含活跃写连接未 checkpoint WAL）：核对全部 4 张重启敏感表
     live_writer = sqlite3.connect(db_path)
     try:
         _insert_agent_run(live_writer, "run_issued", "issued")
@@ -1296,7 +1303,13 @@ def test_host_release_agent_in_flight_drain_guard_and_force_drain(
         _insert_async_job(live_writer, "diag_queued", "queued")
         _insert_async_job(live_writer, "diag_active", "running")
         live_writer.commit()
-        assert agent._count_in_flight_jobs(db_path) == {"agent_runs": 2, "async_jobs": 2, "total": 4}
+        assert agent._count_in_flight_jobs(db_path) == {
+            "agent_runs": 2,
+            "async_jobs": 2,
+            "assistant_questions": 0,
+            "health_report_jobs": 0,
+            "total": 4,
+        }
     finally:
         live_writer.close()
 
@@ -1342,8 +1355,11 @@ def test_host_release_agent_in_flight_drain_guard_and_force_drain(
         agent, "_poll_health", lambda *_a, **_k: {"ok": True, "version": "1.43.23+bbbbbbbbbbbb"}
     )
 
-    # 4. 超时仍有活跃任务 -> 抛 IN_FLIGHT_JOBS_ACTIVE，不重启旧容器，恢复 Nginx 备份并清理 stage
-    with pytest.raises(RuntimeError, match=r"^IN_FLIGHT_JOBS_ACTIVE:agent_runs=2,async_jobs=2$"):
+    # 4. 超时仍有活跃任务 -> 抛 IN_FLIGHT_JOBS_ACTIVE，不重启旧容器，恢复并 reload Nginx 备份且清理 stage
+    with pytest.raises(
+        RuntimeError,
+        match=r"^IN_FLIGHT_JOBS_ACTIVE:agent_runs=2,async_jobs=2,assistant_questions=0,health_report_jobs=0$",
+    ):
         agent.cmd_switch(
             {
                 "env": env,
@@ -1365,8 +1381,8 @@ def test_host_release_agent_in_flight_drain_guard_and_force_drain(
                 "drain_poll_interval": 0.01,
             }
         )
-    assert not any(cmd[:2] == ["systemctl", "restart"] for cmd in recorded_cmds)
-    assert recorded_cmds == []
+    assert not any(cmd[0] == "systemctl" for cmd in recorded_cmds)
+    assert any(cmd[-2:] == ["-s", "reload"] for cmd in recorded_cmds)
     assert (opt_root / "container.env").read_text(encoding="utf-8") == old_ctr_env
     assert (systemd_dir / f"aiops-access-{env}.service").read_text(encoding="utf-8") == old_unit
     assert json.loads((opt_root / "installed.json").read_text(encoding="utf-8"))["image_ref"] == old_ref
@@ -1388,7 +1404,7 @@ def test_host_release_agent_in_flight_drain_guard_and_force_drain(
     finisher.start()
     drained = agent._wait_for_drain(db_path, timeout_sec=2.0, poll_interval=0.01)
     finisher.join(timeout=2.0)
-    assert drained == {"agent_runs": 0, "async_jobs": 0, "total": 0}
+    assert drained == zero_counts
 
     # 6. 0 活跃时正常放行切换
     stage_ok = tmp_path / "stage_ok"
@@ -1630,3 +1646,164 @@ def test_execute_environment_upgrade_forwards_force_drain_and_timeout(
     assert len(captured_switch_payloads) == 1
     assert captured_switch_payloads[0]["payload"]["force_drain"] is True
     assert captured_switch_payloads[0]["payload"]["drain_timeout_sec"] == 120
+
+
+def test_host_release_agent_drain_covers_assistant_questions_health_jobs_and_sqlite_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """排空覆盖 assistant_questions 与 health_report_jobs，且 SQLite 锁竞争必须重试/超时拒切。"""
+    import sqlite3
+
+    from aiops_diagnostics.gateway import gateway_schema
+    from aiops_diagnostics.onboarding import host_release_agent as agent
+
+    opt_base = tmp_path / "opt"
+    etc_base = tmp_path / "etc"
+    var_base = tmp_path / "var"
+    systemd_dir = tmp_path / "systemd"
+    nginx_ext = tmp_path / "nginx_ext"
+    monkeypatch.setattr(agent, "OPT_BASE", opt_base)
+    monkeypatch.setattr(agent, "ETC_BASE", etc_base)
+    monkeypatch.setattr(agent, "VAR_BASE", var_base)
+    monkeypatch.setattr(agent, "SYSTEMD_DIR", systemd_dir)
+    monkeypatch.setattr(agent, "NGINX_VHOST_EXT_BASE", nginx_ext)
+
+    env = "jiejia"
+    opt_root = opt_base / f"aiops-access-{env}"
+    gw_dir = var_base / f"aiops-access-{env}" / "gateway"
+    for d in (opt_root, etc_base / f"aiops-access-{env}", gw_dir, systemd_dir):
+        d.mkdir(parents=True)
+    db_path = gw_dir / "gateway.db"
+    gateway_schema.ensure(db_path)
+
+    # 1. 仅存在活跃 assistant_questions -> 必须阻断切换
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO assistant_questions (
+                qa_id, scope_fingerprint, question, status,
+                created_at, updated_at, deadline_at
+            ) VALUES ('qa-1', 'fp', 'q', 'running',
+                      '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')
+            """
+        )
+        conn.commit()
+    assert agent._count_in_flight_jobs(db_path) == {
+        "agent_runs": 0,
+        "async_jobs": 0,
+        "assistant_questions": 1,
+        "health_report_jobs": 0,
+        "total": 1,
+    }
+
+    # 2. 结清 assistant_questions 后仅存在活跃 health_report_jobs -> 同样阻断切换
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE assistant_questions SET status = 'completed'")
+        conn.execute(
+            """
+            INSERT INTO health_report_jobs (
+                job_id, scope_fingerprint, order_no, rule_version, status,
+                created_at, updated_at, deadline_at
+            ) VALUES ('hr-1', 'fp', 'ORD-1', 'v1', 'queued',
+                      '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')
+            """
+        )
+        conn.commit()
+    assert agent._count_in_flight_jobs(db_path) == {
+        "agent_runs": 0,
+        "async_jobs": 0,
+        "assistant_questions": 0,
+        "health_report_jobs": 1,
+        "total": 1,
+    }
+
+    recorded_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        agent.subprocess,
+        "run",
+        lambda cmd, *_a, **_k: recorded_cmds.append(list(cmd)) or SimpleNamespace(returncode=0),
+    )
+    stage_hr = tmp_path / "stage_hr"
+    stage_hr.mkdir()
+    new_digest = "sha256:" + "44" * 32
+    new_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{new_digest}"
+    with pytest.raises(
+        RuntimeError,
+        match=r"^IN_FLIGHT_JOBS_ACTIVE:agent_runs=0,async_jobs=0,assistant_questions=0,health_report_jobs=1$",
+    ):
+        agent.cmd_switch(
+            {
+                "env": env,
+                "port": 8788,
+                "stage_dir": str(stage_hr),
+                "bak_dir": str(tmp_path / "bak_hr"),
+                "api_domain": "",
+                "target_ver": "1.43.25+dddddddddddd",
+                "target_rev": "d" * 40,
+                "target_tag": "v1.43.25",
+                "image_ref": new_ref,
+                "image_digest": new_digest,
+                "run_uid": 996,
+                "run_gid": 986,
+                "nginx_changed": False,
+                "pre_hashes": {},
+                "drain_timeout_sec": 0.02,
+                "drain_poll_interval": 0.01,
+            }
+        )
+    assert recorded_cmds == []
+    assert not stage_hr.exists()
+
+    # 3. 结清所有作业，模拟 SQLite 瞬时锁后释放 -> 窗口内重试成功
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE health_report_jobs SET status = 'completed'")
+        conn.commit()
+    real_count = agent._count_in_flight_jobs
+    attempts = {"n": 0}
+
+    def _transient_lock(path: Path) -> dict[str, int]:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return real_count(path)
+
+    monkeypatch.setattr(agent, "_count_in_flight_jobs", _transient_lock)
+    res_retry = agent._wait_for_drain(db_path, timeout_sec=1.0, poll_interval=0.01)
+    assert res_retry["total"] == 0
+    assert attempts["n"] == 3
+
+    # 4. 持续锁超时 -> 绝不静默归零，抛 IN_FLIGHT_JOBS_ACTIVE:db_locked=1 且零 systemctl restart
+    monkeypatch.setattr(
+        agent,
+        "_count_in_flight_jobs",
+        lambda _p: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+    )
+    stage_lock = tmp_path / "stage_lock"
+    stage_lock.mkdir()
+    with pytest.raises(RuntimeError, match=r"^IN_FLIGHT_JOBS_ACTIVE:db_locked=1$"):
+        agent.cmd_switch(
+            {
+                "env": env,
+                "port": 8788,
+                "stage_dir": str(stage_lock),
+                "bak_dir": str(tmp_path / "bak_lock"),
+                "api_domain": "",
+                "target_ver": "1.43.25+dddddddddddd",
+                "target_rev": "d" * 40,
+                "target_tag": "v1.43.25",
+                "image_ref": new_ref,
+                "image_digest": new_digest,
+                "run_uid": 996,
+                "run_gid": 986,
+                "nginx_changed": False,
+                "pre_hashes": {},
+                "drain_timeout_sec": 0.03,
+                "drain_poll_interval": 0.01,
+            }
+        )
+    assert recorded_cmds == []
+    assert not stage_lock.exists()
+
+    # 5. Gateway OCI Dockerfile 必须内置 openssh-client 支撑 41 进程内 SSH 与客户机隧道
+    dockerfile_text = (REPO_ROOT / "ops/environments/gateway/Dockerfile").read_text(encoding="utf-8")
+    assert "openssh-client" in dockerfile_text

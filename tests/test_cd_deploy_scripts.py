@@ -959,6 +959,29 @@ def test_in_flight_drain_guard_executes_against_real_gateway_schema(tmp_path: Pa
     assert "assistant_questions=1" in res_qa.stdout
     assert not marker_qa.exists()
 
+    # 3c) 活跃 health_report_jobs（status='queued'）超时 -> 拒绝
+    db_hr = tmp_path / "active-hr" / "gateway.db"
+    gateway_schema.ensure(db_hr)
+    with closing(sqlite3.connect(db_hr)) as conn:
+        conn.execute(
+            """
+            INSERT INTO health_report_jobs (
+                job_id, scope_fingerprint, order_no, rule_version, status,
+                created_at, updated_at, deadline_at
+            ) VALUES ('hr-live', 'fp', 'ORD-1', 'v1', 'queued',
+                      '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')
+            """
+        )
+        conn.commit()
+    env_hr = tmp_path / "hr.env"
+    env_hr.write_text(f"AIOPS_GATEWAY_DATABASE_FILE={db_hr}\n", encoding="utf-8")
+    marker_hr = tmp_path / "hr-mutated"
+    res_hr = _run_drain(drain_zero, env_file=env_hr, cleanup_target=tmp_path / "sync-hr", marker=marker_hr)
+    assert res_hr.returncode == 1, res_hr.stdout + res_hr.stderr
+    assert "in-flight-drain=refused" in res_hr.stdout
+    assert "health_report_jobs=1" in res_hr.stdout
+    assert not marker_hr.exists()
+
     # 4) 轮询窗口内在飞任务收敛为终态 -> 排空成功并放行
     drain_wait = _extract_drain_block(3)
     db_conv = tmp_path / "converge" / "gateway.db"
@@ -1008,7 +1031,7 @@ def test_in_flight_drain_guard_executes_against_real_gateway_schema(tmp_path: Pa
         drain_zero, env_file=env_empty, cleanup_target=tmp_path / "sync-empty", marker=marker_empty
     )
     assert res_empty.returncode == 0, res_empty.stdout + res_empty.stderr
-    assert "missing=agent_runs,async_jobs,assistant_questions" in res_empty.stdout
+    assert "missing=agent_runs,async_jobs,assistant_questions,health_report_jobs" in res_empty.stdout
     assert not Path(f"{db_empty}-wal").exists()
     assert not Path(f"{db_empty}-shm").exists()
     assert marker_empty.exists()
@@ -1083,6 +1106,10 @@ def test_oci_image_dry_run_renders_valid_remote_block_without_tarball() -> None:
     assert f"OCI_IMAGE='{VALID_OCI_IMAGE}'" in block
     assert "docker pull" in block
     assert "oci-version-check=passed" in block
+    assert "oci-runtime-deps=passed" in block
+    assert "oci-runtime-deps=refused" in block
+    for ssh_bin in ("ssh", "scp", "ssh-keygen", "ssh-keyscan"):
+        assert f'"{ssh_bin}"' in block
     assert "PYDRAIN" in block
     assert "in-flight-drain=refused" in block
     assert "container.env.bak" in block

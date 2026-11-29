@@ -32,6 +32,7 @@
 
 - **切换与退役两步分离**：在独立受控运维窗口完成 `41` 宿主机 OCI 切换并稳定运行之前，日常发布**继续沿用默认 `deploy/deploy-41.sh --commit <sha>`（`src/` 同步模式）**，`.github/workflows/cd.yml` 作业拓扑保持零改动；待 OCI 模式验证稳定后再另立 PR 退役旧 `src/` 同步路径。
 - **网页控制台永远禁止 `41` 自升级/回滚**：`/aiops/environments` 与 `wizard_dispatch.py` 对 `environment == "41"` 永久返回 `ENVIRONMENT_CONTROL_PLANE_USE_CD` 硬拒，防止控制面重启自身触发自举死锁。`41` 的部署、OCI 切换与回滚一律只能经外部 `cd.yml` 或人工授权调用 `deploy/deploy-41.sh`（经 `dev-host` 产物身份门禁）执行。
+- **双平面执行依赖边界**：`ops/environments/gateway/Dockerfile` 已在基础层内置 `openssh-client`（`ssh` / `scp` / `ssh-keygen` / `ssh-keyscan`），供 `41` 进程内客户主机登记、发现与远程应用发布（`host_enrollment` / `remote_app_management`）及客户机 SSH 隧道使用，且 `deploy/deploy-41.sh --oci-image` 会在切换前于只读隔离容器内强制校验上述二进制存在；异步 `wizard_jobs` 执行器（`wizard_worker.py` / `dev-host`）运行在开发宿主 `aiops-admin environment-task-worker`，不部署于服务宿主 `41`。
 
 ### 分步切换规程
 
@@ -51,7 +52,7 @@
 3. **运维窗口一次性落盘宿主机容器单元（保留旧 venv 以便随时回退）**：
    在 `41` 宿主机备份既有 `/etc/systemd/system/aiops-gateway-41.service`，**保留 `/opt/aiops-41/.venv` 与 `/opt/aiops-41/src` 不删除**；按 `render_control_plane_systemd_unit("41")` 写入容器版单元并准备不含明文密钥的 `/opt/aiops-41/container.env`（含 `IMAGE_REF`、`RUN_UID`、`RUN_GID` 等运行参数），执行 `systemctl daemon-reload`。
 4. **执行受控 OCI 切换（默认启用在飞优雅排空）**：
-   去掉 `--dry-run` 执行 `deploy/deploy-41.sh --commit <完整SHA> --oci-image <repo>@sha256:<64hex>`。脚本跳过 `src/` tarball 上传，在远端依次拉取不可变镜像、验证镜像内 `__version__`、以服务身份只读打开 `file:<db>?mode=ro` 等待 `agent_runs.state IN ('issued', 'running')` 与 `async_jobs.status IN ('queued', 'running')` 排空（默认上限 `DRAIN_TIMEOUT_SEC=45` 秒；超时输出 `in-flight-drain=refused` 干净中止、不改写 `container.env` 也不中断旧服务；经业务确认需强制立即切换时可显式传 `--force-drain` 或设 `FORCE_DRAIN=1`）、原子备份并替换 `/opt/aiops-41/container.env`、重启服务并核验 `/health`。自检失败时自动还原 `container.env.bak` 并重启旧镜像。
+   去掉 `--dry-run` 执行 `deploy/deploy-41.sh --commit <完整SHA> --oci-image <repo>@sha256:<64hex>`。脚本跳过 `src/` tarball 上传，在远端依次拉取不可变镜像、验证镜像内 `__version__` 与 `openssh-client`（`ssh`/`scp`/`ssh-keygen`/`ssh-keyscan`）、以服务身份只读打开 `file:<db>?mode=ro` 等待 4 张重启敏感表（`agent_runs.state`、`async_jobs.status`、`assistant_questions.status`、`health_report_jobs.status`）排空（默认上限 `DRAIN_TIMEOUT_SEC=45` 秒；超时输出 `in-flight-drain=refused` 干净中止、不改写 `container.env` 也不中断旧服务；经业务确认需强制立即切换时可显式传 `--force-drain` 或设 `FORCE_DRAIN=1`）、原子备份并替换 `/opt/aiops-41/container.env`、重启服务并核验 `/health`。自检失败时自动还原 `container.env.bak` 并重启旧镜像。
 
 ### 回滚边界
 

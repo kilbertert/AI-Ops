@@ -638,6 +638,7 @@ QUERIES = (
     ("agent_runs", "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued', 'running')"),
     ("async_jobs", "SELECT COUNT(*) FROM async_jobs WHERE status IN ('queued', 'running')"),
     ("assistant_questions", "SELECT COUNT(*) FROM assistant_questions WHERE status IN ('queued', 'running')"),
+    ("health_report_jobs", "SELECT COUNT(*) FROM health_report_jobs WHERE status IN ('queued', 'running')"),
 )
 
 
@@ -691,7 +692,8 @@ def main() -> int:
             print(
                 f"in-flight-drain=ready agent_runs={counts['agent_runs']} "
                 f"async_jobs={counts['async_jobs']} "
-                f"assistant_questions={counts['assistant_questions']}{suffix}"
+                f"assistant_questions={counts['assistant_questions']} "
+                f"health_report_jobs={counts['health_report_jobs']}{suffix}"
             )
             return 0
         remaining = deadline - time.monotonic()
@@ -700,6 +702,7 @@ def main() -> int:
                 f"in-flight-drain=timeout agent_runs={counts['agent_runs']} "
                 f"async_jobs={counts['async_jobs']} "
                 f"assistant_questions={counts['assistant_questions']} "
+                f"health_report_jobs={counts['health_report_jobs']} "
                 f"timeout_sec={timeout_sec:g}"
             )
             return 1
@@ -1018,7 +1021,7 @@ else
   exit 1
 fi
 
-# 2) 非 root 只读隔离容器验证镜像内 __version__ 与目标 commit 一致
+# 2) 非 root 只读隔离容器验证镜像内 __version__ 与控制面 OpenSSH 运行依赖（ssh/scp/ssh-keygen/ssh-keyscan）
 RUN_UID=\$(id -u aiops41)
 RUN_GID=\$(id -g aiops41)
 if SMOKED_RAW=\$(docker run --rm --network none --read-only \
@@ -1028,15 +1031,17 @@ if SMOKED_RAW=\$(docker run --rm --network none --read-only \
   --cap-drop ALL \
   --entrypoint /opt/aiops/venv/bin/python \
   "\$OCI_IMAGE" \
-  -c 'import aiops_diagnostics; print(aiops_diagnostics.__version__)'); then
+  -c 'import shutil, sys, aiops_diagnostics; missing = [b for b in ("ssh", "scp", "ssh-keygen", "ssh-keyscan") if not shutil.which(b)]; sys.exit("missing-bins:" + ",".join(missing)) if missing else print(aiops_diagnostics.__version__)'); then
   SMOKED_VERSION=\$(printf '%s\n' "\$SMOKED_RAW" | tail -1 | tr -d '[:space:]')
 else
   SMOKED_VERSION=""
 fi
 if [ "\$SMOKED_VERSION" = "\$EXPECT_VERSION" ]; then
   echo "oci-version-check=passed version=\$SMOKED_VERSION"
+  echo "oci-runtime-deps=passed"
 else
   echo "oci-version-check=refused expected=\$EXPECT_VERSION actual=\$SMOKED_VERSION"
+  echo "oci-runtime-deps=refused"
   exit 1
 fi
 
