@@ -34,13 +34,49 @@ def test_pending_tools_and_unverified_links_still_refuse_delivery():
 
 
 def test_preview_keeps_complete_natural_answer():
-    from dify_console_bridge.bridge import _trial_report_text
+    import json
+    from types import SimpleNamespace
 
-    text = "来源记录说明\n" * 500 + "订单费用记录4.62，支付金额记录4.71。"
-    assert (
-        _trial_report_text({"result": {"report": {"callback_version": 6, "summary": text}}}, "completed")
-        == text
-    )
+    from dify_console_bridge import bridge, self_service_bridge
+
+    text = "来源记录说明\n" * 700 + "订单费用记录4.62，支付金额记录4.71。"
+    assert len(text) > 4000
+    expected = {
+        "trial_id": "tr_" + "a" * 32,
+        "status": "completed",
+        "result": {"report": {"callback_version": 6, "summary": text}},
+    }
+    sent: list[tuple[int, dict]] = []
+    app_id = "11111111-2222-4333-8444-555555555555"
+    orig_request = bridge._request
+    orig_verify = self_service_bridge._verify_browser_session
+    try:
+        self_service_bridge._verify_browser_session = lambda _h: SimpleNamespace(
+            access_token="sess", dify_headers=lambda: {}
+        )
+        bridge._request = lambda *a, **kw: (200, expected)
+        handler = SimpleNamespace(
+            settings=SimpleNamespace(
+                login_proxy_url="http://login.local",
+                gateway_base_url="http://gw.local",
+                publish_key="pub",
+                trial_key="tri",
+            ),
+            _verified_login_identity={"allowed": True, "business_admitted": True},
+            _read_bounded_json=lambda _lim, _keys: {
+                "action": "trial-result",
+                "app_id": app_id,
+                "trial_id": expected["trial_id"],
+            },
+            _json=lambda status, body: sent.append((status, body)),
+        )
+        self_service_bridge.handle(handler)
+    finally:
+        bridge._request = orig_request
+        self_service_bridge._verify_browser_session = orig_verify
+    assert len(sent) == 1
+    assert sent[0][0] == 200
+    assert json.loads(json.dumps(sent[0][1]))["result"]["report"]["summary"] == text
 
 
 def test_existing_danger_guidance_and_official_contact_remain_available():
