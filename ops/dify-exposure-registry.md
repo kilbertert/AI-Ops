@@ -26,12 +26,7 @@
 | **试运行（提交）** | `/v1/dify/trial` | POST | **独立**共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_TRIAL_API_KEY`） | 拿一份**草稿**（方法论提示词 + 工具白名单）在一张订单上跑一次真实 harness（#772 F / #781）。范围**不来自请求**：订单可见性由服务端配置的 `dify_trial_debug_tenant` 决定，判据是 `order_visibility` 的共享租户规则（与订单读取面同一条）。**不产生智能体版本、不写注册表、不改任何生产路由**；超出预算时结果标为未完成。它触发一次真实模型执行，所以钥匙必须与其余每一把都不同 |
 | **试运行（读结果）** | `/v1/dify/trial/{trial_id}` | GET | **独立**共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_TRIAL_API_KEY`） | 读一次试运行的状态与结果：诊断报告、证据编号、被白名单挡掉的工具、数据源失败。只读；`trial_id` 不认识即 404 |
 | **管家试用（取消）** | `/v1/dify/trial/{trial_id}/cancel` | POST | 独立 trial 凭据 + 原公司登录会话 | 核对当前主体、范围、应用与 trial 标记后取消该任务；不可取消正式任务；不接受浏览器自报身份 |
-| **运营自助发布** | `/v1/dify/publish` | POST | **独立**共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY`） | 运营改完 Dify 正文之后**自己**触发的那一步（#577）：把这个 app 的**当前内容**过一遍我方发布门，冻结成新的已发布版本。请求体**只有一个 `app_id`**，租户/agent 名/类型/契约/知识库全部来自运行时注册表 ⇒ 能做的就是"重新发布一个**已声明**绑定的**当前**内容"。见下「**为什么这里有一个写端点**」 |
-| **恢复历史版** | `/v1/dify/restore` | POST | **独立**共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY`，与发布/撤回同一把） | 把正式指针推回一个**已验证的历史版本**：从不可变 `agent_versions` 快照取 `workflow_id`，用该 id 导出并**逐字核对**内容与快照一致，不成立就 409。请求体是 `app_id` + `version_no`（`extra="forbid"`）。**不接受**任意 workflow/租户/凭据；恢复 ≠ "再发一次当前草稿" |
-| **版本列表** | `/v1/dify/versions` | POST | 同上 | 列出这个 app **可恢复**的版本号（只列快照里 `app_id` 与 `workspace_id` 都对得上的）。它让运营在界面上看见"能回到哪一版"，不是"最新是哪一版" |
-| **撤回** | `/v1/dify/retract` | POST | **独立**共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY`，与发布同一把） | 运营撤回这一版：停止对**新请求**与**尚未放行结果**的交付。请求体同样只有一个 `app_id`。三件事必须同时成立：管理行改成 `retracted`（**不删行** —— 删行会让请求掉回直读，那是冒充停用）、在飞运行被收敛（本地终态 + 撤销取数凭据 + 请求 Dify stop）、历史与在飞正文不再交付（回读守卫发现当前绑定不再指向签发时那一版）。**不自动恢复任何旧版**：恢复是另一次显式发布。已发出的数据不承诺追回 |
 | **工作区查询（内部，非 Dify）** | `/v1/dify/workspace` | GET | **网关自己的内部令牌**（`X-Internal-Token` + `X-Request-Timestamp`，HMAC，`AIOPS_GATEWAY_INTERNAL_TOKEN_SECRET`） | 回答"这个租户在本环境里的 workspace 是哪一个"（#879 / ADR-0059）。**调用方是我们自己的另外两个进程**（登录代理、发布桥），不是 Dify —— 它登记在这里，是因为 CI 的判据按 `/v1/dify/` 前缀取集合，不登记等于在这条判据里开一个洞。Dify 拿不到这把令牌，所以它**不**扩大 Dify 的可达面；输出也只有一个 UUID，拿到它还得有 `ADMIN_API_KEY` |
-
 | 业务环境目录 | `/v1/dify/management/environments` | GET | 发布服务key＋正常公司会话＋显式环境授权 | 仅返回获授权环境与已登记租户，不返回连接/配置/授权主体 |
 | 环境连接草稿目录 | `/v1/dify/management/environment-drafts` | GET | 发布服务key＋活动公司会话＋显式目录授权 | 返回获授权连接草稿、生效摘要与只读运行总览，不返回配置路径/管理员/秘密正文 |
 | 环境运行只读总览 | `/v1/dify/management/environment-overview` | GET | 发布服务key＋活动公司会话＋显式目录授权 | 仅读本地账本返回获授权环境的租户工作区/双端应用/知识授权/能力验证与节点状态（控制环境实时心跳、远端任务点时回执），不发起远端探测、不返回配置路径/管理员/凭据正文 |
@@ -52,42 +47,30 @@
 | 发布当前管家 | `/v1/dify/management/publish` | POST | 同上，app归属与草稿摘要/revision | 冻结当前保存草稿；原子推进路由与来源登记 |
 | 管家历史版本 | `/v1/dify/management/versions` | POST | 同上，app归属 | 只列当前应用的版本 |
 | 撤回或恢复管家 | `/v1/dify/management/version` | POST | 同上，版本归属与revision | 显式变更当前正式指针，保留历史与审计 |
+| 管理工作区授权 | `/v1/dify/management/workspace` | POST | 发布服务key＋正常公司Dify会话 | 本租户或平台授权客户范围 |
+| 平台当前账号加入工作区 | `/v1/dify/management/workspace/member` | POST | 同上，另回查登录映射与平台目录 | 仅当前验证账号，原生editor成员关系 |
 
-**以上为现役适配面和新增受控管理面。** PRD #577 说集合"至少包含知识检索适配路由，以及智能体运行所需的只读工具
+**以上为现役适配面和受控管理面（共 28 条）。** PRD #577 说集合"至少包含知识检索适配路由，以及智能体运行所需的只读工具
 端点"。第二类**今天一个都还没有**：智能体的运行在我们侧（那是 PRD 的核心边界），Dify 侧
 只负责编排与调试预览；预览要打公司数据需要一条**专门的调试身份**（#586），而那条身份还不
 存在。所以给 Dify 的只有这几跳。
-**新增任何面向 Dify 的端点，必须同时加进这张表** —— CI 会拦漏登记的那次。
+**新增或退役任何面向 Dify 的端点，必须同时更新这张表** —— CI 会拦漏登记或残留已删端点的提交。
 
-### 为什么这里有一个**写**端点（这是一个显式例外，不是把定义放宽）
+### 为什么受控管理面包含配置写入端点（显式例外，不放宽只读业务边界）
 
-本节原来写着「任何会改生产数据的端点都不得进这张表」。第二行**确实**会改状态，
-所以必须把它论证清楚，而不是把"写"重新定义成别的词：
+本节原来写着「任何会改生产数据的端点都不得进这张表」。早期 [ADR-0018](../docs/adr/0018-operator-publish-route-shared-key.md) 曾以独立共享密钥开放 `/v1/dify/{publish,restore,versions,retract}`；随着受控管理面稳定运行，上述 4 条旧单密钥写端点（及 `/v1/operator/publish`）已由 **[ADR-0375](../docs/adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) 正式退役**（2026-11-29）。
 
-- **它改的不是生产业务数据，是我们自己的智能体配置。** 它不碰充电库、不碰任何订单/
-  用户/TDengine 数据，也不执行任何公司侧写操作。它写的是 `gateway.db` 里一个 agent
-  的**新版本行**（`agent_versions`）——与 `/v1/agents/{id}/publish`、`aiops admin
-  reconcile`、`aiops-admin sync-from-dify` **同一条**生产发布路径、同一道发布门。
-- **它的爆炸半径恰好等于已声明的绑定集合。** 请求体只有一个 `app_id`（模型是
-  `extra="forbid"`，多一个字段就是 400）；租户、agent 名、类型、输出契约、知识库绑定
-  全部从 `dify_app_registry` 读 —— 那是 `[[dify_apps]]` 收敛出来的。所以拿到这把钥匙的人
-  **不能**：加一个绑定、改一条路由、换一个类型、挂一个知识库、注入任意正文。
-- **最坏情况是 no-op。** 重复发布**内容没变**的绑定什么都不写（sync 先与已发布快照
-  逐字比较），所以"最坏"收敛成"什么都没发生"。
-- **它没用用户凭据。** 挂在这条路由上的是一把**独立**的共享密钥，且**必须**独立：
-  与 `DIFY_KNOWLEDGE_API_KEY` 同值会让"能读知识库"等于"能发布"；与
-  `DIFY_CONSOLE_API_KEY` 同值会把服务端凭据交到触发方手里。
+当前表中保留的 `/v1/dify/management/*` 发布/版本/知识授权/环境草稿写端点属于**有界显式例外**，不放宽「禁止改生产业务数据」的红线：
 
-**为什么不能用用户 JWT（哪怕是 operator 的）**：本部署是 company-parity 模式
-（`AIOPS_GATEWAY_COMPANY_TRUST_PAYLOAD` 未设 ⇒ 不验签）。41 实测（该路由退役前）：
-一个**用编造密钥签名**的令牌打 `/v1/standard/diagnoses` 得到的是 `404 ORDER_NOT_FOUND`
-—— 它**穿过了鉴权层**（不是 401）。拿这样的凭据当发布授权，等于没有授权。
-
-**这个例外的完整论证（含被否掉的四种替代形态）记在 ADR-0018**。
-
-**为什么不做成定时器**：Dify 的 chat app **没有草稿区**（`export_dsl` 读
-`app.app_model_config_id` 这个单指针，保存即覆盖）。定时拉取会把运营**打字打到一半**的
-正文推给真实用户。人来触发是唯一诚实的"我改完了"信号。
+- **它们改的不是生产业务数据，而是 AI-Ops 自身的智能体配置与运行目录。** 不碰充电库、不碰任何订单/
+  用户/TDengine 数据，也不执行任何公司侧业务写操作。发布与回滚写的是受管环境 `gateway.db` 里的
+  `agent_versions` 与 `chat_route_bindings`（带 `revision` 乐观锁），走同一道发布门与审计账本。
+- **双重身份与最小作用域强校验。** 不再接受单把静态共享密钥裸调发布；全部 `/v1/dify/management/*`
+  均要求「独立发布/试用服务密钥（`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY` / `TRIAL_API_KEY`，启动期强制与知识库/调试/控制台凭据互不相同）＋ 服务端校验的活动公司会话 ＋ 租户/应用/环境显式授权」，按人记账（ADR-0024 / ADR-0028 / ADR-0373）。
+- **人工显式触发，不做定时覆盖。** Dify 编排应用没有独立草稿定稿信号，必须由运营显式点击发布并核对
+  草稿摘要与 `revision`；重复发布内容未变时收敛为 no-op，撤回仅标 `retracted` 永不删行（ADR-0127）。
+- **`/v1/dify/trial*` 过渡保留至阶段 P2。** 上表保留的 3 条试运行端点仅服务现役 `36` 侧边车管家预览
+  （`/__aiops/operator-preview`），不产生正式版本、不修改路由指针，待阶段 P2 将管家预览迁入独立工作台后同步退役（ADR-0375）。
 
 
 ## 二、集合**之外**一律不可达
@@ -148,7 +131,3 @@
   真的只暴露这些"（那要有真进程才算，段 2 补这一半）。
 - 它不证明网络可达性方向上的封锁 —— 段 3 才碰网络，且只在**有真实 Dify 宿主可达**时才
   算取证；否则如实记 2。
-
-
-| 管理工作区授权 | `/v1/dify/management/workspace` | POST | 发布服务key＋正常公司Dify会话 | 本租户或平台授权客户范围 |
-| 平台当前账号加入工作区 | `/v1/dify/management/workspace/member` | POST | 同上，另回查登录映射与平台目录 | 仅当前验证账号，原生editor成员关系 |

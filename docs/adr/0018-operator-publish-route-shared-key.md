@@ -1,7 +1,12 @@
+---
+status: superseded
+superseded_by: "0375"
+---
+
 # 运营自助发布：一个写端点，凭据是独立共享密钥，作用域是注册表
 
 日期：2026-10-13
-状态：已采纳
+状态：已被 [ADR-0375](0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) 取代（2026-11-29；旧 `/v1/dify/{publish,retract,restore,versions}` 与 `/v1/operator/publish` 已退役，发布/撤回/恢复统一收口至 `/v1/dify/management/*` 受控管理面）
 影响版本：PRD #577（Dify 作为权威编辑面）；`ops/dify-exposure-registry.md` 第一节
 
 ## 背景
