@@ -233,9 +233,23 @@ def test_legacy_managed_unit_upgrade_and_rollback(host, monkeypatch, failure):
         return health(version, **kwargs)
 
     if failure:
+        command = inst.command
+        restored_commands = []
+
+        def verify_restore_order(*args):
+            if (inst.root / "current").readlink() == old and args in (
+                ("systemctl", "daemon-reload"),
+                ("systemctl", "start", inst.name),
+            ):
+                assert inst.unit.read_text() == legacy
+                restored_commands.append(args[1])
+            return command(*args)
+
+        monkeypatch.setattr(inst, "command", verify_restore_order)
         monkeypatch.setattr(inst, "health", fail_after_switch)
         with pytest.raises(RuntimeError, match="injected post-switch health failure"):
             apply(next_bundle(host))
+        assert restored_commands == ["daemon-reload", "start"]
         assert (inst.root / "current").readlink() == old
         assert inst.unit.read_text() == legacy
     else:
