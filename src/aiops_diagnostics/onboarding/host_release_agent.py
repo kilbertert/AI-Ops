@@ -18,6 +18,7 @@ import os
 import pwd
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -205,9 +206,15 @@ def _zero_in_flight_counts() -> dict[str, int]:
 
 
 def _count_in_flight_jobs(db_path: Path) -> dict[str, int]:
-    """以只读 URI（?mode=ro）统计全部重启受影响在飞任务数；库或表缺失返回 0，锁冲突向上抛出。"""
-    if not db_path.is_file():
+    """只读统计重启影响的在飞任务；仅在库路径不存在或表缺失时按零处理。"""
+    try:
+        mode = db_path.lstat().st_mode
+    except FileNotFoundError:
         return _zero_in_flight_counts()
+    if stat.S_ISLNK(mode):
+        mode = db_path.stat().st_mode
+    if not stat.S_ISREG(mode):
+        raise RuntimeError("IN_FLIGHT_DRAIN_FAILED:db_not_regular")
     wal_path = Path(f"{db_path}-wal")
     shm_path = Path(f"{db_path}-shm")
     # 当 -wal 与 -shm 均不存在（库已干净 checkpoint 且空闲）时附带 immutable=1，
@@ -268,15 +275,14 @@ def _wait_for_drain(
         try:
             counts = _count_in_flight_jobs(db_path)
         except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "unable to open" in msg and not db_path.is_file():
-                return _zero_in_flight_counts()
             if _is_sqlite_busy_error(exc):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise RuntimeError("IN_FLIGHT_JOBS_ACTIVE:db_locked=1") from exc
                 time.sleep(min(interval, remaining))
                 continue
+            raise RuntimeError(f"IN_FLIGHT_DRAIN_FAILED:{exc}") from exc
+        except (OSError, sqlite3.DatabaseError) as exc:
             raise RuntimeError(f"IN_FLIGHT_DRAIN_FAILED:{exc}") from exc
         if counts["total"] == 0:
             return counts
