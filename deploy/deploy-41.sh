@@ -584,6 +584,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from stat import S_ISREG
 from urllib.parse import quote
 
 
@@ -666,26 +667,32 @@ def main() -> int:
     timeout_sec = float(sys.argv[1]) if len(sys.argv) > 1 else 45.0
     poll_interval = max(0.05, float(os.environ.get("AIOPS_DRAIN_POLL_INTERVAL", "1.0")))
     db_path = _resolve_db_path()
-    if not db_path.is_file() or not os.access(db_path, os.R_OK):
-        print(f"in-flight-drain=skipped reason=db-unreadable path={db_path}")
-        return 0
+    try:
+        mode = db_path.stat().st_mode
+    except FileNotFoundError:
+        print(f"in-flight-drain=error reason=db-missing path={db_path}")
+        return 1
+    except OSError:
+        print(f"in-flight-drain=error reason=db-unreadable path={db_path}")
+        return 1
+    if not S_ISREG(mode) or not os.access(db_path, os.R_OK):
+        print(f"in-flight-drain=error reason=db-unreadable path={db_path}")
+        return 1
     deadline = time.monotonic() + max(0.0, timeout_sec)
     while True:
         try:
             counts, missing = _count_in_flight(db_path)
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "unable to open" in msg:
-                print(f"in-flight-drain=skipped reason=db-open-unreadable path={db_path}")
-                return 0
-            if "locked" in msg or "busy" in msg:
+        except sqlite3.Error as exc:
+            code = getattr(exc, "sqlite_errorcode", 0)
+            if code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     print(f"in-flight-drain=timeout reason=db-locked path={db_path}")
                     return 1
                 time.sleep(min(poll_interval, remaining))
                 continue
-            raise
+            print(f"in-flight-drain=error reason=db-query-failed path={db_path}: {exc}")
+            return 1
         total = sum(counts.values())
         if total == 0:
             suffix = f" missing={','.join(missing)}" if missing else ""
