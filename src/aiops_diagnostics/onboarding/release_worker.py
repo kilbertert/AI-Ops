@@ -493,6 +493,11 @@ def execute_environment_upgrade_job(
     gateway_url = str(req.get("gateway_url") or "").strip()
     api_domain = str(req.get("api_domain") or "").strip()
     tenant_id = str(req.get("tenant_id") or "").strip()
+    force_drain = bool(req.get("force_drain", False))
+    raw_drain_timeout = req.get("drain_timeout_sec", 45)
+    drain_timeout_sec = (
+        raw_drain_timeout if type(raw_drain_timeout) is int and 0 <= raw_drain_timeout <= 300 else 45
+    )
 
     steps = [
         {"step": name, "state": "pending", "reason": ""}
@@ -599,7 +604,7 @@ def execute_environment_upgrade_job(
         return _fail(2, str(exc).strip()[:120] or "CUSTOMER_NGINX_SYNC_FAILED", None)
     _update(2, "passed", "")
 
-    # Step 3: 原子切换 container.env 与 systemd unit、/health 与零触碰 SHA 校验；异常自动回退
+    # Step 3: 在飞排空守卫后原子切换 container.env 与 systemd unit、/health 与零触碰 SHA 校验；异常自动回退
     _update(3, "running", "")
     try:
         run_host_agent(
@@ -621,14 +626,17 @@ def execute_environment_upgrade_job(
                 "run_gid": pull_info["run_gid"],
                 "nginx_changed": nginx_changed,
                 "pre_hashes": pull_info.get("pre_hashes") or {},
+                "force_drain": force_drain,
+                "drain_timeout_sec": drain_timeout_sec,
             },
-            timeout_sec=120,
+            timeout_sec=120 if force_drain else max(120, drain_timeout_sec + 75),
         )
     except Exception as exc:
+        err_code = str(exc).strip()[:120] or "TARGET_SWITCH_VERIFY_ROLLED_BACK"
         return _fail(
             3,
-            str(exc).strip()[:120] or "TARGET_SWITCH_VERIFY_ROLLED_BACK",
-            {"rolled_back_automatically": True},
+            err_code,
+            {"rolled_back_automatically": "IN_FLIGHT_JOBS_ACTIVE" not in err_code},
         )
     _update(3, "passed", "")
 

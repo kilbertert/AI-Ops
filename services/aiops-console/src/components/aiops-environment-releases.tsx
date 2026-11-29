@@ -135,6 +135,7 @@ export default function EnvironmentReleasesPanel({
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [confirmUpgrade, setConfirmUpgrade] = useState(false)
+  const [forceDrain, setForceDrain] = useState(false)
   const [confirmRollback, setConfirmRollback] = useState(false)
   const [releasePickerOpen, setReleasePickerOpen] = useState(false)
   const [releaseQuery, setReleaseQuery] = useState('')
@@ -178,6 +179,7 @@ export default function EnvironmentReleasesPanel({
 
   useEffect(() => {
     setConfirmUpgrade(false)
+    setForceDrain(false)
     setConfirmRollback(false)
     setReleasePickerOpen(false)
     setReleaseQuery('')
@@ -255,16 +257,25 @@ export default function EnvironmentReleasesPanel({
     try {
       const initial = (await manage('environment-wizard', {
         wizard_action: 'environment_upgrade',
-        wizard_payload: { environment, target_tag: selectedTag },
+        wizard_payload: {
+          environment,
+          target_tag: selectedTag,
+          force_drain: forceDrain,
+        },
       })) as ReleaseJob
       const done = await pollReleaseJob('environment_upgrade', initial)
       await loadOverview(environment)
       if (done?.passed) {
+        setForceDrain(false)
         setNotice(
           `升级完成：${done.to_version || selectedTag} 已就绪且公网冒烟通过（客户配置零触碰核验通过）`,
         )
       } else if (done?.state === 'running' || done?.state === 'queued') {
         setNotice('后台任务仍在执行中，请稍候点击「刷新实时版本」查看最终结果')
+      } else if (done?.error_code?.includes('IN_FLIGHT_JOBS_ACTIVE')) {
+        setError(
+          `升级已安全中止：目标机仍有在飞诊断任务未结束（${done.error_code}），旧容器零中断；请稍后重试或勾选「强制立即切换」`,
+        )
       } else {
         const rbTip = done?.rolled_back_automatically ? '；系统已自动切回原版本兜底' : ''
         setError(`升级阻断（${done?.failed_step || done?.error_code || '未知错误'}）${rbTip}`)
@@ -816,49 +827,65 @@ export default function EnvironmentReleasesPanel({
               </div>
             </div>
 
-            {!confirmUpgrade ? (
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <Button
-                  type="button"
-                  variant="primary"
+            <div className="space-y-2.5 pt-1">
+              <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-divider-subtle bg-background-section-burn/45 px-3 py-2 text-xs text-text-secondary select-none">
+                <input
+                  type="checkbox"
+                  checked={forceDrain}
                   disabled={busy || !selectedRelease || !selectedRelease.image_ready || sameAsCurrent}
-                  onClick={() => setConfirmUpgrade(true)}
-                >
-                  <span aria-hidden="true" className="mr-1.5 i-ri-rocket-2-line size-4" />
-                  {sameAsCurrent
-                    ? '当前已是该版本'
-                    : !selectedRelease?.image_ready
-                      ? '该版本尚未发布 OCI 镜像'
-                      : '一键无损滚动升级'}
-                </Button>
-              </div>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-state-accent-solid/45 bg-components-badge-bg-blue-light-soft p-3.5 text-xs">
-                <span className="text-text-primary">
-                  确认将 <strong>{environment}</strong> 无损升级至{' '}
-                  <strong>{selectedRelease?.full_version}</strong>
-                  ？（不动客户配置与数据，失败自动回退）
-                </span>
-                <div className="flex gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="small"
-                    onClick={() => setConfirmUpgrade(false)}
-                  >
-                    取消
-                  </Button>
+                  onChange={(e) => setForceDrain(e.target.checked)}
+                  className="size-3.5 rounded border-divider-deep accent-state-accent-solid disabled:cursor-not-allowed disabled:opacity-50"
+                />
+                <span>强制立即切换（跳过在飞诊断排空等待）</span>
+              </label>
+
+              {!confirmUpgrade ? (
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"
                     variant="primary"
-                    size="small"
-                    onClick={() => void handleUpgrade()}
+                    disabled={busy || !selectedRelease || !selectedRelease.image_ready || sameAsCurrent}
+                    onClick={() => setConfirmUpgrade(true)}
                   >
-                    确认执行升级
+                    <span aria-hidden="true" className="mr-1.5 i-ri-rocket-2-line size-4" />
+                    {sameAsCurrent
+                      ? '当前已是该版本'
+                      : !selectedRelease?.image_ready
+                        ? '该版本尚未发布 OCI 镜像'
+                        : '一键无损滚动升级'}
                   </Button>
                 </div>
-              </div>
-            )}
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-state-accent-solid/45 bg-components-badge-bg-blue-light-soft p-3.5 text-xs">
+                  <span className="text-text-primary">
+                    确认将 <strong>{environment}</strong> 无损升级至{' '}
+                    <strong>{selectedRelease?.full_version}</strong>
+                    ？
+                    {forceDrain
+                      ? '（已勾选强制立即切换，将跳过在飞诊断排空等待；不动客户配置与数据，失败自动回退）'
+                      : '（默认先等待在飞诊断排空再切换；不动客户配置与数据，失败自动回退）'}
+                  </span>
+                  <div className="flex gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="small"
+                      onClick={() => setConfirmUpgrade(false)}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="small"
+                      onClick={() => void handleUpgrade()}
+                    >
+                      确认执行升级
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
           </LiquidGlassSurface>
 
           {/* 一键安全回滚面板 */}

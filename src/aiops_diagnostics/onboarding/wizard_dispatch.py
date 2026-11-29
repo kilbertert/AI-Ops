@@ -797,7 +797,18 @@ def _dispatch_release_action(
         )
 
     if action == "environment_upgrade":
-        if set(wp) != {"environment", "target_tag"} or not isinstance(wp.get("target_tag"), str):
+        allowed_keys = {"environment", "target_tag", "force_drain", "drain_timeout_sec"}
+        if (
+            not {"environment", "target_tag"}.issubset(wp)
+            or set(wp) - allowed_keys
+            or not isinstance(wp.get("target_tag"), str)
+        ):
+            raise release_governance.ReleaseGovernanceRefused("ENVIRONMENT_WIZARD_INVALID")
+        force_drain = wp.get("force_drain", False)
+        if type(force_drain) is not bool:
+            raise release_governance.ReleaseGovernanceRefused("ENVIRONMENT_WIZARD_INVALID")
+        drain_timeout_sec = wp.get("drain_timeout_sec", 45)
+        if type(drain_timeout_sec) is not int or not (0 <= drain_timeout_sec <= 300):
             raise release_governance.ReleaseGovernanceRefused("ENVIRONMENT_WIZARD_INVALID")
         env = wp["environment"]
         if env == "41":
@@ -830,6 +841,8 @@ def _dispatch_release_action(
                 "gateway_url": gateway_url,
                 "api_domain": api_domain,
                 "tenant_id": tenant_id,
+                "force_drain": force_drain,
+                "drain_timeout_sec": drain_timeout_sec,
                 "actor": identity[2],
             },
         )

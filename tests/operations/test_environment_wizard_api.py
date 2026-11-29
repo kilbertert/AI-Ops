@@ -29,7 +29,9 @@ from aiops_diagnostics.onboarding import (
     discovery,
     management,
     registry,
+    release_governance,
     wizard_dispatch,
+    wizard_jobs,
 )
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding.infra_orchestrator import (
@@ -895,3 +897,130 @@ def test_toolpack_preflight_wizard_action_guards_and_readiness_evaluation(
     )
     assert r_no_hook.status_code == 400
     assert r_no_hook.json()["error"]["code"] == "ENVIRONMENT_TOOLPACK_PREFLIGHT_UNAVAILABLE"
+
+
+def test_environment_upgrade_force_drain_and_timeout_validation(tmp_path: Path, monkeypatch) -> None:
+    """environment_upgrade 放行布尔 force_drain 与有界 drain_timeout_sec，拒绝非布尔与越界值。"""
+    hooks = wizard_dispatch.WizardRuntimeHooks(
+        host_bootstrap_runner=lambda **_kw: {
+            "host_fingerprint_sha256": "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+            "hostname": "jiejia-gw",
+            "machine_id_sha256": "d" * 64,
+            "python_minor": "3.12",
+            "service_user_present": True,
+            "venv_ready": True,
+            "nginx_flavor": "standard",
+        },
+        host_keygen_runner=_fake_keygen,
+    )
+    client, reg_path = _build_wizard_app(tmp_path, hooks=hooks, monkeypatch=monkeypatch)
+
+    r_enroll = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "host_enroll_password",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "address": "8.148.223.139",
+                "password": "EPHEMERAL_DRAIN_TEST_PW",
+            },
+        },
+    )
+    assert r_enroll.status_code == 200
+
+    assets_dir = release_governance.assets_dir_for_registry(reg_path)
+    digest = "sha256:" + "ab" * 32
+    release_governance.save_release_catalog(
+        assets_dir,
+        [
+            {
+                "tag": "v1.43.24",
+                "version": "1.43.24",
+                "revision": "a" * 40,
+                "short_sha": "a" * 12,
+                "full_version": f"1.43.24+{'a' * 12}",
+                "released_at": "2026-11-29T00:00:00Z",
+                "summary": "graceful drain test",
+                "ingress_sha256": "",
+                "ingress_routes": [],
+                "image_ref": f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest}",
+                "image_digest": digest,
+                "image_ready": True,
+            }
+        ],
+    )
+
+    # 1. 非布尔 force_drain、非法 drain_timeout_sec 与多余键必须全部 400 ENVIRONMENT_WIZARD_INVALID
+    for bad_payload in (
+        {"environment": "jiejia", "target_tag": "v1.43.24", "force_drain": "true"},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "force_drain": 1},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "force_drain": 0},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "force_drain": None},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": True},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": -1},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": 301},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": "45"},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": 45.5},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "unknown_flag": True},
+    ):
+        r_bad = client.post(
+            "/v1/dify/management/environment-wizard",
+            headers=_admin_headers(),
+            json={"wizard_action": "environment_upgrade", "wizard_payload": bad_payload},
+        )
+        assert r_bad.status_code == 400, bad_payload
+        assert r_bad.json()["error"]["code"] == "ENVIRONMENT_WIZARD_INVALID"
+
+    # 2. 默认缺省 -> force_drain=False, drain_timeout_sec=45
+    r_default = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "environment_upgrade",
+            "wizard_payload": {"environment": "jiejia", "target_tag": "v1.43.24"},
+        },
+    )
+    assert r_default.status_code == 200
+    assert r_default.json()["request"]["force_drain"] is False
+    assert r_default.json()["request"]["drain_timeout_sec"] == 45
+    wizard_jobs.complete_job(reg_path, r_default.json()["job_id"], passed=True, result={})
+
+    # 3. 显式 force_drain=False 与边界 drain_timeout_sec=0 透传
+    r_false = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "environment_upgrade",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "target_tag": "v1.43.24",
+                "force_drain": False,
+                "drain_timeout_sec": 0,
+            },
+        },
+    )
+    assert r_false.status_code == 200
+    assert r_false.json()["request"]["force_drain"] is False
+    assert r_false.json()["request"]["drain_timeout_sec"] == 0
+    wizard_jobs.complete_job(
+        reg_path, r_false.json()["job_id"], passed=False, error_code="IN_FLIGHT_JOBS_ACTIVE", result={}
+    )
+
+    # 4. 显式 force_drain=True 与上限 drain_timeout_sec=300 透传（前序排空阻断失败后可立即强切）
+    r_true = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "environment_upgrade",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "target_tag": "v1.43.24",
+                "force_drain": True,
+                "drain_timeout_sec": 300,
+            },
+        },
+    )
+    assert r_true.status_code == 200
+    assert r_true.json()["request"]["force_drain"] is True
+    assert r_true.json()["request"]["drain_timeout_sec"] == 300

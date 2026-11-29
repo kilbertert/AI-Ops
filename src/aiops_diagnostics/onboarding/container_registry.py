@@ -205,6 +205,69 @@ def render_container_systemd_unit(env: str) -> str:
     )
 
 
+def render_control_plane_systemd_unit(env: str = "41") -> str:
+    """生成控制面 Gateway（默认 41）同构平铺 OCI 容器 systemd unit（ADR-0382）。"""
+    env_clean = env.strip().lower()
+    if not _ENV_ID_RE.fullmatch(env_clean):
+        raise ContainerRegistryRefused("ENVIRONMENT_WIZARD_INVALID")
+    ctr = f"aiops-gateway-{env_clean}"
+    etc_dir = f"/etc/aiops-{env_clean}"
+    var_dir = f"/var/lib/aiops-{env_clean}"
+    opt_dir = f"/opt/aiops-{env_clean}"
+    docker_cmd = " ".join(
+        [
+            "/usr/bin/docker run --rm",
+            f"--name {ctr}",
+            "--network host",
+            "--user ${RUN_UID}:${RUN_GID}",
+            "--read-only",
+            "--tmpfs /tmp:rw,noexec,nosuid,size=64m",
+            "--security-opt no-new-privileges:true",
+            "--cap-drop ALL",
+            "--memory 768m --cpus 1.0 --pids-limit 128",
+            f"--env-file {etc_dir}/gateway.env",
+            f"-v {etc_dir}:{etc_dir}:ro",
+            f"-v {var_dir}:{var_dir}:rw",
+            "-e LANG=C.UTF-8",
+            "-e PYTHONNOUSERSITE=1",
+            f"-e AIOPS_HOME={var_dir}",
+            f"-e AIOPS_DATA_HOME={var_dir}",
+            f"-e AIOPS_CONFIG_HOME={var_dir}/config",
+            f"-e AIOPS_CODEX_KEY_DIR={var_dir}/keys",
+            f"-e AIOPS_AGENT_RUN_ROOT={var_dir}/runs",
+            f"-e AIOPS_GATEWAY_DATABASE_FILE={var_dir}/gateway/gateway.db",
+            f"-e AIOPS_GATEWAY_CHAT_ROUTE_BINDINGS_FILE={var_dir}/gateway/gateway.db",
+            f"-e AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR={var_dir}/keys",
+            f"-e AIOPS_GATEWAY_SERVER_CONFIG_FILE={etc_dir}/production.env",
+            f"-e AIOPS_GATEWAY_ENVIRONMENT={env_clean}",
+            "${IMAGE_REF}",
+            "serve",
+        ]
+    )
+    return "\n".join(
+        [
+            "[Unit]",
+            f"Description=AI-Ops control-plane gateway {env_clean} (OCI container)",
+            "After=network-online.target docker.service",
+            "Wants=network-online.target",
+            "Requires=docker.service",
+            "",
+            "[Service]",
+            f"EnvironmentFile={opt_dir}/container.env",
+            f"ExecStartPre=-/usr/bin/docker rm -f {ctr}",
+            f"ExecStart={docker_cmd}",
+            f"ExecStop=/usr/bin/docker stop -t 15 {ctr}",
+            "Restart=on-failure",
+            "RestartSec=3",
+            "TimeoutStopSec=25",
+            "",
+            "[Install]",
+            "WantedBy=multi-user.target",
+            "",
+        ]
+    )
+
+
 def sanitize_image_descriptor(raw: Any) -> dict[str, Any] | None:
     """校验并提取单条版本 OCI 镜像描述符，只保留非敏感字段。"""
     if not isinstance(raw, dict):

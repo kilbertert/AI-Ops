@@ -577,4 +577,111 @@ describe('AI-Ops Standalone Console', () => {
 
     expect(wizardActions).toEqual(['infra_provision'])
   })
+
+  it('defaults force_drain checkbox to unchecked and forwards boolean in environment_upgrade', async () => {
+    const upgradePayloads: Record<string, unknown>[] = []
+    const releasesWithUpdate = {
+      ...mockReleases,
+      update_available: true,
+      available_releases: [
+        {
+          tag: 'v1.43.24',
+          version: '1.43.24',
+          revision: 'd5efba594c70',
+          short_sha: 'd5efba594c70',
+          full_version: '1.43.24+d5efba594c70',
+          released_at: '2026-11-29T00:00:00Z',
+          summary: 'In-flight drain guard release',
+          ingress_routes: [],
+          ingress_diff: { changed: false, added_routes: [], removed_routes: [] },
+          pool_python_minors: ['3.12'],
+          image_ready: true,
+          image_digest: 'sha256:d5efba594c700000000000000000000000000000000000000000000000000000',
+        },
+        ...mockReleases.available_releases,
+      ],
+      latest_release: {
+        tag: 'v1.43.24',
+        version: '1.43.24',
+        revision: 'd5efba594c70',
+        short_sha: 'd5efba594c70',
+        full_version: '1.43.24+d5efba594c70',
+        released_at: '2026-11-29T00:00:00Z',
+        summary: 'In-flight drain guard release',
+        ingress_routes: [],
+        ingress_diff: { changed: false, added_routes: [], removed_routes: [] },
+        pool_python_minors: ['3.12'],
+        image_ready: true,
+        image_digest: 'sha256:d5efba594c700000000000000000000000000000000000000000000000000000',
+      },
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+        if (body.action === 'environment-drafts') {
+          return new Response(JSON.stringify(mockCatalogue), { status: 200 })
+        }
+        if (body.action === 'environment-wizard' && body.wizard_action === 'release_overview') {
+          return new Response(JSON.stringify(releasesWithUpdate), { status: 200 })
+        }
+        if (body.action === 'environment-wizard' && body.wizard_action === 'environment_upgrade') {
+          upgradePayloads.push((body.wizard_payload || {}) as Record<string, unknown>)
+          return new Response(
+            JSON.stringify({
+              job_id: `wizjob_${upgradePayloads.length}`,
+              environment: 'jiejia',
+              action: 'environment_upgrade',
+              state: 'completed',
+              passed: true,
+              to_version: '1.43.24+d5efba594c70',
+              steps: [],
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({ tasks: [], sources: [], plans: [] }), { status: 200 })
+      }),
+    )
+
+    window.history.pushState(null, '', '/aiops/environments')
+    render(<App />)
+
+    await waitFor(() => {
+      expect(screen.getByText('版本与发版')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByText('版本与发版'))
+
+    const checkbox = (await screen.findByLabelText(
+      '强制立即切换（跳过在飞诊断排空等待）',
+    )) as HTMLInputElement
+    expect(checkbox.checked).toBe(false)
+
+    // 1. 默认不勾选时发起升级 -> 透传 force_drain: false
+    fireEvent.click(screen.getByRole('button', { name: '一键无损滚动升级' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认执行升级' }))
+    await waitFor(() => {
+      expect(upgradePayloads).toHaveLength(1)
+    })
+    expect(upgradePayloads[0]).toEqual({
+      environment: 'jiejia',
+      target_tag: 'v1.43.24',
+      force_drain: false,
+    })
+
+    // 2. 勾选强制立即切换后发起升级 -> 透传 force_drain: true
+    fireEvent.click(checkbox)
+    expect(checkbox.checked).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: '一键无损滚动升级' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认执行升级' }))
+    await waitFor(() => {
+      expect(upgradePayloads).toHaveLength(2)
+    })
+    expect(upgradePayloads[1]).toEqual({
+      environment: 'jiejia',
+      target_tag: 'v1.43.24',
+      force_drain: true,
+    })
+  })
 })

@@ -1,8 +1,9 @@
 """客户机 Gateway OCI 容器宿主机执行器（纯 Python 标准库，无三方依赖）。
 
-设计目标（ADR-0363 / ADR-0380 收口版）：
-- 仅负责宿主机侧容器镜像拉取、Nginx 入口同步、systemd 切换/回滚与原生冷装，不直接触碰
-  业务 SQLite 数据库（远端应用发布已收敛至容器内 `aiops-admin environment-app-bundle`）；
+设计目标（ADR-0363 / ADR-0380 / ADR-0382 收口版）：
+- 仅负责宿主机侧容器镜像拉取、Nginx 入口同步、systemd 切换/回滚与原生冷装，严禁对业务
+  SQLite 数据库执行任何写操作（远端应用发布已收敛至容器内 `aiops-admin environment-app-bundle`，
+  本模块仅允许在切换前以 `?mode=ro` 纯只读方式探测在飞诊断排空计数）；
 - 取代控制面里用字符串拼接远程 Python/Bash 的写法：本地 IDE、Ruff 与单元测试均可直接检查本文件；
 - 由控制面经受钉扎 SSH 的 stdin 投递到目标机 `/usr/bin/python3 - <subcmd> <json>` 执行，
   客户机无需预装 AI-Ops 包；
@@ -16,6 +17,7 @@ import json
 import os
 import pwd
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -141,6 +143,74 @@ def _parse_container_env_image(ctr_env_path: Path) -> str:
         if line.startswith("IMAGE_REF="):
             return line.split("=", 1)[1].strip()
     return ""
+
+
+def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+    return any(len(row) > 1 and row[1] == column for row in rows)
+
+
+def _count_in_flight_jobs(db_path: Path) -> dict[str, int]:
+    """以只读 URI（?mode=ro）统计在飞诊断任务数；库或表缺失时安全返回 0，绝不写库。"""
+    if not db_path.is_file():
+        return {"agent_runs": 0, "async_jobs": 0, "total": 0}
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    # 当 -wal 与 -shm 均不存在（库已干净 checkpoint 且空闲）时附带 immutable=1，
+    # 避免 root 侧 ?mode=ro 打开 WAL 模式库时在可写目录遗留 root 属主的 -wal/-shm 文件。
+    uri = (
+        f"file:{db_path}?mode=ro"
+        if (wal_path.exists() or shm_path.exists())
+        else f"file:{db_path}?mode=ro&immutable=1"
+    )
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        agent_runs = 0
+        async_jobs = 0
+        if "agent_runs" in tables and _table_has_column(conn, "agent_runs", "state"):
+            row = conn.execute(
+                "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued', 'running')"
+            ).fetchone()
+            agent_runs = int(row[0]) if row else 0
+        if "async_jobs" in tables and _table_has_column(conn, "async_jobs", "status"):
+            row = conn.execute(
+                "SELECT COUNT(*) FROM async_jobs WHERE status IN ('queued', 'running')"
+            ).fetchone()
+            async_jobs = int(row[0]) if row else 0
+        return {
+            "agent_runs": agent_runs,
+            "async_jobs": async_jobs,
+            "total": agent_runs + async_jobs,
+        }
+    except sqlite3.OperationalError:
+        return {"agent_runs": 0, "async_jobs": 0, "total": 0}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _wait_for_drain(
+    db_path: Path,
+    *,
+    timeout_sec: float = 45.0,
+    poll_interval: float = 1.0,
+) -> dict[str, int]:
+    """在有界窗口内只读轮询等待在飞诊断任务归零，超时返回最后观测到的活跃任务计数。"""
+    timeout = max(0.0, float(timeout_sec))
+    interval = max(0.001, float(poll_interval))
+    deadline = time.monotonic() + timeout
+    counts = _count_in_flight_jobs(db_path)
+    while counts["total"] > 0:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+        counts = _count_in_flight_jobs(db_path)
+    return counts
 
 
 def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
@@ -313,7 +383,7 @@ def cmd_sync_nginx(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
-    """原子切换 `container.env` 与直跑 systemd unit、重启核验 /health，失败自动回退。"""
+    """在飞排空守卫后原子切换 `container.env` 与直跑 systemd unit、重启核验 /health，失败自动回退。"""
     env = str(payload["env"])
     port = int(payload["port"])
     bak_dir = Path(str(payload["bak_dir"]))
@@ -328,6 +398,24 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
     gid = int(payload["run_gid"])
     nginx_changed = bool(payload.get("nginx_changed"))
     pre_hashes = dict(payload.get("pre_hashes") or {})
+    force_drain = bool(payload.get("force_drain", False))
+    drain_timeout_sec = float(payload.get("drain_timeout_sec", 45))
+    drain_poll_interval = float(payload.get("drain_poll_interval", 1.0))
+
+    if not force_drain:
+        in_flight = _wait_for_drain(
+            _var_root(env) / "gateway" / "gateway.db",
+            timeout_sec=drain_timeout_sec,
+            poll_interval=drain_poll_interval,
+        )
+        if in_flight["total"] > 0:
+            if nginx_changed:
+                _restore_nginx_backup(bak_dir, env, api_domain)
+            shutil.rmtree(stage, ignore_errors=True)
+            raise RuntimeError(
+                f"IN_FLIGHT_JOBS_ACTIVE:agent_runs={in_flight['agent_runs']},"
+                f"async_jobs={in_flight['async_jobs']}"
+            )
 
     root = _opt_root(env)
     svc = f"aiops-access-{env}.service"
@@ -347,6 +435,7 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
         shutil.copy2(ctr_env_p, ctr_bak)
 
     nginx_bin = _nginx_bin()
+    container_mutated = False
 
     def _auto_rollback() -> None:
         if ctr_bak.is_file():
@@ -359,7 +448,8 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
         if nginx_changed and _restore_nginx_backup(bak_dir, env, api_domain):
             subprocess.run([nginx_bin, "-t"], check=False)
             subprocess.run([nginx_bin, "-s", "reload"], check=False)
-        subprocess.run(["systemctl", "restart", svc], check=False)
+        if container_mutated:
+            subprocess.run(["systemctl", "restart", svc], check=False)
 
     try:
         ctr_env_txt = _render_container_env(env, image_ref, port, uid, gid)
@@ -395,6 +485,7 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
             }
 
         _write_atomic(inst_f, json.dumps(new_inst, ensure_ascii=False, indent=2) + "\n", 0o600)
+        container_mutated = True
         subprocess.run(["systemctl", "restart", svc], check=True)
         health = _poll_health(port, target_ver=target_ver)
         if nginx_changed:
