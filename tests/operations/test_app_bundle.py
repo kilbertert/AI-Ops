@@ -850,3 +850,46 @@ def test_app_publish_rolls_back_agent_version_on_route_or_register_conflict(
     ) == {"ok": True, "versions": [1]}
     assert AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"]).published_version == 1
     assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
+
+    # 4. 首次发布消费端应用时若 write_private_text 抛 OSError -> DB 整事务回滚，不暴露缺密钥路由
+    d_disk = _prepare_target_host(tmp_path / "disk_fail", env="diskfail")
+
+    def _boom_disk(*_args, **_kwargs):
+        raise OSError("ENOSPC")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(app_bundle, "write_private_text", _boom_disk)
+    with pytest.raises(OSError, match="ENOSPC"):
+        _call(
+            d_disk,
+            "app-publish",
+            {
+                "environment": d_disk["env"],
+                "tenant_id": d_disk["tenant_id"],
+                "app_id": d_disk["con_uuid"],
+                "workspace_id": d_disk["workspace_id"],
+                "entry": "consumer",
+                "agent_name": f"consumer-{d_disk['con_uuid']}",
+                "expected_revision": 0,
+                "actor": "mgr-disk",
+                "snapshot": {"consumer_service": {"callback_version": 6}},
+                "workflow_id": "wf-disk-fail",
+                "key_content": "secret-disk-fail",
+            },
+        )
+    assert (
+        ChatRouteBindingStore(d_disk["db_path"]).get(
+            d_disk["env"], d_disk["tenant_id"], "consumer", "consumer_order_diagnosis"
+        )
+        is None
+    )
+    assert _call(
+        d_disk,
+        "app-versions",
+        {
+            "environment": d_disk["env"],
+            "tenant_id": d_disk["tenant_id"],
+            "app_id": d_disk["con_uuid"],
+            "entry": "consumer",
+        },
+    ) == {"ok": True, "versions": []}
