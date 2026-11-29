@@ -27,7 +27,7 @@
 | 核验项 | 实测事实与产物摘要 | 结论 |
 |---|---|---|
 | 受管探针与滚动升级 | `41` 执行 `release_probe`（`wizjob_0862e3496f07b981523a5405`）刷新 `v1.46.0` 制品目录；执行 `environment_upgrade`（`wizjob_5b176373d36451a99686fe2e`）5/5 子步 `PASSED`（`1.43.23+c4dfba594c69` → `1.46.0+d79968d08a8d`，`nginx_changed=true`、`tool_nginx_changed=true`、`untouched_config_verified=true`、`smoke_passed=true`） | 通过 |
-| 角色隔离与凭据零变动 | `jiejia` systemd 单元与运行容器核验 `AIOPS_GATEWAY_ROLE=customer-edge`、`AIOPS_CODEX_KEY_DIR=None`（零模型 API Key）；`/etc/aiops-access-jiejia/production.env` SHA-256 维持 `03e595e6639e60b1321dfeeeeef62ffa26484cf6386dad88dc30b13bf3457947` 零变动；`aiops-tool-ingress.conf` 仅放行 `location = /v1/internal/remote-tools/execute`（HTTPS + 控制面 IP 白名单，`nginx -t` 通过） | 通过 |
+| 角色隔离与凭据零变动 | `jiejia` systemd 单元与运行容器核验 `AIOPS_GATEWAY_ROLE=customer-edge`、`AIOPS_CODEX_KEY_DIR=None`（零模型 API Key）；`/etc/aiops-access-jiejia/production.env` SHA-256 维持 `03e595e6639e60b1321dfeeeeef62ffa26484cf6386dad88dc30b13bf3457947` 零变动；`aiops-tool-ingress.conf` 在保留既有节点回调与客服工具路由的基础上，新增精确匹配 `location = /v1/internal/remote-tools/execute`（HTTPS + 控制面 IP 白名单，`nginx -t` 通过） | 通过 |
 | `41 → jiejia` 跨主机公网 HTTPS 实测 | 以 `aiops41` 身份直连 `https://api.juxichongdian.cn/v1/internal/remote-tools/execute`：匿名 → **`401`**；篡改载荷 → **`401`**；错误环境（`41`）→ **`403 REMOTE_TOOL_WRONG_ENVIRONMENT`**；越权工具（`consumer` 调 `cpms_device_offline`）→ **`403 TOOL_NOT_ALLOWED`**；合法签名调用 `support`（租户 `1990990768688599040`）与完整 `SignedRemoteToolExecutor + HttpRemoteToolClient` 往返 → **`200`**、`Cache-Control: no-store`、`status="found"`，零凭据泄露 | 通过 |
 
 ### 步骤 3：优链充 `engine="native"` 灰度排障（`v1.46.0 → v1.46.1`）与 4 场景真实 HTTPS 核验
@@ -55,7 +55,7 @@
 1. **现役路由与版本（按人工签收决策保留优链充在线运行 `native`）**：
    - **`41` 控制面**：`1.46.1+aa0eac9c2d16`（`AIOPS_GATEWAY_ROLE=control-plane`），优链充（`1941847786056323072`）保持 `consumer v3`（`native`, `rev=5`）与 `operator v4`（`native`, `rev=6`）在线运行；对照组 Ulink（`1942105476598861824`）保持 `consumer_own_order_status v18`（`node`, `rev=1`）、`consumer_service v36`（`dify`, `rev=1`）、`operator_order_diagnosis v37`（`node`, `rev=2`）零改动。
    - **捷佳客户边缘机（`jiejia`）**：`1.46.0+d79968d08a8d`（`AIOPS_GATEWAY_ROLE=customer-edge`），单跳签名只读工具端点就绪，`production.env` 零改动。
-2. **已验证的瞬时回滚路径**：
-   - 优链充回退旧引擎：调用 `SelfService.change_version` 切回 `consumer v2`（`dify`）与 `operator v3`（`node`），已在 `v1.46.0 → v1.46.1` 间隙实网验证秒级回退且零重启。
-   - `41` 角色回退：还原 `/var/backups/aiops-41/pre-v1.46.0-20261130-001844/gateway.env.bak` 并重启 `aiops-gateway-41.service`。
-   - `jiejia` 回退：经 `host_release_agent.py` 回滚至 `1.43.23+c4dfba594c69`（含 `unit_backup_path` 与 Nginx 片段对称恢复）。
+2. **回滚路径（区分已实网演练与已备步骤）**：
+   - 优链充回退旧引擎（**已实网演练**）：调用 `SelfService.change_version` 切回 `consumer v2`（`dify`）与 `operator v3`（`node`），已在 `v1.46.0 → v1.46.1` 间隙实网验证秒级回退且零重启。
+   - `41` 角色回退（**已备恢复材料，本窗口未实跑回滚**）：还原 `/var/backups/aiops-41/pre-v1.46.0-20261130-001844/gateway.env.bak` 并重启 `aiops-gateway-41.service`。
+   - `jiejia` 回退（**已备回滚机制与单测覆盖，本窗口未实跑回滚**）：经 `host_release_agent.py` 回滚至 `1.43.23+c4dfba594c69`（含 `unit_backup_path` 与 Nginx 片段对称恢复）。
