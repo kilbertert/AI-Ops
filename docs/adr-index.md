@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 132 份核心架构决策**（其中 131 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 133 份核心架构决策**（其中 132 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -148,7 +148,7 @@
 | [ADR-0252](adr/0252-answer-review-observe-only.md) | 管家答复语义复核处于观察记录模式，不阻断诊断交付 | Accepted |
 | [ADR-0374](adr/0374-operator-mall-settlement-verification.md) | 管家端商城结算金额只读取证、6 大清分规则确定性核验与诚实待验证边界 | 已采纳 |
 
-## 六、多环境开通、版本发布与容器分发（18 份）
+## 六、多环境开通、版本发布与容器分发（19 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -170,6 +170,7 @@
 | [ADR-0358](adr/0358-zero-cli-self-service-environment-onboarding.md) | 面向交付运维的零命令行自助开通 V2 产品化总方案 | Accepted |
 | [ADR-0361](adr/0361-day2-environment-release-upgrade-and-rollback.md) | 已上线客户环境 Day-2 零命令行版本升级与原子安全回滚 | 已采纳 |
 | [ADR-0363](adr/0363-customer-gateway-oci-container-distribution.md) | 客户机 Gateway 通过阿里云 ACR 标准 OCI 容器镜像分发与无损切换 | 已采纳 |
+| [ADR-0379](adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md) | 退役控制面离线 wheelhouse 制品池与 4 个孤立网关脚本，按 Tab 拆解独立管理台 `aiops-environments.tsx` 并校准发布术语与 V2.1/V1 文档边界 | 已采纳 |
 
 ## 七、仓库治理、测试分层、CI 与归档规则（15 份）
 
@@ -195,7 +196,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0377`**。新增 ADR **必须从 `0378` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0379`**（`0378` 已由并行 PR 预留占用）。新增 ADR **必须从 `0380` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。
