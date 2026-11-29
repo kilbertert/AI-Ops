@@ -1279,11 +1279,19 @@ def _insert_async_job(conn: sqlite3.Connection, diagnosis_id: str, status: str) 
 
 @pytest.mark.parametrize("invalid_path", ["directory", "dangling_symlink", "invalid_sqlite"])
 def test_host_release_agent_drain_refuses_existing_invalid_database_path(
-    tmp_path: Path, invalid_path: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_path: str
 ) -> None:
-    from aiops_diagnostics.onboarding import host_release_agent as agent
-
-    db_path = tmp_path / "gateway.db"
+    agent = _load_host_agent()
+    env = "test"
+    api_domain = "test.example.test"
+    monkeypatch.setattr(agent, "VAR_BASE", tmp_path / "var")
+    monkeypatch.setattr(agent, "NGINX_VHOST_EXT_BASE", tmp_path / "nginx")
+    monkeypatch.setattr(agent, "_nginx_bin", lambda: "test-nginx")
+    monkeypatch.setattr(agent, "OPT_BASE", tmp_path / "opt")
+    monkeypatch.setattr(agent, "ETC_BASE", tmp_path / "etc")
+    monkeypatch.setattr(agent, "SYSTEMD_DIR", tmp_path / "systemd")
+    db_path = agent._var_root(env) / "gateway" / "gateway.db"
+    db_path.parent.mkdir(parents=True)
     if invalid_path == "directory":
         db_path.mkdir()
     elif invalid_path == "dangling_symlink":
@@ -1291,10 +1299,47 @@ def test_host_release_agent_drain_refuses_existing_invalid_database_path(
     else:
         db_path.write_bytes(b"not a SQLite database")
 
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    name = "aiops-user-ingress.conf"
+    ingress = agent.NGINX_VHOST_EXT_BASE / api_domain / name
+    ingress.parent.mkdir(parents=True)
+    ingress.write_bytes(b"candidate ingress\n")
+    (backup / name).write_bytes(b"previous ingress\n")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        agent.subprocess,
+        "run",
+        lambda cmd, *_a, **_k: commands.append(list(cmd)) or SimpleNamespace(returncode=0),
+    )
+
     with pytest.raises(RuntimeError, match="^IN_FLIGHT_DRAIN_FAILED:"):
-        agent._wait_for_drain(db_path, timeout_sec=0)
-    assert not (tmp_path / "gateway.db-wal").exists()
-    assert not (tmp_path / "gateway.db-shm").exists()
+        agent.cmd_switch(
+            {
+                "env": env,
+                "port": 8788,
+                "stage_dir": str(stage),
+                "bak_dir": str(backup),
+                "api_domain": api_domain,
+                "target_ver": "test",
+                "target_rev": "test",
+                "target_tag": "test",
+                "image_ref": "test",
+                "image_digest": "test",
+                "run_uid": 1,
+                "run_gid": 1,
+                "nginx_changed": True,
+                "drain_timeout_sec": 0,
+            }
+        )
+
+    assert ingress.read_bytes() == b"previous ingress\n"
+    assert not stage.exists()
+    assert commands == [["test-nginx", "-t"], ["test-nginx", "-s", "reload"]]
+    assert not (db_path.parent / "gateway.db-wal").exists()
+    assert not (db_path.parent / "gateway.db-shm").exists()
 
 
 def test_host_release_agent_in_flight_drain_guard_and_force_drain(
