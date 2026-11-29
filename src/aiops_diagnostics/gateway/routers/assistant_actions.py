@@ -145,11 +145,8 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                     current_qa = qa
                     first_iteration = False
                 batch = await run_in_threadpool(context.qa_events.list_after, qa_id, after_seq=cursor)
-                suppress_body = str(current_qa.get("status") or "") in {
-                    QUESTION.failed,
-                    "cancelled",
-                    QUESTION.expired,
-                }
+                qa_status = str(current_qa.get("status") or "")
+                suppress_body = qa_status in QUESTION.interrupted or qa_status == QUESTION.expired
                 for item in batch:
                     cursor = item["seq"]
                     if suppress_body and item["event"] in {"message_delta", "message_replace", "citations"}:
@@ -169,11 +166,8 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 if str(current_qa["status"]) not in QUESTION.active:
                     # 补发最新落库事件；若已有事件流，短暂等待终局复核帧原子落库
                     tail = await run_in_threadpool(context.qa_events.list_after, qa_id, after_seq=cursor)
-                    suppress_tail = str(current_qa.get("status") or "") in {
-                        QUESTION.failed,
-                        "cancelled",
-                        QUESTION.expired,
-                    }
+                    tail_status = str(current_qa.get("status") or "")
+                    suppress_tail = tail_status in QUESTION.interrupted or tail_status == QUESTION.expired
                     for item in tail:
                         cursor = item["seq"]
                         if suppress_tail and item["event"] in {
