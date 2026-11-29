@@ -131,7 +131,9 @@ def sync_release_catalog_to_central(
     entries = release_governance.collect_git_annotated_releases(root, image_entries=image_entries)
     digest = hashlib.sha256(json.dumps(entries, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     if entries and digest != _LAST_RELEASE_CATALOG_DIGEST:
-        request({"wizard_job": "save_release_catalog", "entries": entries})
+        resp = request({"wizard_job": "save_release_catalog", "entries": entries})
+        if isinstance(resp, dict) and resp.get("error"):
+            raise RuntimeError(str(resp["error"]))
         _LAST_RELEASE_CATALOG_DIGEST = digest
     return entries
 

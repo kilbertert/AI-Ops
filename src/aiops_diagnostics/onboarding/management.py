@@ -686,7 +686,8 @@ def register(app, context, session_dependency):
             )
         response.headers["Cache-Control"] = "no-store"
         try:
-            if len(json.dumps(payload)) > 65536:
+            max_worker_bytes = 262144 if payload.get("wizard_job") == "save_release_catalog" else 65536
+            if len(json.dumps(payload)) > max_worker_bytes:
                 raise environment_tasks.TaskRefused("ENVIRONMENT_TASK_WORKER_INVALID")
             if "publication" in payload:
                 return publication.dispatch(context, payload)

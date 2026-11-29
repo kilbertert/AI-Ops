@@ -930,3 +930,176 @@ def test_github_image_batch_discovery_and_priority_job_claim(
         request=lambda p: {"job": None} if p.get("wizard_job") == "claim" else {},
     )
     assert order == ["sync"]
+
+
+def test_save_release_catalog_dispatch_budget_and_changelog_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """验证 20 版本含中文 changelog 的 save_release_catalog 放宽至 256 KiB，且其余任务维持 64 KiB 上限。"""
+    import io
+    import os
+    import pwd
+    import sys
+    import time
+
+    import typer
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from aiops_diagnostics.admin import onboarding as admin_onboarding
+    from aiops_diagnostics.common.http_auth import build_internal_token_headers
+    from aiops_diagnostics.onboarding import management as onboarding_management
+    from aiops_diagnostics.onboarding import task_ssh_runner
+
+    reg_path, assets_dir = _setup_registry_with_jiejia(tmp_path)
+    routes = [f"POST /v1/demo/route-{idx:02d}/diagnostics" for idx in range(31)]
+    long_bullet = "**超长发布说明测试条目**：" + ("包含详细面向用户升级说明与核验步骤的中文文本。" * 20)
+    assert len(long_bullet) > 280
+
+    # 1. _normalize_changelog_sections 对条目长度、单节条目数与分类节数实施确定性封顶
+    normalized = release_governance._normalize_changelog_sections(
+        [
+            {"category": f"分类{i}", "items": [long_bullet] + [f"条目-{j}" for j in range(15)]}
+            for i in range(8)
+        ]
+    )
+    assert len(normalized) == 6
+    assert len(normalized[0]["items"]) == 10
+    assert len(normalized[0]["items"][0]) <= 280
+    assert normalized[0]["items"][0].endswith("…")
+
+    # 2. 构造 20 个正式版本（ASCII json.dumps 超过 65,536 字节、UTF-8 低于 256 KiB）
+    entries = []
+    for i in range(20):
+        rev = f"{i:040x}"
+        digest = f"sha256:{i:064x}"
+        entries.append(
+            {
+                "tag": f"v1.46.{i}",
+                "version": f"1.46.{i}",
+                "revision": rev,
+                "short_sha": rev[:12],
+                "full_version": f"1.46.{i}+{rev[:12]}",
+                "summary": f"正式版本 1.46.{i} 面向用户更新摘要：修复发布同步与界面展示",
+                "changelog_sections": [
+                    {"category": "新增", "items": [long_bullet, f"版本 1.46.{i} 新增受管工具入口支持"]},
+                    {"category": "修复", "items": [f"版本 1.46.{i} 修复独立管理台版本目录与历史记录同步"]},
+                ],
+                "ingress_routes": routes,
+                "ingress_sha256": "a" * 64,
+                "tool_ingress_sha256": "b" * 64,
+                "image_ref": f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest}",
+                "image_digest": digest,
+                "image_tag": f"v1.46.{i}",
+                "image_ready": True,
+                "distribution_mode": "oci",
+            }
+        )
+    catalog_payload = {"wizard_job": "save_release_catalog", "entries": entries}
+    assert 65536 < len(json.dumps(catalog_payload)) < 262144
+
+    # 3. management.py 放行 save_release_catalog 并落盘，非目录载荷超 64 KiB 仍拒
+    task_key = "k" * 32
+    app = FastAPI()
+    ctx = SimpleNamespace(
+        settings=SimpleNamespace(
+            environment_task_key=task_key,
+            environment_registry_file=str(reg_path),
+            environment_onboarding_file="",
+        )
+    )
+    onboarding_management.register(app, ctx, lambda: None)
+    client = TestClient(app, raise_server_exceptions=False)
+    headers = build_internal_token_headers(task_key, 300, int(time.time()))
+
+    ok_resp = client.post("/v1/internal/environment-tasks", json=catalog_payload, headers=headers)
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json() == {"ok": True, "count": 20}
+    saved = release_governance.load_release_catalog(assets_dir)
+    assert len(saved["entries"]) == 20
+    assert saved["entries"][0]["changelog_sections"][0]["items"][0].endswith("…")
+
+    oversized_other = {"wizard_job": "progress", "job_id": "wizjob_x", "step": "a" * 70000}
+    denied_resp = client.post("/v1/internal/environment-tasks", json=oversized_other, headers=headers)
+    assert denied_resp.status_code != 200
+
+    # 4. admin.onboarding._environment_dispatch stdin 检查：save_release_catalog 允许 >64 KiB，其余任务拒绝
+    dispatched: list[dict] = []
+    fake_uid = os.getuid()
+    monkeypatch.setattr(pwd, "getpwnam", lambda _u: SimpleNamespace(pw_uid=fake_uid))
+    monkeypatch.setattr(
+        "aiops_diagnostics.common.private_files.validate_private_file",
+        lambda _p: None,
+    )
+    monkeypatch.setattr("dotenv.dotenv_values", lambda *_a, **_k: {})
+    monkeypatch.setattr(
+        "aiops_diagnostics.gateway.gateway_config.GatewayServerSettings.from_env",
+        classmethod(
+            lambda _cls: SimpleNamespace(
+                environment="41",
+                environment_task_key=task_key,
+                bind_host="127.0.0.1",
+                port=18951,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        task_ssh_runner,
+        "call",
+        lambda _gw, _key, payload: dispatched.append(payload) or {"ok": True, "count": 20},
+    )
+
+    fake_ctx = SimpleNamespace(obj={"config_file": Path("/etc/aiops-41/gateway.env")})
+    raw_catalog = json.dumps(catalog_payload, ensure_ascii=False).encode("utf-8")
+    # 构造大于 65,536 字节的 UTF-8 save_release_catalog 载荷，验证 stdin 放行
+    big_catalog_payload = {
+        "wizard_job": "save_release_catalog",
+        "entries": entries + entries[:10],
+    }
+    raw_big_catalog = json.dumps(big_catalog_payload, ensure_ascii=False).encode("utf-8")
+    assert len(raw_big_catalog) > 65536
+    assert len(raw_catalog) > 0
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw_big_catalog)))
+    admin_onboarding._environment_dispatch(fake_ctx, trial=False)
+    assert len(dispatched) == 1
+    assert dispatched[0]["wizard_job"] == "save_release_catalog"
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "count": 20}
+
+    raw_big_other = json.dumps(oversized_other).encode("utf-8")
+    assert len(raw_big_other) > 65536
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw_big_other)))
+    with pytest.raises(typer.Exit) as exc_info:
+        admin_onboarding._environment_dispatch(fake_ctx, trial=False)
+    assert exc_info.value.exit_code == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "ENVIRONMENT_TASK_DISPATCH_REFUSED"}
+
+    # 5. sync_release_catalog_to_central 收到 error 响应时抛出异常且不污染内存摘要缓存
+    monkeypatch.setattr(release_worker, "_LAST_RELEASE_CATALOG_DIGEST", "")
+    monkeypatch.setattr(
+        release_governance,
+        "collect_git_annotated_releases",
+        lambda _root, image_entries=None: entries[:1],
+    )
+    monkeypatch.setattr(
+        container_registry,
+        "discover_release_images_from_github",
+        lambda _root, _releases: {},
+    )
+    with pytest.raises(RuntimeError, match="ENVIRONMENT_TASK_DISPATCH_REFUSED"):
+        release_worker.sync_release_catalog_to_central(
+            tmp_path,
+            "41",
+            request=lambda _p: {"error": "ENVIRONMENT_TASK_DISPATCH_REFUSED"},
+            fetch_tags=False,
+        )
+    assert release_worker._LAST_RELEASE_CATALOG_DIGEST == ""
+
+    sync_calls: list[dict] = []
+    release_worker.sync_release_catalog_to_central(
+        tmp_path,
+        "41",
+        request=lambda p: sync_calls.append(p) or {"ok": True, "count": 1},
+        fetch_tags=False,
+    )
+    assert len(sync_calls) == 1
+    assert release_worker._LAST_RELEASE_CATALOG_DIGEST != ""

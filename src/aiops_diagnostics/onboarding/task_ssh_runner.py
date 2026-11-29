@@ -222,7 +222,7 @@ def call(gateway, key, payload, *, trial=False):
     request = RequestSpec(
         gateway + ("/v1/internal/environment-trial" if trial else "/v1/internal/environment-tasks"),
         method="POST",
-        body=json.dumps(payload).encode(),
+        body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers=headers,
         timeout=240
         if payload.get("prepare") == "knowledge"
@@ -265,7 +265,7 @@ def central_call(root, target, payload):
     result = subprocess.check_output(
         ["dev-host", "exec", target, "--allow-service-exec", "--timeout", str(duration), "--", command],
         cwd=root,
-        input=json.dumps(payload),
+        input=json.dumps(payload, ensure_ascii=False),
         text=True,
         timeout=duration + 5,
     )
