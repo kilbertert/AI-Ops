@@ -156,7 +156,7 @@ class Installer:
     def command(self, *args, **kwargs):
         return probe.command(*args, **kwargs)
 
-    def environment_args(self, state, config=None, *, include_legacy_codex_key_dir=False):
+    def environment_args(self, state, config=None, *, include_legacy_codex_key_dir=False, include_role=True):
         args = [
             "/usr/bin/env",
             "-i",
@@ -179,14 +179,17 @@ class Installer:
                 f"AIOPS_GATEWAY_ENVIRONMENT={self.environment}",
             ]
         )
+        if include_role:
+            args.append("AIOPS_GATEWAY_ROLE=customer-edge")
         return args
 
-    def unit_text(self, *, include_legacy_codex_key_dir=False):
+    def unit_text(self, *, include_legacy_codex_key_dir=False, include_role=True):
         command = " ".join(
             [
                 *self.environment_args(
                     self.state,
                     include_legacy_codex_key_dir=include_legacy_codex_key_dir,
+                    include_role=include_role,
                 ),
                 str(self.root / "current/venv/bin/aiops-gateway"),
                 "serve",
@@ -300,14 +303,27 @@ WantedBy=multi-user.target
                 raise ValueError("installation identity mismatch")
         return value
 
-    def uses_legacy_unit(self):
+    def _matched_unit_variant(self):
         trusted(self.unit)
         unit = self.unit.read_text()
-        if unit == self.unit_text():
-            return False
-        if unit == self.unit_text(include_legacy_codex_key_dir=True):
-            return True
+        for legacy_codex, include_role in (
+            (False, True),
+            (False, False),
+            (True, False),
+            (True, True),
+        ):
+            if unit == self.unit_text(
+                include_legacy_codex_key_dir=legacy_codex,
+                include_role=include_role,
+            ):
+                return {"include_legacy_codex_key_dir": legacy_codex, "include_role": include_role}
         raise ValueError("unit ownership drift")
+
+    def uses_legacy_unit(self):
+        return self._matched_unit_variant() != {
+            "include_legacy_codex_key_dir": False,
+            "include_role": True,
+        }
 
     def check_paths(self):
         for path in (self.root, self.root / "releases", self.config):
@@ -1029,9 +1045,18 @@ WantedBy=multi-user.target
                 self.check_database(release)
                 self.check_current(old, pending)
                 self.switch(release)
-                if pending.get("previous_unit_legacy") and not self.uses_legacy_unit():
-                    write(self.unit, self.unit_text(include_legacy_codex_key_dir=True))
-                    self.unit.chmod(0o644)
+                if pending.get("previous_unit_legacy"):
+                    variant = pending.get("previous_unit_variant") or {
+                        "include_legacy_codex_key_dir": True,
+                        "include_role": False,
+                    }
+                    expected_unit = self.unit_text(
+                        include_legacy_codex_key_dir=bool(variant.get("include_legacy_codex_key_dir", True)),
+                        include_role=bool(variant.get("include_role", False)),
+                    )
+                    if self.unit.read_text() != expected_unit:
+                        write(self.unit, expected_unit)
+                        self.unit.chmod(0o644)
                 self.command("systemctl", "daemon-reload")
                 self.command("systemctl", "start", self.name)
             self.health(old["version"])
@@ -1084,6 +1109,7 @@ WantedBy=multi-user.target
             raise ValueError("candidate unit already exists")
         old = self.read_record("installed.json") if (self.root / "installed.json").exists() else None
         previous_unit_legacy = False
+        previous_unit_variant = None
         desired = {
             **meta,
             "environment": self.environment,
@@ -1180,7 +1206,11 @@ WantedBy=multi-user.target
                     and incoming["revision"] <= previous_registry["revision"]
                 ):
                     raise ValueError("registry revision must increase")
-            previous_unit_legacy = self.uses_legacy_unit()
+            previous_unit_variant = self._matched_unit_variant()
+            previous_unit_legacy = previous_unit_variant != {
+                "include_legacy_codex_key_dir": False,
+                "include_role": True,
+            }
             if digest(self.config / "production.env") != old["config_sha256"]:
                 raise ValueError("unit or configuration drift")
             if expected_config_sha is not None and expected_config_sha != old["config_sha256"]:
@@ -1257,6 +1287,7 @@ WantedBy=multi-user.target
                 registry_file,
                 runtime_archive,
                 previous_unit_legacy=previous_unit_legacy,
+                previous_unit_variant=previous_unit_variant,
             )
         except BaseException:
             if (self.root / "pending.json").exists():
@@ -1277,6 +1308,7 @@ WantedBy=multi-user.target
         runtime_archive=None,
         *,
         previous_unit_legacy=False,
+        previous_unit_variant=None,
     ):
         if not old:
             self.config.mkdir(mode=0o755)
@@ -1500,7 +1532,7 @@ WantedBy=multi-user.target
         if old:
             self.check_registry(old)
             self.check_runtime(old)
-            if self.uses_legacy_unit() != previous_unit_legacy:
+            if self._matched_unit_variant() != previous_unit_variant:
                 raise ValueError("unit changed during candidate validation")
         if runtime_archive is not None:
             self.check_runtime(old or {}, desired)
@@ -1509,6 +1541,7 @@ WantedBy=multi-user.target
             "previous": old,
             "phase": "switching",
             "previous_unit_legacy": previous_unit_legacy,
+            "previous_unit_variant": previous_unit_variant,
         }
         self.record("pending.json", switching)
         try:

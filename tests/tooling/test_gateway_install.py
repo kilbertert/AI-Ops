@@ -215,10 +215,15 @@ def test_cold_repeat_and_upgrade_keep_owned_state(host):
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_legacy_managed_unit_upgrade_and_rollback(host, monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("legacy_codex", "legacy_role"),
+    [(True, True), (False, False), (True, False)],
+)
+def test_legacy_managed_unit_upgrade_and_rollback(host, monkeypatch, failure, legacy_codex, legacy_role):
     apply(host)
     inst, *_, active = host
-    legacy = inst.unit_text(include_legacy_codex_key_dir=True)
+    assert "AIOPS_GATEWAY_ROLE=customer-edge" in inst.unit_text()
+    legacy = inst.unit_text(include_legacy_codex_key_dir=legacy_codex, include_role=legacy_role)
     inst.unit.write_text(legacy)
     old = (inst.root / "current").readlink()
     assert apply(host)["result"] == "unchanged"
@@ -1828,3 +1833,26 @@ def test_runtime_check_cli_subprocess_boundary(tmp_path):
     assert migrated["migrated"] is True and migrated["to_version"] == gateway_schema.VERSION
     assert json.loads(run_cli("version").stdout) == {"version": gateway_schema.VERSION}
     assert json.loads(run_cli("existing").stdout)["version"] == gateway_schema.VERSION
+
+
+def test_recover_historical_pending_without_unit_variant_restores_roleless_unit(host):
+    """历史安装器写入的 `pending.json` 若缺少 `previous_unit_variant`，恢复必须还原无角色旧单元。"""
+    apply(host)
+    inst, *_ = host
+    old = inst.read_record("installed.json")
+    assert old is not None
+    inst.record(
+        "pending.json",
+        {
+            **old,
+            "previous": old,
+            "phase": "switching",
+            "previous_unit_legacy": True,
+        },
+    )
+    inst.unit.write_text(inst.unit_text())
+    assert inst.recover()["result"] == "restored"
+    restored = inst.unit.read_text()
+    assert "AIOPS_GATEWAY_ROLE=customer-edge" not in restored
+    assert "AIOPS_CODEX_KEY_DIR=" in restored
+    assert restored == inst.unit_text(include_legacy_codex_key_dir=True, include_role=False)

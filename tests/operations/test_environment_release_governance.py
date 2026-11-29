@@ -405,6 +405,9 @@ def test_extract_allowed_tool_sources_and_render_revision_tool_ingress_exact_par
     rendered = release_worker._render_revision_tool_ingress(repo, rev1, 8788, sources)
     expected = render_ingress("http://127.0.0.1:8788", sources)
     assert rendered["tool_conf"] == expected
+    assert "location = /v1/internal/remote-tools/execute {" in rendered["tool_conf"]
+    assert "if ($request_method != POST) { return 405; }" in rendered["tool_conf"]
+    assert "X-AI-Ops-Payload-Signature $http_x_ai_ops_payload_signature;" in rendered["tool_conf"]
     assert release_worker._extract_allowed_tool_sources(rendered["tool_conf"]) == sources
     tools_file = repo / "src/aiops_diagnostics/operator/operator_tools.json"
     assert tools_file.read_text(encoding="utf-8") == dirty_marker

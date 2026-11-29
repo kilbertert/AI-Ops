@@ -566,6 +566,7 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
                 "image_ref": old_img_ref,
                 "image_digest": str(old_inst.get("image_digest") or ""),
                 "nginx_backup_dir": str(bak_dir) if nginx_changed else "",
+                "unit_backup_path": str(unit_bak) if unit_bak.is_file() else "",
                 "recorded_at": time.time(),
             }
 
@@ -617,6 +618,19 @@ def cmd_rollback(payload: dict[str, Any]) -> dict[str, Any]:
         root / "container.env", _render_container_env(env, prev_img, port, pw.pw_uid, pw.pw_gid), 0o644
     )
 
+    unit_restored = False
+    unit_bak_raw = str(prev.get("unit_backup_path") or "").strip()
+    if unit_bak_raw:
+        unit_bak_p = Path(unit_bak_raw)
+        if not unit_bak_p.is_symlink() and unit_bak_p.is_file():
+            unit_p = _systemd_unit(env)
+            old_unit_bytes = unit_bak_p.read_bytes()
+            cur_unit_bytes = unit_p.read_bytes() if unit_p.is_file() else b""
+            if old_unit_bytes != cur_unit_bytes:
+                _write_atomic(unit_p, old_unit_bytes, 0o644)
+                subprocess.run(["systemctl", "daemon-reload"], check=True)
+                unit_restored = True
+
     bak_raw = str(prev.get("nginx_backup_dir") or "")
     ngx_restored = _restore_nginx_backup(Path(bak_raw) if bak_raw else None, env, api_domain)
     nginx_bin = _nginx_bin()
@@ -647,6 +661,7 @@ def cmd_rollback(payload: dict[str, Any]) -> dict[str, Any]:
         "to_version": target_ver,
         "runtime_mode": "docker",
         "nginx_restored": ngx_restored,
+        "unit_restored": unit_restored,
         "untouched_config_verified": True,
     }
 

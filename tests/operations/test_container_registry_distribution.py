@@ -174,6 +174,7 @@ def test_flat_systemd_unit_and_isolated_docker_auth_templates() -> None:
     assert "--security-opt no-new-privileges:true" in unit
     assert "-v /etc/aiops-access-jiejia:/etc/aiops-access-jiejia:ro" in unit
     assert "-v /var/lib/aiops-access-jiejia:/var/lib/aiops-access-jiejia:rw" in unit
+    assert "-e AIOPS_GATEWAY_ROLE=customer-edge" in unit
     assert "--user ${RUN_UID}:${RUN_GID}" in unit
     assert "${IMAGE_REF} serve --host 127.0.0.1 --port ${LOCAL_PORT}" in unit
     assert "run-container.sh" not in unit
@@ -1190,11 +1191,12 @@ def test_oci_upgrade_auto_syncs_tool_ingress_when_present_and_skips_when_absent(
     assert state_absent["current_tool_ingress_sha256"] == ""
 
 
-def test_render_control_plane_systemd_unit_contract() -> None:
-    """控制面 41 容器 systemd 单元必须与客户机同构、锁死只读/安全边界且严禁 :latest（ADR-0382）。"""
+def test_render_control_plane_systemd_unit_contract(tmp_path: Path) -> None:
+    """控制面 41 容器单元须锁死只读边界、默认 control-plane 并允许 gateway.env 回退 compat。"""
     unit = container_registry.render_control_plane_systemd_unit()
     assert "Description=AI-Ops control-plane gateway 41 (OCI container)" in unit
     assert "EnvironmentFile=/opt/aiops-41/container.env" in unit
+    assert "EnvironmentFile=/etc/aiops-41/gateway.env" not in unit
     assert "ExecStartPre=-/usr/bin/docker rm -f aiops-gateway-41" in unit
     assert "ExecStart=/usr/bin/docker run --rm --name aiops-gateway-41" in unit
     assert "--network host" in unit
@@ -1203,16 +1205,42 @@ def test_render_control_plane_systemd_unit_contract() -> None:
     assert "--tmpfs /tmp:rw,noexec,nosuid,size=64m" in unit
     assert "--security-opt no-new-privileges:true" in unit
     assert "--cap-drop ALL" in unit
-    assert "--env-file /etc/aiops-41/gateway.env" in unit
+    assert "--env-file /opt/aiops-41/container.env --env-file /etc/aiops-41/gateway.env" in unit
     assert "-v /etc/aiops-41:/etc/aiops-41:ro" in unit
     assert "-v /etc/aiops-41/container.passwd:/etc/passwd:ro" in unit
     assert "-v /var/lib/aiops-41:/var/lib/aiops-41:rw" in unit
     assert "-e AIOPS_GATEWAY_DATABASE_FILE=/var/lib/aiops-41/gateway/gateway.db" in unit
     assert "-e AIOPS_GATEWAY_SERVER_CONFIG_FILE=/etc/aiops-41/production.env" in unit
     assert "-e AIOPS_GATEWAY_ENVIRONMENT=41" in unit
+    assert "-e AIOPS_GATEWAY_ROLE=" not in unit
     assert "${IMAGE_REF} serve" in unit
     assert ":latest" not in unit
     assert "run-container.sh" not in unit
+
+    ctr_env = container_registry.render_control_plane_container_env(
+        "41",
+        "qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@sha256:" + "ab" * 32,
+        8788,
+        998,
+        996,
+    )
+    assert "AIOPS_GATEWAY_ROLE=control-plane\n" in ctr_env
+    deploy_script = (REPO_ROOT / "deploy/deploy-41.sh").read_text(encoding="utf-8")
+    assert '("AIOPS_GATEWAY_ROLE", "control-plane")' in deploy_script
+
+    # 验证按 Docker `--env-file` 顺序合并时：默认落在 control-plane，而 gateway.env 写入 compat 可覆盖生效
+    from dotenv import dotenv_values
+
+    c_file = tmp_path / "container.env"
+    g_default = tmp_path / "gateway-default.env"
+    g_compat = tmp_path / "gateway-compat.env"
+    c_file.write_text(ctr_env, encoding="utf-8")
+    g_default.write_text("AIOPS_GATEWAY_ENVIRONMENT=41\n", encoding="utf-8")
+    g_compat.write_text("AIOPS_GATEWAY_ENVIRONMENT=41\nAIOPS_GATEWAY_ROLE=compat\n", encoding="utf-8")
+    merged_default = {**dotenv_values(c_file), **dotenv_values(g_default)}
+    merged_compat = {**dotenv_values(c_file), **dotenv_values(g_compat)}
+    assert merged_default["AIOPS_GATEWAY_ROLE"] == "control-plane"
+    assert merged_compat["AIOPS_GATEWAY_ROLE"] == "compat"
 
     passwd_txt = container_registry.render_control_plane_passwd(998, 996)
     assert "aiops41:x:998:996:AI-Ops Control Plane:/var/lib/aiops-41:/usr/sbin/nologin\n" in passwd_txt
@@ -1817,3 +1845,101 @@ def test_host_release_agent_drain_covers_assistant_questions_health_jobs_and_sql
     # 5. Gateway OCI Dockerfile 必须内置 openssh-client 支撑 41 进程内 SSH 与客户机隧道
     dockerfile_text = (REPO_ROOT / "ops/environments/gateway/Dockerfile").read_text(encoding="utf-8")
     assert "openssh-client" in dockerfile_text
+
+
+def test_host_release_agent_rollback_restores_pre_upgrade_unit_when_nginx_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """从无角色旧单元升级至 customer-edge 且 nginx 未变时，cmd_rollback 须还原旧单元并重载。"""
+    agent = _load_host_agent()
+    env = "jiejia"
+    opt_root = tmp_path / "opt" / f"aiops-access-{env}"
+    etc_root = tmp_path / "etc" / f"aiops-access-{env}"
+    var_root = tmp_path / "var" / f"aiops-access-{env}"
+    unit_file = tmp_path / "systemd" / f"aiops-access-{env}.service"
+    for directory in (opt_root, etc_root, var_root / "gateway", unit_file.parent):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    old_digest = "sha256:" + "11" * 32
+    new_digest = "sha256:" + "22" * 32
+    old_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{old_digest}"
+    new_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{new_digest}"
+    old_unit = container_registry.render_container_systemd_unit(env).replace(
+        " -e AIOPS_GATEWAY_ROLE=customer-edge", ""
+    )
+    new_unit = container_registry.render_container_systemd_unit(env)
+    assert "AIOPS_GATEWAY_ROLE=customer-edge" not in old_unit
+    assert "AIOPS_GATEWAY_ROLE=customer-edge" in new_unit
+    unit_file.write_text(old_unit, encoding="utf-8")
+    (opt_root / "container.env").write_text(
+        container_registry.render_container_env(env, old_ref, 8788, 996, 986), encoding="utf-8"
+    )
+    (opt_root / "installed.json").write_text(
+        json.dumps(
+            {
+                "runtime_mode": "docker",
+                "version": "1.45.0+aaaaaaaaaaaa",
+                "revision": "a" * 40,
+                "image_ref": old_ref,
+                "image_digest": old_digest,
+                "port": 8788,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / f"aiops-access-{env}.service").write_text(new_unit, encoding="utf-8")
+    bak_dir = tmp_path / "bak"
+
+    monkeypatch.setattr(agent, "_opt_root", lambda _e: opt_root)
+    monkeypatch.setattr(agent, "_etc_root", lambda _e: etc_root)
+    monkeypatch.setattr(agent, "_var_root", lambda _e: var_root)
+    monkeypatch.setattr(agent, "_systemd_unit", lambda _e: unit_file)
+    monkeypatch.setattr(agent, "_nginx_bin", lambda: "/usr/sbin/nginx")
+    monkeypatch.setattr(agent, "_poll_health", lambda _p, target_ver="": {"ok": True, "version": target_ver})
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda _name: SimpleNamespace(pw_uid=996, pw_gid=986))
+
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        agent.subprocess,
+        "run",
+        lambda cmd, *_a, **_k: cmds.append(list(cmd)) or SimpleNamespace(returncode=0),
+    )
+
+    sw = agent.cmd_switch(
+        {
+            "env": env,
+            "port": 8788,
+            "stage_dir": str(stage),
+            "bak_dir": str(bak_dir),
+            "api_domain": "",
+            "target_ver": "1.46.0+bbbbbbbbbbbb",
+            "target_rev": "b" * 40,
+            "target_tag": "v1.46.0",
+            "image_ref": new_ref,
+            "image_digest": new_digest,
+            "old_image_ref": old_ref,
+            "run_uid": 996,
+            "run_gid": 986,
+            "nginx_changed": False,
+            "pre_hashes": {},
+            "force_drain": True,
+        }
+    )
+    assert sw["ok"] is True
+    assert unit_file.read_text(encoding="utf-8") == new_unit
+    installed = json.loads((opt_root / "installed.json").read_text(encoding="utf-8"))
+    assert installed["previous_release"]["nginx_backup_dir"] == ""
+    assert Path(installed["previous_release"]["unit_backup_path"]).is_file()
+
+    cmds.clear()
+    rb = agent.cmd_rollback({"env": env, "port": 8788, "api_domain": "", "protected_paths": []})
+    assert rb["ok"] is True
+    assert rb["unit_restored"] is True
+    assert unit_file.read_text(encoding="utf-8") == old_unit
+    assert ["systemctl", "daemon-reload"] in cmds
+    assert cmds.index(["systemctl", "daemon-reload"]) < cmds.index(
+        ["systemctl", "restart", f"aiops-access-{env}.service"]
+    )

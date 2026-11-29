@@ -1,0 +1,758 @@
+"""客户边缘单跳签名只读工具服务端点实现（ADR-0387）。
+
+安全边界不变量（四道串联门禁 + 出口防泄密守卫）：
+1. **门禁 1（未配即不可达）**：`internal_token_secret` 缺失或空白时 fail-closed 返回 `404`。
+2. **门禁 2（双重 HMAC 鉴权与防篡改）**：先验 `X-Internal-Token` + `X-Request-Timestamp`
+   （`expire_seconds=120`），再读有界请求体（`<= 64 KiB`）并强制核对 5 个 `X-AI-Ops-*`
+   头与请求体逐字段一致，最后验完整载荷 HMAC-SHA256（`X-AI-Ops-Payload-Signature`），
+   任意缺失、过期、漂移或篡改一律返回 `401 REMOTE_TOOL_AUTH_REJECTED`。
+3. **门禁 3（环境、运行态、范围与租户准入）**：强校验 `payload.environment == 本机执行环境`；
+   优先复核本机已存在的 `agent_runs`（若非活动或过期直接 `403`），跨主机运行则从已签名
+   `X-AI-Ops-Scope-Envelope` 还原不可变 `ScopeContext`，核对 `scope_fingerprint`/`tenant_id`
+   一致、C 端强制非代查本人范围，并执行 `verify_registered_tenant`。
+4. **门禁 4（双端互斥白名单）**：仅放行 `entry in {"consumer", "operator"}` 且
+   `tool_name in catalog_for_entry(entry)` 的声明只读工具；越端或未声明工具统一 `403 TOOL_NOT_ALLOWED`。
+5. **出口守卫**：仅调用客户机本机只读数据源（不外联模型、不转发用户 Bearer、不执行任何业务写操作），
+   响应经凭据脱敏、明文密值阻断检测、`<= 512 KiB` 上限封顶，并强制 `Cache-Control: no-store`。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from aiops_diagnostics.common.http_auth import (
+    INTERNAL_TOKEN_HEADER,
+    TIMESTAMP_HEADER,
+    validate_internal_token,
+)
+from aiops_diagnostics.common.redaction import contains_secret, redact_text, redact_url_credentials
+from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
+from aiops_diagnostics.consumer import consumer_agent
+from aiops_diagnostics.data import offline_source
+from aiops_diagnostics.data.sources import SourceError, scoped_mysql_source
+from aiops_diagnostics.execution import chat_execution
+from aiops_diagnostics.execution.agent_runs import scope_from_json
+from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+from aiops_diagnostics.execution.run_deliverability import expired
+from aiops_diagnostics.execution.scoped_agent_runner import (
+    MAX_REMOTE_TOOL_RESPONSE_BYTES,
+    PAYLOAD_SIGNATURE_HEADER,
+    REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
+    SCOPE_ENVELOPE_HEADER,
+    ToolExecutionContext,
+    ToolExecutionResult,
+    decode_scope_envelope,
+    verify_remote_tool_payload_signature,
+)
+from aiops_diagnostics.execution.tool_catalog import catalog_for_entry
+from aiops_diagnostics.execution.turn_guard import verify_registered_tenant
+from aiops_diagnostics.gateway.errors import StandardAPIError
+from aiops_diagnostics.gateway.gateway_config_groups import (
+    CONTROL_PLANE_ANCHOR_FIELDS,
+    GATEWAY_ROLE_CONTROL_PLANE,
+)
+from aiops_diagnostics.gateway.native_agent_runtime import ConsumerNativeToolExecutor
+from aiops_diagnostics.gateway.schemas import RemoteToolExecuteRequest
+from aiops_diagnostics.identity.order_identity import is_order_identifier
+from aiops_diagnostics.identity.query_scope import resolve_query_scope
+from aiops_diagnostics.identity.scope_context import ScopeContext
+from aiops_diagnostics.operator import offline_tool, operator_cpms, order_pricing
+from aiops_diagnostics.operator.cpms_evidence import _declared, operator_scope, tool_inputs
+from aiops_diagnostics.operator.operator_conversation import OperatorRefused
+from aiops_diagnostics.publication.agent_spec import ENTRY_CONSUMER, ENTRY_OPERATOR, AgentSpec
+
+#: 单跳签名只读工具请求体上限（64 KiB，与 Nginx ``client_max_body_size 64k`` 对齐）。
+MAX_REMOTE_TOOL_REQUEST_BYTES = 65_536
+
+_REMOTE_SECRET_KEY_RE = re.compile(
+    r"(?:password|passwd|secret|token|api[_-]?key|signature[_-]?key|authorization|cookie)$",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_offline_id(text: str) -> bool:
+    return 1 <= len(text) <= 80 and all(ch.isascii() and (ch.isalnum() or ch in "_.:-") for ch in text)
+
+
+def _is_valid_offline_time(text: str) -> bool:
+    return 1 <= len(text) <= 64 and all(ch.isascii() and (ch.isdigit() or ch in "T:+.Z-") for ch in text)
+
+
+def _is_control_plane_instance(settings: Any) -> bool:
+    """中心控制面永不充当客户边缘只读服务端点（阻断共享 internal_token_secret 跨用途滥用）。"""
+    if getattr(settings, "role", "") == GATEWAY_ROLE_CONTROL_PLANE:
+        return True
+    return any(bool(str(getattr(settings, field, "") or "").strip()) for field in CONTROL_PLANE_ANCHOR_FIELDS)
+
+
+_CONSUMER_BUSINESS_REFUSALS = frozenset(
+    {
+        "ORDER_NOT_VISIBLE",
+        "CHATFLOW_LIVE_DISABLED",
+        "CONSUMER_ORDER_REQUIRED",
+        "KNOWLEDGE_SELECTION_UNAVAILABLE",
+        "INVALID_QUERY",
+    }
+)
+
+
+def _configured_secret_values(context: Any) -> tuple[str, ...]:
+    """收集本机不应出现在只读响应中的已知配置密值，用于出口明文阻断核验。"""
+    settings = context.settings
+    candidates: list[str] = []
+    for attr in (
+        "internal_token_secret",
+        "environment_task_key",
+        "company_source_key",
+        "company_jwt_key",
+        "company_token_client_secret",
+        "third_session_service_token",
+        "media_signing_secret",
+        "introspection_client_secret",
+        "dify_publish_api_key",
+        "dify_console_api_key",
+        "dify_inner_api_key",
+        "dify_workspace_model_api_key",
+        "ragflow_credential_key",
+        "ragflow_embedding_api_key",
+    ):
+        value = getattr(settings, attr, "")
+        if isinstance(value, str) and len(value.strip()) >= 8:
+            candidates.append(value.strip())
+    diag = getattr(getattr(context, "runtime", None), "diagnostic_settings", None)
+    mysql = getattr(diag, "mysql", None)
+    redis_cfg = getattr(diag, "redis", None)
+    for secret_val in (
+        getattr(mysql, "password", ""),
+        getattr(redis_cfg, "password", ""),
+    ):
+        if isinstance(secret_val, str) and len(secret_val.strip()) >= 8:
+            candidates.append(secret_val.strip())
+    return tuple(dict.fromkeys(candidates))
+
+
+def _sanitize_remote_payload(
+    value: Any,
+    *,
+    preserve: tuple[str, ...],
+    preserved_urls: frozenset[str] = frozenset(),
+) -> Any:
+    """对只读返回体脱敏凭据字段与自由文本 PII，同时保留授权单号/站号与已核验客服 URL。"""
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            text_key = str(key)
+            if _REMOTE_SECRET_KEY_RE.search(text_key):
+                cleaned[text_key] = "REDACTED"
+                continue
+            if text_key == "url" and isinstance(item, str) and item in preserved_urls:
+                cleaned[text_key] = redact_url_credentials(item)
+                continue
+            child_preserve = preserve
+            if (
+                text_key
+                in {
+                    "order_no",
+                    "orderNo",
+                    "latest_order_no",
+                    "tenant_id",
+                    "site_id",
+                    "siteId",
+                    "device_id",
+                    "device_code",
+                    "child_device_id",
+                    "child_device_code",
+                    "retrieved_reference_id",
+                }
+                and isinstance(item, str)
+                and item
+            ):
+                child_preserve = (*preserve, item)
+            cleaned[text_key] = _sanitize_remote_payload(
+                item,
+                preserve=child_preserve,
+                preserved_urls=preserved_urls,
+            )
+        return cleaned
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [
+            _sanitize_remote_payload(item, preserve=preserve, preserved_urls=preserved_urls) for item in value
+        ]
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return redact_text(value, preserve=preserve)
+    return value
+
+
+def _is_external_media_url(url: Any) -> bool:
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
+def _filter_cross_host_source_media(source: Mapping[str, Any]) -> dict[str, Any]:
+    """跨主机检索省略无法打开的本机 `/v1/media/...` 附件，仅保留允许列表内的外链视频。"""
+    cleaned: dict[str, Any] = {}
+    for key, val in source.items():
+        if key == "media" and isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+            cleaned[key] = [
+                item for item in val if isinstance(item, Mapping) and _is_external_media_url(item.get("url"))
+            ]
+        elif (
+            key == "media_urls" and isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray))
+        ):
+            cleaned[key] = [item for item in val if _is_external_media_url(item)]
+        else:
+            cleaned[key] = val
+    return cleaned
+
+
+def _approved_tool_urls(result: ToolExecutionResult) -> frozenset[str]:
+    urls: list[str] = []
+    if result.tool_name == "support":
+        support_map = result.payload.get("support")
+        if isinstance(support_map, Mapping):
+            for route in support_map.values():
+                if isinstance(route, Mapping):
+                    url = route.get("url")
+                    if isinstance(url, str) and url:
+                        urls.append(url)
+    if result.tool_name == "knowledge":
+        for source in result.sources:
+            media = source.get("media") if isinstance(source, Mapping) else None
+            if isinstance(media, Sequence) and not isinstance(media, (str, bytes, bytearray)):
+                for item in media:
+                    if isinstance(item, Mapping):
+                        url = item.get("url")
+                        if isinstance(url, str) and url:
+                            urls.append(url)
+    return frozenset(urls)
+
+
+def _serialize_tool_result(
+    result: ToolExecutionResult,
+    *,
+    caller: ScopeContext,
+    secret_values: tuple[str, ...],
+) -> dict[str, Any]:
+    raw_body: dict[str, Any] = {
+        "status": result.status,
+        "payload": dict(result.payload),
+        "order_ids": list(result.order_ids),
+        "station_ids": list(result.station_ids),
+        "summary_fields": dict(result.summary_fields),
+        "evidence_entry": dict(result.evidence_entry) if result.evidence_entry is not None else None,
+        "sources": [dict(item) for item in result.sources],
+        "refusal_code": result.refusal_code,
+        "bound_order_no": result.bound_order_no,
+    }
+    preserve = tuple(
+        dict.fromkeys(
+            item
+            for item in (
+                caller.effective_tenant_id,
+                *result.order_ids,
+                *result.station_ids,
+                result.bound_order_no,
+            )
+            if isinstance(item, str) and item
+        )
+    )
+    raw_encoded = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
+    if len(raw_encoded) > MAX_REMOTE_TOOL_RESPONSE_BYTES:
+        raise StandardAPIError(
+            502,
+            "REMOTE_TOOL_RESPONSE_TOO_LARGE",
+            "remote tool response exceeds limit",
+        )
+    sanitized = _sanitize_remote_payload(
+        raw_body,
+        preserve=preserve,
+        preserved_urls=_approved_tool_urls(result),
+    )
+    encoded = json.dumps(sanitized, ensure_ascii=False).encode("utf-8")
+    if contains_secret(encoded.decode("utf-8"), secret_values):
+        raise StandardAPIError(
+            500,
+            "REMOTE_TOOL_RESPONSE_REDACTED",
+            "remote tool response blocked by redaction guard",
+        )
+    if len(encoded) > MAX_REMOTE_TOOL_RESPONSE_BYTES:
+        raise StandardAPIError(
+            502,
+            "REMOTE_TOOL_RESPONSE_TOO_LARGE",
+            "remote tool response exceeds limit",
+        )
+    return sanitized
+
+
+def _refusal_result(tool_name: str, code: str, message: str) -> ToolExecutionResult:
+    return ToolExecutionResult(
+        tool_name=tool_name,
+        status="refused",
+        payload={"status": "refused", "code": code, "message": message},
+        summary_fields={"拒绝": code},
+        refusal_code=code,
+    )
+
+
+def _execute_consumer_remote_tool(
+    context: Any,
+    caller: ScopeContext,
+    payload: RemoteToolExecuteRequest,
+    *,
+    local_run: Any,
+) -> ToolExecutionResult:
+    runtime = context.runtime
+    try:
+        binding = chat_execution.select_binding(
+            context.settings,
+            caller,
+            scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+            entry=ENTRY_CONSUMER,
+        )
+    except ChatRunUnavailable as exc:
+        raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+    if binding is None:
+        return _refusal_result(
+            payload.tool_name,
+            "CONSUMER_ROUTE_NOT_ACTIVE",
+            "当前环境未激活该租户客服路由",
+        )
+
+    guard = consumer_agent.live_turn_guard(caller, binding)
+    try:
+        guard.verify_active(runtime)
+    except ChatRunUnavailable as exc:
+        raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+
+    arguments = dict(payload.arguments)
+    tool_name = payload.tool_name
+    selected_order = ""
+    try:
+        if tool_name == "knowledge":
+            if set(arguments) - {"query"}:
+                return _refusal_result(tool_name, "INVALID_QUERY", "知识检索仅接受 query 参数")
+            raw_query = arguments.get("query")
+            query = raw_query.strip() if isinstance(raw_query, str) else ""
+            if not query or len(query) > 2000:
+                return _refusal_result(tool_name, "INVALID_QUERY", "请提供具体检索问题")
+            guard.authorize_knowledge(runtime)
+            cleaned_args: dict[str, Any] = {"query": query}
+        elif tool_name in {"status", "billing"}:
+            if set(arguments) - {"order_no"}:
+                return _refusal_result(tool_name, "CONSUMER_ORDER_REQUIRED", "仅接受 order_no 参数")
+            raw_order = arguments.get("order_no")
+            order_no = raw_order.strip() if isinstance(raw_order, str) else ""
+            if not order_no or not is_order_identifier(order_no):
+                return _refusal_result(tool_name, "CONSUMER_ORDER_REQUIRED", "订单号格式不正确")
+            guard.authorize_order(runtime, order_no)
+            selected_order = order_no
+            cleaned_args = {"order_no": order_no}
+        elif tool_name in {"orders", "support"}:
+            if arguments:
+                return _refusal_result(tool_name, "TOOL_ARGUMENTS_INVALID", "该工具不接受额外参数")
+            cleaned_args = {}
+        else:
+            raise StandardAPIError(403, "TOOL_NOT_ALLOWED", "tool not allowed")
+    except ChatRunUnavailable as exc:
+        if exc.code in _CONSUMER_BUSINESS_REFUSALS:
+            return _refusal_result(tool_name, exc.code, str(exc))
+        raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+
+    spec = (
+        AgentSpec.from_dict(binding.agent_spec)
+        if isinstance(binding.agent_spec, dict)
+        else AgentSpec(
+            entry=ENTRY_CONSUMER,
+            system_prompt="remote-tool-consumer",
+            allowed_tools=tuple(catalog_for_entry(ENTRY_CONSUMER)),
+            model="remote-edge",
+            live_order_status=binding.live_order_status,
+            live_billing_record=binding.live_billing_record,
+            knowledge_base_ids=binding.knowledge_base_ids,
+        )
+    )
+    exec_ctx = ToolExecutionContext(
+        caller=caller,
+        spec=spec,
+        run_id=payload.run_id,
+        qa_id=getattr(local_run, "qa_id", "") or payload.run_id,
+        environment=payload.environment,
+        question="",
+        language=getattr(local_run, "language", "") or "zh",
+        selected_order=selected_order,
+        active_order=selected_order,
+        bound_order=selected_order,
+        runtime=runtime,
+        guard=guard,
+        run=local_run,
+    )
+    try:
+        result = ConsumerNativeToolExecutor(binding=binding).execute(
+            tool_name,
+            cleaned_args,
+            context=exec_ctx,
+        )
+        guard.verify_active(runtime)
+        for oid in result.order_ids:
+            guard.authorize_order(runtime, oid)
+        if tool_name == "knowledge" and result.status != "refused":
+            guard.authorize_knowledge(runtime)
+            if local_run is None:
+                # 跨主机检索无本机 Dify 媒体会话记录，省略 `/v1/media/...` 附件并保留外链视频。
+                stripped_sources = tuple(_filter_cross_host_source_media(item) for item in result.sources)
+                clean_payload = dict(result.payload)
+                if isinstance(clean_payload.get("sources"), list):
+                    clean_payload["sources"] = [
+                        _filter_cross_host_source_media(item) if isinstance(item, Mapping) else item
+                        for item in clean_payload["sources"]
+                    ]
+                result = ToolExecutionResult(
+                    tool_name=result.tool_name,
+                    status=result.status,
+                    payload=clean_payload,
+                    order_ids=result.order_ids,
+                    station_ids=result.station_ids,
+                    summary_fields=result.summary_fields,
+                    evidence_entry=result.evidence_entry,
+                    sources=stripped_sources,
+                    refusal_code=result.refusal_code,
+                    bound_order_no=result.bound_order_no,
+                )
+    except ChatRunUnavailable as exc:
+        if exc.code in _CONSUMER_BUSINESS_REFUSALS:
+            return _refusal_result(tool_name, exc.code, str(exc))
+        raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+    return result
+
+
+def _execute_operator_offline_remote(
+    context: Any,
+    caller: ScopeContext,
+    arguments: Mapping[str, Any],
+) -> ToolExecutionResult:
+    try:
+        op_scope = operator_scope(caller, allow_empty=True)
+    except OperatorRefused as exc:
+        raise StandardAPIError(403, str(exc), "operator scope required") from exc
+
+    if set(arguments) - {"start", "end", "site_id", "device"}:
+        return _refusal_result(offline_tool.NAME, "OPERATOR_TOOL_ARGUMENTS_INVALID", "离线工具参数非法")
+    cleaned: dict[str, str] = {}
+    for key, val in arguments.items():
+        if not isinstance(val, str):
+            return _refusal_result(offline_tool.NAME, "OPERATOR_TOOL_ARGUMENTS_INVALID", "离线工具参数非法")
+        text = val.strip()
+        if not text:
+            continue
+        validator = _is_valid_offline_time if key in {"start", "end"} else _is_valid_offline_id
+        if not validator(text):
+            return _refusal_result(offline_tool.NAME, "OPERATOR_TOOL_ARGUMENTS_INVALID", "离线工具参数非法")
+        cleaned[key] = text
+
+    if (
+        cleaned.get("site_id")
+        and op_scope.site_ids is not None
+        and cleaned["site_id"] not in op_scope.site_ids
+    ):
+        return _refusal_result(offline_tool.NAME, "OPERATOR_SCOPE_CHANGED", "站点不在当前管家账号可见范围")
+
+    try:
+        query_scope = resolve_query_scope(caller)
+        with scoped_mysql_source(context.runtime.diagnostic_settings, query_scope) as source:
+            sites = (cleaned["site_id"],) if cleaned.get("site_id") else None
+            device_id = ""
+            if cleaned.get("device"):
+                device_id = offline_source.resolve_device(source, cleaned["device"], sites)
+            _, data = offline_source.read(
+                source,
+                sites,
+                cleaned.get("start"),
+                cleaned.get("end"),
+                now_utc(),
+                device_id=device_id,
+            )
+            refs = data.pop("references")
+            offline_source.require_references(source, refs)
+    except (SourceError, ValueError):
+        return ToolExecutionResult(
+            tool_name=offline_tool.NAME,
+            status="unavailable",
+            payload={
+                "status": "unavailable",
+                "code": "OPERATOR_OFFLINE_UNAVAILABLE",
+                "message": "离线记录暂不可用",
+            },
+            summary_fields={"状态": "unavailable"},
+            refusal_code="OPERATOR_OFFLINE_UNAVAILABLE",
+        )
+
+    # 交付前二次复核租户准入（防查询期间租户停用导致 TOCTOU 泄数）。
+    try:
+        verify_registered_tenant(context.runtime, caller)
+    except ChatRunUnavailable as exc:
+        raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+
+    projected = order_pricing.project(data, _declared(offline_tool.NAME).evidence_shape)
+    station_ids: list[str] = []
+    for group in ("top_devices", "open_incident_list"):
+        for item in (projected.get(group) or {}).get("items") or ():
+            if isinstance(item, Mapping) and item.get("site_id"):
+                station_ids.append(str(item["site_id"]))
+    order_ids = tuple(
+        dict.fromkeys(
+            str(item["order_no"])
+            for item in (projected.get("order_overlap") or {}).get("items") or ()
+            if isinstance(item, Mapping) and item.get("order_no")
+        )
+    )
+    evidence_entry = {
+        "tool": offline_tool.NAME,
+        "inputs": tool_inputs(offline_tool.NAME, cleaned),
+        "source": _declared(offline_tool.NAME).source,
+        "observed_at": format_stored_time(now_utc()),
+        "data": projected,
+    }
+    return ToolExecutionResult(
+        tool_name=offline_tool.NAME,
+        status="found",
+        payload={"status": "found", "tool": offline_tool.NAME, "data": projected},
+        order_ids=order_ids,
+        station_ids=tuple(dict.fromkeys(station_ids)),
+        summary_fields={"状态": "found"},
+        evidence_entry=evidence_entry,
+    )
+
+
+def _execute_operator_remote_tool(
+    context: Any,
+    caller: ScopeContext,
+    payload: RemoteToolExecuteRequest,
+    *,
+    local_run: Any,
+) -> ToolExecutionResult:
+    try:
+        operator_scope(caller, allow_empty=True)
+    except OperatorRefused as exc:
+        raise StandardAPIError(403, str(exc), "operator scope required") from exc
+
+    # 若同一宿主上存在该 run 的活动管家任务，直接复用既有受控执行器。
+    op_service = getattr(context, "operator_cpms", None)
+    if local_run is not None and op_service is not None:
+        with op_service.lock:
+            active_task = op_service.tasks.get(payload.run_id)
+        if active_task is not None:
+            try:
+                evidence_entry, response_payload, latest_run = operator_cpms.execute_operator_tool(
+                    op_service,
+                    active_task,
+                    local_run,
+                    payload.tool_name,
+                    dict(payload.arguments),
+                )
+            except OperatorRefused as exc:
+                return _refusal_result(payload.tool_name, str(exc), f"管家工具被拒绝: {exc}")
+            try:
+                verify_registered_tenant(context.runtime, caller)
+            except ChatRunUnavailable as exc:
+                raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+            return ToolExecutionResult(
+                tool_name=payload.tool_name,
+                status="found",
+                payload={
+                    "status": "found",
+                    "tool": payload.tool_name,
+                    "data": evidence_entry.get("data"),
+                    "response": response_payload,
+                },
+                order_ids=(latest_run.order_no,) if latest_run.order_no else (),
+                summary_fields={"状态": "found"},
+                evidence_entry=evidence_entry,
+                bound_order_no=latest_run.order_no or "",
+            )
+
+    if payload.tool_name == offline_tool.NAME:
+        return _execute_operator_offline_remote(context, caller, payload.arguments)
+
+    return _refusal_result(
+        payload.tool_name,
+        "REMOTE_OPERATOR_BEARER_REQUIRED",
+        "该管家工具依赖实时用户 CPMS 会话凭据或本机任务证据，单跳只读端点不转发用户 Bearer",
+    )
+
+
+def execute_remote_tool_sync(
+    context: Any,
+    raw_body: bytes,
+    headers: Mapping[str, str],
+) -> dict[str, Any]:
+    """同步执行四道门禁、本机只读取证与出口防泄密守卫（供 FastAPI 线程池调用）。"""
+    selected_settings = context.settings
+
+    # 门禁 1：中心控制面或未配置内部签名密钥即 fail-closed 不可达。
+    secret = str(getattr(selected_settings, "internal_token_secret", "") or "").strip()
+    if not secret or _is_control_plane_instance(selected_settings):
+        raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
+
+    # 门禁 2a：先验时间窗 HMAC 令牌，早于请求体解析拒绝匿名或过期请求。
+    token = headers.get(INTERNAL_TOKEN_HEADER)
+    timestamp = headers.get(TIMESTAMP_HEADER)
+    if not validate_internal_token(
+        token,
+        timestamp,
+        secret,
+        expire_seconds=REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
+    ):
+        raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "remote tool authentication refused")
+
+    # 有界 JSON 解析与 Pydantic 严格模型校验（extra="forbid"）。
+    try:
+        decoded = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(decoded, dict):
+            raise ValueError("body must be JSON object")
+        payload = RemoteToolExecuteRequest.model_validate(decoded)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError) as exc:
+        raise StandardAPIError(400, "REMOTE_TOOL_PAYLOAD_INVALID", "remote tool payload invalid") from exc
+
+    # 门禁 2b：强制 5 个上下文头与请求体一致，并验完整载荷 HMAC-SHA256。
+    header_bindings = (
+        ("X-AI-Ops-Environment", payload.environment),
+        ("X-AI-Ops-Tenant-Id", payload.tenant_id),
+        ("X-AI-Ops-Scope-Fingerprint", payload.scope_fingerprint),
+        ("X-AI-Ops-Run-Id", payload.run_id),
+        ("X-AI-Ops-Entry", payload.entry),
+    )
+    if any((headers.get(name) or "") != expected for name, expected in header_bindings):
+        raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "remote tool authentication refused")
+
+    scope_envelope = (headers.get(SCOPE_ENVELOPE_HEADER) or "").strip()
+    payload_signature = (headers.get(PAYLOAD_SIGNATURE_HEADER) or "").strip()
+    if not verify_remote_tool_payload_signature(
+        payload_signature,
+        secret,
+        timestamp=timestamp,
+        expire_seconds=REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
+        environment=payload.environment,
+        tenant_id=payload.tenant_id,
+        scope_fingerprint=payload.scope_fingerprint,
+        run_id=payload.run_id,
+        entry=payload.entry,
+        tool_name=payload.tool_name,
+        arguments=payload.arguments,
+        scope_envelope=scope_envelope,
+    ):
+        raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "remote tool authentication refused")
+
+    # 门禁 3：核对本机执行环境、还原并交叉校验不可变 ScopeContext 与已登记租户准入。
+    expected_env = str(
+        getattr(selected_settings, "execution_environment", "")
+        or getattr(selected_settings, "environment", "")
+        or ""
+    ).strip()
+    if not expected_env or payload.environment != expected_env:
+        raise StandardAPIError(403, "REMOTE_TOOL_WRONG_ENVIRONMENT", "remote tool environment mismatch")
+
+    run_store = getattr(context, "agent_run_store", None)
+    local_run = run_store.get(payload.run_id) if run_store is not None else None
+    if local_run is not None:
+        if local_run.state not in {"issued", "running"} or expired(local_run):
+            raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "remote tool run not active")
+        if (
+            local_run.environment != payload.environment
+            or local_run.scope_fingerprint != payload.scope_fingerprint
+        ):
+            raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_MISMATCH", "remote tool scope mismatch")
+        try:
+            caller = scope_from_json(local_run.scope_json)
+        except (ValueError, TypeError) as exc:
+            raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_INVALID", "remote tool scope invalid") from exc
+        if scope_envelope:
+            try:
+                envelope_caller = decode_scope_envelope(scope_envelope)
+            except ValueError as exc:
+                raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_INVALID", "remote tool scope invalid") from exc
+            if envelope_caller.scope_fingerprint != caller.scope_fingerprint:
+                raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_MISMATCH", "remote tool scope mismatch")
+    else:
+        try:
+            caller = decode_scope_envelope(scope_envelope)
+        except ValueError as exc:
+            raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_INVALID", "remote tool scope invalid") from exc
+
+    if (
+        caller.scope_fingerprint != payload.scope_fingerprint
+        or caller.effective_tenant_id != payload.tenant_id
+    ):
+        raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_MISMATCH", "remote tool scope mismatch")
+
+    if payload.entry == ENTRY_CONSUMER and (
+        caller.delegated or caller.data_scope.type != "self" or not caller.subject.c_user_id
+    ):
+        raise StandardAPIError(403, "CONSUMER_SCOPE_REQUIRED", "仅允许本人查询")
+
+    try:
+        verify_registered_tenant(context.runtime, caller)
+    except ChatRunUnavailable as exc:
+        raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+
+    # 门禁 4：双端互斥白名单（越端或未声明工具一律 403）。
+    if payload.entry not in {ENTRY_CONSUMER, ENTRY_OPERATOR}:
+        raise StandardAPIError(403, "TOOL_NOT_ALLOWED", "tool not allowed")
+    catalog = catalog_for_entry(payload.entry)
+    if payload.tool_name not in catalog:
+        raise StandardAPIError(403, "TOOL_NOT_ALLOWED", "tool not allowed")
+
+    if payload.entry == ENTRY_CONSUMER:
+        result = _execute_consumer_remote_tool(context, caller, payload, local_run=local_run)
+    else:
+        result = _execute_operator_remote_tool(context, caller, payload, local_run=local_run)
+
+    return _serialize_tool_result(
+        result,
+        caller=caller,
+        secret_values=_configured_secret_values(context),
+    )
+
+
+async def handle_remote_tool_execute(context: Any, request: Request) -> JSONResponse:
+    """FastAPI 异步入口：先验未配/匿名鉴权，再按 64 KiB 上限流式读取请求体并交付线程池执行。"""
+    selected_settings = context.settings
+    secret = str(getattr(selected_settings, "internal_token_secret", "") or "").strip()
+    if not secret or _is_control_plane_instance(selected_settings):
+        raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
+    if not validate_internal_token(
+        request.headers.get(INTERNAL_TOKEN_HEADER),
+        request.headers.get(TIMESTAMP_HEADER),
+        secret,
+        expire_seconds=REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
+    ):
+        raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "remote tool authentication refused")
+
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > MAX_REMOTE_TOOL_REQUEST_BYTES:
+            raise StandardAPIError(413, "REMOTE_TOOL_PAYLOAD_TOO_LARGE", "remote tool payload too large")
+
+    # 统一头名查找大小写无关（保留原始 dict 以便同步函数直接 .get）。
+    headers = {
+        INTERNAL_TOKEN_HEADER: request.headers.get(INTERNAL_TOKEN_HEADER, ""),
+        TIMESTAMP_HEADER: request.headers.get(TIMESTAMP_HEADER, ""),
+        PAYLOAD_SIGNATURE_HEADER: request.headers.get(PAYLOAD_SIGNATURE_HEADER, ""),
+        SCOPE_ENVELOPE_HEADER: request.headers.get(SCOPE_ENVELOPE_HEADER, ""),
+        "X-AI-Ops-Environment": request.headers.get("X-AI-Ops-Environment", ""),
+        "X-AI-Ops-Tenant-Id": request.headers.get("X-AI-Ops-Tenant-Id", ""),
+        "X-AI-Ops-Scope-Fingerprint": request.headers.get("X-AI-Ops-Scope-Fingerprint", ""),
+        "X-AI-Ops-Run-Id": request.headers.get("X-AI-Ops-Run-Id", ""),
+        "X-AI-Ops-Entry": request.headers.get("X-AI-Ops-Entry", ""),
+    }
+    body = await run_in_threadpool(execute_remote_tool_sync, context, bytes(raw), headers)
+    return JSONResponse(content=body, headers={"Cache-Control": "no-store"})

@@ -176,6 +176,7 @@ def render_container_systemd_unit(env: str) -> str:
             f"-e AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR={var_dir}/keys",
             f"-e AIOPS_GATEWAY_SERVER_CONFIG_FILE={etc_dir}/production.env",
             f"-e AIOPS_GATEWAY_ENVIRONMENT={env_clean}",
+            "-e AIOPS_GATEWAY_ROLE=customer-edge",
             "${IMAGE_REF}",
             "serve --host 127.0.0.1 --port ${LOCAL_PORT}",
         ]
@@ -223,6 +224,23 @@ def render_control_plane_passwd(run_uid: int, run_gid: int, env: str = "41") -> 
     )
 
 
+def render_control_plane_container_env(
+    env: str,
+    image_ref: str,
+    local_port: int,
+    uid: int,
+    gid: int,
+    *,
+    role: str = "control-plane",
+) -> str:
+    """生成控制面 `/opt/aiops-<env>/container.env`（零密钥、锁死不可变镜像摘要并声明默认控制面角色）。"""
+    role_clean = role.strip().lower()
+    if role_clean not in {"control-plane", "compat"}:
+        raise ContainerRegistryRefused("ENVIRONMENT_WIZARD_INVALID")
+    base = render_container_env(env, image_ref, local_port, uid, gid)
+    return base + f"AIOPS_GATEWAY_ROLE={role_clean}\n"
+
+
 def render_control_plane_systemd_unit(env: str = "41") -> str:
     """生成控制面 Gateway（默认 41）同构平铺 OCI 容器 systemd unit（ADR-0382）。
 
@@ -233,6 +251,10 @@ def render_control_plane_systemd_unit(env: str = "41") -> str:
       为 `--user ${RUN_UID}:${RUN_GID}` 提供最小 UID 映射（避免 OpenSSH 报 `No user exists for uid`），
       上述依赖均由 `deploy/deploy-41.sh --oci-image` 在切换前实跑验证；客户机主机登记与私钥目录随
       `/var/lib/aiops-<env>:rw` 挂载进容器。
+    - 角色默认由 `/opt/aiops-<env>/container.env` 提供 `AIOPS_GATEWAY_ROLE=control-plane`，
+      并通过 `--env-file /opt/aiops-<env>/container.env --env-file /etc/aiops-<env>/gateway.env`
+      顺序注入，使运维在 `gateway.env` 显式改写 `AIOPS_GATEWAY_ROLE=compat` 并重启时可秒级生效，
+      且不把 `gateway.env` 中的凭据注入宿主机 `systemd` 进程环境。
     - 异步 `wizard_jobs` 执行器（`wizard_worker.py` / `dev-host`）运行在开发宿主
       `aiops-admin environment-task-worker`，不进入服务宿主 `41` 容器。
     """
@@ -254,6 +276,7 @@ def render_control_plane_systemd_unit(env: str = "41") -> str:
             "--security-opt no-new-privileges:true",
             "--cap-drop ALL",
             "--memory 768m --cpus 1.0 --pids-limit 128",
+            f"--env-file {opt_dir}/container.env",
             f"--env-file {etc_dir}/gateway.env",
             f"-v {etc_dir}:{etc_dir}:ro",
             f"-v {etc_dir}/container.passwd:/etc/passwd:ro",
