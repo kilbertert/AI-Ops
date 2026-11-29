@@ -55,7 +55,7 @@ _CHANGELOG_CATEGORY_MAP: dict[str, str] = {
 _SUMMARY_PRIORITY_CATEGORIES = ("新增", "变更", "修复", "安全", "移除", "更新")
 _MAX_CHANGELOG_SECTIONS = 6
 _MAX_CHANGELOG_ITEMS_PER_SECTION = 10
-_MAX_CHANGELOG_ITEM_CHARS = 280
+_MAX_CHANGELOG_ITEM_CHARS = 600
 
 
 def _join_wrapped_text(base: str, continuation: str) -> str:

@@ -953,8 +953,8 @@ def test_save_release_catalog_dispatch_budget_and_changelog_bounds(
 
     reg_path, assets_dir = _setup_registry_with_jiejia(tmp_path)
     routes = [f"POST /v1/demo/route-{idx:02d}/diagnostics" for idx in range(31)]
-    long_bullet = "**超长发布说明测试条目**：" + ("包含详细面向用户升级说明与核验步骤的中文文本。" * 20)
-    assert len(long_bullet) > 280
+    long_bullet = "**超长发布说明测试条目**：" + ("包含详细面向用户升级说明与回滚核验步骤的中文文本。" * 35)
+    assert len(long_bullet) > 600
 
     # 1. _normalize_changelog_sections 对条目长度、单节条目数与分类节数实施确定性封顶
     normalized = release_governance._normalize_changelog_sections(
@@ -965,10 +965,12 @@ def test_save_release_catalog_dispatch_budget_and_changelog_bounds(
     )
     assert len(normalized) == 6
     assert len(normalized[0]["items"]) == 10
-    assert len(normalized[0]["items"][0]) <= 280
+    assert len(normalized[0]["items"][0]) <= 600
     assert normalized[0]["items"][0].endswith("…")
 
-    # 2. 构造 20 个正式版本（ASCII json.dumps 超过 65,536 字节、UTF-8 低于 256 KiB）
+    # 2. 构造 20 个正式版本（UTF-8 < 256 KiB 且 ASCII json.dumps > 256 KiB）
+    chinese_note = "**升级与回滚指引**：" + ("请先核验边缘机与中心网关版本一致再执行无损切换。" * 18)
+    assert len(chinese_note) <= 600
     entries = []
     for i in range(20):
         rev = f"{i:040x}"
@@ -982,8 +984,14 @@ def test_save_release_catalog_dispatch_budget_and_changelog_bounds(
                 "full_version": f"1.46.{i}+{rev[:12]}",
                 "summary": f"正式版本 1.46.{i} 面向用户更新摘要：修复发布同步与界面展示",
                 "changelog_sections": [
-                    {"category": "新增", "items": [long_bullet, f"版本 1.46.{i} 新增受管工具入口支持"]},
-                    {"category": "修复", "items": [f"版本 1.46.{i} 修复独立管理台版本目录与历史记录同步"]},
+                    {
+                        "category": "新增",
+                        "items": [long_bullet, chinese_note, chinese_note, chinese_note],
+                    },
+                    {
+                        "category": "修复",
+                        "items": [chinese_note, chinese_note, f"版本 1.46.{i} 修复独立管理台版本目录同步"],
+                    },
                 ],
                 "ingress_routes": routes,
                 "ingress_sha256": "a" * 64,
@@ -996,7 +1004,10 @@ def test_save_release_catalog_dispatch_budget_and_changelog_bounds(
             }
         )
     catalog_payload = {"wizard_job": "save_release_catalog", "entries": entries}
-    assert 65536 < len(json.dumps(catalog_payload)) < 262144
+    utf8_len = len(json.dumps(catalog_payload, ensure_ascii=False).encode("utf-8"))
+    ascii_len = len(json.dumps(catalog_payload))
+    assert 65536 < utf8_len < 262144
+    assert ascii_len > 262144
 
     # 3. management.py 放行 save_release_catalog 并落盘，非目录载荷超 64 KiB 仍拒
     task_key = "k" * 32
@@ -1023,7 +1034,7 @@ def test_save_release_catalog_dispatch_budget_and_changelog_bounds(
     denied_resp = client.post("/v1/internal/environment-tasks", json=oversized_other, headers=headers)
     assert denied_resp.status_code != 200
 
-    # 4. admin.onboarding._environment_dispatch stdin 检查：save_release_catalog 允许 >64 KiB，其余任务拒绝
+    # 4. admin.onboarding._environment_dispatch 真实衔接 /v1/internal/environment-tasks HTTP 端点
     dispatched: list[dict] = []
     fake_uid = os.getuid()
     monkeypatch.setattr(pwd, "getpwnam", lambda _u: SimpleNamespace(pw_uid=fake_uid))
@@ -1043,23 +1054,24 @@ def test_save_release_catalog_dispatch_budget_and_changelog_bounds(
             )
         ),
     )
-    monkeypatch.setattr(
-        task_ssh_runner,
-        "call",
-        lambda _gw, _key, payload: dispatched.append(payload) or {"ok": True, "count": 20},
-    )
+
+    def forward_via_test_client(_gw: str, key: str, payload: dict) -> dict:
+        dispatched.append(payload)
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs = {
+            **build_internal_token_headers(key, 300, int(time.time())),
+            "Content-Type": "application/json",
+        }
+        resp = client.post("/v1/internal/environment-tasks", content=raw_body, headers=hdrs)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    monkeypatch.setattr(task_ssh_runner, "call", forward_via_test_client)
 
     fake_ctx = SimpleNamespace(obj={"config_file": Path("/etc/aiops-41/gateway.env")})
     raw_catalog = json.dumps(catalog_payload, ensure_ascii=False).encode("utf-8")
-    # 构造大于 65,536 字节的 UTF-8 save_release_catalog 载荷，验证 stdin 放行
-    big_catalog_payload = {
-        "wizard_job": "save_release_catalog",
-        "entries": entries + entries[:10],
-    }
-    raw_big_catalog = json.dumps(big_catalog_payload, ensure_ascii=False).encode("utf-8")
-    assert len(raw_big_catalog) > 65536
-    assert len(raw_catalog) > 0
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw_big_catalog)))
+    assert 65536 < len(raw_catalog) < 262144
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw_catalog)))
     admin_onboarding._environment_dispatch(fake_ctx, trial=False)
     assert len(dispatched) == 1
     assert dispatched[0]["wizard_job"] == "save_release_catalog"
