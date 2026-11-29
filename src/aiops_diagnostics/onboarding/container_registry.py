@@ -170,7 +170,6 @@ def render_container_systemd_unit(env: str) -> str:
             f"-e AIOPS_HOME={var_dir}",
             f"-e AIOPS_DATA_HOME={var_dir}",
             f"-e AIOPS_CONFIG_HOME={var_dir}/config",
-            f"-e AIOPS_CODEX_KEY_DIR={var_dir}/keys",
             f"-e AIOPS_AGENT_RUN_ROOT={var_dir}/runs",
             f"-e AIOPS_GATEWAY_DATABASE_FILE={var_dir}/gateway/gateway.db",
             f"-e AIOPS_GATEWAY_CHAT_ROUTE_BINDINGS_FILE={var_dir}/gateway/gateway.db",

@@ -18,13 +18,24 @@ from aiops_diagnostics.common.platform_paths import data_root
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file
 from aiops_diagnostics.gateway.gateway_config_groups import (
     CONFIG_GROUP_TYPES,  # noqa: F401
+    CONTROL_PLANE_ANCHOR_FIELDS,  # noqa: F401
+    CONTROL_PLANE_FORBIDDEN_FIELDS,  # noqa: F401
+    CUSTOMER_EDGE_FORBIDDEN_FIELDS,  # noqa: F401
+    CUSTOMER_EDGE_FORBIDDEN_MODEL_ENV_KEYS,  # noqa: F401
+    GATEWAY_ROLE_COMPAT,
+    GATEWAY_ROLE_CONTROL_PLANE,  # noqa: F401
+    GATEWAY_ROLE_CUSTOMER_EDGE,  # noqa: F401
+    GATEWAY_ROLES,  # noqa: F401
     CallerAuthConfig,
     DataSourcesConfig,
     DifyIntegrationConfig,
+    GatewayRoleProfile,
     HttpServerConfig,
     KnowledgeConfig,
     OnboardingConfig,
     build_group,
+    build_role_profile,
+    parse_gateway_role,  # noqa: F401
 )
 from aiops_diagnostics.gateway.gateway_logging import DEFAULT_LOG_LEVEL
 
@@ -66,6 +77,7 @@ class SettingSource:
 #: 手写）。``file=False`` 的行只读进程 env：写进 ``production.env`` 不生效不是
 #: 漏读，是这一列的显式决定（监听参数、日志级别这类只该由进程给的值）。
 SETTING_SOURCES: dict[str, SettingSource] = {
+    "role": SettingSource("AIOPS_GATEWAY_ROLE", default=GATEWAY_ROLE_COMPAT),
     "bind_host": SettingSource("AIOPS_GATEWAY_BIND", file=False, default="127.0.0.1"),
     "port": SettingSource("AIOPS_GATEWAY_PORT", file=False, kind="int", default=8787),
     "max_workers": SettingSource("AIOPS_GATEWAY_MAX_WORKERS", file=False, kind="int", default=2),
@@ -458,6 +470,13 @@ class GatewayServerSettings:
     #: （41 的 journal 实测 0 行）。级别做成设置是因为调它是运维动作，
     #: 而为了改一个日志级别重新部署是错的代价。非法值在 `validate()` 里是**启动错误**。
     log_level: str = DEFAULT_LOG_LEVEL
+    #: Gateway 双角色配置 Profile（ADR-0386，置尾以保持位置参数向后兼容）：
+    #: - ``compat``（默认）：100% 向后兼容现役 ``41`` / ``jiejia`` / ``95`` 启动校验行为；
+    #: - ``control-plane``：中心控制与 Dify 管理/编排网关，要求显式 ``environment``、
+    #:   至少一项中心管理面锚点配置与对项自洽，且拒绝 ``knowledge_delegation_file``；
+    #: - ``customer-edge``：客户边缘最小只读接入网关，要求显式 ``environment``，并在启动期
+    #:   fail-closed 断言零中心 Dify/RAGFlow 管理凭据、零多环境目录及零外联模型推理 API Key。
+    role: str = GATEWAY_ROLE_COMPAT
 
     @classmethod
     def from_env(cls) -> GatewayServerSettings:
@@ -506,12 +525,17 @@ class GatewayServerSettings:
         """环境标识、多环境目录、业务连接与执行/路由绑定子配置视图。"""
         return build_group(OnboardingConfig, self)
 
+    @property
+    def role_profile(self) -> GatewayRoleProfile:
+        """双角色配置 Profile 结构化只读视图（``compat`` / ``control-plane`` / ``customer-edge``）。"""
+        return build_role_profile(self)
+
     def load_data_sources(self) -> DataSourcesConfig:
         """在同一配置树下加载只读数据源与模型配置（`common.config.Settings`）。"""
         return DataSourcesConfig.from_config(self.server_config_file)
 
     def validate(self) -> None:
-        """启动前全量配置自检：先完成无副作用的纯字段与 URL/凭据校验，再初始化外部路由库。"""
+        """启动前全量配置自检：先完成无副作用的纯字段与 URL/凭据/角色校验，再初始化外部路由库。"""
         self._validate_schema()
         self.http.validate(require_server_config_file=False)
         self.knowledge.validate()
@@ -531,6 +555,10 @@ class GatewayServerSettings:
         )
         self.caller_auth.validate(min_source_key_length=MIN_SOURCE_KEY_LENGTH)
         self.dify.validate(parse_knowledge_bindings=parse_dify_knowledge_bindings)
+        self.role = self.role_profile.validate(
+            self,
+            env_names={name: source.env for name, source in SETTING_SOURCES.items()},
+        )
         self.onboarding.validate_route_bindings_store(settings=self)
         if self.server_config_file is None or not self.server_config_file.is_file():
             raise ValueError("gateway server production.env does not exist")

@@ -1,6 +1,6 @@
 # AI-Ops
 
-面向公司 C 端与管家端的只读业务助手：公司 App/H5 是用户入口，Gateway 负责身份、数据范围、发布绑定、异步作业与结果交付；C 端客服由 Dify 官方 Agent 执行，管家诊断由独立 Java 执行节点运行。业务全链路严格只读（禁止退款、补发、重算、修改订单或重启服务）。
+面向公司 C 端与管家端的只读业务助手：公司 App/H5 是用户入口，Gateway 负责身份、数据范围、发布绑定、异步作业与结果交付（支持 `AIOPS_GATEWAY_ROLE` 双角色配置 Profile，ADR-0386）；现役 C 端客服由 Dify 官方 Agent（`engine="dify"`）执行、管家诊断由独立 Java 执行节点（`engine="node"`）运行，并支持按租户显式启用中心受控原生 `ScopedAgentRunner`（`engine="native"`，ADR-0385）。业务全链路严格只读（禁止退款、补发、重算、修改订单或重启服务）。
 
 > **状态约定**：源码已合并 ≠ 已部署 ≠ 业务已验收。任意组件的当前运行版本、启用范围与真实验收证据统一查 [当前交付索引](docs/agents/current-delivery-state.md)（该文档是**时点发版与验收审计台账**，不等同于系统设计全景）。
 
@@ -50,7 +50,7 @@ flowchart LR
 
 | 职责 | 源码入口 | 核心说明 |
 |---|---|---|
-| 网关装配、配置、存储与运行 | [gateway](src/aiops_diagnostics/gateway/) | `gateway_api.py` 装配 + `routers/` 分域路由（含 `dify_management.py`、`operator_run_logs.py`）+ `native_agent_runtime.py` 原生运行器装配 + 分组 `GatewayServerSettings` + `gateway_schema.py` / `gateway_store.py` |
+| 网关装配、配置、存储与运行 | [gateway](src/aiops_diagnostics/gateway/) | `gateway_api.py` 装配 + `routers/` 分域路由（含 `dify_management.py`、`operator_run_logs.py`）+ `native_agent_runtime.py` 原生运行器装配 + 分组 `GatewayServerSettings` 与 `AIOPS_GATEWAY_ROLE` 双角色 Profile（ADR-0386）+ `gateway_schema.py` / `gateway_store.py` |
 | 环境接入、受管应用与正式发布 | [onboarding](src/aiops_diagnostics/onboarding/) | 目录登记、草稿计划、任务状态机、`*_ssh_runner.py`、受管应用生命周期与跨环境远端发布（`managed_apps.py`、`remote_app_management.py`）、候选试跑与发布协调（详见 [流水线索引](docs/agents/environment-pipeline-map.md)） |
 | 运维命令行子命令分组 | [admin](src/aiops_diagnostics/admin/) | `aiops-admin` 按域拆分为 `onboarding`、`dify`、`knowledge`、`maintenance` 与共享 `common` |
 | 身份、授权和数据范围 | [identity](src/aiops_diagnostics/identity/) | 公司主体解析、能力来源档、订单可见性与数据范围 |
@@ -91,7 +91,7 @@ AIOPS_DATA_HOME="$(mktemp -d)" uv run pytest -rs
 uv build
 ```
 
-- Gateway 使用私有 `production.env` 与显式 `AIOPS_GATEWAY_ENVIRONMENT`（权威键表见 `.env.example`）；本地跑服务或测试必须使用一次性临时 `AIOPS_DATA_HOME`，**严禁触碰真实数据根**。
+- Gateway 使用私有 `production.env`、显式 `AIOPS_GATEWAY_ENVIRONMENT` 与可选角色 Profile `AIOPS_GATEWAY_ROLE`（默认 `compat` 100% 向后兼容，可选 `control-plane` / `customer-edge` 启动期防误配校验，权威键表见 `.env.example` 与 [配置参考](docs/agents/config-reference.md)）；本地跑服务或测试必须使用一次性临时 `AIOPS_DATA_HOME`，**严禁触碰真实数据根**。
 - Gateway 对外行为改动须用 [Gateway 验证技能](.claude/skills/verify-aiops-gateway/SKILL.md) 实启进程驱动验证；本地检查不替代远端 Dify/Java 联调、真实模型调用或业务准确率验收。
 
 ## 六、权威文档导航

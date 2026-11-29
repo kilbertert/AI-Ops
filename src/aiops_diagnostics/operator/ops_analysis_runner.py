@@ -133,6 +133,9 @@ def narrative_for(
     runtime_mod: Any,
 ) -> Any:
     """对已定型的聚合数字调用叙述轮生成说明与建议（不生成数字）。"""
+    if getattr(getattr(runtime, "gateway_settings", None), "role", "") == "customer-edge":
+        # 客户边缘角色禁止任何外联模型推理，仅返回确定性聚合统计结果。
+        return None
     from aiops_diagnostics.operator.ops_analysis_narrative import run_narrative_turn
 
     if card == OPERATIONS_CARD_OFFLINE:
@@ -284,6 +287,16 @@ def analyze_with_narrative(
 ) -> dict[str, Any]:
     """失败率卡的叙述轮与契约组装。"""
     del context
+    if getattr(getattr(runtime, "gateway_settings", None), "role", "") == "customer-edge":
+        # 客户边缘角色禁止任何外联模型推理，直接返回确定性聚合结果。
+        return build_failure_rate_contract(
+            aggregate,
+            None,
+            language=language,
+            site_ids=site_ids,
+            window_start=parse_stored_time(window_start),
+            window_end=parse_stored_time(window_end),
+        )
     from aiops_diagnostics.operator.ops_analysis_narrative import run_narrative_turn
 
     selected_provider = runtime.diagnostic_settings.agent.select_provider(None)
