@@ -123,13 +123,19 @@ def test_original_api_delivers_billing_and_reauthorizes_history(tmp_path, monkey
         assert "支付金额" in final["result"]["blocks"][0]["text"]
         assert len(backend["calls"]) == 1 and not kb.calls
         run = runtime.dify_run_store.by_qa(first.json()["qa_id"])
-        assert run.data_kind == "billing" and run.order_no == ORDER_A
+        assert run.data_kind == "agent"
+        billing_calls = [
+            c
+            for c in (runtime.dify_run_store.context(run.run_id) or {}).get("calls", [])
+            if c["tool"] == "billing"
+        ]
+        assert billing_calls and billing_calls[0]["result"]["order_ids"] == [ORDER_A]
         assert backend["calls"][0] == ("/chOrderInfo/getOrderInfoDetail/" + ORDER_A, "USER-A")
         from execution.test_app_runtime_node_entry import TOKENS
 
         monkeypatch.setitem(TOKENS, "token-b", ("USER-B", "TENANT-A"))
         other = {**HEADERS, "Authorization": "Bearer token-b"}
-        denied = ask(env, f"check order {ORDER_A} refund record", headers=other)
+        denied = ask(env, f"check order {ORDER_A} refund record", headers=other, order_no=ORDER_A)
         assert denied.status_code == 404, denied.text
         env["orders"].ownership.clear()
         assert done(env, first.json()["qa_id"]).status_code == 404
@@ -143,7 +149,13 @@ def test_billing_revoked_during_read_is_not_disclosed(tmp_path, monkeypatch, bac
         first = ask(env, "查询我的最新订单退款记录").json()
         assert done(env, first["qa_id"]).json()["status"] == "failed"
         run = runtime.dify_run_store.by_qa(first["qa_id"])
-        assert runtime.dify_run_store.context(run.run_id) is None
+        assert runtime.dify_run_store.snapshot(run.run_id) is None
+        billing_calls = [
+            c
+            for c in (runtime.dify_run_store.context(run.run_id) or {}).get("calls", [])
+            if c["tool"] == "billing"
+        ]
+        assert billing_calls and all(c.get("result") is None for c in billing_calls)
 
 
 def composition_source(backend):

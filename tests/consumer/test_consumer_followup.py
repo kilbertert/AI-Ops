@@ -1,5 +1,6 @@
-"""未解决反馈使用本人已验证主题；两次即给人工入口。"""
+"""v6 Agent 多轮追问：本人已验证历史按轮注入、跨用户隔离、过期/损坏历史不透传。"""
 
+import json
 import sqlite3
 
 import pytest
@@ -18,7 +19,7 @@ def ask(env, question, conversation=None, headers=HEADERS):
 
 
 @pytest.mark.parametrize("feedback", ["还是不行", "Still not working!"])
-def test_two_feedback_turns_keep_topic_and_exit_without_more_calls(tmp_path, monkeypatch, feedback):
+def test_followup_turns_pass_verified_history_and_isolate_other_users(tmp_path, monkeypatch, feedback):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, kb, _ = setup(env, monkeypatch, tmp_path)
         wire(env, monkeypatch)
@@ -29,29 +30,23 @@ def test_two_feedback_turns_keep_topic_and_exit_without_more_calls(tmp_path, mon
         assert second.status_code == 202, second.text
         final = done(env, second.json()["qa_id"]).json()
         assert final["status"] == "completed", final
-        assert "哪一步" in final["result"]["blocks"][0]["text"]
-        assert kb.calls[-1][1] == "怎么开始充电？\n" + feedback
-        # 重新构造存储客户端，证明未使用进程内计数。
+        history = json.loads(Client.calls[-1]["inputs"]["conversation_context"])["history"]
+        assert len(history) == 1 and history[0]["question"] == "怎么开始充电？"
+        # 重新构造存储客户端，证明历史状态落盘不依赖进程内存。
         runtime.dify_run_store = type(runtime.dify_run_store)(runtime.store.path)
         third = ask(env, feedback, conversation)
-        assert third.status_code == 200, third.text
-        assert "https://support.example.test/" in third.json()["message"]
-        assert "已转接" not in third.json()["message"]
-        assert len(Client.calls) == 2 and len(kb.calls) == 2
+        assert third.status_code == 202, third.text
+        assert done(env, third.json()["qa_id"]).json()["status"] == "completed"
+        history2 = json.loads(Client.calls[-1]["inputs"]["conversation_context"])["history"]
+        assert len(history2) == 2 and history2[1]["question"] == feedback
+        # 另一用户不能续接他人会话。
         other = ask(env, feedback, conversation, {**HEADERS, "Authorization": "Bearer token-b"})
         assert other.status_code == 404
-        assert len(Client.calls) == 2 and len(kb.calls) == 2
-        changed = ask(env, "怎样查看费用？", conversation)
-        assert changed.status_code == 202
-        assert done(env, changed.json()["qa_id"]).json()["status"] == "completed"
-        next_turn = ask(env, feedback, conversation)
-        assert next_turn.status_code == 202
-        assert done(env, next_turn.json()["qa_id"]).json()["status"] == "completed"
-        assert kb.calls[-1][1] == "怎样查看费用？\n" + feedback
+        assert len(Client.calls) == 3
 
 
 @pytest.mark.parametrize("damage", ["expiry", "answer"])
-def test_invalid_previous_answer_never_enters_followup(tmp_path, monkeypatch, damage):
+def test_invalid_previous_answer_is_excluded_or_rejected_on_followup(tmp_path, monkeypatch, damage):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         _, kb, _ = setup(env, monkeypatch, tmp_path)
         wire(env, monkeypatch)
@@ -64,35 +59,15 @@ def test_invalid_previous_answer_never_enters_followup(tmp_path, monkeypatch, da
                 con.execute("UPDATE assistant_questions SET result_json='{}'")
         response = ask(env, "还是不行", first["conversation_id"])
         if damage == "expiry":
-            assert response.status_code == 200 and response.json()["code"] == "CONSUMER_CONTEXT"
-            assert "之前的数据已失效" in response.json()["message"]
+            # 过期历史被自动剥离，不注入已过期证据；原 QA 回读仍 410。
+            assert response.status_code == 202, response.text
+            assert done(env, response.json()["qa_id"]).json()["status"] == "completed"
+            assert json.loads(Client.calls[-1]["inputs"]["conversation_context"])["history"] == []
             assert done(env, first["qa_id"]).status_code == 410
         else:
+            # 历史结果被篡改时，证据快照一致性校验必须拒返 503，绝不注入篡改文本。
             assert response.status_code == 503
-        assert len(Client.calls) == 1 and len(kb.calls) == 1
-
-
-def test_previous_expires_during_retrieval_and_new_context_is_not_disclosed(tmp_path, monkeypatch):
-    with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        runtime, kb, _ = setup(env, monkeypatch, tmp_path)
-        wire(env, monkeypatch)
-        first = ask(env, "怎么开始充电？").json()
-        assert done(env, first["qa_id"]).json()["status"] == "completed"
-
-        def expire():
-            with sqlite3.connect(env["db"]) as con:
-                con.execute(
-                    "UPDATE chat_dify_runs SET expires_at='2000-01-01T00:00:00+00:00' WHERE qa_id=?",
-                    (first["qa_id"],),
-                )
-
-        kb.after = expire
-        response = ask(env, "还是不行", first["conversation_id"])
-        final = done(env, response.json()["qa_id"]).json()
-        assert final["status"] == "failed" and final.get("result") is None
-        run = runtime.dify_run_store.by_qa(response.json()["qa_id"])
-        assert runtime.dify_run_store.context(run.run_id) is None
-        assert len(kb.calls) == 2
+            assert len(Client.calls) == 1 and len(kb.calls) == 1
 
 
 def test_feedback_without_history_stays_a_normal_question(tmp_path, monkeypatch):

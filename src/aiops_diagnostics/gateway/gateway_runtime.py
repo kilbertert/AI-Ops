@@ -14,9 +14,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from aiops_diagnostics.common.config import Settings
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE
-from aiops_diagnostics.common.model_request import resolve_provider_api_key
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
-from aiops_diagnostics.consumer import consumer_chat_service, consumer_intent
+from aiops_diagnostics.consumer import consumer_chat_service
 from aiops_diagnostics.consumer.consumer_photo import PhotoStore
 from aiops_diagnostics.conversation.conversation_store import (
     BUSY_LOCK_SECONDS,
@@ -774,21 +773,6 @@ class GatewayRuntime:
             question,
             binding,
             gateway_version=package_version(),
-        )
-
-    def classify_consumer(
-        self, question, *, language, previous_question="", previous_order=False, selected_order=False
-    ):
-        settings = Settings.from_config(self.gateway_settings.server_config_file)
-        provider = settings.agent.select_provider(None)
-        return consumer_intent.classify(
-            question,
-            provider=provider,
-            api_key=resolve_provider_api_key(settings.agent, provider=provider),
-            language=language,
-            previous_question=previous_question,
-            previous_order=previous_order,
-            selected_order=selected_order,
         )
 
     def get_assistant_qa(

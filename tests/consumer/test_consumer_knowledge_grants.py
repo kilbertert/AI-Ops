@@ -15,21 +15,30 @@ from aiops_diagnostics.consumer.knowledge_access import (
     audience,
     require_owned,
 )
+from consumer.test_consumer_agent_flow import upgrade
 from consumer.test_consumer_flow_contract import BASE, CEILING
 from consumer.test_consumer_knowledge_picker import picker_graph
+
+
+def _v6_graph(ids):
+    return upgrade.agent_conversation(
+        {"workflow": picker_graph(ids)},
+        "trendpower/consumer_knowledge:0.0.2@" + "a" * 64,
+    )["workflow"]
 
 
 def test_internal_library_of_the_same_tenant_is_not_publishable():
     """本租户 internal-only 库：发布契约必须拒绝。"""
     rows = [{"knowledge_base_id": "internal-only", "name": "内部运营资料", "audience": AUDIENCE_INTERNAL}]
     with pytest.raises(ValueError, match="未授权给客户端使用"):
-        publication_settings(picker_graph(["internal-only"]), CEILING, BASE, owned_libraries=rows)
+        publication_settings(_v6_graph(["internal-only"]), CEILING, BASE, owned_libraries=rows)
 
 
 def test_granted_library_publishes_and_records_the_selection():
     rows = [{"knowledge_base_id": "kb-customer", "audience": AUDIENCE_CUSTOMER}]
-    result = publication_settings(picker_graph(["kb-customer"]), CEILING, BASE, owned_libraries=rows)
+    result = publication_settings(_v6_graph(["kb-customer"]), CEILING, BASE, owned_libraries=rows)
     assert result["knowledge_base_ids"] == ["kb-customer"]
+    assert result["callback_version"] == 6
 
 
 def test_rows_without_the_attribute_are_internal_by_default():
@@ -96,7 +105,7 @@ def test_revoked_grant_stops_an_already_published_version(tmp_path, monkeypatch)
             agent_version_no=1,
             route_revision=1,
             knowledge_base_ids=("kb-own",),
-            callback_version=3,
+            callback_version=6,
         )
         caller = SimpleNamespace(effective_tenant_id="TENANT-A")
         from aiops_diagnostics.consumer import consumer_knowledge as _ck

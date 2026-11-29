@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import sqlite3
 import uuid
 from typing import Annotated, Any
@@ -14,11 +13,12 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
-from aiops_diagnostics.common.config import Settings
-from aiops_diagnostics.common.model_request import ModelRequestError
-from aiops_diagnostics.common.private_files import PrivatePathError
-from aiops_diagnostics.consumer import consumer_chat_service, consumer_intent, consumer_knowledge
-from aiops_diagnostics.consumer.presentation import is_order_status_question
+from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+from aiops_diagnostics.consumer import consumer_chat_service
+from aiops_diagnostics.consumer.presentation import (
+    consumer_clarification_message,
+    is_order_status_question,
+)
 from aiops_diagnostics.conversation.clarification import (
     CLARIFY_ORDER_REQUIRED,
     CLARIFY_WRONG_ENTRY,
@@ -34,11 +34,7 @@ from aiops_diagnostics.gateway.dependencies import (
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.schemas import AssistantQuestionRequest
 from aiops_diagnostics.identity.caller_auth import SOURCE_KEY_HEADER
-from aiops_diagnostics.identity.order_identity import (
-    extract_order_identifier,
-    order_identifier_candidates,
-)
-from aiops_diagnostics.identity.query_scope import resolve_query_scope
+from aiops_diagnostics.identity.order_identity import extract_order_identifier
 from aiops_diagnostics.identity.scope_context import ScopeContext, ScopeError
 from aiops_diagnostics.operator import attachments as attachments_module
 from aiops_diagnostics.operator import operator_cpms
@@ -202,179 +198,6 @@ def _try_operator_cpms_route(
     )
 
 
-def _resolve_legacy_consumer_chatflow(
-    context: Any,
-    api: Any,
-    caller: ScopeContext,
-    service_binding: Any,
-    payload: AssistantQuestionRequest,
-    conversation: dict[str, Any] | None,
-    language: str,
-    request: Request,
-) -> tuple[JSONResponse | None, str, str, bool, Any]:
-    """历史 callback_version 1–5 的安全/转人工短路、意图分类与订单解析。
-
-    返回 ``(early_response, live_order, data_kind, uses_context, previous)``。
-    """
-    prompt_notices = service_binding.callback_version >= 5
-    notice_kind = ""
-    if service_binding.content_file or service_binding.content_snapshot is not None:
-        local_kind = (
-            "safety"
-            if consumer_knowledge.SAFETY.search(payload.question)
-            else "human"
-            if consumer_knowledge.HUMAN.search(payload.question)
-            else ""
-        )
-        if not local_kind and conversation is not None:
-            try:
-                followup = consumer_knowledge.followup_context(
-                    context.runtime,
-                    caller,
-                    payload.question,
-                    conversation["conversation_id"],
-                    require_result=consumer_chat_service.require_result,
-                )
-            except chat_execution.ChatRunUnavailable as exc:
-                if exc.code == "CHATFLOW_RESULT_EXPIRED":
-                    return api._consumer_intent_clarification("context", language), "", "", False, None
-                raise
-            if followup["unresolved_count"] >= 2:
-                local_kind = "human"
-        if local_kind == "human" and prompt_notices:
-            notice_kind = "human"
-            local_kind = ""
-        if local_kind:
-            if payload.photo_id:
-                context.runtime.consumer_photos.take(
-                    payload.photo_id,
-                    caller.scope_fingerprint,
-                    consumer_chat_service.fingerprint(service_binding),
-                )
-                context.runtime.consumer_photos.finish(payload.photo_id)
-            content = None
-            with contextlib.suppress(ValueError, OSError, PrivatePathError):
-                content = consumer_knowledge.binding_content(service_binding, caller)
-            answer = consumer_knowledge.fallback(local_kind, language, content)
-            early = JSONResponse(
-                status_code=200,
-                headers={"Cache-Control": "no-store"},
-                content={
-                    "type": "clarification",
-                    "missing_fields": [],
-                    "message": answer["blocks"][0]["text"],
-                    "language": language,
-                },
-            )
-            return early, "", "", False, None
-
-    if payload.order_no:
-        api._require_visible_order(context, caller, payload.order_no)
-    previous, previous_question = consumer_chat_service.previous_context(
-        context.runtime, caller, service_binding, conversation
-    )
-    selection = {"intent": "knowledge", "order_reference": "none", "uses_context": False}
-    if not payload.photo_id and payload.shortcut_code != "smart_diagnosis":
-        try:
-            selection = consumer_intent.validate(
-                context.runtime.classify_consumer(
-                    payload.question,
-                    language=language,
-                    previous_question=previous_question,
-                    previous_order=bool(previous and previous.order_no),
-                    selected_order=bool(payload.order_no),
-                )
-            )
-        except (ValueError, RuntimeError, OSError) as exc:
-            raise api._runtime_unavailable(
-                "CONSUMER_MODEL_QUOTA_EXHAUSTED"
-                if isinstance(exc, ModelRequestError) and exc.reason == "quota_exhausted"
-                else "CONSUMER_INTENT_UNAVAILABLE",
-                consumer_intent.message("unavailable", language),
-                exc,
-            ) from exc
-    if payload.shortcut_code == "smart_diagnosis":
-        selection = {"intent": "order_status", "order_reference": "explicit", "uses_context": False}
-    intent, reference = selection["intent"], selection["order_reference"]
-    uses_context = selection["uses_context"] or reference == "previous"
-    if previous and uses_context:
-        refreshed, _ = consumer_chat_service.previous_context(
-            context.runtime, caller, service_binding, conversation
-        )
-        if refreshed is None or refreshed.qa_id != previous.qa_id:
-            return api._consumer_intent_clarification("context", language), "", "", False, None
-        previous = refreshed
-    if prompt_notices and intent in {"clarify", "human"}:
-        notice_kind = intent
-        intent, uses_context = "knowledge", False
-    if prompt_notices and intent in {"order_status", "billing_record"} and reference in {"none", "unclear"}:
-        notice_kind = "order_required"
-        intent, uses_context = "knowledge", False
-    if intent in {"write_request", "clarify"}:
-        return api._consumer_intent_clarification(intent, language), "", "", False, None
-    if intent in {"safety", "human", "unsupported_live"}:
-        content = None
-        with contextlib.suppress(ValueError, OSError, PrivatePathError):
-            content = consumer_knowledge.binding_content(service_binding, caller)
-        answer = consumer_knowledge.fallback(
-            "realtime" if intent == "unsupported_live" else intent, language, content
-        )
-        early = JSONResponse(
-            status_code=200,
-            headers={"Cache-Control": "no-store"},
-            content={
-                "type": "clarification",
-                "missing_fields": [],
-                "language": language,
-                "message": answer["blocks"][0]["text"],
-            },
-        )
-        return early, "", "", False, None
-    if uses_context and previous is None:
-        return api._consumer_intent_clarification("context", language), "", "", False, None
-    observation = request_observation.observation_of(request)
-    if observation is not None:
-        observation.classify(candidate=intent == "order_status")
-        request_observation.mark_tenant(request, caller.effective_tenant_id)
-    live_order = ""
-    data_kind = notice_kind or ("billing" if intent == "billing_record" else "status")
-    if intent in {"order_status", "billing_record"}:
-        enabled = (
-            service_binding.live_billing_record
-            if data_kind == "billing"
-            else service_binding.live_order_status
-        )
-        if not enabled:
-            return api._consumer_intent_clarification("disabled", language), "", "", False, None
-        api.authenticated_chat_order_reader(context, caller, request)
-        candidates = set(order_identifier_candidates(payload.question))
-        if (
-            reference in {"unclear", "none"}
-            or len(candidates) > 1
-            or (candidates and reference != "explicit")
-            or (payload.order_no and reference != "explicit")
-            or (payload.order_no and candidates and candidates != {payload.order_no})
-        ):
-            return api._consumer_intent_clarification("order", language), "", "", False, None
-        live_order = payload.order_no or (next(iter(candidates), "") if reference == "explicit" else "")
-        if not live_order and reference == "latest":
-            with api.scoped_mysql_source(
-                Settings.from_config(context.settings.server_config_file),
-                resolve_query_scope(caller),
-            ) as source:
-                rows = source.list_orders(page=1, page_size=1)
-            if not rows:
-                raise StandardAPIError(404, "ORDER_NOT_FOUND", "order not found")
-            live_order = str(rows[0]["order_no"])
-        elif not live_order and reference == "previous" and previous:
-            live_order = previous.order_no
-        if not live_order:
-            return api._consumer_intent_clarification("order", language), "", "", False, None
-        api._require_consumer_self_order(caller, "consumer", live_order)
-        api._require_visible_order(context, caller, live_order)
-    return None, live_order, data_kind, uses_context, previous
-
-
 def _try_consumer_chatflow_route(
     context: Any,
     api: Any,
@@ -384,7 +207,7 @@ def _try_consumer_chatflow_route(
     language: str,
     request: Request,
 ) -> JSONResponse | None:
-    """C 端 WF01（callback_version=6 走官方 Agent，1–5 走历史兼容分支）。"""
+    """C 端 WF01（仅接受现役 callback_version == 6 官方 Agent；旧版 v1–5 已按 ADR-0383 退役）。"""
     try:
         service_binding = chat_execution.select_binding(
             context.settings, caller, scenario=chat_execution.SCENARIO_CONSUMER_SERVICE
@@ -395,17 +218,17 @@ def _try_consumer_chatflow_route(
         if payload.photo_id and (not service_binding.photo_enabled or payload.order_no):
             raise StandardAPIError(400, "PHOTO_NOT_ALLOWED", "photo input is unavailable for this request")
         api._require_consumer_self_order(caller, "consumer", "pending")
-        if service_binding.callback_version == 6:
-            api.authenticated_chat_order_reader(context, caller, request)
-            if payload.order_no:
-                api._require_visible_order(context, caller, payload.order_no)
-            live_order, data_kind, uses_context, previous = payload.order_no or "", "agent", True, None
-        else:
-            early, live_order, data_kind, uses_context, previous = _resolve_legacy_consumer_chatflow(
-                context, api, caller, service_binding, payload, conversation, language, request
+        if service_binding.callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+            raise StandardAPIError(
+                409,
+                "CONSUMER_VERSION_UPGRADE_REQUIRED",
+                f"consumer callback_version < {MIN_SERVICEABLE_CALLBACK_VERSION} is retired; "
+                f"please upgrade to v{MIN_SERVICEABLE_CALLBACK_VERSION}",
             )
-            if early is not None:
-                return early
+        api.authenticated_chat_order_reader(context, caller, request)
+        if payload.order_no:
+            api._require_visible_order(context, caller, payload.order_no)
+        live_order = payload.order_no or ""
 
         if conversation is None:
             conversation = context.conversation_store.create(
@@ -417,7 +240,7 @@ def _try_consumer_chatflow_route(
             raise StandardAPIError(
                 409,
                 "CHATFLOW_NEW_CONVERSATION_REQUIRED",
-                consumer_intent.message("conversation", language),
+                consumer_clarification_message("conversation", language),
             )
         turn_no = api._begin_conversation_turn(context, caller, conversation, "qa", payload.question)
         try:
@@ -429,10 +252,8 @@ def _try_consumer_chatflow_route(
                 conversation_turn_no=turn_no,
                 language=language,
                 order_no=live_order,
-                data_kind=data_kind,
+                data_kind="agent",
                 photo_id=payload.photo_id or "",
-                uses_context=uses_context,
-                expected_previous_qa_id=previous.qa_id if previous else "",
             )
         except Exception:
             api._release_conversation_turn(context, conversation, turn_no)
@@ -469,7 +290,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
 
         1. 快捷动作守卫（跳转动作拒入问答、需单号快捷动作缺单号时澄清）；
         2. 管家端已绑定 CPMS 工具循环 → Java 执行节点（202 异步 QA）；
-        3. C 端已启用 WF01 绑定 → callback 6 官方 Agent 或 callback 1–5 兼容链（202 异步 QA）；
+        3. C 端已启用 WF01 绑定 → callback_version == 6 官方 Agent（202 异步 QA）；
         4. C 端确定性本人订单状态直读（启用 ``consumer_order_chat_enabled`` 时）；
         5. 管家运维复盘快捷入口（``OPERATIONS_REVIEW_CODE``）；否则 409 明确拒绝。
         """

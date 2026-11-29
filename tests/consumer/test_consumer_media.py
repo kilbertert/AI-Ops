@@ -1,4 +1,4 @@
-"""WF01已审核素材用原媒体端点真正交付，随QA/绑定撤销。"""
+"""WF01 动态文档素材用原媒体端点真正交付，随 QA/绑定撤销与失效（v6 Agent）。"""
 
 import json
 import sqlite3
@@ -16,31 +16,32 @@ VIDEO = b"0000ftypisom" + b"test-video"
 
 def prepare(env, monkeypatch, tmp_path):
     runtime, kb, path = setup(env, monkeypatch, tmp_path)
-    doc = json.loads(path.read_text())
-    doc["media"] = {
-        "IMG-001": {
-            "state": "approved",
-            "kind": "image",
-            "mime_type": "image/png",
-            "knowledge_base_id": "kb-own",
-            "document_id": "img-doc",
-            "backend_id": "img-1",
-            "title": "操作图",
-        },
-        "VID-001": {
-            "state": "approved",
-            "kind": "video",
-            "mime_type": "video/mp4",
-            "knowledge_base_id": "kb-own",
-            "document_id": "video-doc",
-            "backend_id": "video-doc",
-            "title": "操作视频",
-        },
-    }
-    doc["entries"]["KB-C-007"]["media_ids"] = ["IMG-001", "VID-001"]
-    path.write_text(json.dumps(doc))
     kb.fetches = []
     kb.after_fetch = None
+
+    def search(ids, query, top_k):
+        kb.calls.append((ids, query, top_k))
+        return [
+            {
+                "knowledge_base_id": "kb-own",
+                "doc_id": "img-doc",
+                "chunk_id": "chunk-1",
+                "docnm_kwd": "操作指引.md",
+                "content": "按设备提示启动。",
+                "score": 0.95,
+                "image_id": "img-1",
+                "mime_type": "image/png",
+            },
+            {
+                "knowledge_base_id": "kb-own",
+                "doc_id": "video-doc",
+                "chunk_id": "chunk-2",
+                "docnm_kwd": "操作视频.mp4",
+                "content": "操作演示。",
+                "score": 0.9,
+                "mime_type": "video/mp4",
+            },
+        ]
 
     def fetch(grant, **kwargs):
         kb.fetches.append((grant.knowledge_base_id, grant.document_id, grant.backend_id))
@@ -48,6 +49,7 @@ def prepare(env, monkeypatch, tmp_path):
             kb.after_fetch()
         return PNG if grant.kind == "image" else VIDEO
 
+    kb.search = search
     kb.fetch_media = fetch
     wire(env, monkeypatch)
     return runtime, kb, path
@@ -76,7 +78,8 @@ def test_media_is_refused_when_answer_is_no_longer_deliverable(tmp_path, monkeyp
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         _, kb, path = prepare(env, monkeypatch, tmp_path)
         qa = ask(env).json()["qa_id"]
-        url = done(env, qa).json()["result"]["blocks"][2]["media"]["url"]
+        blocks = done(env, qa).json()["result"]["blocks"]
+        url = next(b["media"]["url"] for b in blocks if b["kind"] == "image")
         if change == "expiry":
             with sqlite3.connect(env["db"]) as con:
                 con.execute("UPDATE chat_dify_runs SET expires_at='2000-01-01T00:00:00+00:00'")
@@ -94,9 +97,32 @@ def test_media_is_refused_when_answer_is_no_longer_deliverable(tmp_path, monkeyp
 def test_draft_unknown_or_unsafe_media_is_not_accepted(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         _, _, path = prepare(env, monkeypatch, tmp_path)
-        original = json.loads(path.read_text())
+        base = {
+            "schema": "aiops-consumer-reviewed/1",
+            "state": "published",
+            "tenant_id": "TENANT-A",
+            "environment": "env-a",
+            "entries": {
+                "KB-C-007": {
+                    "state": "approved",
+                    "answers": {"zh": "ok", "en": "ok"},
+                    "media_ids": ["IMG-001"],
+                }
+            },
+            "media": {
+                "IMG-001": {
+                    "state": "approved",
+                    "kind": "image",
+                    "mime_type": "image/png",
+                    "knowledge_base_id": "kb-own",
+                    "document_id": "img-doc",
+                    "backend_id": "img-1",
+                    "title": "操作图",
+                }
+            },
+        }
         for field, value in [("state", "draft"), ("mime_type", "text/html"), ("backend_id", "")]:
-            doc = json.loads(json.dumps(original))
+            doc = json.loads(json.dumps(base))
             doc["media"]["IMG-001"][field] = value
             path.write_text(json.dumps(doc))
             with pytest.raises(ValueError):
@@ -105,32 +131,34 @@ def test_draft_unknown_or_unsafe_media_is_not_accepted(tmp_path, monkeypatch):
 
 def test_foreign_library_media_is_not_signed(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        _, _, path = prepare(env, monkeypatch, tmp_path)
-        doc = json.loads(path.read_text())
-        for media in doc["media"].values():
-            media["knowledge_base_id"] = "kb-foreign"
-        path.write_text(json.dumps(doc))
+        _, kb, _ = prepare(env, monkeypatch, tmp_path)
+
+        def foreign_search(ids, query, top_k):
+            return [
+                {
+                    "knowledge_base_id": "kb-foreign",
+                    "doc_id": "img-doc",
+                    "chunk_id": "chunk-1",
+                    "docnm_kwd": "他库.md",
+                    "content": "外部内容",
+                    "score": 0.9,
+                    "image_id": "img-1",
+                    "mime_type": "image/png",
+                }
+            ]
+
+        kb.search = foreign_search
         result = done(env, ask(env).json()["qa_id"]).json()["result"]
-        assert [b["kind"] for b in result["blocks"]] == ["text", "reference"]
+        assert [b["kind"] for b in result["blocks"]] == ["text"]
 
 
-def test_media_language_and_deleted_run_fail_closed(tmp_path, monkeypatch):
-    from execution.test_app_runtime_dify_entry import HEADERS
-
+def test_deleted_run_refuses_signed_media_fail_closed(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        _, kb, path = prepare(env, monkeypatch, tmp_path)
-        doc = json.loads(path.read_text())
-        doc["media"]["IMG-001"]["language"] = "zh"
-        doc["media"]["VID-001"]["language"] = "en"
-        path.write_text(json.dumps(doc))
-        post = env["client"].post(
-            "/v1/assistant/questions",
-            headers={**HEADERS, "Accept-Language": "en"},
-            json={"question": "How do I start charging?"},
-        )
-        result = done(env, post.json()["qa_id"]).json()["result"]
+        _, kb, _ = prepare(env, monkeypatch, tmp_path)
+        qa = ask(env).json()["qa_id"]
+        result = done(env, qa).json()["result"]
         media = [b for b in result["blocks"] if b["kind"] in {"image", "video"}]
-        assert [b["kind"] for b in media] == ["video"]
+        assert media
         with sqlite3.connect(env["db"]) as con:
             con.execute("DELETE FROM chat_dify_runs")
         response = env["client"].get(media[0]["media"]["url"])

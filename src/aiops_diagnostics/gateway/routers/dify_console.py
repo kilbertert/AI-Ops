@@ -12,7 +12,8 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Request, status
 
-from aiops_diagnostics.consumer import consumer_intent, consumer_trial
+from aiops_diagnostics.consumer import consumer_trial
+from aiops_diagnostics.consumer.presentation import trial_message
 from aiops_diagnostics.dify import (
     DIFY_KNOWLEDGE_LIST_PATH,
     DIFY_RETRIEVAL_PATH,
@@ -307,7 +308,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             "status": trial["status"],
             "result": trial.get("result"),
             "error_code": trial.get("error_code"),
-            "error_message": consumer_intent.trial_message(trial["error_code"], language)
+            "error_message": trial_message(trial["error_code"], language)
             if trial.get("error_code")
             else None,
         }

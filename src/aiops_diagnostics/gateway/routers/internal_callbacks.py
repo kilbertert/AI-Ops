@@ -13,9 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from aiops_diagnostics.common.config import Settings
 from aiops_diagnostics.consumer import (
     consumer_agent,
-    consumer_chat_service,
     consumer_knowledge,
-    legacy_callbacks,
 )
 from aiops_diagnostics.consumer.knowledge_access import catalogue_workspace
 from aiops_diagnostics.data.charging_status import ChargingStatusError
@@ -500,29 +498,16 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                     ),
                     list_orders=own_orders,
                 )
-            knowledge_base_ids = None
-            if capability in {"status", "billing"} and image_text.strip():
-                raise StandardAPIError(400, "CONSUMER_DATA_INPUT_INVALID", "订单与身份不能由节点参数指定")
-            if request.headers.get("Content-Type", "").startswith("application/json"):
-                body = json.loads(image_text or "{}")
-                allowed = (
-                    {"image_text", "knowledge_base_ids"} if capability == "knowledge" else {"image_text"}
-                )
-                if not isinstance(body, dict) or set(body) - allowed:
-                    raise ValueError("unexpected knowledge input")
-                image_text = body.get("image_text", "")
-                knowledge_base_ids = body.get("knowledge_base_ids")
-            return await run_in_threadpool(
-                legacy_callbacks.callback_context,
-                context.runtime,
-                authorization[7:],
-                require_result=consumer_chat_service.require_result,
-                image_text=image_text,
-                capability=capability,
-                knowledge_base_ids=knowledge_base_ids,
-                read_snapshot=lambda caller, order, kind: api._authorized_consumer_snapshot(
-                    context.settings, caller, order, kind
-                ),
+            # 历史 callback_version 1–5 回调（/v1/internal/consumer-knowledge 与
+            # /v1/internal/consumer-data/{knowledge,status,billing}）已按 ADR-0383 退役：
+            # 先核验一次性凭据（无效或目录凭据返回 401），再显式拒返 403 提示改用 v6 agent 回调。
+            chat_data_grant.usable(
+                chat_data_grant.DataGrantStore(context.store.path).by_token(authorization[7:])
+            )
+            raise StandardAPIError(
+                403,
+                "GRANT_CAPABILITY_MISMATCH",
+                "legacy consumer callbacks (< v6) are retired; use /v1/internal/consumer-data/agent",
             )
         except chat_data_grant.DataGrantError as exc:
             raise StandardAPIError(401, exc.code, "knowledge grant refused") from exc

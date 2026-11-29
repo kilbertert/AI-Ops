@@ -4,8 +4,8 @@ desc: 业务路线与一次性模型请求
 code:
   - src/aiops_diagnostics/common/model_request.py
 related:
-  - src/aiops_diagnostics/consumer/consumer_intent.py
   - src/aiops_diagnostics/consumer/consumer_chat_service.py
+  - src/aiops_diagnostics/consumer/presentation.py
   - src/aiops_diagnostics/operator/ops_analysis_narrative.py
   - src/aiops_diagnostics/dify/dify_trial.py
   - src/aiops_diagnostics/common/answer_language.py
@@ -31,7 +31,7 @@ Python Thin Harness、诊断 CLI、通用问答/分类回退不属于当前架�
 
 ## 不变量
 
-- 入口缺少业务绑定时明确拒绝，不回落旧执行器或旧 FAQ 匹配。
-- C端语义分类和聚合说明只有一次有界 HTTP 请求，不生成工具调用、任意 shell 或持久线程。
+- 入口缺少业务绑定时明确拒绝，不回落旧执行器或旧 FAQ 匹配；C 端强制 `MIN_SERVICEABLE_CALLBACK_VERSION = 6`（ADR-0383），旧意图分类器（`consumer_intent.py`）与 v1–5 回调（`legacy_callbacks.py`）已退役。
+- 运维聚合说明等一次性模型辅助请求只有一次有界 HTTP 请求，不生成工具调用、任意 shell 或持久线程。
 - 结构化输出不完整、拒绝、工具调用均拒绝；语言守卫在业务定稿点执行。
 - 发布/知识元数据校验保留，旧 Python 草稿与工具名单不再执行。

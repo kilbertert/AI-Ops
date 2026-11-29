@@ -72,59 +72,6 @@ def test_free_prose_cannot_reverse_the_status_segment(text):
         validate_reply(text + "\n{{fact:billing_line}}", SNAPSHOT, language="zh", contract="slots")
 
 
-def test_live_segments_survive_readback_and_reject_changed_cached_text(tmp_path, monkeypatch):
-    import json
-    import sqlite3
-
-    from execution.test_app_runtime_dify_entry import dify_chat
-    from execution.test_app_runtime_node_entry import ORDER_A
-
-    from aiops_diagnostics.consumer import consumer_chat_service
-    from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
-    from consumer.test_consumer_live_context import Flow, ask, done, wire
-
-    class SegmentFlow(Flow):
-        def run(self, **kwargs):
-            response = super().run(**kwargs)
-            body = {
-                "kind": "realtime",
-                "answer": "",
-                "reference_ids": [],
-                "reply": "我帮你确认了一下。\n{{fact:status_line}}",
-            }
-            return ChatflowReply(
-                response.workflow_run_id,
-                response.task_id,
-                response.conversation_id,
-                response.message_id,
-                json.dumps(body),
-                {},
-            )
-
-    with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        runtime, _ = wire(env, monkeypatch, tmp_path)
-        doc = json.loads(env["bindings"].read_text())
-        doc["bindings"][0]["callback_version"] = 5
-        env["bindings"].write_text(json.dumps(doc))
-        monkeypatch.setattr(consumer_chat_service, "DifyChatflowClient", SegmentFlow)
-        qa = ask(env).json()["qa_id"]
-        final = done(env, qa)
-        assert final.status_code == 200 and final.json()["status"] == "completed", final.text
-        assert ORDER_A in final.json()["result"]["blocks"][0]["text"]
-        assert done(env, qa).json()["result"] == final.json()["result"]
-        run = runtime.dify_run_store.by_qa(qa)
-        tampered = final.json()["result"]
-        tampered["blocks"][0]["text"] = "不是这次查询结果"
-        with sqlite3.connect(env["db"]) as db:
-            db.execute(
-                "UPDATE assistant_questions SET result_json=? WHERE qa_id=?", (json.dumps(tampered), qa)
-            )
-            db.execute(
-                "UPDATE chat_dify_runs SET snapshot_json=? WHERE run_id=?", (json.dumps(tampered), run.run_id)
-            )
-        assert done(env, qa).status_code != 200
-
-
 # --- 第四轮复核的四个实际反例（先失败，再修） ---------------------------------
 
 
@@ -264,23 +211,6 @@ def test_tolerance_does_not_excuse_an_answer_that_is_not_a_json_object():
         with pytest.raises(ChatRunUnavailable) as caught:
             load_selection(raw)
         assert caught.value.code == "CHATFLOW_ANSWER_INVALID"
-
-
-def test_every_reader_of_the_model_output_tolerates_the_same_tail():
-    """同一份输出有三个读取点，容忍度必须一致。
-
-    只放开 `answer_selection`、另外两处仍严格，会让"答出来了"变成"存不下正文"
-    或"正文退回固定文案" —— 同一个成因换个位置失败。2026-11-01 就是这样漏的：
-    先只想着解析，`store_reply_source` 与 `_has_reply` 都还在严格解析。
-    """
-    from aiops_diagnostics.consumer.legacy_callbacks import _has_reply
-
-    tail_only = (
-        '{"kind":"realtime","answer":"","reference_ids":[],'
-        '"reply":"{{fact:status_line}}\\n{{fact:observed_line}}"}"}'
-    )
-    assert _has_reply(tail_only) is True
-    assert _has_reply("这单已经充电结束了。") is False
 
 
 def test_protocol_says_to_use_only_the_segments_this_turn_actually_has():

@@ -21,7 +21,12 @@ from pathlib import Path
 from string import Formatter
 from typing import Any
 
-from aiops_diagnostics.common.i18n import language_spec, localized_pack, rendering_language
+from aiops_diagnostics.common.i18n import (
+    diagnosis_error_message,
+    language_spec,
+    localized_pack,
+    rendering_language,
+)
 from aiops_diagnostics.data.order_status import StatusRole, role_of
 from aiops_diagnostics.health.rules import ORDER_STATUS
 
@@ -434,3 +439,78 @@ def status_answer(
     language = rendering_language(WORDS, language)
     text = status_text(language, snapshot, pack, status_word=status_word(language, snapshot["status_role"]))
     return {"blocks": [{"kind": "text", "text": text}], "retrieval_status": "not_found"}
+
+
+# ---------------------------------------------------------------------------
+# 6. C 端会话与试运行多语言提示文案（ADR-0383 自 consumer_intent 迁入）
+# ---------------------------------------------------------------------------
+
+TRIAL_MESSAGES: dict[str, str] = {
+    "CHATFLOW_LIVE_DISABLED": "disabled",
+    "TRIAL_ORDER_REQUIRED": "trial_order",
+    "TRIAL_CLARIFICATION_REQUIRED": "clarify",
+    "CONSUMER_VERSION_UPGRADE_REQUIRED": "upgrade_required",
+}
+
+_CLARIFICATION_TEXTS: dict[str, dict[str, str]] = {
+    "unavailable": {
+        "zh": "智能客服服务暂不可用，请稍后再试或联系官方客服。尚未查询您的订单。",
+        "en": "The assistant service is unavailable. Try later or contact official support. "
+        "No order was queried.",
+    },
+    "clarify": {
+        "zh": "请说明您想查哪笔订单的状态、账务记录，还是了解操作方法。",
+        "en": "Please specify whether you need an order status, billing records, or instructions.",
+    },
+    "context": {
+        "zh": "之前的数据已失效。请重新说明问题，或选择订单；查询最近一笔可直接说“查我的最新订单”。",
+        "en": "Previous data is no longer available. Please restate your request or select an order; "
+        "you can ask for your latest order.",
+    },
+    "write_request": {
+        "zh": "我目前只能查询和提供操作指引，不能代您退款、停止充电或修改订单。"
+        "请通过 App 对应入口操作，或联系官方客服。",
+        "en": "I can provide read-only information and guidance, but cannot issue refunds, stop charging "
+        "or change orders. Use the app’s relevant option or official support.",
+    },
+    "trial_order": {
+        "zh": "试用只查询页面选定的订单。请问“查询选定订单的状态”，或返回页面重新选择订单。",
+        "en": "Trials only query the order selected on the page. Ask for the selected order’s status, "
+        "or select a different order on the page.",
+    },
+    "order": {
+        "zh": "请选择要查询的订单或提供订单号，也可以明确查询最近一笔订单。",
+        "en": "Select an order, provide its number, or ask for your latest order.",
+    },
+    "disabled": {
+        "zh": "当前客服尚未开通这项实时查询，您可以在 App 的订单或支付记录中查看。",
+        "en": "This live query is not enabled. Please check the app’s order or payment records.",
+    },
+    "conversation": {
+        "zh": "当前对话使用的服务版本已变化或上一轮未完成，请新建对话后重新提问。",
+        "en": "The service version changed or the previous request did not complete. "
+        "Please start a new conversation and ask again.",
+    },
+    "upgrade_required": {
+        "zh": "旧版客户端客服编排（callback_version < 6）已退役，请升级至 v6 智能体编排后重新发布或试运行。",
+        "en": "Legacy consumer chatflow (callback_version < 6) is retired; "
+        "please upgrade to v6 Agent before publishing or previewing.",
+    },
+}
+
+
+def consumer_clarification_message(kind: str, language: str) -> str:
+    """按语种返回 C 端受控澄清/版本变化提示文案（优先取多语言词包 ``presentation.json``）。"""
+    if language in COPY and ("intent_" + kind) in COPY[language]:
+        return COPY[language]["intent_" + kind]
+    return localized_pack(_CLARIFICATION_TEXTS[kind], language)
+
+
+def trial_message(error_code: str, language: str) -> str:
+    """将试运行失败错误码映射为面向运营的可读多语言提示。"""
+    key = TRIAL_MESSAGES.get(error_code)
+    return (
+        consumer_clarification_message(key, language)
+        if key
+        else diagnosis_error_message(language, error_code)
+    )

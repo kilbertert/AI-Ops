@@ -10,7 +10,7 @@
 | 测试同事：接口地址、鉴权、请求/响应与用例 | [功能测试接口文档](testing-api-guide.md)（可单独转发） |
 | 产品、测试：交付什么、怎样反馈缺陷 | [测试交接](testing-handoff.md) |
 | 系统方向、M1–M4剩余范围 | [系统策略复核](system-strategy-audit.md) |
-| 工程：真实调用链与职责 | [系统架构](system-architecture.md)、[README职责入口](../README.md#三系统模块与依赖关系) |
+| 工程：一页现态全景、真实调用链与职责 | [业务模块现态全景](architecture/business-modules-overview.md)、[系统架构](system-architecture.md)、[README职责入口](../README.md#三系统模块与依赖关系) |
 | 多环境与租户管理、后续一键开通 | [新规划](architecture/2026-11-16-manual-environment-onboarding.md)、[Snail-AI研究](agents/snail-manual-onboarding-research.md)；范围与依赖以规划为准，实际交付读状态索引 |
 | 仓库目录、旧执行器清理与迁移顺序 | [现行目录规则](architecture/repository-layout.md#现行目录规则)；迁移已完成，旧调查仅解释历史 |
 | 运行版本、启用状态和证据 | [当前交付状态](agents/current-delivery-state.md)；按证据区分已合并、已部署和已验收 |
@@ -19,7 +19,7 @@
 | 前端：C端、报告页和管家接线 | [C端交接](agents/consumer-wf01/app-handoff.md)、[横幅交接](agents/frontend-banner-handoff.md)、[电池报告页交接](agents/frontend-battery-report-handoff.md)、[管家交接](agents/frontend-operator-handoff.md) |
 | 部署、升级、回退 | [Gateway](gateway.md)、[节点](../deploy/node-runtime/README.md)、[Dify](../deploy/dify-36/README.md)、[WF01迁移](agents/consumer-wf01/live-knowledge-deploy.md) |
 | 本地服务与退役边界 | [快速上手](快速上手.md)、[旧执行器退役](runtime-retirement.md) |
-| 设计理由、术语、自动开发流程 | [现行 ADR 索引](adr-index.md)（126 份生效决策） / [全部保留目录](adr/)、[生命周期策略](doc-lifecycle.json)、[词汇表](../GLOSSARY.md)、[AFK](afk-workflow.md) |
+| 设计理由、术语、自动开发流程 | [现行 ADR 索引](adr-index.md)（132 份生效决策） / [全部保留目录](adr/)、[生命周期策略](doc-lifecycle.json)、[词汇表](../GLOSSARY.md)、[AFK](afk-workflow.md) |
 | 某次执行究竟验了什么 | [验收记录](validation/)、[开发进度](开发进度/)；按日期、文件名找对应记录 |
 
 ## 各类文档的职责与归档

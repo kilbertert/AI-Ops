@@ -10,8 +10,8 @@ from execution.test_app_runtime_dify_entry import dify_chat
 
 from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+from consumer.test_consumer_agent_flow import candidate
 from consumer.test_consumer_flow_contract import BASE
-from consumer.test_consumer_knowledge_picker import picker_graph
 
 APP = "aaaaaaaa-1111-2222-3333-444444444444"
 
@@ -43,7 +43,7 @@ def draft_env(tmp_path, monkeypatch):
                 "live_billing_record": True,
             },
         )
-        env["flow"] = picker_graph(["kb-own"])
+        env["flow"] = candidate()
         env["context"] = context
         yield env
 

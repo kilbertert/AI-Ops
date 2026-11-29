@@ -2,12 +2,12 @@
 
 面向公司 C 端与管家端的只读业务助手：公司 App/H5 是用户入口，Gateway 负责身份、数据范围、发布绑定、异步作业与结果交付；C 端客服由 Dify 官方 Agent 执行，管家诊断由独立 Java 执行节点运行。业务全链路严格只读（禁止退款、补发、重算、修改订单或重启服务）。
 
-> **状态约定**：源码已合并 ≠ 已部署 ≠ 业务已验收。任意组件的当前运行版本、启用范围与真实验收证据统一查 [当前交付索引](docs/agents/current-delivery-state.md)。
+> **状态约定**：源码已合并 ≠ 已部署 ≠ 业务已验收。任意组件的当前运行版本、启用范围与真实验收证据统一查 [当前交付索引](docs/agents/current-delivery-state.md)（该文档是**时点发版与验收审计台账**，不等同于系统设计全景）。
 
 ## 30 分钟新工程师必读路线
 
-1. **系统架构与术语**：先读 [系统架构](docs/system-architecture.md) 与 [词汇表](GLOSSARY.md)。重点区分 `environment` 四义（部署环境 / 执行环境 / 业务环境 / 接入候选）。
-2. **交付现状与主机名册**：查 [当前交付索引](docs/agents/current-delivery-state.md) 与 [.dev-host.toml](.dev-host.toml)（`41` 网关、`36` Dify 与旁路、`95` 第二环境）；CD 仅覆盖 `deploy/deploy-41.sh`，其余组件手工交付见 [部署索引](deploy/README.md) 与 [手工部署台账](deploy/manual-deploys.md)。
+1. **业务模块现态全景与术语**：先读一页式 [业务模块现态全景](docs/architecture/business-modules-overview.md)（1 条 `ScopeContext` 只读公理 + 4 项业务主链 + Dify 管理面边界），再结合 [系统架构](docs/system-architecture.md) 与 [词汇表](GLOSSARY.md) 深入契约细节（重点区分 `environment` 四义：部署环境 / 执行环境 / 业务环境 / 接入候选）。
+2. **时点发版台账与主机名册**：查 [当前交付索引](docs/agents/current-delivery-state.md)（时点发版与验收审计台账）与 [.dev-host.toml](.dev-host.toml)（`41` 网关、`36` Dify 与旁路、`95` 第二环境）；CD 仅覆盖 `deploy/deploy-41.sh`，其余组件手工交付见 [部署索引](deploy/README.md) 与 [手工部署台账](deploy/manual-deploys.md)。
 3. **变更与验证规范**：读 [AGENTS.md](AGENTS.md) 与 [目录规范](docs/architecture/repository-layout.md#现行目录规则)。
 4. **快速定位代码与配置**：环境接入全流程查 [流水线索引](docs/agents/environment-pipeline-map.md)，环境变量与进程归属查 [配置参考](docs/agents/config-reference.md)。
 
@@ -41,7 +41,7 @@ flowchart LR
 ## 二、安全与数据
 
 - **严格只读与最小权限**：所有调用者范围经 `ScopeContext` 解析，不得由请求体字段放宽；模型仅接触受控只读接口，不持有数据库或登录凭据。
-- **共享规则唯一权威**：订单可见性由 `identity/order_visibility.py` 与 `identity/query_scope.py` 共用，工具声明来自 [operator_tools.json](src/aiops_diagnostics/operator/operator_tools.json)（声明存在不等于所有环境已启用），计费金额判据见 [SOP](SOP.md#223-按订单历史计费模板检验金额产品测试补充)。
+- **共享规则唯一权威**：订单可见性由 `identity/order_visibility.py` 与 `identity/query_scope.py` 共用，工具声明来自 [operator_tools.json](src/aiops_diagnostics/operator/operator_tools.json)（声明存在不等于所有环境已启用）；现役 AI 智能体行为契约与缺口边界唯一以 [operator_sop.md](src/aiops_diagnostics/operator/operator_sop.md) 为准，确定性状态码与核算规则见 `data/order_status.py`、`operator/order_billing.py` 与 `operator/order_settlement.py`（根层 [SOP.md](SOP.md) 仅作人工 DBA/二线排障底层参考）。
 - **数据库版本治理**：Gateway SQLite 由 `gateway/gateway_schema.py` 统一管理（当前 schema v4，原 `standard_diagnoses` 已按 ADR-0340 原子迁移为 `async_jobs`）；历史数据库与证据目录在升级时保持完整不丢数据。
 
 ## 三、系统模块与依赖关系
@@ -54,7 +54,7 @@ flowchart LR
 | 环境接入、受管应用与正式发布 | [onboarding](src/aiops_diagnostics/onboarding/) | 目录登记、草稿计划、任务状态机、`*_ssh_runner.py`、受管应用生命周期与跨环境远端发布（`managed_apps.py`、`remote_app_management.py`）、候选试跑与发布协调（详见 [流水线索引](docs/agents/environment-pipeline-map.md)） |
 | 运维命令行子命令分组 | [admin](src/aiops_diagnostics/admin/) | `aiops-admin` 按域拆分为 `onboarding`、`dify`、`knowledge`、`maintenance` 与共享 `common` |
 | 身份、授权和数据范围 | [identity](src/aiops_diagnostics/identity/) | 公司主体解析、能力来源档、订单可见性与数据范围 |
-| 客服编排与事实交付 | [consumer](src/aiops_diagnostics/consumer/) | C 端 v6 主路径（`presentation` / `billing` / `knowledge_access` / `agent_contract`）与 `legacy_callbacks.py` 历史 v1–5 隔离 |
+| 客服编排与事实交付 | [consumer](src/aiops_diagnostics/consumer/) | C 端 v6 唯一现役主路径（`presentation` / `billing` / `knowledge_access` / `agent_contract`，`MIN_SERVICEABLE_CALLBACK_VERSION=6`，历史 v1–5 已按 ADR-0383 退役） |
 | 节点合同、委派和运行账本 | [execution](src/aiops_diagnostics/execution/) | 路由绑定、节点委派、执行清单、数据授权、工作流试运行 `dify_workflow_trial.py` 与运行日志 |
 | 管家编排与受控工具 | [operator](src/aiops_diagnostics/operator/) | `operator_cpms.py`（拆为 `cpms_task_store` / `cpms_proxy` / `cpms_evidence`）与 `ops_analysis_runner.py` |
 | 发布、恢复与内容生命周期 | [publication](src/aiops_diagnostics/publication/) | Agent/快捷动作生命周期、`route_advancement.py` 指针推进、Dify DSL 领域收敛 `dify_dsl_sync.py` 与发布校验 |

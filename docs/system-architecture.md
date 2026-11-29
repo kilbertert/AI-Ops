@@ -1,7 +1,7 @@
 # 系统架构
 
-核对日期：2026-11-05；代码基线 `c2316e4a`。本页描述现役职责与合同，不声明每个租户都已启用全部工具。
-运行制品和真实验收见[交付状态](agents/current-delivery-state.md)，待办见[阶段台账](reviews/2026-11-05-architecture-stage-closeout.md)。
+核对日期：2026-11-29；现态一页入口见[业务模块现态全景](architecture/business-modules-overview.md)。本页描述现役职责与合同，不声明每个租户都已启用全部工具。
+运行制品和真实验收见[交付状态](agents/current-delivery-state.md)（时点发版与验收审计台账），待办见[阶段台账](reviews/2026-11-05-architecture-stage-closeout.md)。
 
 ## 业务主线
 
@@ -56,8 +56,8 @@ Gateway不因模型失败自动换引擎，也不恢复旧Python执行器。固�
 正式App强制消费者本人；原Dify运营预览使用公司身份，只允许明确选中的已授权订单，禁止管理员列单/换单。
 
 实现：`consumer_agent.py`、`consumer_chat_service.py`，并通过单向适配器门面 `aiops_diagnostics.dify`（`DifyChatRuntimePort` 封装 `dify_chatflow.py`、`dify_run_store.py`）与 Dify 交互（接缝边界见[ADR 0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md)）。
-决定见[ADR 0232](adr/0232-consumer-agent-conversation.md)，操作与兼容见[客服手册](agents/consumer-wf01/README.md)。
-旧callback1–5仍用于显式恢复，其分类器、模板和短期上下文规则不是新版客服的主路径。
+决定见[ADR 0232](adr/0232-consumer-agent-conversation.md)与[ADR 0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md)，操作与兼容见[客服手册](agents/consumer-wf01/README.md)。
+旧 `callback_version` 1–5 回调（`legacy_callbacks.py`）与旧互斥意图分类器（`consumer_intent.py`）已按 [ADR 0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md) 正式退役（`MIN_SERVICEABLE_CALLBACK_VERSION = 6`）；历史快照仅通过 `versions()` 只读可查，尝试恢复 `< 6` 版本为正式路由显式返回 `409 CONSUMER_VERSION_UPGRADE_REQUIRED`。
 
 ## 管家链：SOP决定取证步骤，工具承担计算
 
@@ -155,9 +155,8 @@ Dify、RAGFlow和业务CPMS各有自己的持久化与生命周期，不是一�
 
 ## 历史与残余设计
 
-Python Thin Harness、Codex子进程、旧七工具、共享服务主体provider和 `/v1/standard/diagnoses` 已退役，
-不作故障回退；历史数据及显式恢复合同保留。旧 `architecture.md`、早期架构图片是历史快照。
-根SOP提供业务参考，现役模型输入以已发布SOP和工具合同为准，不能把旧后端规则清单当成已取证事实。
+Python Thin Harness、Codex子进程、旧七工具、共享服务主体provider、`/v1/standard/diagnoses` 与 C 端 v1–5 旧回调/意图分类器（ADR-0383）已退役，
+不作故障回退；历史数据保留只读可查。旧 `architecture.md`、早期架构图片是历史快照。
+根层 `SOP.md` 仅作人工 DBA/二线排障底层参考；现役 AI 智能体行为契约以 `src/aiops_diagnostics/operator/operator_sop.md` 与已发布工具合同为准，不能把旧后端规则清单当成已取证事实。
 
-当前仍有两套执行适配、旧callback兼容分支、事实复核和跨系统发布步骤。这些增加维护成本，
-但不是重新加入自然语言关键词路由的理由；后续是否合并引擎，应由重复成本与用户证据驱动，不能只为图更整齐。
+按 [ADR 0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md)，系统长期保留 Dify 作为受控管理/编排/知识库平台（维持 31 条暴露面与 Schema v4 不动），后端按 P1–P4 逐步清除反向依赖与运行态重复编排；不重新引入自然语言关键词路由。

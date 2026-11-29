@@ -1,7 +1,6 @@
 """在临时 Chatflow 执行草稿，沿用源路由与试用身份，不推进正式版本。
 
-主路径直接按现役 ``callback_version == 6`` 智能体执行；历史 1–5 版试运行兼容逻辑
-已收拢至 :mod:`aiops_diagnostics.consumer.legacy_callbacks`。
+按 ADR-0383 仅支持 ``callback_version == 6`` 官方 Agent 试运行；旧版 v1–5 试运行路径已退役。
 """
 
 from __future__ import annotations
@@ -11,7 +10,8 @@ import json
 import secrets
 from dataclasses import dataclass, replace
 
-from aiops_diagnostics.consumer import legacy_callbacks
+from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+from aiops_diagnostics.consumer import consumer_agent
 from aiops_diagnostics.consumer.consumer_knowledge import _binding_identity
 from aiops_diagnostics.dify import (
     IMPORT_NAMESPACE,
@@ -27,7 +27,7 @@ from aiops_diagnostics.dify import (
 )
 from aiops_diagnostics.execution.agent_runs import scope_to_json
 from aiops_diagnostics.execution.chat_data_grant import DataGrantStore
-from aiops_diagnostics.execution.chat_execution import ChatBinding
+from aiops_diagnostics.execution.chat_execution import ChatBinding, ChatRunUnavailable
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 
 
@@ -144,6 +144,14 @@ class ConsumerTrial:
                 if workflow_content(client.export_dsl(workflow_id=workflow_id)) != workflow_content(self.dsl):
                     raise ValueError("trial graph changed")
                 key = admin.app_service_key(self.source.workspace_id, app_id)
+            callback_version = self.content.get("callback_version", MIN_SERVICEABLE_CALLBACK_VERSION)
+            if type(callback_version) is not int or callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+                raise ChatRunUnavailable(
+                    "CONSUMER_VERSION_UPGRADE_REQUIRED",
+                    f"旧版 WF01 编排（callback_version < {MIN_SERVICEABLE_CALLBACK_VERSION}）已退役，"
+                    f"请升级至 v{MIN_SERVICEABLE_CALLBACK_VERSION} 智能体编排后试运行",
+                    http_status=409,
+                )
             self.binding = ChatBinding(
                 environment=self.route.environment,
                 tenant_id=self.route.tenant_id,
@@ -157,19 +165,13 @@ class ConsumerTrial:
                 route_revision=self.route.revision,
                 content_snapshot=self.content["content"],
                 knowledge_base_ids=tuple(self.content["knowledge_base_ids"]),
-                callback_version=self.content.get("callback_version", 1),
+                callback_version=callback_version,
                 live_order_status=self.content["live_order_status"],
                 live_billing_record=self.content["live_billing_record"],
             )
-            is_agent_v6 = self.binding.callback_version == 6
-            if is_agent_v6:
-                kind, live = "agent", bool(order)
-                if order:
-                    self.require_order(runtime, scope, order)
-            else:
-                kind, live = legacy_callbacks.prepare_legacy_trial(
-                    runtime, scope, self.binding, self.question, order, language
-                )
+            kind, live = "agent", bool(order)
+            if order:
+                self.require_order(runtime, scope, order)
             self.require_current(runtime.gateway_settings)
             current_trial = runtime.store.get_standard_diagnosis(trial_id, scope.scope_fingerprint)
             if registration.cancelled or not current_trial or current_trial["status"] != "running":
@@ -202,18 +204,15 @@ class ConsumerTrial:
                     data_kind=kind,
                 )
             )
-            if is_agent_v6:
-                from aiops_diagnostics.consumer import consumer_agent
-
-                consumer_agent.initialize(
-                    runtime,
-                    run_id,
-                    {
-                        "history": [],
-                        "selected_order": order,
-                        "historical_results_are_not_current": True,
-                    },
-                )
+            consumer_agent.initialize(
+                runtime,
+                run_id,
+                {
+                    "history": [],
+                    "selected_order": order,
+                    "historical_results_are_not_current": True,
+                },
+            )
             engine = DifyChatflowClient(runtime.gateway_settings.dify_chat_base_url)
             user = "trial:" + grant.grant_id
 
@@ -227,29 +226,20 @@ class ConsumerTrial:
                     registration.interrupt()
                     raise ValueError("trial cancelled")
 
-            if is_agent_v6:
-                inputs = {
-                    "language": language,
-                    "data_grant": token,
-                    "conversation_context": json.dumps(
-                        runs.context(run_id)["conversation"], ensure_ascii=False
-                    ),
-                }
-            else:
-                inputs = legacy_callbacks.build_legacy_trial_inputs(
-                    self.binding, language=language, kind=kind, token=token
-                )
+            inputs = {
+                "language": language,
+                "data_grant": token,
+                "conversation_context": json.dumps(runs.context(run_id)["conversation"], ensure_ascii=False),
+            }
             reply = engine.run(
                 key=key,
                 workflow_id=workflow_id,
                 user=user,
                 query=self.question,
                 inputs=inputs,
-                **({"agent_final_node": "answer"} if is_agent_v6 else {}),
+                agent_final_node="answer",
                 on_started=started,
             )
-            if not is_agent_v6:
-                legacy_callbacks.verify_legacy_trial_pre_commit(runtime, scope, self.binding, live=live)
             if order:
                 self.require_order(runtime, scope, order)
             self.require_current(runtime.gateway_settings)
@@ -262,21 +252,10 @@ class ConsumerTrial:
             ):
                 raise ValueError("trial ended")
             context = runs.context(run_id)
-            if is_agent_v6:
-                consumer_agent.require_evidence(runtime, scope, self.binding, context, trial=self)
-                answer = consumer_agent.final_answer(
-                    reply.answer, context, language=language, question=self.question
-                )
-            else:
-                answer = legacy_callbacks.finish_legacy_trial(
-                    live=live,
-                    kind=kind,
-                    order=order,
-                    context=context,
-                    reply_answer=reply.answer,
-                    language=language,
-                    content=self.content["content"],
-                )
+            consumer_agent.require_evidence(runtime, scope, self.binding, context, trial=self)
+            answer = consumer_agent.final_answer(
+                reply.answer, context, language=language, question=self.question
+            )
             if not runs.store_snapshot(run_id, answer) or not runs.succeed(run_id):
                 raise ValueError("trial result not stored")
             return TrialResult(

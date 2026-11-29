@@ -53,8 +53,9 @@ Dify运行ID对应模型节点usage可计量已观察调用；凭据验证调用
 
 ## 语义路由上线后复验
 
-先核对合并修订、CD成功、health版本与`consumer_intent.py`/`gateway_api.py`源码摘要，
-并对照部署前后两份配置摘要。新分类沿用现用provider，不需改App或发布绑定。
+旧互斥意图分类器及独立语义分类验证入口已按 ADR-0383 退役，现由 `callback_version=6` Agent 工具选择与 `tools/verification/verify_consumer_chatflow.py` 承载。
+复验前先核对合并修订、CD成功、health版本与 `gateway_api.py` 源码摘要，
+并对照部署前后两份配置摘要。新编排沿用现用provider，不需改App或发布绑定。
 
 原H5用正常验证码登录取得新会话；已有验证码时只展开验证码表单再提交，不额外发短信。
 页面`uni-modal`组件可能常驻但隐藏，验收应检查可见弹窗，不以DOM存在判失败。

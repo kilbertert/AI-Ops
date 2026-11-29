@@ -525,6 +525,16 @@ def _handle_app_change_version(payload: dict[str, Any], *, etc_root: Path, var_r
             ):
                 raise _BundleRollback({"ok": False, "refused": "SETUP_VERSION_MISMATCH"})
 
+            if entry == "consumer":
+                from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+
+                frozen = snap.get("consumer_service")
+                cb_ver = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
+                if type(cb_ver) is not int or cb_ver < MIN_SERVICEABLE_CALLBACK_VERSION:
+                    raise _BundleRollback({"ok": False, "conflict": "CONSUMER_VERSION_UPGRADE_REQUIRED"})
+                if cb_ver != MIN_SERVICEABLE_CALLBACK_VERSION:
+                    raise _BundleRollback({"ok": False, "conflict": "CONSUMER_VERSION_UNSUPPORTED"})
+
             workflow_id = str(snap.get("workflow_id") or current.workflow_id or "")
             try:
                 restored = routes.publish(

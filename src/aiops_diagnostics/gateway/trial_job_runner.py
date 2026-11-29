@@ -121,7 +121,7 @@ def execute_trial(runtime: Any, trial_id: str) -> None:
         result = draft.execute(runtime, trial_id, run_context, order_no, language)
     except Exception as exc:  # noqa: BLE001 - 逃出去就等于没有终态行
         from aiops_diagnostics.common.model_request import ModelRequestError
-        from aiops_diagnostics.consumer.consumer_intent import TRIAL_MESSAGES
+        from aiops_diagnostics.consumer.presentation import TRIAL_MESSAGES
         from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 
         code = (

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime
 
+from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
 from aiops_diagnostics.consumer import consumer_knowledge
 from aiops_diagnostics.consumer.consumer_binding import deliverable_binding, identity, require_pinned
 from aiops_diagnostics.consumer.consumer_knowledge import require_available
@@ -140,7 +141,7 @@ def callback(runtime, token, body, *, read_snapshot, list_orders):
         binding = trial.binding if trial else None
     else:
         binding = deliverable_binding(runtime, caller, run)
-    if binding is None or binding.callback_version != 6:
+    if binding is None or binding.callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
         raise ChatRunUnavailable("CHATFLOW_BINDING_CHANGED", "客服发布版本已失效", http_status=403)
 
     def valid():

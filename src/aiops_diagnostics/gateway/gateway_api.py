@@ -68,9 +68,6 @@ from aiops_diagnostics.gateway.consumer_chat_dispatch import (
     _claim_payload as _claim_payload,
 )
 from aiops_diagnostics.gateway.consumer_chat_dispatch import (
-    _consumer_intent_clarification as _consumer_intent_clarification,
-)
-from aiops_diagnostics.gateway.consumer_chat_dispatch import (
     _is_consumer_run as _is_consumer_run,
 )
 from aiops_diagnostics.gateway.consumer_chat_dispatch import (

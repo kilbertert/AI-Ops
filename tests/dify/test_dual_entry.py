@@ -58,13 +58,18 @@ def source_document(ids=("kb-source",)):
     # 模板里的 `__MODEL__` 是部署时替换的占位符；这里换成白名单里的模型名，
     # 与真实部署里"模型由 profile 决定"一致。
     flow = picker_graph(list(ids))
+    plugin_id = "trendpower/consumer_knowledge:0.0.2@" + "a" * 64
     next(n for n in flow["graph"]["nodes"] if n["id"] == "knowledge")["data"]["plugin_unique_identifier"] = (
-        "trendpower/consumer_knowledge:0.0.1@" + "a" * 64
+        plugin_id
     )
     flow = json.loads(json.dumps(flow).replace("__MODEL__", "aiops-api"))
-    # 受管客户端目标没有内容文件 ⇒ 只支持动态知识回答（文案与判定在代码里）。
-    flow = _upgrade().live_documents({"workflow": flow})["workflow"]
-    return {"app": {"mode": "advanced-chat", "name": "现役客服"}, "workflow": flow}
+    # ADR-0383 仅允许 callback_version == 6 官方 Agent 编排发布。
+    upgraded = _upgrade().agent_conversation({"workflow": flow}, plugin_id)
+    return {
+        "app": {"mode": "advanced-chat", "name": "现役客服"},
+        "workflow": upgraded["workflow"],
+        "dependencies": upgraded.get("dependencies", []),
+    }
 
 
 class Console:
@@ -77,11 +82,16 @@ class Console:
         self.key_posts = 0
         self.lose_key_response = False
         self.plugin = ""
+        self.plugins: list[str] = []
         self.plugin_credentials: dict[str, list[dict]] = {}
 
     def install_plugins(self, workspace_id, identifiers):
         """真实实现会等安装任务落地；替身只需记录标识并让 credentials 端点可用。"""
-        self.plugin = identifiers[0]
+        for identifier in identifiers:
+            if identifier not in self.plugins:
+                self.plugins.append(identifier)
+        if identifiers:
+            self.plugin = identifiers[0]
         return list(identifiers)
 
     def _app(self, app_id):
@@ -112,9 +122,14 @@ class Console:
                 raise TimeoutError("response lost after creation")
             return {"id": key_id, "token": token, "type": "app"}
         if path == "/console/api/workspaces/current/plugin/list?page=1&page_size=100":
-            return {"plugins": [{"plugin_unique_identifier": self.plugin}]}
+            listed = list(self.plugins) if self.plugins else ([self.plugin] if self.plugin else [])
+            return {"plugins": [{"plugin_unique_identifier": item} for item in listed]}
         if path == "/console/api/workspaces/current/plugin/install/pkg":
-            self.plugin = (body or {}).get("plugin_unique_identifiers", [self.plugin])[0]
+            for item in (body or {}).get("plugin_unique_identifiers", []):
+                if item not in self.plugins:
+                    self.plugins.append(item)
+                if not self.plugin:
+                    self.plugin = item
             return {"task_id": "", "all_installed": True}
         if path.startswith("/console/api/workspaces/current/tool-provider/builtin/"):
             from dify.test_consumer_dependencies import Console as CredentialConsole
@@ -307,6 +322,7 @@ def dual(operator, monkeypatch, tmp_path):  # noqa: F811
         "workflow_id": SOURCE_WORKFLOW,
         "workflow": source_document()["workflow"],
         "consumer_service": {
+            "callback_version": 6,
             "live_order_status": True,
             "live_billing_record": True,
             "knowledge_base_ids": ["kb-source"],

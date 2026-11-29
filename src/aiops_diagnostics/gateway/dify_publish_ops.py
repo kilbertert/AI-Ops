@@ -208,18 +208,11 @@ def _workflow_trial_draft(
         candidates = set(order_identifier_candidates(question))
         if candidates and candidates != {selected_order}:
             raise StandardAPIError(400, "TRIAL_ORDER_MISMATCH", "试用问题与选定订单不一致")
-        previous = (
-            context.agent_manager.store.version(row.agent_id, row.tenant_id, row.agent_version_no).snapshot
-            if row.agent_id and row.agent_version_no
-            else {}
-        )
         try:
             frozen = publication_settings(
                 workflow_content(dsl),
                 frozen_settings(target, documents=consumer_documents.enabled(workflow_content(dsl))),
                 context.settings.public_base_url,
-                require_split=(previous.get("consumer_service") or {}).get("callback_version", 1) >= 2,
-                require_picker=(previous.get("consumer_service") or {}).get("callback_version", 1) >= 3,
                 owned_libraries=lambda: consumer_knowledge.owned_libraries(
                     context.runtime, row.tenant_id, row.app_id
                 ),

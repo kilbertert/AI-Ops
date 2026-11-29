@@ -1,15 +1,13 @@
-"""新资料、正文更新和视频不再依赖冻结审核副本。"""
+"""新资料、正文更新和视频不再依赖冻结审核副本（v6 Agent 动态知识交付）。"""
 
-import importlib.util
 import json
 import uuid
-from pathlib import Path
 
 import pytest
 from execution.test_app_runtime_dify_entry import dify_chat
 
-from aiops_diagnostics.consumer.consumer_documents import SCHEMA
-from aiops_diagnostics.consumer.legacy_callbacks import final_answer
+from aiops_diagnostics.consumer.consumer_agent import final_answer as agent_final_answer
+from aiops_diagnostics.consumer.consumer_documents import SCHEMA, answer_selection
 from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from consumer.test_consumer_chat_service import Client, done
@@ -22,7 +20,7 @@ def document_fixture(env, monkeypatch, tmp_path):
         json.dumps({"schema": SCHEMA, "state": "published", "tenant_id": "TENANT-A", "environment": "env-a"})
     )
     doc = json.loads(env["bindings"].read_text())
-    doc["bindings"][0]["callback_version"] = 4
+    doc["bindings"][0]["callback_version"] = 6
     env["bindings"].write_text(json.dumps(doc))
     monkeypatch.setattr(
         kb,
@@ -40,25 +38,16 @@ def document_fixture(env, monkeypatch, tmp_path):
             ids = [str(uuid.uuid4()) for _ in range(4)]
             kwargs["on_started"](*ids)
             response = env["client"].post(
-                "/v1/internal/consumer-data/knowledge",
+                "/v1/internal/consumer-data/agent",
                 headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
-                json={"knowledge_base_ids": ["kb-own"]},
+                json={"resource": "knowledge", "query": kwargs["query"], "knowledge_base_ids": ["kb-own"]},
             )
             assert response.status_code == 200, response.text
             context = response.json()
             received.append(context)
-            source = next(iter(context["sources"]), None)
-            return ChatflowReply(
-                *ids,
-                json.dumps(
-                    {
-                        "kind": "knowledge" if source else "not_found",
-                        "answer": source["content"].split("\n")[0] if source else "",
-                        "reference_ids": [source["reference_id"]] if source else [],
-                    }
-                ),
-                {},
-            )
+            source = next(iter(context.get("sources", [])), None)
+            text = source["content"].split("\n")[0] if source else "暂无适用资料。"
+            return ChatflowReply(*ids, text, {})
 
     monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Flow)
     return runtime, kb, rows, content, received
@@ -154,23 +143,16 @@ def test_answer_requires_current_source_and_cannot_generate_media(mutation):
     if mutation == "invented":
         value["media"] = [{"url": "https://invented.test"}]
     with pytest.raises(ChatRunUnavailable):
-        final_answer(json.dumps(value), context, "zh", {})
+        answer_selection(json.dumps(value), context)
 
 
 def test_live_publication_ignores_missing_reviewed_file_and_snapshot_contains_no_faq(tmp_path):
     from aiops_diagnostics.consumer.agent_contract import publication_settings
     from aiops_diagnostics.consumer.consumer_publication import frozen_settings
+    from consumer.test_consumer_agent_flow import candidate
     from consumer.test_consumer_flow_contract import BASE, CEILING
-    from consumer.test_consumer_knowledge_picker import picker_graph
 
-    spec = importlib.util.spec_from_file_location(
-        "upgrade", Path(__file__).parents[2] / "tools/content/upgrade_consumer_flow.py"
-    )
-    upgrade = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(upgrade)
-    # 夹具里的 SYSTEM 与模板不同 ⇒ 迁移默认拒绝覆盖（运营可能改过它）。
-    # 这条用例测的是发布设置，所以要显式替换。
-    flow = upgrade.live_documents({"workflow": picker_graph(["kb-own"])}, replace_system=True)["workflow"]
+    flow = candidate()
     target = {
         "tenant_id": "TENANT-A",
         "environment": "env-a",
@@ -182,35 +164,15 @@ def test_live_publication_ignores_missing_reviewed_file_and_snapshot_contains_no
     result = publication_settings(
         flow, frozen, BASE, owned_libraries=[{"knowledge_base_id": "kb-own", "audience": "customer"}]
     )
-    # 5 = documents 契约 + 事实片段契约（迁移写入 answer_fact_contract=slots）。
-    assert result["callback_version"] == 5 and result["knowledge_base_ids"] == ["kb-own"]
+    assert result["callback_version"] == 6 and result["knowledge_base_ids"] == ["kb-own"]
     assert set(result["content"]) == {"schema", "state", "tenant_id", "environment"}
     assert result["content"]["schema"] == SCHEMA
 
 
-@pytest.mark.parametrize("kind", ["status", "billing"])
-def test_document_mode_cannot_replace_cpms_snapshot_with_model_prose(kind):
-    from aiops_diagnostics.consumer.consumer_knowledge import live_answer
-
-    snapshot = {
-        "order_no": "order-a",
-        "status_code": 1,
-        "status_text": "finished",
-        "status_role": "finished",
-        "refund_status": "0",
-        "order_amount": "2.00",
-        "recorded_payment_amount": "2.00",
-        "recorded_refund_amount": "0.00",
-        "observed_at": "2026-10-27T01:00Z",
-        "source": "cpms.chargingInfo" if kind == "status" else "cpms.orderDetail",
-    }
-    context = {"mode": "documents", "status": "live", "live_snapshot": snapshot}
-    raw = json.dumps({"kind": "realtime", "answer": "", "reference_ids": []})
-    assert final_answer(raw, context, "zh", {}) == live_answer(snapshot, "zh")
-    with pytest.raises(ChatRunUnavailable):
-        final_answer(
-            json.dumps({"kind": "realtime", "answer": "已经退款", "reference_ids": []}), context, "zh", {}
-        )
+def test_agent_final_answer_rejects_unverified_urls_and_empty_body():
+    for bad in ("", "   ", "请访问 https://invented.example.test/pay"):
+        with pytest.raises(ChatRunUnavailable):
+            agent_final_answer(bad, {"calls": []}, language="zh")
 
 
 def test_document_media_never_accepts_credentials_or_plaintext_urls():
@@ -249,12 +211,10 @@ def test_document_media_never_accepts_credentials_or_plaintext_urls():
 )
 def test_invalid_model_document_output_is_refused(value):
     with pytest.raises(ChatRunUnavailable):
-        final_answer(value, {"mode": "documents", "sources": [], "status": "found"}, "zh", {})
+        answer_selection(value, {"mode": "documents", "sources": [], "status": "found"})
 
 
 def test_only_cited_document_media_and_original_reference_are_delivered():
-    from aiops_diagnostics.consumer.consumer_documents import answer_selection
-
     media = {"kind": "video", "url": "https://youtu.be/t57PMqSw7iE", "resource_id": "media-real"}
     context = {
         "mode": "documents",
@@ -283,8 +243,6 @@ def test_only_cited_document_media_and_original_reference_are_delivered():
 
 
 def test_answer_may_repeat_only_links_from_its_cited_document():
-    from aiops_diagnostics.consumer.consumer_documents import answer_selection
-
     video = "https://www.youtube.com/shorts/t57PMqSw7iE"
     context = {
         "mode": "documents",

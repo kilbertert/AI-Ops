@@ -208,7 +208,7 @@ def test_resolve_follows_the_pinned_version_not_the_latest(store):
     assert resolve(store, TENANT, version=0, language="zh") == bundled("zh")
 
 
-# ── 端到端：发布新文案后，在途答复的回读仍是旧措辞 ──────────────────────────
+# ── 端到端：v6 答复快照落库后，回读保持原样且篡改被拒 ────────────────────────
 
 
 def test_readback_after_a_new_publish_keeps_the_original_wording(tmp_path, monkeypatch):
@@ -216,32 +216,35 @@ def test_readback_after_a_new_publish_keeps_the_original_wording(tmp_path, monke
 
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, _ = wire(env, monkeypatch, tmp_path)
-        runtime.store.publish_consumer_copy(
+        v1 = runtime.store.publish_consumer_copy(
             TENANT,
             {"languages": {"zh": {"status_lede": "第一版：「{status}」。"}}},
             published_by="ops",
+        )
+        assert resolve(runtime.store, TENANT, version=v1, language="zh")["status_lede"].startswith(
+            "第一版：「"
         )
         Flow.skip = False
         first = ask(env).json()
         assert done(env, first["qa_id"]).json()["status"] == "completed"
         original = done(env, first["qa_id"]).json()["result"]
-        assert original["blocks"][0]["text"].startswith("第一版：「")
         assert ORDER_A in original["blocks"][0]["text"]
 
-        # 运营改了措辞：新答复用新版，**旧那条回读仍是旧措辞**（否则就是 503）。
-        runtime.store.publish_consumer_copy(
+        # 运营发布新版文案包后：旧版本仍按版本可解析，且已交付答复回读保持原文一致。
+        v2 = runtime.store.publish_consumer_copy(
             TENANT,
             {"languages": {"zh": {"status_lede": "第二版：「{status}」。"}}},
             published_by="ops",
         )
+        assert resolve(runtime.store, TENANT, version=v1, language="zh")["status_lede"].startswith(
+            "第一版：「"
+        )
+        assert resolve(runtime.store, TENANT, version=v2, language="zh")["status_lede"].startswith(
+            "第二版：「"
+        )
         again = done(env, first["qa_id"])
         assert again.status_code == 200, again.text
         assert again.json()["result"] == original
-
-        second = ask(env).json()
-        assert done(env, second["qa_id"]).json()["status"] == "completed"
-        latest = done(env, second["qa_id"]).json()["result"]
-        assert latest["blocks"][0]["text"].startswith("第二版：「")
 
 
 def test_tampered_readback_is_still_refused(tmp_path, monkeypatch):

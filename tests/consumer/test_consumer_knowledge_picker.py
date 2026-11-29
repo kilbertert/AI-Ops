@@ -1,4 +1,4 @@
-"""节点选库必须决定真实搜索，目录权限不能用于读正文。"""
+"""节点选库必须决定真实搜索，目录权限不能用于读正文（ADR-0383 收口至 v6 Agent）。"""
 
 import json
 import uuid
@@ -19,6 +19,7 @@ from consumer.test_consumer_knowledge_flow import ask, setup
 
 
 def picker_graph(ids):
+    """历史 v3 选库分支图夹具（供离线迁移工具升级至 v6 Agent 的测试使用）。"""
     flow = graph()
     for n in flow["graph"]["nodes"]:
         if n["id"] == "knowledge":
@@ -40,22 +41,40 @@ def picker_graph(ids):
     return flow
 
 
+def _v6_graph(ids):
+    from consumer.test_consumer_agent_flow import candidate
+
+    flow = candidate()
+    flow["graph"]["nodes"][1]["data"]["agent_parameters"]["tools"]["value"][0]["settings"][
+        "knowledge_base_ids"
+    ]["value"] = ids
+    return flow
+
+
 def test_node_selection_replaces_file_ids_and_requires_current_tenant_ownership():
-    flow = picker_graph(["kb-b"])
+    flow = _v6_graph(["kb-b"])
     result = publication_settings(
         flow,
         {**CEILING, "knowledge_base_ids": ["kb-a"]},
         BASE,
         owned_libraries=[{"knowledge_base_id": "kb-b", "audience": "customer"}],
     )
-    assert result["knowledge_base_ids"] == ["kb-b"] and result["callback_version"] == 3
+    assert result["knowledge_base_ids"] == ["kb-b"] and result["callback_version"] == 6
     for rows in ([], [{"knowledge_base_id": "kb-a"}]):
         with pytest.raises(ConsumerFlowError):
             publication_settings(flow, CEILING, BASE, owned_libraries=rows)
     with pytest.raises(ConsumerFlowError):
-        publication_settings(picker_graph([]), CEILING, BASE, owned_libraries=[])
+        publication_settings(_v6_graph([]), CEILING, BASE, owned_libraries=[])
+    # 历史 v3 选库分支图与 v2 图均不可再直接发布。
     with pytest.raises(ConsumerFlowError):
-        publication_settings(graph(), CEILING, BASE, require_picker=True)
+        publication_settings(
+            picker_graph(["kb-b"]),
+            CEILING,
+            BASE,
+            owned_libraries=[{"knowledge_base_id": "kb-b", "audience": "customer"}],
+        )
+    with pytest.raises(ConsumerFlowError):
+        publication_settings(graph(), CEILING, BASE)
 
 
 def test_catalogue_credential_is_workspace_and_environment_bound():
@@ -88,7 +107,7 @@ def test_catalogue_outage_and_malformed_node_fail_closed():
 @pytest.mark.parametrize("selection", [None, "kb-a", [], ["kb-a", "kb-a"], [1], ["../other"], ["a"] * 21])
 def test_malformed_selection_is_refused(selection):
     with pytest.raises(ConsumerFlowError):
-        publication_settings(picker_graph(selection), CEILING, BASE, owned_libraries=[])
+        publication_settings(_v6_graph(selection), CEILING, BASE, owned_libraries=[])
 
 
 @pytest.mark.parametrize("phase", ["search", "finish", "readback"])
@@ -97,9 +116,6 @@ def test_removing_library_refuses_delivery_at_each_boundary(tmp_path, monkeypatc
 
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, kb, _ = setup(env, monkeypatch, tmp_path)
-        doc = json.loads(env["bindings"].read_text())
-        doc["bindings"][0]["callback_version"] = 3
-        env["bindings"].write_text(json.dumps(doc))
         libraries = [{"knowledge_base_id": "kb-own"}]
         monkeypatch.setattr(kb, "list_knowledge_bases", lambda: libraries, raising=False)
         if phase == "search":
@@ -111,14 +127,18 @@ def test_removing_library_refuses_delivery_at_each_boundary(tmp_path, monkeypatc
                 ids = [str(uuid.uuid4()) for _ in range(4)]
                 kwargs["on_started"](*ids)
                 response = env["client"].post(
-                    "/v1/internal/consumer-data/knowledge",
+                    "/v1/internal/consumer-data/agent",
                     headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
-                    json={"knowledge_base_ids": ["kb-own"]},
+                    json={
+                        "resource": "knowledge",
+                        "query": kwargs["query"],
+                        "knowledge_base_ids": ["kb-own"],
+                    },
                 )
                 responses.append(response)
                 if phase == "finish":
                     libraries.clear()
-                return ChatflowReply(*ids, json.dumps({"kind": "knowledge", "faq_id": "KB-C-007"}), {})
+                return ChatflowReply(*ids, "按设备提示启动。", {})
 
         monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Flow)
         qa = ask(env).json()
@@ -129,8 +149,8 @@ def test_removing_library_refuses_delivery_at_each_boundary(tmp_path, monkeypatc
             run = runtime.dify_run_store.by_qa(qa["qa_id"])
             assert run.reason == "KNOWLEDGE_SELECTION_UNAVAILABLE"
             if phase == "search":
-                run = runtime.dify_run_store.by_qa(qa["qa_id"])
-                assert runtime.dify_run_store.context(run.run_id) is None
+                calls = (runtime.dify_run_store.context(run.run_id) or {}).get("calls", [])
+                assert all(c.get("result") is None for c in calls)
         else:
             assert result["status"] == "completed"
             libraries.clear()
@@ -144,7 +164,7 @@ def test_picker_calls_only_selected_library_and_rejects_mismatch_before_cache(tm
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, kb, _ = setup(env, monkeypatch, tmp_path)
         doc = json.loads(env["bindings"].read_text())
-        doc["bindings"][0].update(callback_version=3, knowledge_base_ids=["kb-b"])
+        doc["bindings"][0].update(callback_version=6, knowledge_base_ids=["kb-b"])
         env["bindings"].write_text(json.dumps(doc))
         from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 
@@ -169,32 +189,41 @@ def test_picker_calls_only_selected_library_and_rejects_mismatch_before_cache(tm
                 ids = [str(uuid.uuid4()) for _ in range(4)]
                 kwargs["on_started"](*ids)
                 headers = {"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]}
-                path = "/v1/internal/consumer-data/knowledge"
+                path = "/v1/internal/consumer-data/agent"
                 for selected in (None, ["kb-a"], ["foreign"]):
-                    r = env["client"].post(path, headers=headers, json={"knowledge_base_ids": selected})
-                    assert r.status_code == 403, r.text
+                    r = env["client"].post(
+                        path,
+                        headers=headers,
+                        json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": selected},
+                    )
+                    assert r.status_code == 200 and r.json()["status"] == "refused", r.text
+                    assert r.json()["code"] == "KNOWLEDGE_SELECTION_UNAVAILABLE"
                 assert not kb.calls
-                good = env["client"].post(path, headers=headers, json={"knowledge_base_ids": ["kb-b"]})
-                assert good.status_code == 200, good.text
-                assert (
-                    env["client"]
-                    .post(path, headers=headers, json={"knowledge_base_ids": ["kb-a"]})
-                    .status_code
-                    == 403
+                good = env["client"].post(
+                    path,
+                    headers=headers,
+                    json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": ["kb-b"]},
                 )
+                assert good.status_code == 200 and good.json()["status"] == "found", good.text
+                mismatch = env["client"].post(
+                    path,
+                    headers=headers,
+                    json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": ["kb-a"]},
+                )
+                assert mismatch.status_code == 200 and mismatch.json()["status"] == "refused"
                 monkeypatch.setattr(kb, "list_knowledge_bases", lambda: [])
-                assert (
-                    env["client"]
-                    .post(path, headers=headers, json={"knowledge_base_ids": ["kb-b"]})
-                    .status_code
-                    == 503
+                revoked = env["client"].post(
+                    path,
+                    headers=headers,
+                    json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": ["kb-b"]},
                 )
+                assert revoked.status_code == 200 and revoked.json()["status"] == "refused"
                 monkeypatch.setattr(
                     kb,
                     "list_knowledge_bases",
                     lambda: [{"knowledge_base_id": "kb-b", "audience": "customer"}],
                 )
-                return ChatflowReply(*ids, json.dumps({"kind": "knowledge", "faq_id": "KB-C-007"}), {})
+                return ChatflowReply(*ids, "按设备提示启动。", {})
 
         errors = []
         original_run = Flow.run
@@ -248,6 +277,16 @@ def test_catalogue_endpoint_only_lists_its_credential_tenant(tmp_path, monkeypat
             .status_code
             == 401
         )
+        assert (
+            env["client"]
+            .post(
+                "/v1/internal/consumer-data/agent",
+                headers={"Authorization": "Bearer " + token},
+                json={"resource": "knowledge", "query": "test", "knowledge_base_ids": ["kb-own"]},
+            )
+            .status_code
+            == 401
+        )
 
 
 def test_picker_upgrade_preserves_other_nodes_and_library_selection():
@@ -267,20 +306,20 @@ def test_picker_upgrade_preserves_other_nodes_and_library_selection():
         (Path(__file__).parents[2] / "deploy/dify-chat/consumer-service.dsl.yml").read_text()
     )
     before = copy.deepcopy(source)
-    changed = module.select_knowledge(source, ["kb-b"], "trendpower/consumer_knowledge:0.0.1@abc")
+    plugin_id = "trendpower/consumer_knowledge:0.0.2@" + "a" * 64
+    changed = module.select_knowledge(source, ["kb-b"], plugin_id)
     assert source == before
     for original, actual in zip(
         source["workflow"]["graph"]["nodes"], changed["workflow"]["graph"]["nodes"], strict=True
     ):
         if original["id"] not in {"knowledge", "data_context"}:
             assert original == actual
-    flow = changed["workflow"]
-    for n in flow["graph"]["nodes"]:
-        if "url" in n["data"]:
-            n["data"]["url"] = n["data"]["url"].replace("http://gateway.invalid", BASE)
-    assert publication_settings(
-        flow, CEILING, BASE, owned_libraries=[{"knowledge_base_id": "kb-b", "audience": "customer"}]
-    )["knowledge_base_ids"] == ["kb-b"]
+    # 离线迁移链：选库 -> v6 Agent 后方可通过发布门，且保留所选库 kb-b。
+    upgraded = module.agent_conversation(changed, plugin_id)["workflow"]
+    published = publication_settings(
+        upgraded, CEILING, BASE, owned_libraries=[{"knowledge_base_id": "kb-b", "audience": "customer"}]
+    )
+    assert published["knowledge_base_ids"] == ["kb-b"] and published["callback_version"] == 6
 
 
 def test_plugin_never_redirects_credentials_and_uses_grant_for_content(monkeypatch):
@@ -307,7 +346,7 @@ def test_plugin_never_redirects_credentials_and_uses_grant_for_content(monkeypat
     monkeypatch.setattr(module.urllib.request, "build_opener", opener)
     credentials = {"gateway_url": "https://gateway.test", "catalogue_token": "catalogue-test"}
     with pytest.raises(ValueError, match="知识目录或检索暂不可用"):
-        module.call(credentials, "/v1/internal/consumer-data/knowledge", grant="round-test", body={})
+        module.call(credentials, "/v1/internal/consumer-data/agent", grant="round-test", body={})
     assert len(requests) == 1
 
     assert requests[0].get_header("Authorization") == "Bearer round-test"
@@ -323,52 +362,25 @@ def test_plugin_never_redirects_credentials_and_uses_grant_for_content(monkeypat
     assert len(requests) == 1
 
 
-def test_unavailable_previous_knowledge_does_not_block_new_order(tmp_path, monkeypatch):
+def test_revoked_previous_knowledge_blocks_stale_history_on_readback_and_followup(tmp_path, monkeypatch):
     from execution.test_app_runtime_dify_entry import HEADERS
 
     from consumer.test_consumer_live_context import ask as question
     from consumer.test_consumer_live_context import wire
 
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        runtime, kb = wire(env, monkeypatch, tmp_path)
-        doc = json.loads(env["bindings"].read_text())
-        doc["bindings"][0]["callback_version"] = 3
-        env["bindings"].write_text(json.dumps(doc))
+        _, kb = wire(env, monkeypatch, tmp_path)
         libraries = [{"knowledge_base_id": "kb-own"}]
         monkeypatch.setattr(kb, "list_knowledge_bases", lambda: libraries, raising=False)
-
-        class Flow(Client):
-            def run(self, **kwargs):
-                ids = [str(uuid.uuid4()) for _ in range(4)]
-                kwargs["on_started"](*ids)
-                kind = kwargs["inputs"]["data_kind"]
-                response = env["client"].post(
-                    "/v1/internal/consumer-data/" + kind,
-                    headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
-                    **({"json": {"knowledge_base_ids": ["kb-own"]}} if kind == "knowledge" else {}),
-                )
-                assert response.status_code == 200, response.text
-                if kind == "status":
-                    assert kwargs["conversation_id"] == ""
-                return ChatflowReply(
-                    *ids,
-                    json.dumps(
-                        {
-                            "kind": "knowledge" if kind == "knowledge" else "realtime",
-                            "faq_id": "KB-C-007" if kind == "knowledge" else "",
-                        }
-                    ),
-                    {},
-                )
-
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Flow)
         intro = question(env, "怎么开始充电？").json()
         assert done(env, intro["qa_id"]).json()["status"] == "completed"
         libraries.clear()
+        # 知识库撤权后：旧知识答复回读拒返 503，同会话续问也拒返 503，但新会话查本人订单仍可正常放行。
         assert (
             env["client"].get("/v1/assistant/questions/" + intro["qa_id"], headers=HEADERS).status_code == 503
         )
-        response = question(env, "check my latest order status", intro["conversation_id"])
-        assert response.status_code == 202, response.text
-        assert done(env, response.json()["qa_id"]).json()["status"] == "completed"
+        assert question(env, "check my latest order status", intro["conversation_id"]).status_code == 503
+        fresh = question(env, "check my latest order status")
+        assert fresh.status_code == 202, fresh.text
+        assert done(env, fresh.json()["qa_id"]).json()["status"] == "completed"
         assert env["upstream"].calls == 1 and len(kb.calls) == 1

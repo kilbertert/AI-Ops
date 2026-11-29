@@ -114,27 +114,17 @@ def test_grid_client_billing(style):
 
 @pytest.mark.parametrize("style", STYLES)
 def test_grid_client_clarify(style):
-    from aiops_diagnostics.consumer.legacy_callbacks import final_answer
+    from aiops_diagnostics.consumer.consumer_knowledge import notice
 
-    answer = final_answer(
-        json.dumps({"kind": "clarify", "faq_id": "", "reply": CLARIFY[style]}),
-        {"status": "no_result", "candidates": []},
-        "zh",
-        None,
-    )
+    answer = notice("clarify", CLARIFY[style], "zh", None)
     assert answer["blocks"][0]["text"].startswith(CLARIFY[style])
 
 
 @pytest.mark.parametrize("style", STYLES)
 def test_grid_client_not_found(style):
-    from aiops_diagnostics.consumer.legacy_callbacks import final_answer
+    from aiops_diagnostics.consumer.consumer_knowledge import notice
 
-    answer = final_answer(
-        json.dumps({"kind": "not_found", "faq_id": "", "reply": NOT_FOUND[style]}),
-        {"status": "no_result", "candidates": []},
-        "zh",
-        None,
-    )
+    answer = notice("not_found", NOT_FOUND[style], "zh", None)
     assert answer["blocks"][0]["text"].startswith(NOT_FOUND[style])
 
 

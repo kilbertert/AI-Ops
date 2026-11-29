@@ -28,11 +28,7 @@ def wire(env, monkeypatch, tmp_path):
     body.update(schema="aiops-consumer-live/1", entries={})
     content.write_text(json.dumps(body))
     monkeypatch.setattr(kb, "list_knowledge_bases", lambda: [{"knowledge_base_id": "kb-own"}], raising=False)
-
-    def must_not_classify(*args, **kwargs):
-        raise AssertionError("Agent入口不得先做互斥能力分类")
-
-    monkeypatch.setattr(runtime, "classify_consumer", must_not_classify)
+    assert not hasattr(runtime, "classify_consumer")
     return runtime, kb
 
 
@@ -404,11 +400,7 @@ def test_agent_trial_uses_same_tools_and_rechecks_selected_objects(tmp_path, mon
                 "live_billing_record": True,
             },
         )
-        monkeypatch.setattr(
-            runtime,
-            "classify_consumer",
-            lambda *a, **k: (_ for _ in ()).throw(AssertionError("trial classified")),
-        )
+        assert not hasattr(runtime, "classify_consumer")
         env["settings"].dify_trial_api_key = "trial-key"
         deleted = []
 

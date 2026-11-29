@@ -8,10 +8,27 @@ from pathlib import Path
 
 import yaml
 
-from aiops_diagnostics.consumer.agent_contract import TYPES, publication_settings
-from aiops_diagnostics.dify import workflow_content
-
 ROOT = Path(__file__).resolve().parents[2]
+
+#: 历史 v2–v5 14 节点分支图 ID 集合（仅用于离线迁移旧 DSL 升级至现役 v6 Agent）。
+_LEGACY_WF01_NODES = frozenset(
+    {
+        "start",
+        "data_route",
+        "status_enabled",
+        "billing_enabled",
+        "cpms_status",
+        "cpms_billing",
+        "photo_gate",
+        "photo",
+        "photo_context",
+        "knowledge",
+        "data_context",
+        "answer",
+        "end",
+        "disabled",
+    }
+)
 
 
 def select_knowledge(source, libraries, plugin_identifier):
@@ -22,7 +39,7 @@ def select_knowledge(source, libraries, plugin_identifier):
     candidate = copy.deepcopy(source)
     graph = candidate["workflow"]["graph"]
     nodes = {n["id"]: n for n in graph["nodes"]}
-    if set(nodes) != set(TYPES):
+    if set(nodes) != _LEGACY_WF01_NODES:
         raise ValueError("请先升级为WF01独立取数节点")
     node = nodes["knowledge"]["data"]
     nodes["knowledge"]["data"] = {
@@ -66,7 +83,7 @@ def live_documents(source, *, replace_system=False):
 
     candidate = copy.deepcopy(source)
     nodes = {n["id"]: n["data"] for n in candidate["workflow"]["graph"]["nodes"]}
-    if set(nodes) != set(TYPES) or nodes["knowledge"].get("type") != "tool":
+    if set(nodes) != _LEGACY_WF01_NODES or nodes["knowledge"].get("type") != "tool":
         raise ValueError("动态知识需要现有WF01选库节点")
     variables = candidate["workflow"].setdefault("environment_variables", [])
     variables[:] = [v for v in variables if v.get("name") != MODE_VARIABLE]
@@ -119,7 +136,11 @@ def upgrade(source, public_base):
     candidate = copy.deepcopy(source)
     original = {n["id"]: n["data"] for n in source["workflow"]["graph"]["nodes"]}
     known = {"start", "knowledge", "answer", "end"}
-    if set(original) not in (known, known | {"photo_gate", "photo", "photo_context"}, set(TYPES)):
+    if set(original) not in (
+        known,
+        known | {"photo_gate", "photo", "photo_context"},
+        set(_LEGACY_WF01_NODES),
+    ):
         raise ValueError("源应用不是已支持的WF01，拒绝覆盖")
     template = yaml.safe_load((ROOT / "deploy/dify-chat/consumer-service.dsl.yml").read_text())["workflow"]
     candidate["workflow"]["graph"] = template["graph"]
@@ -141,12 +162,6 @@ def upgrade(source, public_base):
     for flag in template["environment_variables"]:
         current.setdefault(flag["name"], flag)
     candidate["workflow"]["environment_variables"] = list(current.values())
-    publication_settings(
-        workflow_content(yaml.safe_dump(candidate)),
-        {"live_order_status": True, "live_billing_record": True},
-        public_base,
-        require_split=True,
-    )
     return candidate
 
 
@@ -157,7 +172,7 @@ def agent_conversation(source, plugin_identifier):
     candidate = copy.deepcopy(source)
     workflow = candidate["workflow"]
     nodes = {n["id"]: n for n in workflow["graph"]["nodes"]}
-    if set(nodes) != set(TYPES) or nodes["knowledge"]["data"].get("type") != "tool":
+    if set(nodes) != _LEGACY_WF01_NODES or nodes["knowledge"]["data"].get("type") != "tool":
         raise ValueError("请从现有WF01选库版本迁移")
     libraries = list(selected_libraries(nodes["knowledge"]["data"]))
     old = nodes["answer"]["data"]

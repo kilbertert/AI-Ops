@@ -145,24 +145,6 @@ class Model(BaseHTTPRequestHandler):
                 answer = json.dumps(selected, ensure_ascii=False)
         if any("仅识别图片" in str(m.get("content")) for m in messages):
             answer = json.dumps({"readable": True, "text": "Startup failed."})
-        if body.get("response_format", {}).get("json_schema", {}).get("name") == "consumer_intent":
-            # 固定合成输入只证明传输接线，语义质量由真实供应商语料另验。
-            query = json.loads(messages[-1]["content"])
-            question = query["question"]
-            intent, reference = {
-                "我上一个订单现在是什么情况": ("order_status", "latest"),
-                "看看选定这单的情况": ("order_status", "explicit"),
-                "订单号: ORDER-3001": ("order_status", "explicit"),
-                "帮我查看最新的订单的情况": ("order_status", "latest"),
-                "查询我的最新订单退款记录": ("billing_record", "latest"),
-            }.get(question, ("knowledge", "none"))
-            answer = json.dumps(
-                {
-                    "intent": intent,
-                    "order_reference": reference,
-                    "uses_context": bool(query["previous_question"]) and intent == "knowledge",
-                }
-            )
         if body.get("stream"):
             chunk = {
                 "id": "chatcmpl-test",
@@ -1255,7 +1237,7 @@ def main():
             (root / "model-requests.json").write_text(
                 json.dumps(Model.requests, ensure_ascii=False, indent=2)
             )
-            gateway, gateway_base, diag = stack._start_gateway(
+            gateway, _gateway_base, diag = stack._start_gateway(
                 root=root,
                 model_url=f"http://127.0.0.1:{model.server_port}/v1",
                 cpms_base="http://127.0.0.1:1",
@@ -1264,47 +1246,9 @@ def main():
                 key=setup["service_key"],
                 port=stack._free_port(),
                 service_app_id=setup["app_id"],
+                service_callback_version=1,
             )
-            check("real Gateway ready", not diag.get("error"))
-            headers = {"Authorization": "Bearer " + stack.TOKEN, "X-Business-Entry": "consumer"}
-            conversation = ""
-            qa_ids = []
-            for query in ["我的枪号A7，怎么开始？", "我刚才说的是哪把枪？", "再说一遍枪号"]:
-                body = {"question": query, **({"conversation_id": conversation} if conversation else {})}
-                code, post = stack.http_json(gateway_base + "/v1/assistant/questions", "POST", body, headers)
-                check(f"App turn {len(qa_ids) + 1} admitted", code == 202)
-                conversation = post["conversation_id"]
-                qa = post["qa_id"]
-                qa_ids.append(qa)
-                deadline = time.monotonic() + 90
-                while time.monotonic() < deadline:
-                    code, final = stack.http_json(
-                        gateway_base + "/v1/assistant/questions/" + qa, headers=headers
-                    )
-                    if code != 200 or final.get("status") not in ("queued", "running"):
-                        break
-                    time.sleep(0.1)
-                check(
-                    f"App turn {len(qa_ids)} completed",
-                    code == 200
-                    and final.get("status") == "completed"
-                    and "A7" in json.dumps(final, ensure_ascii=False),
-                )
-            code, denied = stack.http_json(
-                gateway_base + "/v1/assistant/questions",
-                "POST",
-                {"question": "继续", "conversation_id": conversation},
-                {**headers, "Authorization": "Bearer " + stack.OTHER_TOKEN},
-            )
-            check("App foreign conversation refused", code == 404)
-            code, history = stack.http_json(
-                gateway_base + "/v1/conversations/" + conversation, headers=headers
-            )
-            check(
-                "App history contains three verified answers",
-                code == 200 and len(history.get("turns", [])) == 3,
-            )
-            verify_knowledge(root, base, env, setup, model, check)
+            check("retired v1 consumer binding rejected at startup", bool(diag.get("error")))
             if (root / "operator-browser-enabled").exists():
                 from verify_operator_prompt_stack import verify_operator
 

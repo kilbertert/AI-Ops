@@ -11,7 +11,6 @@ from execution.test_app_runtime_node_entry import _Resolver
 from aiops_diagnostics.gateway import gateway_api as api
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from consumer.test_consumer_knowledge_flow import Workflow
-from consumer.test_consumer_model_failure import real_classifier
 from consumer.test_consumer_publication import APP, Console, prepare
 
 HEADERS = {"Authorization": "Bearer trial-key", "X-AIOps-Console-Session": "company-session"}
@@ -275,7 +274,7 @@ def test_preview_readback_refuses_revoked_knowledge(managed_trial, monkeypatch):
         result = json.loads(
             db.execute("SELECT result_json FROM async_jobs WHERE diagnosis_id=?", (tid,)).fetchone()[0]
         )
-        result["report"].update(callback_version=3, knowledge_base_ids=["revoked-library"])
+        result["report"].update(callback_version=6, knowledge_base_ids=["revoked-library"])
         db.execute("UPDATE async_jobs SET result_json=? WHERE diagnosis_id=?", (json.dumps(result), tid))
     monkeypatch.setattr(
         api.consumer_knowledge,
@@ -286,55 +285,33 @@ def test_preview_readback_refuses_revoked_knowledge(managed_trial, monkeypatch):
     assert response.status_code == 410, response.text
 
 
-def test_knowledge_trial_records_the_kind_it_actually_sends(managed_trial, monkeypatch):
-    """运行记录里的 `data_kind` 必须等于实际发给 Dify 的那个值。
-
-    2026-10-31 实测：旧代码记录写 `status`、请求传 `knowledge`，于是知识类预览
-    在库与日志里读起来像订单状态，排查被引到完全错的路径（当时据此误判"检索服务坏了"，
-    实际是选中的库是空库）。记录与实际不一致，比不记录更坏。
-    """
+def test_knowledge_trial_records_v6_agent_kind_and_inputs(managed_trial, monkeypatch):
+    """现役 v6 试运行的运行记录 `data_kind` 必须为 `agent` 且传参对齐 v6 协议。"""
     f = managed_trial
     observed = {}
-
-    # `data_kind` 只在 callback_version >= 2 时随请求发出（旧发布版不带），
-    # 而本 fixture 走的是最小草稿；提到 2 才能观察"记录 vs 请求"这一对。
-    from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
-
-    original = ConsumerTrial.execute
-
-    def execute(self, *args):
-        self.content["callback_version"] = 2
-        return original(self, *args)
-
-    monkeypatch.setattr(ConsumerTrial, "execute", execute)
 
     def capture(self, **kwargs):
         observed.update(kwargs.get("inputs") or {})
         raise RuntimeError("stop at the Dify request boundary")
 
-    from consumer.test_consumer_knowledge_flow import Workflow
-
     monkeypatch.setattr(Workflow, "run", capture)
     tid = submit(f)
     finish(f, tid)
     run = f.runtime.dify_run_store.by_qa(tid)
-    assert observed["data_kind"] == "knowledge"
-    assert run.data_kind == observed["data_kind"]
+    assert run.data_kind == "agent"
+    assert set(observed) == {"language", "data_grant", "conversation_context"}
 
 
 def test_trial_failure_exposes_a_readable_reason(managed_trial, monkeypatch):
-    """试运行失败时，结果面必须给出可读原因，而不是笼统的"未完成"。
+    """试运行失败时，结果面必须给出可读原因，而不是笼统的"未完成"或内部堆栈。"""
+    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 
-    运营看的是控制台面板；只回 `TRIAL_FAILED` 或一句通用文案，
-    "你忘了填订单号 / 这句话需要澄清"就会看起来像系统故障
-    （2026-10-31 实测就发生过这种误读）。
-    """
     f = managed_trial
-    monkeypatch.setattr(
-        f.runtime,
-        "classify_consumer",
-        lambda *a, **k: {"intent": "order_status", "order_reference": "latest", "uses_context": False},
-    )
+
+    def fail_order_required(self, **kwargs):
+        raise ChatRunUnavailable("TRIAL_ORDER_REQUIRED", "请先在预览页面选定订单")
+
+    monkeypatch.setattr(Workflow, "run", fail_order_required)
     result = f.env["client"].post(
         PATH,
         headers=HEADERS,
@@ -354,73 +331,20 @@ def test_trial_failure_exposes_a_readable_reason(managed_trial, monkeypatch):
     assert "aiops_diagnostics" not in payload["error_message"]
 
 
-def test_trial_preserves_classifier_quota_without_echoing_provider(managed_trial, monkeypatch):
-    from consumer.test_consumer_intent_client import server
+def test_trial_preserves_model_quota_error_without_echoing_provider(managed_trial, monkeypatch):
+    from aiops_diagnostics.common.model_request import ModelRequestError
 
     f = managed_trial
-    with server({"error": {"code": "insufficient_quota", "message": "private-provider-body"}}, 429) as (
-        base,
-        calls,
-    ):
-        real_classifier(f.runtime, monkeypatch, base)
-        tid = submit(f)
-        row = finish(f, tid)
+
+    def fail_quota(self, **kwargs):
+        raise ModelRequestError("quota_exhausted", 429)
+
+    monkeypatch.setattr(Workflow, "run", fail_quota)
+    tid = submit(f)
+    row = finish(f, tid)
     assert row["status"] == "failed"
     result = f.env["client"].post(PATH + "/result", headers=HEADERS, json={"app_id": APP, "trial_id": tid})
     assert result.json()["error_code"] == "CONSUMER_MODEL_QUOTA_EXHAUSTED"
     assert "额度不足" in result.json()["error_message"]
-    assert "private-provider-body" not in result.text + str(row)
-    assert len(calls) == 1 and not f.kb.calls and f.deleted
-
-
-def test_clarification_trial_is_previewable_when_prompts_write_notices(managed_trial, monkeypatch):
-    """澄清类问题在 slots 发布版下应当**可预览**，而不是被直接拒掉。
-
-    运营为 clarify/human 写的正文，必须在发布前看得到；旧代码把这类问题
-    在 `ConsumerTrial` 里直接拒绝，于是"我改的澄清话术"永远无法预览。
-    语义与正式路径一致：转成 notice，按 knowledge 路径跑，`data_kind=notice_kind`。
-    """
-    f = managed_trial
-    seen = {}
-
-    import types
-
-    # 知识路径会走 `require_available` → 目录查询；与其它知识用例同样补桩。
-    monkeypatch.setattr(
-        f.kb,
-        "list_knowledge_bases",
-        lambda: [{"knowledge_base_id": "kb-own", "name": "own"}],
-        raising=False,
-    )
-
-    def classify(self, question, **kwargs):
-        return {"intent": "clarify", "uses_context": False, "order_reference": "none"}
-
-    # 只替换分类器本身；直接 setattr 在 runtime 上会连带覆盖 kb 桩的解析路径。
-    monkeypatch.setattr(f.runtime, "classify_consumer", types.MethodType(classify, f.runtime))
-
-    from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
-
-    original = ConsumerTrial.execute
-
-    def execute(self, *args):
-        self.content["callback_version"] = 5
-        return original(self, *args)
-
-    monkeypatch.setattr(ConsumerTrial, "execute", execute)
-
-    from consumer.test_consumer_knowledge_flow import Workflow
-
-    def capture(self, **kwargs):
-        seen.update(kwargs.get("inputs") or {})
-        raise RuntimeError("stop at the Dify request boundary")
-
-    monkeypatch.setattr(Workflow, "run", capture)
-    tid = submit(f)
-    row = finish(f, tid)
-    # 不再因"澄清意图"被拒；确实发起了请求，且类型是 notice
-    assert seen.get("data_kind") == "clarify", {
-        k: row.get(k) for k in ("status", "error_code", "error_message")
-    }
-    run = f.runtime.dify_run_store.by_qa(tid)
-    assert run.data_kind == seen["data_kind"]
+    assert "private-provider-body" not in result.text
+    assert not f.kb.calls and f.deleted
