@@ -39,6 +39,13 @@
 - 没有工程师确认的真实故障结论时，只能报告自动化验证、生产只读回放或真实模型验证，不能宣称业务准确率已经验收。
 - 新增动作能力必须另行设计审批、权限和审计账本，不能在诊断工具中顺手加入。
 
+## 双角色运行态、跨主机边界与原生灰度
+
+- **管理面与执行面解耦（ADR-0383 / 0385）**：保留 `ops/dify-exposure-registry.md` 登记的 31 条 Dify 契约路由（含管理、知识检索与内部工作区查询）、公开 OpenAPI 与 SQLite `gateway_schema`（`VERSION = 4`）稳定；双端执行数据面统一收敛至声明式 `AgentSpec` 与进程内 `ScopedAgentRunner`（`engine="native"`），并通过 `chat_route_bindings` 保留 `dify`/`node` 原版本秒级回退路径。
+- **跨主机签名只读边界纵深防御（ADR-0387）**：`POST /v1/internal/remote-tools/execute` 面向 `customer-edge`（及未命中控制面锚点的兼容过渡边缘实例）暴露，显式 `control-plane` 与命中控制面锚点的 `compat` 实例一律硬拒 `404 REMOTE_TOOL_DISABLED`；请求须绑定 `ScopeContext` 信封并校验载荷级 HMAC-SHA256，查询后复核租户激活态防 TOCTOU，跨主机返回须剥离边缘相对 `/v1/media/` 路径（保留外链与官方 `tel:`）；模型 API Key 只留控制面，客户库与 CPMS 凭据只留边缘机。
+- **零明文凭据角色注入与回滚对称（ADR-0386 / 0387）**：控制面 OCI 单元采用 `--env-file .../container.env --env-file .../gateway.env` 顺序让受管环境文件可显式覆盖默认角色（严禁命令行 `-e AIOPS_GATEWAY_ROLE=` 压过 `gateway.env`）；边缘 OCI 单元与边缘非容器 systemd 单元分别经 `-e` 与 `/usr/bin/env` 固定为 `customer-edge`；`host_release_agent` 回滚必须独立恢复 `unit_backup_path`，不得绑在 `nginx_changed` 分支下。
+- **分层上线与推理协议预算对齐（ADR-0188 / 0385 / 0387）**：OpenAI Responses API（`wire_api="responses"`）将 reasoning 与可见输出合并计入 `max_output_tokens`，`ScopedAgentRunner` 在 `responses` 路径维持 `MIN_RESPONSES_MAX_OUTPUT_TOKENS = 8192` 下限（显式更高值与 `wire_api="chat"` 正整数配置原样透传），防止历史 Chat Completions 小 `max_tokens` 触发 `MODEL_OUTPUT_TRUNCATED`；扩面 `engine="native"` 前须在试点租户跑通真实 HTTPS 问答与独立只读 SQL/CPMS 对账并获人工签收，远端客户环境须先完成目标边缘机升级与签名端点实网验证后再另行启用跨主机派发。
+
 ## 验证与交付
 
 - 拆分大需求、准备阶段 PR 或安排组件上线前，执行[阶段合入条件](docs/agents/actions-delivery.md#阶段合入条件)。
