@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from threading import Event
 
 import pytest
 from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
@@ -158,6 +159,7 @@ def test_read_cancelled_inside_search_is_not_released(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, kb, _ = setup(env, monkeypatch, tmp_path)
         wire(env, monkeypatch)
+        cancel_finished = Event()
 
         def cancel():
             from execution.test_app_runtime_node_entry import _Resolver
@@ -167,10 +169,13 @@ def test_read_cancelled_inside_search_is_not_released(tmp_path, monkeypatch):
                 _Resolver().resolve("token-a", required_scope="aiops:diagnoses:write"),
                 grant.qa_id,
             )
+            cancel_finished.set()
 
         kb.after = cancel
         result = done(env, ask(env).json()["qa_id"])
         assert result.json()["status"] == "cancelled"
+        # Public QA cancellation is persisted before the linked Dify run is cancelled.
+        assert cancel_finished.wait(timeout=5), "cancellation callback did not finish"
         run = runtime.dify_run_store.by_qa(result.json()["qa_id"])
         assert run.state == "cancelled"
         assert runtime.dify_run_store.snapshot(run.run_id) is None
