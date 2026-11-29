@@ -669,7 +669,8 @@ def prepare_control_plane_bundle(
         console._call(
             workspace_id, f"/console/api/apps/{con_app_id}/workflows/publish", method="POST", body={}
         )
-    for app_id in (op_app_id, con_app_id):
+    dify_app_ids = (con_app_id,) if use_native_operator else (op_app_id, con_app_id)
+    for app_id in dify_app_ids:
         app_info = console._call(workspace_id, f"/console/api/apps/{app_id}")
         if isinstance(app_info, dict) and app_info.get("enable_api") is not True:
             console._call(
@@ -690,13 +691,16 @@ def prepare_control_plane_bundle(
     ctrl_key_dir = Path(str(getattr(settings, "chat_dify_key_dir", "") or staging_keys))
     ensure_private_directory(ctrl_key_dir)
 
-    op_key_file = Path(
-        ensure_service_key(console, ctrl_key_dir, workspace_id, op_app_id, database=dify_db_path)
-    )
     con_key_file = Path(
         ensure_service_key(console, ctrl_key_dir, workspace_id, con_app_id, database=dify_db_path)
     )
-    for app_id, src_key in ((op_app_id, op_key_file), (con_app_id, con_key_file)):
+    keys_to_stage: list[tuple[str, Path]] = [(con_app_id, con_key_file)]
+    if not use_native_operator:
+        op_key_file = Path(
+            ensure_service_key(console, ctrl_key_dir, workspace_id, op_app_id, database=dify_db_path)
+        )
+        keys_to_stage.insert(0, (op_app_id, op_key_file))
+    for app_id, src_key in keys_to_stage:
         dst_key = staging_keys / f"{app_id}.key"
         if src_key.resolve() != dst_key.resolve():
             shutil.copyfile(src_key, dst_key)
@@ -825,9 +829,10 @@ def prepare_control_plane_bundle(
         "runtime/knowledge-delegation.json": (json.dumps(delegation_doc, sort_keys=True).encode() + b"\n"),
         "runtime/gateway-seed.json": (json.dumps(seed_doc, sort_keys=True).encode() + b"\n"),
         "registry/environment.json": (json.dumps(env_registry_doc, sort_keys=True).encode() + b"\n"),
-        f"dify-keys/{op_app_id}.key": (staging_keys / f"{op_app_id}.key").read_bytes(),
         f"dify-keys/{con_app_id}.key": (staging_keys / f"{con_app_id}.key").read_bytes(),
     }
+    if not use_native_operator:
+        files_to_pack[f"dify-keys/{op_app_id}.key"] = (staging_keys / f"{op_app_id}.key").read_bytes()
     with runtime_tar.open("wb") as raw_fh, tarfile.open(fileobj=raw_fh, mode="w") as tf:
         for arc_name, raw_bytes in sorted(files_to_pack.items()):
             info = tarfile.TarInfo(arc_name)

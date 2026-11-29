@@ -688,4 +688,91 @@ describe('AgentStudio', () => {
       expect(screen.getByRole('alert').textContent).toContain('OPERATOR_ORDER_REQUIRED')
     })
   })
+
+  it('preserves multiple managed consumer apps for the same tenant and keeps published app selectable', async () => {
+    const liveConsumer = {
+      ...baseApps[1],
+      app_id: '00000000-0000-4000-8000-000000000001',
+      agent_name: 'consumer-live-app',
+      published: true,
+      version_no: 4,
+    }
+    const draftConsumer = {
+      ...baseApps[1],
+      app_id: 'ffffffff-ffff-4000-8000-ffffffffffff',
+      agent_name: 'consumer-draft-app',
+      published: false,
+      version_no: null,
+    }
+    const requestedStatusIds: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        const action = String(body.action || '')
+        if (action === 'studio-apps') {
+          // Intentionally place draft after live to mirror backend app_id sort order
+          return new Response(JSON.stringify({ apps: [baseApps[0], liveConsumer, draftConsumer] }), {
+            status: 200,
+          })
+        }
+        if (action === 'operator-studio') {
+          return new Response(JSON.stringify(baseOperatorStudio), { status: 200 })
+        }
+        if (action === 'status') {
+          requestedStatusIds.push(String(body.app_id || ''))
+          return new Response(
+            JSON.stringify({
+              app_id: body.app_id,
+              managed: true,
+              entry: 'consumer',
+              published: body.app_id === liveConsumer.app_id,
+              version_no: body.app_id === liveConsumer.app_id ? 4 : null,
+              route_revision: 4,
+              channel: 'connected',
+            }),
+            { status: 200 },
+          )
+        }
+        if (action === 'knowledge-access') {
+          return new Response(JSON.stringify({ libraries: [] }), { status: 200 })
+        }
+        if (action === 'versions') {
+          return new Response(JSON.stringify({ versions: [] }), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    render(
+      <AgentStudio
+        initialTarget={{
+          environment: baseApps[1].environment,
+          tenantId: baseApps[1].tenant_id,
+          entry: 'consumer',
+        }}
+      />,
+    )
+
+    const aside = screen.getByLabelText('受管智能体目录')
+    await waitFor(() => {
+      expect(aside.querySelector(`[title="${liveConsumer.app_id}"]`)).toBeTruthy()
+      expect(aside.querySelector(`[title="${draftConsumer.app_id}"]`)).toBeTruthy()
+    })
+
+    // Published live consumer app appears before unpublished draft and is selected first
+    const liveEl = aside.querySelector(`[title="${liveConsumer.app_id}"]`)!
+    const draftEl = aside.querySelector(`[title="${draftConsumer.app_id}"]`)!
+    expect(Boolean(liveEl.compareDocumentPosition(draftEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+    await waitFor(() => {
+      expect(requestedStatusIds).toContain(liveConsumer.app_id)
+    })
+    const draftBtn = draftEl.closest('button')
+    expect(draftBtn).toBeTruthy()
+    fireEvent.click(draftBtn!)
+
+    await waitFor(() => {
+      expect(requestedStatusIds).toContain(draftConsumer.app_id)
+    })
+  })
 })

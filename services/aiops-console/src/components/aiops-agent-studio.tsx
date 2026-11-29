@@ -145,8 +145,16 @@ type TenantGroup = {
   tenantId: string
   tenantName: string
   remoteManaged: boolean
-  operator: StudioAppItem | null
-  consumer: StudioAppItem | null
+  operators: StudioAppItem[]
+  consumers: StudioAppItem[]
+}
+
+function compareEntryApps(a: StudioAppItem, b: StudioAppItem): number {
+  const pubDiff = Number(Boolean(b.published)) - Number(Boolean(a.published))
+  if (pubDiff !== 0) return pubDiff
+  const verDiff = (b.version_no ?? 0) - (a.version_no ?? 0)
+  if (verDiff !== 0) return verDiff
+  return a.app_id.localeCompare(b.app_id)
 }
 
 const TERMINAL_PREVIEW_STATUSES = new Set([
@@ -248,25 +256,29 @@ export default function AgentStudio({
         }
       }
       if (target?.tenantId) {
-        const byTenantAndEntry = list.find(
-          (item) =>
-            item.tenant_id === target.tenantId &&
-            (!target.environment || item.environment === target.environment) &&
-            (!target.entry || item.entry === target.entry),
-        )
-        if (byTenantAndEntry) {
+        const tenantEntryMatches = list
+          .filter(
+            (item) =>
+              item.tenant_id === target.tenantId &&
+              (!target.environment || item.environment === target.environment) &&
+              (!target.entry || item.entry === target.entry),
+          )
+          .sort(compareEntryApps)
+        if (tenantEntryMatches[0]) {
           setSelectedNativeInit(null)
-          setSelectedAppId(byTenantAndEntry.app_id)
+          setSelectedAppId(tenantEntryMatches[0].app_id)
           return
         }
-        const byTenant = list.find(
-          (item) =>
-            item.tenant_id === target.tenantId &&
-            (!target.environment || item.environment === target.environment),
-        )
-        if (byTenant) {
+        const tenantMatches = list
+          .filter(
+            (item) =>
+              item.tenant_id === target.tenantId &&
+              (!target.environment || item.environment === target.environment),
+          )
+          .sort(compareEntryApps)
+        if (tenantMatches[0]) {
           setSelectedNativeInit(null)
-          setSelectedAppId(byTenant.app_id)
+          setSelectedAppId(tenantMatches[0].app_id)
           return
         }
         if (target.environment && (!target.entry || target.entry === 'operator')) {
@@ -283,7 +295,9 @@ export default function AgentStudio({
         setSelectedAppId(currentId)
         return
       }
-      const preferred = list.find((item) => item.entry === 'operator') ?? list[0]
+      const preferred =
+        list.filter((item) => item.entry === 'operator').sort(compareEntryApps)[0] ??
+        [...list].sort(compareEntryApps)[0]
       setSelectedNativeInit(null)
       setSelectedAppId(preferred ? preferred.app_id : '')
     },
@@ -336,14 +350,18 @@ export default function AgentStudio({
           tenantId: app.tenant_id,
           tenantName: app.tenant_name || app.tenant_id,
           remoteManaged: Boolean(app.remote_managed),
-          operator: null,
-          consumer: null,
+          operators: [],
+          consumers: [],
         }
         map.set(key, group)
       }
       if (app.remote_managed) group.remoteManaged = true
-      if (app.entry === 'operator') group.operator = app
-      else if (app.entry === 'consumer') group.consumer = app
+      if (app.entry === 'operator') group.operators.push(app)
+      else if (app.entry === 'consumer') group.consumers.push(app)
+    }
+    for (const group of map.values()) {
+      group.operators.sort(compareEntryApps)
+      group.consumers.sort(compareEntryApps)
     }
     return Array.from(map.values())
   }, [apps, filterText])
@@ -476,52 +494,64 @@ export default function AgentStudio({
                   </div>
 
                   <div className="grid grid-cols-2 gap-2">
-                    {group.operator ? (
-                      <AppEntryCard
-                        app={group.operator}
-                        selected={selectedAppId === group.operator.app_id}
-                        onSelect={() => {
-                          setSelectedNativeInit(null)
-                          setSelectedAppId(group.operator!.app_id)
-                        }}
-                      />
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedAppId('')
-                          setSelectedNativeInit({
-                            environment: group.environment,
-                            tenantId: group.tenantId,
-                          })
-                        }}
-                        className={`flex cursor-pointer flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
-                          selectedNativeInit?.environment === group.environment &&
-                          selectedNativeInit?.tenantId === group.tenantId
-                            ? 'border-state-accent-solid bg-state-accent-hover/70'
-                            : 'border-dashed border-divider-deep bg-components-panel-bg/60 hover:border-state-accent-solid/60'
-                        }`}
-                      >
-                        <span className="system-xs-semibold text-text-primary">管家端</span>
-                        <span className="text-[11px] text-text-tertiary">点击原生初始化</span>
-                      </button>
-                    )}
+                    <div className="flex flex-col gap-2">
+                      {group.operators.length > 0 ? (
+                        group.operators.map((opApp) => (
+                          <AppEntryCard
+                            key={opApp.app_id}
+                            app={opApp}
+                            selected={selectedAppId === opApp.app_id}
+                            showIdentity={group.operators.length > 1}
+                            onSelect={() => {
+                              setSelectedNativeInit(null)
+                              setSelectedAppId(opApp.app_id)
+                            }}
+                          />
+                        ))
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedAppId('')
+                            setSelectedNativeInit({
+                              environment: group.environment,
+                              tenantId: group.tenantId,
+                            })
+                          }}
+                          className={`flex h-full cursor-pointer flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                            selectedNativeInit?.environment === group.environment &&
+                            selectedNativeInit?.tenantId === group.tenantId
+                              ? 'border-state-accent-solid bg-state-accent-hover/70'
+                              : 'border-dashed border-divider-deep bg-components-panel-bg/60 hover:border-state-accent-solid/60'
+                          }`}
+                        >
+                          <span className="system-xs-semibold text-text-primary">管家端</span>
+                          <span className="text-[11px] text-text-tertiary">点击原生初始化</span>
+                        </button>
+                      )}
+                    </div>
 
-                    {group.consumer ? (
-                      <AppEntryCard
-                        app={group.consumer}
-                        selected={selectedAppId === group.consumer.app_id}
-                        onSelect={() => {
-                          setSelectedNativeInit(null)
-                          setSelectedAppId(group.consumer!.app_id)
-                        }}
-                      />
-                    ) : (
-                      <div className="flex flex-col items-start justify-center gap-1 rounded-xl border border-dashed border-divider-regular bg-background-section-burn/50 p-2.5 text-left">
-                        <span className="system-xs-semibold text-text-tertiary">客户端客服</span>
-                        <span className="text-[11px] text-text-quaternary">尚未开通</span>
-                      </div>
-                    )}
+                    <div className="flex flex-col gap-2">
+                      {group.consumers.length > 0 ? (
+                        group.consumers.map((conApp) => (
+                          <AppEntryCard
+                            key={conApp.app_id}
+                            app={conApp}
+                            selected={selectedAppId === conApp.app_id}
+                            showIdentity={group.consumers.length > 1}
+                            onSelect={() => {
+                              setSelectedNativeInit(null)
+                              setSelectedAppId(conApp.app_id)
+                            }}
+                          />
+                        ))
+                      ) : (
+                        <div className="flex h-full flex-col items-start justify-center gap-1 rounded-xl border border-dashed border-divider-regular bg-background-section-burn/50 p-2.5 text-left">
+                          <span className="system-xs-semibold text-text-tertiary">客户端客服</span>
+                          <span className="text-[11px] text-text-quaternary">尚未开通</span>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               ))}
@@ -595,10 +625,12 @@ export default function AgentStudio({
 function AppEntryCard({
   app,
   selected,
+  showIdentity = false,
   onSelect,
 }: {
   app: StudioAppItem
   selected: boolean
+  showIdentity?: boolean
   onSelect: () => void
 }) {
   const isOperator = app.entry === 'operator'
@@ -608,7 +640,7 @@ function AppEntryCard({
       type="button"
       aria-pressed={selected}
       onClick={onSelect}
-      className={`flex cursor-pointer flex-col items-start gap-1.5 rounded-xl border p-2.5 text-left transition-all ${
+      className={`flex w-full cursor-pointer flex-col items-start gap-1.5 rounded-xl border p-2.5 text-left transition-all ${
         selected
           ? 'border-state-accent-solid bg-state-accent-hover/80 shadow-xs'
           : 'border-divider-regular bg-components-panel-bg/85 hover:border-state-accent-solid/50 hover:bg-components-panel-bg'
@@ -628,6 +660,11 @@ function AppEntryCard({
         </span>
         <StatusDot status={statusDot} size="small" />
       </div>
+      {showIdentity && (
+        <span className="w-full truncate font-mono text-[10px] text-text-tertiary" title={app.app_id}>
+          {app.agent_name || app.app_id}
+        </span>
+      )}
       <div className="flex flex-wrap items-center gap-1">
         <span
           className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium tabular-nums ${

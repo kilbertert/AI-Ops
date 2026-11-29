@@ -1483,3 +1483,185 @@ def test_activate_environment_registry_accepts_str_path_and_returns_int_revision
     jiejia_row = next(r for r in loaded["environments"] if r["id"] == "jiejia")
     assert jiejia_row["enabled"] is True
     assert jiejia_row["tenants"] == [{"id": "1990990768688599040", "name": "捷佳", "enabled": True}]
+
+
+def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tarfile
+    import types
+
+    from aiops_diagnostics.consumer import consumer_publication
+
+    data_root = tmp_path / "var-lib"
+    reg_dir = data_root / "environment-registry"
+    reg_dir.mkdir(parents=True, mode=0o700)
+    reg_path = reg_dir / "registry.json"
+    registry.apply(
+        reg_path,
+        [
+            {
+                "id": "41",
+                "name": "核心环境41",
+                "enabled": True,
+                "gateway_url": "https://gw41.example",
+                "cpms_base_url": "https://cpms41.example",
+                "company_gateway_url": "https://api41.example",
+                "config_ref": str(tmp_path / "env-41.env"),
+                "tenants": [],
+            }
+        ],
+        expected_revision=0,
+        actor="test",
+        managers=[],
+    )
+    tpl_dir = reg_dir / "wizard-templates"
+    tpl_dir.mkdir(mode=0o700)
+    (tpl_dir / "jiejia.env").write_text(
+        'AIOPS_MYSQL_HOST="10.0.0.32"\nAIOPS_MYSQL_PASSWORD="ro-pw"\nAIOPS_REDIS_PASSWORD="red-pw"\n',
+        encoding="utf-8",
+    )
+    node_root = tmp_path / "node-env"
+    node_jiejia = node_root / "jiejia"
+    node_jiejia.mkdir(parents=True)
+    (node_jiejia / "agent-runs.json").write_text(
+        json.dumps({"environment": "jiejia", "nodes": []}), encoding="utf-8"
+    )
+    (node_jiejia / "exec-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "m3-exec-config/1",
+                "name": "aiops-environment-jiejia",
+                "history_policy": "none",
+                "model": {
+                    "provider_key": "openai",
+                    "adapter_key": "openai-compatible",
+                    "model_key": "deepseek-v4-1-flash-261017",
+                    "endpoint": "https://model-proxy:9101",
+                },
+                "model_options": {"max_tokens": 100, "temperature": 0.1, "stop_sequences": []},
+                "system_messages": ["hi"],
+                "tools": [
+                    {
+                        "name": "mysql_readonly",
+                        "description": "query db",
+                        "input_schema": "{}",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cred = tmp_path / "cred.json"
+    cred.write_text('{"api_key":"k"}', encoding="utf-8")
+
+    expected_op_id = wizard_provision.operator_prep.native_operator_app_id("jiejia", "1990990768688599040")
+    called_paths: list[str] = []
+    key_app_ids: list[str] = []
+
+    class _FakeConsole:
+        def __init__(self, *_a, **_k) -> None:
+            pass
+
+        def install_plugins(self, *_a, **_k) -> None:
+            return None
+
+        def _call(self, _ws, path, **_kw):
+            called_paths.append(path)
+            if expected_op_id in path:
+                raise AssertionError(f"native operator ID should never hit Dify API: {path}")
+            if "/apps?" in path:
+                return {"data": []}
+            if path.endswith("/api-enable"):
+                return {"enable_api": True}
+            if "/apps/" in path and not path.endswith("/draft"):
+                return {"workflow": {"id": "wf-con-1"}, "enable_api": False}
+            return {"data": []}
+
+    def _fake_ensure_key(_c, key_dir, _ws, app_id, *, database=None):
+        _ = database
+        key_app_ids.append(app_id)
+        assert app_id != expected_op_id, "native operator ID should not request a Dify service key"
+        d = Path(key_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"{app_id}.key"
+        p.write_text("app-secret-token\n", encoding="utf-8")
+        p.chmod(0o600)
+        return str(p)
+
+    monkeypatch.setattr(wizard_provision, "NODE_RUNTIME_ENV_ROOT", node_root)
+    monkeypatch.setattr(wizard_provision, "_ensure_kb_pair", lambda *_a, **_k: ("kb-c-1", "kb-o-1"))
+    monkeypatch.setattr(
+        wizard_provision,
+        "ensure_workspace",
+        lambda **_k: SimpleNamespace(workspace_id="ws-jiejia"),
+    )
+    monkeypatch.setattr(wizard_provision, "DifyConsoleAdmin", lambda *_a, **_k: _FakeConsole())
+    monkeypatch.setattr(wizard_provision, "ensure_knowledge_connection", lambda *_a, **_k: None)
+    monkeypatch.setattr(wizard_provision.operator_prep, "model", lambda _s: {"credential_file": str(cred)})
+    monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_models", lambda *_a, **_k: [])
+    monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_plugins", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        wizard_provision.self_service_prepare, "consumer_plugin", lambda *_a, **_k: "consumer_knowledge"
+    )
+    monkeypatch.setattr(
+        wizard_provision.self_service_prepare,
+        "create_app",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not create Dify operator app")),
+    )
+    monkeypatch.setattr(
+        wizard_provision.self_service_prepare, "copy_consumer_app", lambda *_a, **_k: "con-created"
+    )
+    monkeypatch.setattr(
+        wizard_provision,
+        "_select_consumer_source",
+        lambda *_a, **_k: {"workflow": {"graph": {"nodes": []}}},
+    )
+    monkeypatch.setattr(wizard_provision.consumer_prep, "document", lambda *_a, **_k: {})
+    monkeypatch.setattr(
+        wizard_provision.consumer_prep,
+        "profile",
+        lambda *_a, **_k: {"model": {"credential_file": str(cred)}},
+    )
+    monkeypatch.setattr(wizard_provision, "ensure_service_key", _fake_ensure_key)
+    monkeypatch.setattr(
+        consumer_publication,
+        "flags_of",
+        lambda _wf: {"live_order_status": True, "live_billing_record": True, "photo_enabled": False},
+    )
+
+    settings = types.SimpleNamespace(
+        environment_task_key="k" * 48,
+        internal_token_secret="i" * 48,
+        dify_chat_base_url="http://127.0.0.1:15001",
+        kb_service_base_url="http://127.0.0.1:29380",
+        company_jwt_key="jwt-key-test",
+        third_session_key_prefix="app:3rd_session:",
+        database_file=tmp_path / "gateway.db",
+        dify_inner_api_base_url="http://127.0.0.1:15001",
+        dify_inner_api_key="inner-k",
+        dify_console_base_url="http://127.0.0.1:15001",
+        dify_console_api_key="console-k",
+        public_base_url="https://api.mall.qushiyun.com",
+        chat_dify_key_dir=str(tmp_path / "ctrl-keys"),
+        execution_environment="41",
+    )
+    out = wizard_provision.prepare_control_plane_bundle(
+        SimpleNamespace(settings=settings),
+        str(reg_path),
+        {
+            "environment": "jiejia",
+            "api_domain": "api.juxichongdian.cn",
+            "tenant_id": "1990990768688599040",
+            "tenant_name": "捷佳",
+        },
+        native_operator=True,
+    )
+    assert out["ok"] is True
+    assert out["operator_app_id"] == expected_op_id
+    assert key_app_ids == ["con-created"]
+    assert all(expected_op_id not in path for path in called_paths)
+    with tarfile.open(out["runtime_bundle_path"], mode="r") as tf:
+        names = set(tf.getnames())
+    assert "dify-keys/con-created.key" in names
+    assert f"dify-keys/{expected_op_id}.key" not in names
