@@ -118,20 +118,48 @@ def _render_container_env(env: str, image_ref: str, port: int, uid: int, gid: in
     )
 
 
-def _restore_nginx_backup(bak_dir: Path | None, env: str, api_domain: str) -> bool:
+def _restore_nginx_backup(
+    bak_dir: Path | None, env: str, api_domain: str, *, failed_candidate: bool = False
+) -> bool:
     if not bak_dir or not bak_dir.is_dir() or not api_domain:
         return False
     ext_dir = NGINX_VHOST_EXT_BASE / api_domain
-    restored = False
-    for src_name, dst in (
+    user_files = (
         ("aiops-user-ingress.conf", ext_dir / "aiops-user-ingress.conf"),
-        ("aiops-tool-ingress.conf", ext_dir / "aiops-tool-ingress.conf"),
         ("environment-user-ingress-proxy.inc", _etc_root(env) / "environment-user-ingress-proxy.inc"),
-    ):
-        src = bak_dir / src_name
+    )
+    tool_file = ("aiops-tool-ingress.conf", ext_dir / "aiops-tool-ingress.conf")
+
+    def marker(name: str) -> Path:
+        return bak_dir / f"{name}.applied.sha256"
+
+    def drifted(name: str, dst: Path) -> bool:
+        staged = marker(name)
+        if not staged.is_file():
+            return False
+        if dst.is_symlink():
+            return True
+        if not dst.exists():
+            return (bak_dir / name).is_file()
+        if not dst.is_file():
+            return True
+        fingerprint = hashlib.sha256(dst.read_bytes()).hexdigest().encode("ascii")
+        return fingerprint != staged.read_bytes().strip()
+
+    # 用户入口与代理 include 成对恢复；单边被接管时不破坏现有依赖。
+    restore_user = not failed_candidate or not any(drifted(name, dst) for name, dst in user_files)
+    entries = (*user_files, tool_file) if restore_user else (tool_file,)
+    restored = False
+    for name, dst in entries:
+        if failed_candidate and drifted(name, dst):
+            continue
+        src = bak_dir / name
         if src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
             _write_atomic(dst, src.read_bytes(), (src.stat().st_mode & 0o777) or 0o644)
+            restored = True
+        elif failed_candidate and marker(name).is_file() and dst.is_file():
+            dst.unlink()
             restored = True
     return restored
 
@@ -409,20 +437,20 @@ def cmd_sync_nginx(payload: dict[str, Any]) -> dict[str, Any]:
     if has_tconf_stage and tconf_existed:
         shutil.copy2(tconf_dst, bak / "aiops-tool-ingress.conf")
 
-    if user_changed:
-        _write_atomic(uconf_dst, uconf_new, 0o644)
-        _write_atomic(pinc_dst, pinc_new, 0o644)
-    if tool_changed:
-        _write_atomic(tconf_dst, tconf_new, 0o644)
+    for selected, existed, dst, content in (
+        (user_changed, uconf_existed, uconf_dst, uconf_new),
+        (user_changed, pinc_existed, pinc_dst, pinc_new),
+        (tool_changed, tconf_existed, tconf_dst, tconf_new),
+    ):
+        if not selected:
+            continue
+        if existed or (not dst.exists() and not dst.is_symlink()):
+            staged = bak / f"{dst.name}.applied.sha256"
+            _write_atomic(staged, hashlib.sha256(content).hexdigest() + "\n", 0o600)
+        _write_atomic(dst, content, 0o644)
     chk = subprocess.run([nginx_bin, "-t"], capture_output=True, text=True)
     if chk.returncode != 0:
-        _restore_nginx_backup(bak, env, api_domain)
-        if user_changed and not uconf_existed:
-            uconf_dst.unlink(missing_ok=True)
-        if user_changed and not pinc_existed:
-            pinc_dst.unlink(missing_ok=True)
-        if tool_changed and not tconf_existed:
-            tconf_dst.unlink(missing_ok=True)
+        _restore_nginx_backup(bak, env, api_domain, failed_candidate=True)
         raise RuntimeError("NGINX_TEST_FAILED")
     return {"nginx_changed": True, "tool_nginx_changed": tool_changed}
 
@@ -448,7 +476,7 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
     drain_poll_interval = float(payload.get("drain_poll_interval", 1.0))
 
     def _abort_before_switch() -> None:
-        if nginx_changed and _restore_nginx_backup(bak_dir, env, api_domain):
+        if nginx_changed and _restore_nginx_backup(bak_dir, env, api_domain, failed_candidate=True):
             nb = _nginx_bin()
             subprocess.run([nb, "-t"], check=False)
             subprocess.run([nb, "-s", "reload"], check=False)
@@ -502,7 +530,7 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
             subprocess.run(["systemctl", "daemon-reload"], check=False)
         if old_inst:
             _write_atomic(inst_f, json.dumps(old_inst, ensure_ascii=False) + "\n", 0o600)
-        if nginx_changed and _restore_nginx_backup(bak_dir, env, api_domain):
+        if nginx_changed and _restore_nginx_backup(bak_dir, env, api_domain, failed_candidate=True):
             subprocess.run([nginx_bin, "-t"], check=False)
             subprocess.run([nginx_bin, "-s", "reload"], check=False)
         if container_mutated:

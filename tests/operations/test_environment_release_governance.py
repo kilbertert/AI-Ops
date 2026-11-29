@@ -20,6 +20,7 @@ import pytest
 
 from aiops_diagnostics.onboarding import (
     host_enrollment,
+    host_release_agent,
     registry,
     release_governance,
     release_worker,
@@ -568,3 +569,113 @@ def test_release_governance_tool_ingress_diff_probe_and_legacy_compat(tmp_path: 
     assert legacy_overview["current_tool_ingress_sha256"] == ""
     assert legacy_overview["available_releases"][0]["tool_ingress_sha256"] == ""
     assert legacy_overview["available_releases"][0]["tool_ingress_changed"] is False
+
+
+@pytest.mark.parametrize(
+    "outcome", ["drain", "nginx-test", "external-edit", "user-edit", "post-switch", "manual"]
+)
+def test_customer_ingress_rollback_restores_missing_files(tmp_path, monkeypatch, outcome):
+    env, domain = "test", "fixture.invalid"
+    ext, etc, stage, backup = (tmp_path / n for n in ("extensions", "etc", "stage", "backup"))
+    ext_domain = ext / domain
+    ext_domain.mkdir(parents=True)
+    stage.mkdir()
+    user_name = "aiops-user-ingress.conf"
+    tool_name = "aiops-tool-ingress.conf"
+    proxy_name = "environment-user-ingress-proxy.inc"
+    user = ext_domain / user_name
+    tool = ext_domain / tool_name
+    proxy = etc / f"aiops-access-{env}" / proxy_name
+    if outcome != "user-edit":
+        user.write_bytes(b"old fixture")
+    for name in (user_name, tool_name, proxy_name):
+        (stage / name).write_bytes(b"candidate fixture")
+    monkeypatch.setattr(host_release_agent, "NGINX_VHOST_EXT_BASE", ext)
+    monkeypatch.setattr(host_release_agent, "ETC_BASE", etc)
+    monkeypatch.setattr(host_release_agent, "OPT_BASE", tmp_path / "opt")
+    monkeypatch.setattr(host_release_agent, "VAR_BASE", tmp_path / "var")
+    monkeypatch.setattr(host_release_agent, "SYSTEMD_DIR", tmp_path / "systemd")
+    monkeypatch.setattr(host_release_agent, "_nginx_bin", lambda: "fixture")
+    calls = []
+
+    def run(args, **_kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=int(outcome == "nginx-test"))
+
+    def blocked(*_args, **_kwargs):
+        raise RuntimeError("IN_FLIGHT_JOBS_ACTIVE:db_locked=1")
+
+    monkeypatch.setattr(host_release_agent.subprocess, "run", run)
+    if outcome != "post-switch":
+        monkeypatch.setattr(host_release_agent, "_wait_for_drain", blocked)
+    else:
+        def bad_health(*_args, **_kwargs):
+            raise RuntimeError("fixture health failed")
+
+        monkeypatch.setattr(host_release_agent, "_poll_health", bad_health)
+        opt = tmp_path / "opt" / f"aiops-access-{env}"
+        opt.mkdir(parents=True)
+        (opt / "container.env").write_text("old fixture env\n")
+        (opt / "installed.json").write_text('{"version": "old fixture"}')
+        systemd = tmp_path / "systemd"
+        systemd.mkdir()
+        unit_name = f"aiops-access-{env}.service"
+        (systemd / unit_name).write_bytes(b"old fixture unit")
+        (stage / unit_name).write_bytes(b"new fixture unit")
+    payload = {"env": env, "api_domain": domain, "stage_dir": str(stage), "bak_dir": str(backup)}
+    if outcome == "nginx-test":
+        with pytest.raises(RuntimeError, match="NGINX_TEST_FAILED"):
+            host_release_agent.cmd_sync_nginx(payload)
+    else:
+        info = host_release_agent.cmd_sync_nginx(payload)
+        assert proxy.exists() and tool.exists()
+        if outcome == "manual":
+            assert host_release_agent._restore_nginx_backup(backup, env, domain)
+            assert user.read_bytes() == b"old fixture"
+            assert proxy.exists() and tool.exists()
+            return
+        if outcome == "external-edit":
+            tool.write_bytes(b"externally edited fixture")
+        if outcome == "user-edit":
+            user.write_bytes(b"externally edited user fixture")
+        error = SystemExit if outcome == "post-switch" else RuntimeError
+        message = "AUTO_ROLLED_BACK" if outcome == "post-switch" else "IN_FLIGHT_JOBS_ACTIVE"
+        with pytest.raises(error, match=message):
+            host_release_agent.cmd_switch(
+                {
+                    **payload,
+                    **info,
+                    "port": 8788,
+                    "target_ver": "fixture",
+                    "target_rev": "fixture",
+                    "target_tag": "fixture",
+                    "image_ref": "fixture",
+                    "image_digest": "fixture",
+                    "run_uid": 1000,
+                    "run_gid": 1000,
+                }
+            )
+        assert not stage.exists()
+        if outcome == "post-switch":
+            assert (opt / "container.env").read_text() == "old fixture env\n"
+            assert json.loads((opt / "installed.json").read_text())["version"] == "old fixture"
+            assert (systemd / unit_name).read_bytes() == b"old fixture unit"
+            assert calls[-3:] == [
+                ["fixture", "-t"],
+                ["fixture", "-s", "reload"],
+                ["systemctl", "restart", unit_name],
+            ]
+        else:
+            assert calls[-2:] == [["fixture", "-t"], ["fixture", "-s", "reload"]]
+    if outcome == "user-edit":
+        assert user.read_bytes() == b"externally edited user fixture"
+        assert proxy.read_bytes() == b"candidate fixture"
+    else:
+        assert user.read_bytes() == b"old fixture"
+        assert not proxy.exists()
+    if outcome == "external-edit":
+        assert tool.read_bytes() == b"externally edited fixture"
+    else:
+        assert not tool.exists()
+    if outcome != "post-switch":
+        assert all(call[0] == "fixture" for call in calls)
