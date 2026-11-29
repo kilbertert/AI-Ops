@@ -24,7 +24,7 @@ docker run --rm --network none --user 992:991 --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=16m \
   --entrypoint python "$IMAGE_TAG" -c '
 import dify_console_bridge.__main__
-from dify_console_bridge import bridge, client, config, environments, self_service_bridge, workflows
+from dify_console_bridge import bridge, client, config, environments, self_service_bridge
 from pathlib import Path
 assets = Path("/opt/aiops-edge/assets")
 for name in ("dify-login-page.html", "dify-console-10008.conf", "dify-console-publish.conf", "dify-login-proxy.conf"):

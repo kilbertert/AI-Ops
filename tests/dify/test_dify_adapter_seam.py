@@ -216,7 +216,7 @@ def test_dify_facade_and_edge_entries_import_without_site_packages() -> None:
         "from aiops_diagnostics.onboarding.registry import EnvironmentRegistry\n"
         "import dify_console_bridge.__main__\n"
         "from dify_console_bridge import (\n"
-        "    bridge, client, config, environments, self_service_bridge, workflows,\n"
+        "    bridge, client, config, environments, self_service_bridge,\n"
         ")\n"
         "import dify_login_proxy.__main__\n"
         "from dify_login_proxy import (\n"
