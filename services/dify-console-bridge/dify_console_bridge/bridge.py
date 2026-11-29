@@ -1,10 +1,11 @@
-"""Dify 控制台同源后端桥（ADR-0021 / ADR-0368 / ADR-0375）。
+"""Dify 控制台同源后端桥（ADR-0021 / ADR-0368 / ADR-0375 / ADR-0377）。
 
 本模块保留 HTTP 入口（:class:`ConsolePublishBridgeHandler`、:func:`make_server`、
 :func:`main`）以及既有公共符号导出；配置/常量解析位于 :mod:`.config`，
-出站 HTTP 与身份/知识客户端位于 :mod:`.client`，原生管家预览编排位于
-:mod:`.workflows`；旧 ``/__aiops/{publish,retract,restore,versions,trial,trial/result}``
-路由已按 ADR-0375 退役，受控管理统一走 ``/__aiops/manage``。
+出站 HTTP 与身份/知识客户端位于 :mod:`.client`；旧
+``/__aiops/{publish,retract,restore,versions,trial,trial/result}`` 路由已按
+ADR-0375 退役，旧 ``/__aiops/operator-preview*`` 假 SSE 桥已按 ADR-0377 退役，
+受控管理与原生管家预览统一走 ``/__aiops/manage``。
 """
 
 from __future__ import annotations
@@ -40,7 +41,6 @@ from aiops_diagnostics.common.platform_constants import (
 )
 
 from . import client as _client
-from . import workflows as _workflows
 from .client import (
     _console_access_token_from_cookie,
     _knowledge_open_payload,
@@ -58,15 +58,7 @@ from .config import (
     DIFY_APP_PATH,
     DIFY_WORKSPACE_SUMMARY_PATH,
     KNOWN_ROLES,
-    MAX_TRIAL_RESULT_TEXT,
     MAX_UPSTREAM_RESPONSE_BYTES,
-    NATIVE_CANCEL_ROUTE,
-    NATIVE_POLL_SECONDS,
-    NATIVE_PREVIEW_ROUTE,
-    NATIVE_TASK_PREFIX,
-    NATIVE_TIMEOUT_SECONDS,
-    TRIAL_PATH,
-    TRIAL_TERMINAL_STATUSES,
     BridgeSettings,
     ConsolePublishError,
     _escape,
@@ -78,11 +70,6 @@ from .config import (
     normalize_origin,
     parse_allowed_roles,
 )
-from .workflows import (
-    _native_order,
-    _native_refusal,
-    _trial_report_text,
-)
 
 __all__ = [
     "CONSOLE_CSRF_HEADER",
@@ -92,15 +79,7 @@ __all__ = [
     "DIFY_WORKSPACE_SUMMARY_PATH",
     "KNOWN_ROLES",
     "PLATFORM_USER_TYPE",
-    "MAX_TRIAL_RESULT_TEXT",
     "MAX_UPSTREAM_RESPONSE_BYTES",
-    "NATIVE_CANCEL_ROUTE",
-    "NATIVE_POLL_SECONDS",
-    "NATIVE_PREVIEW_ROUTE",
-    "NATIVE_TASK_PREFIX",
-    "NATIVE_TIMEOUT_SECONDS",
-    "TRIAL_PATH",
-    "TRIAL_TERMINAL_STATUSES",
     "BridgeSettings",
     "ConsolePublishBridgeHandler",
     "ConsolePublishError",
@@ -108,15 +87,9 @@ __all__ = [
     "_Rejected",
     "_knowledge_open_payload",
     "_knowledge_sync_payload",
-    "_native_cancel",
-    "_native_gateway",
-    "_native_order",
-    "_native_preview",
-    "_native_refusal",
     "_origin_and_path",
     "_request",
     "_str_field",
-    "_trial_report_text",
     "app_id_from_referer",
     "console_session_from_headers",
     "main",
@@ -151,28 +124,6 @@ def _identity_and_publish_verdict_for_identity(
         console_session=console_session,
         timeout=timeout,
         request_fn=_request,
-    )
-
-
-def _native_gateway(handler: Any, session: ConsoleSession, path: str, *, body=None):
-    return _workflows._native_gateway(handler, session, path, body=body, request_fn=_request)
-
-
-def _native_preview(handler: Any) -> None:
-    _workflows._native_preview(
-        handler,
-        request_fn=_request,
-        native_gateway_fn=_native_gateway,
-        poll_seconds=NATIVE_POLL_SECONDS,
-        timeout_seconds=NATIVE_TIMEOUT_SECONDS,
-    )
-
-
-def _native_cancel(handler: Any) -> None:
-    _workflows._native_cancel(
-        handler,
-        request_fn=_request,
-        native_gateway_fn=_native_gateway,
     )
 
 
@@ -294,12 +245,7 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的协议
         path = urllib.parse.urlsplit(self.path).path
         try:
-            if path not in {
-                "/__aiops/manage",
-                NATIVE_PREVIEW_ROUTE,
-                NATIVE_CANCEL_ROUTE,
-                _KNOWLEDGE_SYNC_ROUTE,
-            }:
+            if path not in {"/__aiops/manage", _KNOWLEDGE_SYNC_ROUTE}:
                 raise _Rejected(404, "not found")
             self._select_environment()
             if path == "/__aiops/manage":
@@ -307,25 +253,13 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
 
                 handle(self)
                 return
-            if path == NATIVE_PREVIEW_ROUTE:
-                _native_preview(self)
-                return
-            if path == NATIVE_CANCEL_ROUTE:
-                _native_cancel(self)
-                return
             if path == _KNOWLEDGE_SYNC_ROUTE:
                 self._post_knowledge_sync()
                 return
         except _Rejected as exc:
-            if path.startswith("/__aiops/operator-preview"):
-                self._json(exc.status, {"code": "OPERATOR_PREVIEW_REJECTED", "message": exc.reason})
-                return
             self._json(exc.status, {"published": False, "reason": exc.reason, "action": ""})
             return
         except ConsolePublishError as exc:
-            if path.startswith("/__aiops/operator-preview"):
-                self._json(502, {"code": "OPERATOR_PREVIEW_UNAVAILABLE", "message": "预览链路暂时不可用"})
-                return
             self.log_message("console publish bridge failed: %s", exc)
             self._json(502, {"published": False, "reason": "管理链路暂时不可用，请稍后再试", "action": ""})
             return
@@ -333,6 +267,7 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
     def _select_environment(self):
         """唯一选址点：活动登录响应给环境与目录地址，服务凭据只从本地取。"""
         path = urllib.parse.urlsplit(self.path).path
+        self._verified_login_identity: dict[str, Any] | None = None
         if not self.settings.environment_credentials_file:
             session = _console_access_token_from_cookie(self._single_header("Cookie"))
             if self.settings.login_proxy_url and session:
@@ -348,6 +283,7 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
                     raise _Rejected(403, "当前环境管理连接尚未准备好")
                 if identity.get("business_admitted") is False and path != "/__aiops/manage":
                     raise _Rejected(403, "当前环境未开通或已停用，仅允许环境目录管理")
+                self._verified_login_identity = identity
             return
         origin = normalize_origin(self._single_header("Origin"))
         referer = _origin_and_path(self._single_header("Referer") or "")
@@ -376,6 +312,7 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
             raise _Rejected(401, "环境登录已失效，请重新登录")
         if identity.get("business_admitted") is False and path != "/__aiops/manage":
             raise _Rejected(403, "当前环境未开通或已停用，仅允许环境目录管理")
+        self._verified_login_identity = identity
         try:
             value = identity.get("gateway_url")
             if not isinstance(value, str):
@@ -440,10 +377,6 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
             return
         self.log_message("knowledge sync: tenant=%s changed=%s", tenant_id, changed)
         self._json(200, {"changed": changed, "created": changed})
-
-    def _sse(self, event: dict) -> None:
-        self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
-        self.wfile.flush()
 
     def _single_header(self, name: str) -> str | None:
         """安全敏感头必须恰好一次；重复时拒绝，免得桥与代理对"取哪一个"理解不同。"""

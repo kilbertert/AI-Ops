@@ -324,10 +324,45 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
                     "uses_context": False,
                 },
             )
-        caller = _Resolver().resolve("token-a", required_scope="aiops:orders:read")
-        monkeypatch.setattr(runtime, "trial_context_for", lambda *args: caller)
-        monkeypatch.setattr(runtime, "trial_run_context", lambda *args: caller)
+        from dataclasses import replace as _replace
+
+        from aiops_diagnostics.identity.scope_context import ScopeContext
+
+        base_caller = _Resolver().resolve("token-a", required_scope="aiops:orders:read")
+        subject = _replace(base_caller.subject, b_user_id="manager")
+        caller = ScopeContext.build(
+            caller=subject,
+            subject=subject,
+            delegated=False,
+            effective_tenant_id=base_caller.effective_tenant_id,
+            data_scope=base_caller.data_scope,
+            roles=base_caller.roles,
+            permissions=base_caller.permissions,
+        )
+        from aiops_diagnostics.gateway import gateway_api as api
+        from aiops_diagnostics.onboarding import self_service_identity as auth
+
+        monkeypatch.setattr(
+            auth, "identity", lambda *a: auth.ManagerIdentity("manager", "TENANT-A", False, "tok")
+        )
+        monkeypatch.setattr(api, "authenticated_operator_console", lambda *a: (caller, "tok"))
+        env["app"].state.gateway.self_service.store.register(
+            app_id=APP,
+            tenant_id="TENANT-A",
+            workspace_id="workspace-a",
+            agent_name="WF01",
+            profile_id="",
+            actor="manager",
+            entry="consumer",
+            environment="env-a",
+            targets={
+                "knowledge_base_ids": ["kb-own"],
+                "live_order_status": not (disabled and disabled != "delete-library"),
+                "live_billing_record": True,
+            },
+        )
         env["settings"].dify_trial_api_key = "trial-key"
+        trial_headers = {"Authorization": "Bearer trial-key", "X-AIOps-Console-Session": "company-session"}
         deleted = []
 
         class Admin:
@@ -367,8 +402,8 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
         if retract_during_trial:
             Workflow.after = lambda: retract(env)
         result = env["client"].post(
-            "/v1/dify/trial",
-            headers={"Authorization": "Bearer trial-key"},
+            "/v1/dify/management/trial",
+            headers=trial_headers,
             json={"app_id": APP, "order_no": ORDER_A, "question": "怎么开始充电？"},
         )
         assert result.status_code == 202, result.text
@@ -389,8 +424,10 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
             return
         if disabled:
             assert record["status"] == "failed", record
-            read = env["client"].get(
-                "/v1/dify/trial/" + trial_id, headers={"Authorization": "Bearer trial-key"}
+            read = env["client"].post(
+                "/v1/dify/management/trial/result",
+                headers=trial_headers,
+                json={"app_id": APP, "trial_id": trial_id},
             )
             if disabled == "delete-library":
                 assert checked[-1] is False and all(checked[:-1])
@@ -410,7 +447,11 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
             return
         assert record["status"] == "completed", record
         assert record["result"]["report"]["summary"] == "试用草稿指引。"
-        read = env["client"].get("/v1/dify/trial/" + trial_id, headers={"Authorization": "Bearer trial-key"})
+        read = env["client"].post(
+            "/v1/dify/management/trial/result",
+            headers=trial_headers,
+            json={"app_id": APP, "trial_id": trial_id},
+        )
         assert read.status_code == 200 and read.json()["result"]["report"]["summary"] == "试用草稿指引。"
         assert deleted == ["99999999-9999-9999-9999-999999999999"]
         assert routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE) == before
@@ -418,7 +459,11 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
         retract(env)
         assert (
             env["client"]
-            .get("/v1/dify/trial/" + trial_id, headers={"Authorization": "Bearer trial-key"})
+            .post(
+                "/v1/dify/management/trial/result",
+                headers=trial_headers,
+                json={"app_id": APP, "trial_id": trial_id},
+            )
             .status_code
             == 403
         )

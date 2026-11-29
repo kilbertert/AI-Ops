@@ -2,6 +2,7 @@
 
 import hmac
 import json
+from types import SimpleNamespace
 from typing import Annotated
 
 from fastapi import Depends, Header, Request
@@ -16,14 +17,26 @@ from aiops_diagnostics.dify import (
     SetupConflict,
     entry_scenario,
 )
+from aiops_diagnostics.execution import chat_execution, node_publication
 from aiops_diagnostics.execution.node_publication import NodeRouteConflict
+from aiops_diagnostics.gateway.dependencies import request_language
+from aiops_diagnostics.gateway.errors import StandardAPIError
+from aiops_diagnostics.gateway.schemas import (
+    MANAGED_APP_ID_PATTERN,
+    OperatorPreviewRequest,
+    OperatorPreviewResultRequest,
+    OperatorStudioPublishRequest,
+    OperatorStudioRequest,
+    StudioAppsRequest,
+)
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding.managed_apps import SelfService
+from aiops_diagnostics.operator import operator_cpms
 
 
 class AppRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    app_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
 
 
 class WorkspaceRequest(BaseModel):
@@ -51,9 +64,28 @@ class KnowledgeAccessRequest(AppRequest):
     allowed: bool = Field(strict=True)
 
 
-def register(app, context):
+def register(app, context, api=None):
     service = SelfService(context)
     context.self_service = service
+
+    def _api():
+        if api is not None:
+            return api
+        from aiops_diagnostics.gateway import (
+            conversation_helpers,
+            dify_publish_ops,
+            response_views,
+        )
+
+        return SimpleNamespace(
+            _tenant_in_scope=dify_publish_ops._tenant_in_scope,
+            _resolve_conversation=conversation_helpers._resolve_conversation,
+            _operator_conversation=conversation_helpers._operator_conversation,
+            _begin_conversation_turn=conversation_helpers._begin_conversation_turn,
+            _release_conversation_turn=conversation_helpers._release_conversation_turn,
+            _qa_user_message=response_views._qa_user_message,
+        )
+
     if context.settings.operator_profiles_file:
         # 仅对 `operator_apps` 尚未登记的历史绑定做幂等补齐（ADR-0375）；
         # 已登记受管行不再在启动时反向覆盖，也不再反复触发 `repair_entry`。
@@ -260,6 +292,197 @@ def register(app, context):
         return service.change_version(
             auth.identity(context, session), payload.app_id, payload.revision, payload.version_no
         )
+
+    @app.post("/v1/dify/management/studio/apps")
+    def studio_apps(payload: StudioAppsRequest, session=Depends(session)):  # noqa: B008
+        caller = auth.identity(context, session)
+        return service.studio_apps(caller, payload.environment, payload.tenant_id)
+
+    @app.post("/v1/dify/management/operator/studio")
+    def operator_studio(payload: OperatorStudioRequest, session=Depends(session)):  # noqa: B008
+        caller = auth.identity(context, session)
+        return service.operator_studio(
+            caller,
+            app_id=payload.app_id,
+            environment=payload.environment,
+            tenant_id=payload.tenant_id,
+            session=session,
+        )
+
+    @app.post("/v1/dify/management/operator/publish")
+    def operator_studio_publish(
+        payload: OperatorStudioPublishRequest,
+        session=Depends(session),  # noqa: B008
+    ):
+        caller = auth.identity(context, session)
+        return service.publish_operator_studio(
+            caller, payload.app_id, payload.revision, payload.prompt, payload.tools
+        )
+
+    @app.post("/v1/dify/management/operator/preview", status_code=202)
+    def operator_preview(
+        payload: OperatorPreviewRequest,
+        session=Depends(session),  # noqa: B008
+        language: str = Depends(request_language),  # noqa: B008
+    ):
+        gw_api = _api()
+        manager = auth.identity(context, session)
+        row = service.authorize_app(manager, payload.app_id)
+        if row["entry"] != "operator":
+            raise StandardAPIError(403, "OPERATOR_PREVIEW_UNBOUND", "当前应用不是管家端")
+        if service.is_remote_app(row):
+            raise StandardAPIError(
+                409,
+                "OPERATOR_PREVIEW_REMOTE_UNSUPPORTED",
+                "当前智能体运行于独立客户节点，请前往业务系统管家抽屉进行订单诊断",
+            )
+
+        def console_operator_identity():
+            return context.self_service_operator_identity(session)
+
+        caller, bearer = console_operator_identity()
+        if not gw_api._tenant_in_scope(row["tenant_id"], caller.effective_tenant_id):
+            raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
+        target = node_publication.managed_target(
+            context.settings, row["profile_id"], payload.app_id, row["tenant_id"]
+        )
+        binding = chat_execution.trial_binding(context.settings, payload.app_id)
+        if binding is None:
+            binding = chat_execution.select_binding(
+                context.settings, caller, scenario=operator_cpms.SCENARIO, entry="operator"
+            )
+        if binding is None or binding.app_id != payload.app_id:
+            raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
+        try:
+            manifest = node_publication.compile_native_operator_manifest(
+                target, payload.prompt, payload.tools
+            )
+        except ValueError as exc:
+            raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
+
+        def current_console_scope():
+            current, token = console_operator_identity()
+            if token != bearer:
+                raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_LOGIN_CHANGED")
+            return current
+
+        previous = (
+            gw_api._resolve_conversation(
+                context, caller, SimpleNamespace(platform="operator"), payload.conversation_id
+            )
+            if payload.conversation_id
+            else None
+        )
+        conversation = gw_api._operator_conversation(context, caller, binding, previous, trial=True)
+        turn_no = gw_api._begin_conversation_turn(context, caller, conversation, "qa", payload.question)
+        try:
+            qa = context.runtime.start_operator_cpms(
+                context.operator_cpms,
+                caller,
+                binding,
+                payload.order_no,
+                payload.question,
+                bearer=bearer,
+                authorize=current_console_scope,
+                base=target.cpms_base_url,
+                proxy=target.proxy_base_url,
+                conversation_turn=(
+                    conversation["conversation_id"],
+                    caller.scope_fingerprint,
+                    turn_no,
+                ),
+                language=language,
+                trial_manifest=manifest,
+            )
+        except Exception:
+            gw_api._release_conversation_turn(context, conversation, turn_no)
+            raise
+        return {
+            "trial_id": qa["qa_id"],
+            "status": qa["status"],
+            "conversation_id": conversation["conversation_id"],
+        }
+
+    def _resolve_operator_preview_run(payload: OperatorPreviewResultRequest, session: str):
+        gw_api = _api()
+        manager = auth.identity(context, session)
+        row = service.authorize_app(manager, payload.app_id)
+        if row["entry"] != "operator":
+            raise StandardAPIError(404, "TRIAL_NOT_FOUND", "trial not found")
+        caller, bearer = context.self_service_operator_identity(session)
+        if not gw_api._tenant_in_scope(row["tenant_id"], caller.effective_tenant_id):
+            raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
+        run = context.agent_run_store.by_qa(payload.trial_id)
+        task = context.operator_cpms.tasks.get(run.run_id) if run else None
+        binding = (
+            task.binding
+            if task
+            else (chat_execution.binding_for_key(context.settings, run.chat_binding) if run else None)
+        )
+        is_trial = bool(
+            (task and task.trial)
+            or (run and (run.snapshot or {}).get("trial"))
+            or (run and str(run.chat_binding or "").startswith("operator-trial:"))
+        )
+        if (
+            run is None
+            or run.scope_fingerprint != caller.scope_fingerprint
+            or binding is None
+            or binding.app_id != payload.app_id
+            or not is_trial
+        ):
+            raise StandardAPIError(404, "TRIAL_NOT_FOUND", "trial not found")
+        return gw_api, caller, bearer, run
+
+    @app.post("/v1/dify/management/operator/preview/result")
+    def operator_preview_result(
+        payload: OperatorPreviewResultRequest,
+        session=Depends(session),  # noqa: B008
+        language: str = Depends(request_language),  # noqa: B008
+    ):
+        gw_api, caller, bearer, run = _resolve_operator_preview_run(payload, session)
+        qa = context.store.get_assistant_question(payload.trial_id, caller.scope_fingerprint)
+        if qa is None or not str(qa.get("internal_run_id", "")).startswith(operator_cpms.PREFIX):
+            raise StandardAPIError(404, "TRIAL_NOT_FOUND", "trial not found")
+        progress = context.operator_cpms.progress(caller, payload.trial_id, qa)
+        result = None
+        if qa["status"] == "completed":
+            rendered = context.operator_cpms.authorize_readback(caller, payload.trial_id, bearer)
+            snap = run.snapshot or {}
+            evidence_tools = list(
+                dict.fromkeys(
+                    str(item.get("tool"))
+                    for item in (snap.get("evidence_index") or [])
+                    if isinstance(item, dict) and item.get("tool")
+                )
+            )
+            report: dict[str, object] = {"summary": rendered["blocks"][0]["text"]}
+            if evidence_tools:
+                report["evidence_tools"] = evidence_tools
+            result = {
+                "report": report,
+                **({"evidence_tools": evidence_tools} if evidence_tools else {}),
+            }
+        return {
+            "trial_id": payload.trial_id,
+            "status": qa["status"],
+            "result": result,
+            "error_code": qa.get("error_code"),
+            "error_message": gw_api._qa_user_message(language, qa.get("error_code"))
+            if qa.get("error_code")
+            else None,
+            "progress": progress,
+        }
+
+    @app.post("/v1/dify/management/operator/preview/cancel")
+    def operator_preview_cancel(
+        payload: OperatorPreviewResultRequest,
+        session=Depends(session),  # noqa: B008
+    ):
+        _gw_api, caller, _bearer, _run = _resolve_operator_preview_run(payload, session)
+        qa = context.runtime.cancel_assistant_qa(caller, payload.trial_id)
+        context.operator_cpms.progress(caller, payload.trial_id, qa)
+        return {"trial_id": payload.trial_id, "status": qa["status"]}
 
     from aiops_diagnostics.gateway.routers.operator_run_logs import register as register_run_logs
 

@@ -162,23 +162,10 @@ def test_failed_followup_releases_the_slot_before_terminal_status_is_visible(tmp
 
 @pytest.mark.parametrize("question", ["那电压呢", "那为什么服务费折扣还不能判通过？"])
 def test_native_trial_returns_and_reuses_conversation(tmp_path, monkeypatch, question):
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from operations.test_operator_cpms import enable_operator_studio
 
     with environment(tmp_path, monkeypatch) as f:
-        f["settings"].environment = "env-a"
-        f["settings"].dify_trial_api_key = "trial-only"
-        with DifyWorkspaces(f["db"])._connection(write=True) as c:
-            c.execute(
-                "INSERT INTO dify_workspaces "
-                "(tenant_id,environment,workspace_id,setup_state,created_at,updated_at) "
-                "VALUES (?,?,?,'ready',?,?)",
-                ("TENANT-A", "env-a", "workspace", "2026-11-04", "2026-11-04"),
-            )
-        monkeypatch.setattr(
-            f["ctx"].operator_cpms,
-            "console_identity",
-            lambda session: {"token": "operator-private", "user_id": "OPERATOR-A", "tenant_id": "TENANT-A"},
-        )
+        headers = enable_operator_studio(f, monkeypatch, tmp_path)
         seen = []
 
         def dispatch(self, config, run_id):
@@ -187,16 +174,22 @@ def test_native_trial_returns_and_reuses_conversation(tmp_path, monkeypatch, que
             return result
 
         monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-        headers = {"Authorization": "Bearer trial-only", "X-AIOps-Console-Session": "valid-session"}
+        base_draft = {"app_id": APP, "prompt": "NATIVE_FOLLOWUP", "tools": list(operator_cpms.TOOL_NAMES)}
         first = f["client"].post(
-            "/v1/dify/trial", headers=headers, json={"app_id": APP, "order_no": ORDER, "question": "电费"}
+            "/v1/dify/management/operator/preview",
+            headers=headers,
+            json={**base_draft, "order_no": ORDER, "question": "电费"},
         )
         assert first.status_code == 202, first.text
         assert terminal(f, first.json()["trial_id"]).json()["status"] == "completed"
         second = f["client"].post(
-            "/v1/dify/trial",
+            "/v1/dify/management/operator/preview",
             headers=headers,
-            json={"app_id": APP, "question": question, "conversation_id": first.json()["conversation_id"]},
+            json={
+                **base_draft,
+                "question": question,
+                "conversation_id": first.json()["conversation_id"],
+            },
         )
         assert second.status_code == 202, second.text
         assert terminal(f, second.json()["trial_id"]).json()["status"] == "completed"

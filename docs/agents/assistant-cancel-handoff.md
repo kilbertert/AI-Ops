@@ -1,4 +1,4 @@
-> 2026-10-29 更新：本分支已退役标准 Python 诊断，订单检测使用 QA 的读取/取消；Dify 管家试用另用 `/v1/dify/trial/{trial_id}/cancel`。下文保留原始交接样例，涉及旧 diagnosis 的历史约定不再适用。
+> 2026-11-29 更新：本分支已退役标准 Python 诊断，订单检测使用 QA 的读取/取消；原生管家工作台试运行的取消统一使用 `POST /v1/dify/management/operator/preview/cancel`（旧 `/v1/dify/trial/{trial_id}/cancel` 已按 ADR-0377 退役）。下文保留原始交接样例，涉及旧 diagnosis 的历史约定不再适用。
 
 # 助手入口等待态与取消：BFF / 前端交接契约
 
@@ -7,9 +7,8 @@
 桥使用独立试用key及当前Dify会话，Gateway重新交换公司身份，核对同主体、同客户和同来源应用。
 先撤销取数凭据与执行记录，再写cancelled；迟到结果不能覆盖取消，临时Dify应用由worker清理。
 
-管家 Dify 原生预览的取消走 `POST /v1/dify/trial/{trial_id}/cancel`：仅控制台桥持 trial
-服务凭据与当前公司会话调用，body 为 `{"app_id":"当前应用"}`，核对任务属于该主体/应用且为 trial；不可取消正式任务。
-浏览器使用同源 `/__aiops/operator-preview/cancel`，不持服务 key。详见[原生预览](operator-cpms/native-preview.md)。
+原生管家工作台预览的取消走 `POST /v1/dify/management/operator/preview/cancel`：仅控制台桥持发布服务凭据与经 `login-proxy` 核验的公司会话调用，body 为 `{"app_id":"当前应用","trial_id":"本次预览"}`，核对任务属于该主体/应用且为 trial；不可取消正式任务。
+浏览器在独立工作台 `/aiops/studio` 使用同源 `/__aiops/manage` 动作 `operator-preview-cancel`，不持服务 key（ADR-0377）。
 
 > **读者**：BFF/Java 组 + 客服前端组。本文是「输入框锁定与复原」「用户停止」契约的唯一完整描述。
 > **状态**：后端已实现在本分支（PRD #346：`cancelled` 终态 #354 / 取消端点 #357 / 重启收敛 #356）。

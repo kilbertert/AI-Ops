@@ -321,29 +321,14 @@ def test_feedback_refusal_does_not_end_the_run(operator, monkeypatch):
     assert run.reason == "operator_node_failed: model_failed"
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_trial_quota_failure_has_actionable_message(operator, monkeypatch, native):
+@pytest.mark.parametrize("app_id", [APP, "native-operator-env-a-tenant-a"])
+def test_trial_quota_failure_has_actionable_message(operator, monkeypatch, tmp_path, app_id):
     import time
 
-    from dify_console_bridge.bridge import _trial_report_text
-
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from operations.test_operator_cpms import enable_operator_studio
 
     f = operator
-    f["settings"].environment = "env-a"
-    f["settings"].dify_trial_api_key = "trial-only"
-    with DifyWorkspaces(f["db"])._connection(write=True) as c:
-        c.execute(
-            "INSERT INTO dify_workspaces "
-            "(tenant_id,environment,workspace_id,setup_state,created_at,updated_at) "
-            "VALUES (?,?,?,'ready',?,?)",
-            ("TENANT-A", "env-a", "workspace", "2026-10-26", "2026-10-26"),
-        )
-    monkeypatch.setattr(
-        f["ctx"].operator_cpms,
-        "console_identity",
-        lambda session: {"token": "operator-private", "user_id": "OPERATOR-A", "tenant_id": "TENANT-A"},
-    )
+    head = enable_operator_studio(f, monkeypatch, tmp_path, app_id=app_id)
 
     def dispatch(_, config, run_id):
         headers = {"Authorization": "Bearer " + NODE_A_TOKEN}
@@ -359,20 +344,22 @@ def test_trial_quota_failure_has_actionable_message(operator, monkeypatch, nativ
         assert response.status_code == 200, response.text
 
     monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    head = {"Authorization": "Bearer trial-only", "X-AIOps-Console-Session": "valid-session"}
-    payload = {"app_id": APP, "order_no": ORDER, "question": "请分析电压"}
-    if native:
-        payload["operator_preview"] = {
-            "pre_prompt": "UNSAVED_DRAFT",
-            "tools": [
-                {"tool_name": name, "provider_id": "provider-id", "provider_type": "api", "enabled": True}
-                for name in operator_cpms.TOOL_NAMES
-            ],
-        }
-    response = f["client"].post("/v1/dify/trial", headers=head, json=payload)
+    payload = {
+        "app_id": app_id,
+        "prompt": "UNSAVED_DRAFT",
+        "tools": list(operator_cpms.TOOL_NAMES),
+        "order_no": ORDER,
+        "question": "请分析电压",
+    }
+    response = f["client"].post("/v1/dify/management/operator/preview", headers=head, json=payload)
     assert response.status_code == 202, response.text
+    trial_id = response.json()["trial_id"]
     for _ in range(200):
-        final = f["client"].get("/v1/dify/trial/" + response.json()["trial_id"], headers=head)
+        final = f["client"].post(
+            "/v1/dify/management/operator/preview/result",
+            headers=head,
+            json={"app_id": app_id, "trial_id": trial_id},
+        )
         assert final.status_code == 200, final.text
         if final.json()["status"] not in {"queued", "running"}:
             break
@@ -381,6 +368,6 @@ def test_trial_quota_failure_has_actionable_message(operator, monkeypatch, nativ
     assert body["status"] == "failed", body
     assert body["error_code"] == "OPERATOR_MODEL_QUOTA_EXHAUSTED"
     assert "额度不足" in body["error_message"]
-    assert "补充额度" in _trial_report_text(body, "failed")
+    assert "补充额度" in body["error_message"]
     assert body["result"] is None
-    assert f["ctx"].agent_run_store.by_qa(response.json()["trial_id"]).snapshot is None
+    assert f["ctx"].agent_run_store.by_qa(trial_id).snapshot is None

@@ -201,7 +201,7 @@ _CANCEL_ROUTE = re.compile(r'@(?:app|router)\.(?:get|post|put|delete|patch)\(\s*
 #: following is what this pins.
 _CANCEL_ROUTES = {
     "/v1/assistant/questions/{qa_id}/cancel",
-    "/v1/dify/trial/{trial_id}/cancel",
+    "/v1/dify/management/operator/preview/cancel",
     "/v1/dify/management/trial/cancel",
 }
 

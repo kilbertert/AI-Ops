@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 from dataclasses import asdict
@@ -46,12 +47,45 @@ from aiops_diagnostics.dify import (
 from aiops_diagnostics.execution import execution_manifest, node_publication
 from aiops_diagnostics.execution.agent_runs import AgentRunStore
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-from aiops_diagnostics.onboarding import remote_app_management
+from aiops_diagnostics.onboarding import operator_prep, remote_app_management
 from aiops_diagnostics.onboarding import self_service_config as config
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding import self_service_prepare as prepare
+from aiops_diagnostics.operator import operator_agent, operator_tools
 from aiops_diagnostics.publication.agent_manifest import admin_context
 from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome, sync_workflow_from_dify
+
+_OPERATOR_TOOL_META: dict[str, tuple[str, str]] = {
+    "cpms_order_detail": ("订单基础详情", "订单基础"),
+    "cpms_charging_samples": ("充电监测样本", "充电过程"),
+    "cpms_charging_timeline": ("充电枪时序遥测", "充电过程"),
+    "cpms_order_process_stats": ("充电过程统计", "充电过程"),
+    "cpms_order_communications": ("订单通信与事件", "充电过程"),
+    "cpms_order_tariff": ("订单历史费率", "计费核验"),
+    "cpms_order_billing": ("订单账单明细", "计费核验"),
+    "cpms_order_amount_check": ("订单金额核算", "计费核验"),
+    "cpms_order_settlement": ("商城结算明细", "结算分析"),
+    "cpms_order_settlement_check": ("商城结算核算", "结算分析"),
+    "cpms_site_search": ("场站目录检索", "场站与设备"),
+    "cpms_station_plan": ("场站充电方案估算", "场站与设备"),
+    "cpms_device_offline": ("设备离线分析", "场站与设备"),
+}
+
+
+def available_operator_tools() -> list[dict[str, str]]:
+    """从权威 ``operator/operator_tools.json`` 构造原生管家工作台可用工具清单。"""
+    items: list[dict[str, str]] = []
+    for tool in operator_tools.tools():
+        title, category = _OPERATOR_TOOL_META.get(tool.name, (tool.name, "其他"))
+        items.append(
+            {
+                "name": tool.name,
+                "title": title,
+                "description": tool.description,
+                "category": category,
+            }
+        )
+    return items
 
 
 class SelfService:
@@ -235,6 +269,335 @@ class SelfService:
 
     def route_for(self, tenant: str, entry: str):
         return self.routes.get(self.settings.execution_environment, tenant, entry, entry_scenario(entry))
+
+    # ── 原生工作台与双端目录（ADR-0377） ───────────────────────────────
+
+    def _authorized_studio_scope(
+        self, caller, environment: str | None = None, tenant_id: str | None = None
+    ) -> tuple[str, set[str]]:
+        """严守 ADR-0373 同环境/租户权限边界，返回 ``(environment, allowed_tenants)``。"""
+        caller_env = str(getattr(caller, "environment", "") or self.settings.environment)
+        target_env = (environment or "").strip() or caller_env
+        if target_env != caller_env:
+            raise auth.SetupRefused("SETUP_ENVIRONMENT_MISMATCH")
+
+        requested_tenant = (tenant_id or "").strip()
+        if requested_tenant:
+            if requested_tenant != caller.tenant_id:
+                auth.require_target(self.context, caller, requested_tenant)
+            return target_env, {requested_tenant}
+
+        if not caller.platform:
+            return target_env, {caller.tenant_id}
+
+        visible = {t["id"] for t in auth.tenants(self.context, caller)}
+        control_env = str(getattr(self.settings, "environment", "") or "")
+        registry_file = getattr(self.settings, "environment_registry_file", "")
+        managed_reg = auth.management_registry_path(self.context)
+        if registry_file or (target_env and target_env != control_env and managed_reg):
+            from aiops_diagnostics.onboarding.registry import EnvironmentRegistry, RegistryError, for_settings
+
+            try:
+                reg = (
+                    EnvironmentRegistry(managed_reg, target_env)
+                    if target_env and target_env != control_env
+                    else for_settings(self.settings)
+                )
+                visible &= set(reg.enabled_tenant_ids())
+            except RegistryError as exc:
+                raise auth.SetupRefused("TENANT_ENVIRONMENT_NOT_ENABLED") from exc
+        return target_env, visible
+
+    def _default_local_operator_profile_id(self, environment: str) -> str:
+        configured = config.profiles(self.settings)
+        preferred = f"operator-{environment}"
+        if preferred in configured:
+            return preferred
+        return next(iter(configured))
+
+    def _local_app_summary(self, row: dict) -> dict:
+        tenant_id = row["tenant_id"]
+        app_id = row["app_id"]
+        entry = row["entry"]
+        env_name, tenant_name = auth.environment_display(self.context, self.settings.environment, tenant_id)
+        route = self.route_for(tenant_id, entry)
+        published = bool(route and route.active and route.app_id == app_id)
+        version_no = route.agent_version_no if route and route.app_id == app_id else None
+        route_revision = route.revision if route else 0
+        channel = self._channel_state(tenant_id, entry)
+        model = ""
+        if entry == "operator":
+            profile_id = row.get("profile_id") or ""
+            if profile_id:
+                with contextlib.suppress(Exception):
+                    t = node_publication.managed_target(self.settings, profile_id, app_id, tenant_id)
+                    model = execution_manifest.load(t.manifest_file).model_key
+        elif route and route.app_id == app_id and route.agent_id and route.agent_version_no:
+            with contextlib.suppress(Exception):
+                snap = self.context.agent_manager.store.version(
+                    route.agent_id, tenant_id, route.agent_version_no
+                ).snapshot
+                model = str(snap.get("model") or "")
+        return {
+            "app_id": app_id,
+            "environment": self.settings.environment,
+            "environment_name": env_name,
+            "tenant_id": tenant_id,
+            "tenant_name": tenant_name,
+            "entry": entry,
+            "agent_name": row["agent_name"],
+            "published": published,
+            "version_no": version_no,
+            "route_revision": route_revision,
+            "remote_managed": False,
+            "model": model,
+            "workspace_id": str(row.get("workspace_id") or ""),
+            "native_managed": app_id.startswith("native-"),
+            "channel": channel["state"],
+            "channel_note": channel.get("note") or "",
+        }
+
+    def studio_apps(self, caller, environment: str | None = None, tenant_id: str | None = None) -> dict:
+        """返回当前登录环境获授权的双端受管应用目录（零 Dify HTTP 依赖，故障域隔离）。"""
+        target_env, allowed_tenants = self._authorized_studio_scope(caller, environment, tenant_id)
+        local_env = str(self.settings.execution_environment)
+        control_env = str(self.settings.environment)
+        rows_by_id: dict[str, dict] = {}
+        for row in self.store.apps():
+            row_env = str(row.get("environment") or "").strip() or local_env
+            effective_env = control_env if row_env == local_env else row_env
+            if effective_env != target_env or row["tenant_id"] not in allowed_tenants:
+                continue
+            rows_by_id[row["app_id"]] = row
+        if target_env == control_env:
+            for binding in self.context.runtime.dify_app_registry.all():
+                if binding.app_id in rows_by_id or binding.tenant_id not in allowed_tenants:
+                    continue
+                adopted = self.managed(binding.app_id)
+                if adopted is not None:
+                    rows_by_id[adopted["app_id"]] = adopted
+
+        items: list[dict] = []
+        for row in sorted(
+            rows_by_id.values(),
+            key=lambda r: (str(r["tenant_id"]), 0 if r["entry"] == "operator" else 1, str(r["app_id"])),
+        ):
+            if self.is_remote_app(row):
+                items.append(remote_app_management.remote_app_summary(self, row))
+            else:
+                items.append(self._local_app_summary(row))
+        return {"apps": items}
+
+    def _operator_readiness(self, caller, row: dict, session: str) -> tuple[bool, str]:
+        if self.is_remote_app(row):
+            env_name, _tenant_name = auth.environment_display(
+                self.context, row["environment"], row["tenant_id"]
+            )
+            return (
+                False,
+                f"当前智能体运行于独立客户节点（{env_name}）：支持在此编辑提示词、配置工具并直接发布/回滚生效；"
+                "订单诊断请前往业务系统管家抽屉使用",
+            )
+        if caller.tenant_id != row["tenant_id"]:
+            return False, "请使用该客户的公司账号预览订单"
+        from aiops_diagnostics.operator.operator_cpms import OperatorRefused
+
+        try:
+            self.context.self_service_operator_identity(session)
+        except OperatorRefused as exc:
+            if str(exc) == "OPERATOR_SITE_SCOPE_REQUIRED":
+                return False, "当前账号未分配可诊断场站，请联系公司管理员分配或切换账号"
+            return False, "公司登录或场站权限暂时无法核验，请重新登录"
+        return True, ""
+
+    def _resolve_or_init_operator_row(
+        self,
+        caller,
+        *,
+        app_id: str | None = None,
+        environment: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict:
+        req_app_id = (app_id or "").strip()
+        caller_env = str(getattr(caller, "environment", "") or self.settings.environment)
+        req_env = (environment or "").strip()
+        req_tenant = (tenant_id or "").strip()
+
+        if req_app_id:
+            existing = self.managed(req_app_id)
+            if existing is not None:
+                row = self.authorize_app(caller, req_app_id)
+                if row["entry"] != "operator":
+                    raise auth.SetupRefused("SETUP_APP_NOT_OPERATOR")
+                if req_env and req_env != caller_env:
+                    raise auth.SetupRefused("SETUP_ENVIRONMENT_MISMATCH")
+                if req_tenant and req_tenant != row["tenant_id"]:
+                    raise auth.SetupRefused("SETUP_TENANT_FORBIDDEN")
+                return row
+            if not req_app_id.startswith("native-operator-"):
+                raise auth.SetupRefused("SETUP_APP_NOT_MANAGED")
+
+        target_env, allowed_tenants = self._authorized_studio_scope(
+            caller, req_env or None, req_tenant or None
+        )
+        if req_tenant:
+            target_tenant = req_tenant
+        elif not caller.platform and caller.tenant_id and caller.tenant_id != "-1":
+            target_tenant = caller.tenant_id
+        elif len(allowed_tenants) == 1:
+            target_tenant = next(iter(allowed_tenants))
+        else:
+            raise auth.SetupRefused("SETUP_TENANT_REQUIRED")
+
+        if req_app_id and req_app_id != operator_prep.native_operator_app_id(target_env, target_tenant):
+            raise auth.SetupRefused("SETUP_APP_NOT_MANAGED")
+
+        local_env = str(self.settings.execution_environment)
+        control_env = str(self.settings.environment)
+        storage_env = local_env if target_env == control_env else target_env
+
+        if not req_app_id:
+            if target_env == control_env:
+                active_route = self.route_for(target_tenant, "operator")
+                if active_route and active_route.app_id:
+                    routed_row = self.managed(active_route.app_id)
+                    if routed_row and routed_row["entry"] == "operator":
+                        return self.authorize_app(caller, routed_row["app_id"])
+            for row in self.store.apps(entry="operator"):
+                row_env = str(row.get("environment") or "").strip() or local_env
+                if row_env == storage_env and row["tenant_id"] == target_tenant:
+                    return self.authorize_app(caller, row["app_id"])
+
+        workspace_id = ""
+        with contextlib.suppress(DifyWorkspaceError, ValueError):
+            workspace_id = DifyWorkspaces(self.settings.database_file).resolve(target_tenant, target_env)
+        profile_id = (
+            self._default_local_operator_profile_id(storage_env)
+            if target_env == control_env
+            else f"operator-{target_env}"
+        )
+        prepared = operator_prep.prepare_native_operator(
+            self.settings.database_file,
+            environment=storage_env,
+            tenant_id=target_tenant,
+            profile_id=profile_id,
+            actor=caller.user_id,
+            workspace_id=workspace_id,
+        )
+        return self.authorize_app(caller, prepared["app_id"])
+
+    def operator_studio(
+        self,
+        caller,
+        *,
+        app_id: str | None = None,
+        environment: str | None = None,
+        tenant_id: str | None = None,
+        session: str = "",
+    ) -> dict:
+        """读取或零 Dify 初始化原生管家工作台全量视图（兼容既有 UUID 与 ``native-operator-*``）。"""
+        row = self._resolve_or_init_operator_row(
+            caller, app_id=app_id, environment=environment, tenant_id=tenant_id
+        )
+        st = self.status(caller, row["app_id"])
+        published_prompt = str(st.get("published_prompt") or "")
+        published_tools = list(st.get("published_tools") or [])
+        if st.get("version_no") is None and not published_prompt:
+            published_prompt = operator_agent.sop()
+            published_tools = [t.name for t in operator_tools.tools()]
+        can_diagnose, readiness_reason = self._operator_readiness(caller, row, session)
+        return {
+            "managed": True,
+            "app_id": row["app_id"],
+            "environment": st["environment"],
+            "environment_name": st["environment_name"],
+            "tenant_id": row["tenant_id"],
+            "tenant_name": st["tenant_name"],
+            "remote_managed": bool(st["remote_managed"]),
+            "native_managed": str(row["app_id"]).startswith("native-"),
+            "published": bool(st["published"]),
+            "version_no": st["version_no"],
+            "route_revision": st["route_revision"],
+            "published_prompt": published_prompt,
+            "published_tools": published_tools,
+            "available_tools": available_operator_tools(),
+            "model": st["model"],
+            "model_options": st["model_options"],
+            "channel": st["channel"],
+            "can_diagnose": can_diagnose,
+            "readiness_reason": readiness_reason,
+        }
+
+    def publish_operator_studio(
+        self, caller, app_id: str, revision: int, prompt: str, tools: list[str]
+    ) -> dict:
+        """零 Dify 原生管家直连发版：编译冻结 ``node_manifest`` 并原子推进路由（支持本机与远端）。"""
+        with self.lock:
+            row = self.authorize_app(caller, app_id)
+            if row["entry"] != "operator":
+                raise auth.SetupRefused("SETUP_APP_NOT_OPERATOR")
+            if self.is_remote_app(row):
+                return remote_app_management.remote_publish_operator_studio(
+                    self, caller, row, revision, prompt, tools
+                )
+            current = self.route(row["tenant_id"])
+            if (current.revision if current else 0) != revision:
+                raise SetupConflict("SETUP_ROUTE_CHANGED")
+            if not row.get("profile_id"):
+                raise auth.SetupRefused("SETUP_APP_NOT_MANAGED")
+            self.store.register(
+                app_id=app_id,
+                tenant_id=row["tenant_id"],
+                workspace_id=row.get("workspace_id") or "",
+                agent_name=row["agent_name"],
+                profile_id=row["profile_id"],
+                actor=caller.user_id,
+                entry="operator",
+                environment=self.settings.execution_environment,
+            )
+            t = node_publication.managed_target(self.settings, row["profile_id"], app_id, row["tenant_id"])
+            try:
+                manifest_text = node_publication.compile_native_operator_manifest(t, prompt, tools)
+            except ValueError as exc:
+                raise auth.SetupRefused(str(exc)) from exc
+            from aiops_diagnostics.execution.node_capabilities import require_compatible
+
+            require_compatible(self.settings.database_file, t, json.loads(manifest_text))
+            binding = config.app_binding(self.settings, app_id)
+            profile = config.profiles(self.settings)[row["profile_id"]]
+            default_model = str((profile.get("model") or {}).get("name") or "")
+            outcome = node_publication.publish_native_operator(
+                self.context.agent_manager,
+                admin_context(row["tenant_id"]),
+                binding,
+                row.get("workspace_id") or "",
+                t,
+                prompt,
+                tools,
+                default_model=default_model,
+            )
+            node_publication.advance(self.context, outcome, binding, t, revision, register_source=True)
+            updated = self.route(row["tenant_id"])
+            self.context.store.record_publish_audit(
+                app_id=app_id,
+                action="published",
+                reason_code="",
+                tenant_id=t.tenant_id,
+                business_entry="operator",
+                agent_name=binding.agent_name,
+                company_user_id=caller.user_id,
+                company_username="",
+                dify_account_id="",
+                version_no=outcome.version_no,
+            )
+            return {
+                "app_id": app_id,
+                "version_no": outcome.version_no,
+                "route_revision": updated.revision if updated else revision + 1,
+                "published": True,
+                "published_prompt": prompt,
+                "published_tools": list(tools),
+            }
 
     # ── 状态 ──────────────────────────────────────────────────────────
 

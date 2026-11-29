@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -153,21 +154,10 @@ def target_for(settings: Any, binding: Any) -> NodeTarget | None:
     return target
 
 
-def candidate(source: Any, target: NodeTarget, *, operator_preview: dict | None = None) -> str:
-    """首片节点 SOP 只取 chat 应用的 pre_prompt；执行工具/模型由可信模板限定。"""
-    document = yaml.safe_load(DifyDslClient(source).export_dsl())
-    if operator_preview is not None:
-        if target.entry != "operator":
-            raise ValueError("preview draft requires an operator target")
-        document["model_config"] = {
-            "pre_prompt": operator_preview["pre_prompt"],
-            "agent_mode": {"tools": operator_preview["tools"]},
-        }
-    if document.get("app", {}).get("mode") not in {"chat", "agent-chat", "completion"}:
-        raise ValueError("node SOP requires a chat/completion editor, not a workflow graph")
-    prompt = document.get("model_config", {}).get("pre_prompt")
-    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8000:
-        raise ValueError("node SOP prompt missing or too large")
+OPERATOR_STUDIO_PROMPT_MAX_CHARS = 16000
+
+
+def _load_manifest_template(target: NodeTarget) -> tuple[dict[str, Any], dict[str, Any]]:
     validate_private_file(Path(target.manifest_file))
     raw_text = Path(target.manifest_file).read_text()
     execution_manifest.from_text(raw_text)
@@ -190,6 +180,69 @@ def candidate(source: Any, target: NodeTarget, *, operator_preview: dict | None 
     body["tools"] = [
         {key: tool[key] for key in ("name", "description", "input_schema")} for tool in raw["tools"]
     ]
+    body["model"] = {
+        key: raw["model"][key] for key in ("provider_key", "adapter_key", "model_key", "endpoint")
+    }
+    return raw, body
+
+
+def _apply_operator_tools(body: dict[str, Any], allowed: Sequence[str]) -> None:
+    from aiops_diagnostics.execution.chat_execution import OPERATOR_TOOL_NAMES
+    from aiops_diagnostics.operator import operator_tools
+
+    if len(set(allowed)) != len(allowed):
+        raise ValueError("duplicate CPMS tool")
+    if any(not isinstance(name, str) or name not in OPERATOR_TOOL_NAMES for name in allowed):
+        raise ValueError("operator publication contains an unimplemented tool")
+    body["schema"] = execution_manifest.AGENT_SCHEMA
+    body["history_policy"] = execution_manifest.AGENT_HISTORY
+    template = {item["name"]: item for item in body["tools"]}
+    if len(template) != len(body["tools"]) or not set(template).issubset(OPERATOR_TOOL_NAMES):
+        raise ValueError("invalid CPMS node template")
+    if not set(allowed).issubset(template):
+        raise ValueError("CPMS tool missing from node template")
+    body["tools"] = [template[name] for name in allowed]
+    for tool in body["tools"]:
+        # 参数集合必须**恰好等于**声明登记的那几个。校验对象从「必须为空」换成了
+        # 「必须是声明的那一份」—— 强度不降，判据从常量变成了数据。
+        if json.loads(tool["input_schema"]) != json.loads(operator_tools.tool(tool["name"]).input_schema()):
+            raise ValueError("CPMS tool parameters must match the declaration")
+
+
+def compile_native_operator_manifest(target: NodeTarget, prompt: str, tools: Sequence[str]) -> str:
+    """零 Dify 直接从原生提示词与受控工具白名单编译冻结 ``node_manifest``（ADR-0377）。"""
+    if target.entry != "operator":
+        raise ValueError("native operator manifest requires an operator target")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > OPERATOR_STUDIO_PROMPT_MAX_CHARS:
+        raise ValueError("node SOP prompt missing or too large")
+    if not isinstance(tools, (list, tuple)) or len(tools) > 64:
+        raise ValueError("invalid CPMS tool selection")
+    _raw, body = _load_manifest_template(target)
+    _apply_operator_tools(body, tools)
+    from aiops_diagnostics.operator.operator_agent import INSTRUCTIONS
+
+    body["system_messages"] = [prompt + "\n" + INSTRUCTIONS]
+    text = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    execution_manifest.from_text(text)
+    return text
+
+
+def candidate(source: Any, target: NodeTarget, *, operator_preview: dict | None = None) -> str:
+    """首片节点 SOP 只取 chat 应用的 pre_prompt；执行工具/模型由可信模板限定。"""
+    document = yaml.safe_load(DifyDslClient(source).export_dsl())
+    if operator_preview is not None:
+        if target.entry != "operator":
+            raise ValueError("preview draft requires an operator target")
+        document["model_config"] = {
+            "pre_prompt": operator_preview["pre_prompt"],
+            "agent_mode": {"tools": operator_preview["tools"]},
+        }
+    if document.get("app", {}).get("mode") not in {"chat", "agent-chat", "completion"}:
+        raise ValueError("node SOP requires a chat/completion editor, not a workflow graph")
+    prompt = document.get("model_config", {}).get("pre_prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8000:
+        raise ValueError("node SOP prompt missing or too large")
+    _raw, body = _load_manifest_template(target)
     if target.entry == "operator":
         from aiops_diagnostics.execution.chat_execution import OPERATOR_TOOL_NAMES
 
@@ -210,28 +263,7 @@ def candidate(source: Any, target: NodeTarget, *, operator_preview: dict | None 
                 ):
                     raise ValueError("operator publication contains an unimplemented tool")
                 allowed.append(item["tool_name"])
-        if len(set(allowed)) != len(allowed):
-            raise ValueError("duplicate CPMS tool")
-        body["schema"] = execution_manifest.AGENT_SCHEMA
-        body["history_policy"] = execution_manifest.AGENT_HISTORY
-        template = {item["name"]: item for item in body["tools"]}
-        if len(template) != len(body["tools"]) or not set(template).issubset(OPERATOR_TOOL_NAMES):
-            raise ValueError("invalid CPMS node template")
-        if not set(allowed).issubset(template):
-            raise ValueError("CPMS tool missing from node template")
-        body["tools"] = [template[name] for name in allowed]
-        from aiops_diagnostics.operator import operator_tools
-
-        for tool in body["tools"]:
-            # 参数集合必须**恰好等于**声明登记的那几个。校验对象从「必须为空」换成了
-            # 「必须是声明的那一份」—— 强度不降，判据从常量变成了数据。
-            if json.loads(tool["input_schema"]) != json.loads(
-                operator_tools.tool(tool["name"]).input_schema()
-            ):
-                raise ValueError("CPMS tool parameters must match the declaration")
-    body["model"] = {
-        key: raw["model"][key] for key in ("provider_key", "adapter_key", "model_key", "endpoint")
-    }
+        _apply_operator_tools(body, allowed)
     body["system_messages"] = [prompt]
     if target.entry == "operator":
         from aiops_diagnostics.operator.operator_agent import INSTRUCTIONS
@@ -273,6 +305,35 @@ def publish(
             output_contract="diagnosis-v1" if target.entry == "operator" else "blocks-v1",
         )
     return publish_frozen(manager, admin, binding, source.workspace_id, text, config)
+
+
+def publish_native_operator(
+    manager: Any,
+    admin: Any,
+    binding: Any,
+    workspace_id: str,
+    target: NodeTarget,
+    prompt: str,
+    tools: Sequence[str],
+    *,
+    default_model: str = "",
+) -> SyncOutcome:
+    """零 Dify 原生管家直连发版：直接编译冻结 ``node_manifest`` 并写入不可变版本（ADR-0377）。"""
+    from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
+
+    text = compile_native_operator_manifest(target, prompt, tools)
+    config = None
+    if not any(a.name == binding.agent_name for a in manager.list(admin)):
+        manifest_doc = json.loads(text)
+        model_name = default_model or str((manifest_doc.get("model") or {}).get("model_key") or "")
+        config = AgentConfig(
+            agent_type="operations",
+            prompt=prompt.strip()[:8000],
+            knowledge_base_ids=(),
+            model=model_name,
+            output_contract="diagnosis-v1",
+        )
+    return publish_frozen(manager, admin, binding, workspace_id, text, config)
 
 
 def publish_frozen(manager, admin, binding, workspace_id, text, config):

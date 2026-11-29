@@ -361,12 +361,18 @@ def test_agent_trial_uses_same_tools_and_rechecks_selected_objects(tmp_path, mon
         monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyDslClient", Draft)
         from dataclasses import replace
 
-        from aiops_diagnostics.identity.scope_context import DataScope
+        from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext
 
-        caller = replace(
-            _Resolver().resolve("token-a", required_scope="aiops:orders:read"),
+        base_caller = _Resolver().resolve("token-a", required_scope="aiops:orders:read")
+        subject = replace(base_caller.subject, b_user_id="manager")
+        caller = ScopeContext.build(
+            caller=subject,
+            subject=subject,
+            delegated=False,
+            effective_tenant_id="TENANT-A",
             data_scope=DataScope(type="all"),
-            scope_fingerprint="",
+            roles=frozenset(),
+            permissions=frozenset(),
         )
         # 生产运营预览按公司范围授权选定单；夹具原授权器仅模拟消费者本人范围。
         monkeypatch.setattr(
@@ -376,8 +382,28 @@ def test_agent_trial_uses_same_tools_and_rechecks_selected_objects(tmp_path, mon
                 env["orders"].ownership.get(order) == "USER-A" and scope.effective_tenant_id == "TENANT-A"
             ),
         )
-        monkeypatch.setattr(runtime, "trial_context_for", lambda *args: caller)
-        monkeypatch.setattr(runtime, "trial_run_context", lambda *args: caller)
+        from aiops_diagnostics.gateway import gateway_api as api
+        from aiops_diagnostics.onboarding import self_service_identity as auth
+
+        monkeypatch.setattr(
+            auth, "identity", lambda *a: auth.ManagerIdentity("manager", "TENANT-A", False, "tok")
+        )
+        monkeypatch.setattr(api, "authenticated_operator_console", lambda *a: (caller, "tok"))
+        env["app"].state.gateway.self_service.store.register(
+            app_id=APP,
+            tenant_id="TENANT-A",
+            workspace_id="workspace-a",
+            agent_name="WF01",
+            profile_id="",
+            actor="manager",
+            entry="consumer",
+            environment="env-a",
+            targets={
+                "knowledge_base_ids": ["kb-own"],
+                "live_order_status": True,
+                "live_billing_record": True,
+            },
+        )
         monkeypatch.setattr(
             runtime,
             "classify_consumer",
@@ -426,9 +452,10 @@ def test_agent_trial_uses_same_tools_and_rechecks_selected_objects(tmp_path, mon
 
         monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyConsoleAdmin", Admin)
         monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyChatflowClient", Trial)
+        trial_headers = {"Authorization": "Bearer trial-key", "X-AIOps-Console-Session": "company-session"}
         response = env["client"].post(
-            "/v1/dify/trial",
-            headers={"Authorization": "Bearer trial-key"},
+            "/v1/dify/management/trial",
+            headers=trial_headers,
             json={"app_id": APP, "order_no": ORDER_A, "question": "看看选定这单"},
         )
         assert response.status_code == 202, response.text
@@ -445,7 +472,11 @@ def test_agent_trial_uses_same_tools_and_rechecks_selected_objects(tmp_path, mon
         env["orders"].ownership[ORDER_A] = "USER-B"
         assert (
             env["client"]
-            .get("/v1/dify/trial/" + trial_id, headers={"Authorization": "Bearer trial-key"})
+            .post(
+                "/v1/dify/management/trial/result",
+                headers=trial_headers,
+                json={"app_id": APP, "trial_id": trial_id},
+            )
             .status_code
             == 404
         )

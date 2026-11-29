@@ -24,9 +24,9 @@ from pydantic import ValidationError
 
 from aiops_diagnostics.gateway.gateway_api import (
     AssistantQuestionRequest,
-    DifyTrialRequest,
     HealthReportJobRequest,
     ManagedTrialRequest,
+    OperatorPreviewRequest,
 )
 from aiops_diagnostics.identity.order_identity import (
     ORDER_ID_ATOM,
@@ -110,7 +110,17 @@ def test_every_request_model_shares_the_one_grammar(value: str) -> None:
     # 试用字段把「缺省」编码为空串：空串仍合法，其余形状与权威一致。
     trial_expected = expected or value == ""
     app = "a" * 35 + "-"
-    assert _accepted_by(DifyTrialRequest, value, app_id=app) is trial_expected
+    assert (
+        _accepted_by(
+            OperatorPreviewRequest,
+            value,
+            app_id=app,
+            prompt="sop",
+            tools=[],
+            question="q",
+        )
+        is trial_expected
+    )
     assert _accepted_by(ManagedTrialRequest, value, app_id=app, question="q") is trial_expected
 
 
@@ -157,12 +167,20 @@ def test_candidates_preserve_order_and_dedupe() -> None:
 
 
 def test_native_preview_accepts_the_contract_shape() -> None:
-    """`dify_console_bridge.bridge._native_order` 曾用 `[A-Za-z0-9_-]{1,64}` 复查
-    order_reference 抽出的候选——`订单 ORD-2026.10:01` 会被判成「不支持
-    的字符」。收口后合同承诺的形状直接通过。"""
-    from dify_console_bridge.bridge import _native_order
+    """原生管家预览经 `/__aiops/manage` 复用订单标识权威，合同承诺的带点/冒号单号直接通过。"""
+    from dify_console_bridge import bridge, self_service_bridge
 
-    assert _native_order("帮我看看订单 ORD-2026.10:01 的情况") == "ORD-2026.10:01"
+    self_service_bridge._validate_operator_preview(
+        "operator-preview",
+        {
+            "app_id": "native-operator-41-t1",
+            "prompt": "sop",
+            "tools": [],
+            "question": "帮我看看订单 ORD-2026.10:01 的情况",
+            "order_no": "ORD-2026.10:01",
+        },
+        bridge._Rejected,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -209,8 +227,8 @@ _ALLOWED_ALPHABET_LITERALS = {
     "onboarding/self_service_identity.py": 1,  # 租户编号（原 dify/self_service_identity.py）
     "execution/chat_execution.py": 3,  # 智能体 id / libraries 键 ×2
     "gateway/routers/files.py": 1,  # 附件上传表单中的 conversation_id 格式白名单，非订单号
-    "gateway/schemas.py": 10,  # 拒绝码 / conv_ / code / agent_id / knowledge / tenant /
-    #                          kb_ids / agt_ 版本 ×2 / code —— 订单字段已收口；旧发布模型已于 ADR-0375 退役
+    "gateway/schemas.py": 11,  # 拒绝码 / conv_ / code / agent_id / knowledge / tenant ×2 /
+    #                          kb_ids / agt_ ×2 / code（ADR-0375/0377 退役旧发布与试运行模型）
     "gateway/user_ingress_manifest.py": 1,  # signed_id 签名媒体 URI 形状正则（order_no 已复用 ORDER_ID_ATOM）
     "onboarding/registry.py": 3,  # 租户、管理员主体编号及审计操作人，非订单
     "onboarding/business.py": 4,  # case_ref/设备id/run证据id/节点id；订单字段调用is_order_identifier

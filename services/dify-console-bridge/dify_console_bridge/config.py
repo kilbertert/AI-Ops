@@ -11,15 +11,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from aiops_diagnostics.common.async_job_lifecycle import DIAGNOSIS as DIAGNOSIS_PROFILE
-
 _LOGGER = logging.getLogger("aiops.dify_console_publish")
 
 #: 桥只打固定相对路径 —— "打到谁"由部署配置决定。
 DIFY_WORKSPACE_SUMMARY_PATH = "/console/api/workspaces/current/summary"
 DIFY_APP_PATH = "/console/api/apps/{app_id}"
-#: 管家原生预览仍复用的试运行路径（P2 迁出后整体下线）。
-TRIAL_PATH = "/v1/dify/trial"
 
 #: Dify ``TenantAccountRole`` 的全部取值（``api/models/account.py``），保留以向后兼容既有 ``bridge.env``。
 KNOWN_ROLES = frozenset({"owner", "admin", "editor", "normal", "dataset_operator"})
@@ -30,23 +26,21 @@ MAX_UPSTREAM_RESPONSE_BYTES = 1024 * 1024
 
 _CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,6}")
 
-#: 试运行终态词表**只有一处**（``async_job_lifecycle.DIAGNOSIS.terminal``）。
-TRIAL_TERMINAL_STATUSES: frozenset[str] = DIAGNOSIS_PROFILE.terminal
-
 _PUBLISH_CHECK_PATH = "/__aiops/publish/check"
 _KNOWLEDGE_OPEN_ROUTE = "/__aiops/knowledge-open"
 _KNOWLEDGE_SYNC_ROUTE = "/__aiops/knowledge-sync"
-_CONSOLE_ROUTES = frozenset({"/aiops", "/aiops/", "/aiops/environments", "/aiops/environments/"})
+_CONSOLE_ROUTES = frozenset(
+    {
+        "/aiops",
+        "/aiops/",
+        "/aiops/environments",
+        "/aiops/environments/",
+        "/aiops/studio",
+        "/aiops/studio/",
+    }
+)
 _CONSOLE_ASSET_PREFIX = "/aiops/assets/"
 DEFAULT_CONSOLE_DIST_DIR = "/opt/aiops-edge/console-dist"
-
-MAX_TRIAL_RESULT_TEXT = 4000
-
-NATIVE_PREVIEW_ROUTE = "/__aiops/operator-preview"
-NATIVE_CANCEL_ROUTE = NATIVE_PREVIEW_ROUTE + "/cancel"
-NATIVE_POLL_SECONDS = 1.0
-NATIVE_TIMEOUT_SECONDS = 180
-NATIVE_TASK_PREFIX = "aiops_"
 
 
 class _KnowledgeRefused(Exception):

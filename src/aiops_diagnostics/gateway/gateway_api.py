@@ -247,13 +247,13 @@ from aiops_diagnostics.gateway.schemas import (
     AssistantQuestionRequest as AssistantQuestionRequest,
 )
 from aiops_diagnostics.gateway.schemas import (
-    DifyTrialRequest as DifyTrialRequest,
-)
-from aiops_diagnostics.gateway.schemas import (
     HealthReportJobRequest as HealthReportJobRequest,
 )
 from aiops_diagnostics.gateway.schemas import (
     ManagedTrialRequest as ManagedTrialRequest,
+)
+from aiops_diagnostics.gateway.schemas import (
+    OperatorPreviewRequest as OperatorPreviewRequest,
 )
 from aiops_diagnostics.gateway.schemas import (
     OperatorToolAuthorizationRequest as OperatorToolAuthorizationRequest,
@@ -522,7 +522,7 @@ def create_gateway_app(
     from aiops_diagnostics.gateway.routers.dify_management import register as register_self_service
 
     context.self_service_operator_identity = lambda session: authenticated_operator_console(context, session)
-    register_self_service(app, context)
+    register_self_service(app, context, api=api_module)
 
     # 2) 按业务域拆分的 Gateway APIRouter 全表
     for router_module in (
