@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from aiops_diagnostics.identity.scope_context import ScopeContext, SubjectRecord
+if TYPE_CHECKING:
+    from aiops_diagnostics.identity.scope_context import ScopeContext
 
 
 class TrialRefused(RuntimeError):
@@ -79,6 +80,8 @@ def build_trial_scope(initiator: TrialInitiator, *, operator_scope: Any) -> Scop
         SCOPE_TYPE_ORGAN,
         SCOPE_TYPE_SELF,
         DataScope,
+        ScopeContext,
+        SubjectRecord,
         is_tenant_level_account,
     )
 

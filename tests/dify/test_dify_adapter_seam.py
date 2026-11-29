@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -194,6 +196,44 @@ def test_dify_facade_has_no_top_level_yaml_import() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] == "yaml":
                 offenders.append(f"{path.name}:{node.lineno}")
     assert offenders == [], "dify 顶层导入了 yaml（会破坏 aiops-dify-edge 容器启动）：" + ", ".join(offenders)
+
+
+def test_dify_facade_and_edge_entries_import_without_site_packages() -> None:
+    """在 ``python -S`` 下可无错导入 ``dify`` 门面与边缘入口，防止间接引入 ``dotenv`` 等依赖。"""
+    src_dir = str(PROJECT_ROOT / "src")
+    bridge_dir = str(PROJECT_ROOT / "services" / "dify-console-bridge")
+    login_dir = str(PROJECT_ROOT / "services" / "dify-login-proxy")
+    script = (
+        "import sys\n"
+        f"sys.path[:0] = [{src_dir!r}, {bridge_dir!r}, {login_dir!r}]\n"
+        "from aiops_diagnostics.dify import (\n"
+        "    DifyChatRuntimePort,\n"
+        "    DifyInnerApi,\n"
+        "    DifyStudioPort,\n"
+        "    DifyWorkspacePort,\n"
+        "    GatewayWorkspaceClient,\n"
+        ")\n"
+        "from aiops_diagnostics.onboarding.registry import EnvironmentRegistry\n"
+        "import dify_console_bridge.__main__\n"
+        "from dify_console_bridge import (\n"
+        "    bridge, client, config, environments, self_service_bridge, workflows,\n"
+        ")\n"
+        "import dify_login_proxy.__main__\n"
+        "from dify_login_proxy import (\n"
+        "    company, core, environments as lp_env, provision, server, service,\n"
+        ")\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        "在零第三方依赖（python -S）下导入 dify 门面或边缘服务失败"
+        "（会破坏 aiops-dify-edge 镜像构建与运行）：\n"
+        f"{result.stderr}"
+    )
 
 
 def test_dify_facade_exports_three_deep_module_ports() -> None:
