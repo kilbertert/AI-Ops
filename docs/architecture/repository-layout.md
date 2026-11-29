@@ -10,11 +10,11 @@
 | `identity/` | 公司主体、调用者范围与共享授权规则 |
 | `data/`、`health/` | 共享只读数据访问与状态、健康指标/报告 |
 | `knowledge/`、`conversation/` | 知识检索/媒体/开户、会话/澄清/固定FAQ |
-| `publication/`、`execution/` | 内容发布生命周期（含路由指针推进 `route_advancement.py`）、节点委派合同/运行账本 |
-| `onboarding/` | 环境目录登记、草稿/冻结计划、任务状态机、SSH 远程执行器（`*_ssh_runner.py`）、候选试跑与环境正式发布（收敛原横跨 `gateway/`、`dify/`、`publication/`、`consumer/` 的 34 个环境接入模块，保持严格无环分层） |
+| `publication/`、`execution/` | 内容发布生命周期（含路由指针推进 `route_advancement.py` 与 Dify DSL 领域编译收敛 `dify_dsl_sync.py`）、节点委派合同/工作流试用编排（`dify_workflow_trial.py`）/运行账本 |
+| `onboarding/` | 环境目录登记、草稿/冻结计划、任务状态机、SSH 远程执行器（`*_ssh_runner.py`）、受管应用生命周期与跨环境远端发布（`managed_apps.py`、`remote_app_management.py`、`self_service_*`）、候选试跑与环境正式发布（保持严格无环单向分层，见 ADR-0339 / ADR-0376） |
 | `admin/` | `aiops-admin` 运维子命令按域拆分（`onboarding`、`dify`、`knowledge`、`maintenance` 与共用 `common`），根层 `admin_cli.py` 仅做薄 Typer 根应用装配 |
-| `dify/`、`gateway/` | Dify协议适配、HTTP装配/配置/调度/存储/观测 |
-| `common/` | 已有的跨领域HTTP、文件、配置、语言与生命周期原语；不吸收业务编排 |
+| `dify/`、`gateway/` | `dify/` 为严格单向的外部 Dify 协议适配器与专属表存储，经 `ports.py` / `__init__.py` 三大深模块门面（`DifyWorkspacePort`、`DifyStudioPort`、`DifyChatRuntimePort`）对外暴露且向上零依赖（ADR-0376）；`gateway/` 负责 HTTP 装配、分域路由（含 `routers/dify_management.py`、`routers/operator_run_logs.py`）、配置/调度/存储/观测 |
+| `common/` | 跨领域 HTTP、文件、配置、错误（`setup_errors.py`）、标量/生命周期原语（`scalar_rules.py`、`async_job_lifecycle.py`、`platform_constants.py`）与语言原语；不吸收业务编排 |
 | 仓库根 | 已登记的构建、项目指令与交付入口；业务代码、工具和新文档进入对应目录 |
 | Python包根 | 版本初始化及三个现役命令实现；新业务模块进入上述职责包 |
 | `tests/<职责>/` | 对应职责的行为测试；管家使用`tests/operations/`，避免与Python标准库`operator`冲突 |
@@ -38,14 +38,15 @@
 因此新增文件即使被README列出，只要落回根层或新增未登记的一级目录，仍会失败。
 
 现有`test_readme_architecture.py`继续检查职责目录入口、文档链接和新增导入循环，
+`test_dify_adapter_seam.py`锁定`dify/`向上零依赖、包外统一经公开门面导入及顶层零`yaml`导入（ADR-0376），
 `test_runtime_retirement.py`继续检查旧模块缺失、退役导入和旧路由不可达。
-这三组测试由现有CI全量pytest执行，`verify`是保护主分支的必需检查，无需人工记得另跑。
+这四组测试由现有CI全量pytest执行，`verify`是保护主分支的必需检查，无需人工记得另跑。
 
 若确实需要新增一级目录或根层入口，在同一PR中说明职责、调用者和现有目录不合适的原因，
 同步本节与检查清单，并按项目ADR规则判断是否需要记录决定。不要仅为消除失败扩大清单。
 文件路径可以机械检查，放进已有目录的代码是否职责单一、接口是否合理、资源是否属于该包，仍须审查确认。
 
-本地检查：`uv run pytest tests/test_repository_layout.py tests/test_readme_architecture.py tests/test_runtime_retirement.py`。
+本地检查：`uv run pytest tests/test_repository_layout.py tests/test_readme_architecture.py tests/dify/test_dify_adapter_seam.py tests/test_runtime_retirement.py`。
 
 `tests/test_ci_test_tier.py`（2026-11-04 新增，根层）守护 `ci.yml` 的测试分档判定：
 默认全量，只有改动**全部**落在 `docs/**/*.md` 与根层 `*.md` 时才降级到"读文档的那批"。

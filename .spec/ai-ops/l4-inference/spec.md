@@ -11,7 +11,7 @@ related:
   - src/aiops_diagnostics/common/answer_language.py
   - src/aiops_diagnostics/publication/qa_rag.py
   - src/aiops_diagnostics/publication/agent_debug.py
-  - src/aiops_diagnostics/dify/dify_dsl_pull.py
+  - src/aiops_diagnostics/publication/dify_dsl_sync.py
   - src/aiops_diagnostics/conversation/faq.py
   - src/aiops_diagnostics/publication/agent_manifest.py
   - src/aiops_diagnostics/conversation/clarification.py

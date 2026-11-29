@@ -55,7 +55,7 @@ Gateway不因模型失败自动换引擎，也不恢复旧Python执行器。固�
 换发布版或历史依赖撤权时可要求新会话。旧APK缺此字段不能靠服务端猜测补齐；H5和APK分别验收。
 正式App强制消费者本人；原Dify运营预览使用公司身份，只允许明确选中的已授权订单，禁止管理员列单/换单。
 
-实现：`consumer_agent.py`、`consumer_chat_service.py`、`dify_chatflow.py`、`dify_run_store.py`。
+实现：`consumer_agent.py`、`consumer_chat_service.py`，并通过单向适配器门面 `aiops_diagnostics.dify`（`DifyChatRuntimePort` 封装 `dify_chatflow.py`、`dify_run_store.py`）与 Dify 交互（接缝边界见[ADR 0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md)）。
 决定见[ADR 0232](adr/0232-consumer-agent-conversation.md)，操作与兼容见[客服手册](agents/consumer-wf01/README.md)。
 旧callback1–5仍用于显式恢复，其分类器、模板和短期上下文规则不是新版客服的主路径。
 
@@ -140,6 +140,7 @@ Dify、RAGFlow和业务CPMS各有自己的持久化与生命周期，不是一�
 Dify草稿是可编辑内容；保存不切正式，试用冻结独立候选，发布才更新不可变版本和场景路由。
 恢复是把选定历史版本重新绑定并递增revision，不倒写旧revision；恢复正式版与还原草稿是两步。
 开通还需环境登记、工作区、知识连接、模型/插件、Service key及节点能力，任务成功与用户问答通过分别判定。
+代码分层上，`src/aiops_diagnostics/dify/` 已按 [ADR 0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md) 收口为单向外部协议适配器，统一经 `DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort` 公开门面服务上层 `publication/`、`execution/`、`onboarding/` 与 `gateway/routers/`（旧单密钥发布路由已按 [ADR 0375](adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) 退役）。
 
 | 制品/入口 | 交付责任 |
 |---|---|
