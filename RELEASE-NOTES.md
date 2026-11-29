@@ -40,9 +40,10 @@
 - **加固 `41` 部署排空探针失败即拒绝策略（ADR-0382，#1855）**：修复 `deploy-41.sh` 常规部署排空探针在数据库缺失、不可读或查询失败时误报 `skipped`/`passed` 继续切换的问题，改为 fail-closed 拒绝常规部署，同时保留可读空库、SQLite busy/locked 退避与显式强制/紧急回滚旁路。
 
 ### Notes
-- **版本兼容与回滚要求**：升级本版本需满足 C 端最低回调版本门禁（退役 v1–5 回调，ADR-0383）并遵守独立控制台鉴权与原生引擎的混合版本回滚限制（ADR-0377 / #1847、ADR-0385 / #1856）；若已将租户切换为 `engine="native"` 声明式 `AgentSpec` 绑定，回滚至不支持 `native` 引擎的旧制品前须先切回兼容绑定。
-- **配置平滑过渡**：`AIOPS_GATEWAY_ROLE` 默认保持 `compat`，现役 `41`/`jiejia`/`95` 无需立即改动 `.env` 即可升级，后续可按节点职责显式收紧为 `control-plane` 或 `customer-edge`。
-- **排空安全门禁**：`41` 常规部署若遇排空数据库缺失或不可读将拒绝切换；紧急回滚或已知安全场景请使用脚本显式强制或紧急回滚旁路。
+- **分步上线与回滚顺序（ADR-0377 / #1847）**：`cd.yml` 发布工作流仅部署 Gateway，不会自动更新 `aiops-dify-edge` 与 `aiops-dify-web`。推荐按「先发新版 Gateway → 紧邻窗口升级 `aiops-dify-edge` 并同步 36 Nginx 移除 `/__aiops/operator-preview*` → 最后滚动升级 `aiops-dify-web`」顺序发布；Gateway 先行期间，原 Dify 旧管家预览入口会因 `/v1/dify/trial*` 退役返回 `404`，待 Edge 升级后由独立工作台 `/aiops/*` 接管。如需恢复旧版管家预览，须协调回退 Gateway、Edge（含 36 Nginx 片段）与 Web 到匹配的旧版组合。
+- **C 端现役绑定前置核验（ADR-0383）**：升级 Gateway 前必须确认所有待升级环境中当前处于 `active` 状态的 `consumer_service` 绑定均已升级并正式发布为 `callback_version == 6`（仅升级草稿不会保持现役 `v1–5` 绑定可用）；未迁至 v6 的活跃绑定将在升级后的启动/请求期 fail-closed 被拒，历史 `v1–5` 快照仅保留只读可查且禁止恢复激活。
+- **原生引擎绑定回滚条件（ADR-0385 / #1856）**：若已将租户切换为 `engine="native"` 声明式 `AgentSpec` 绑定，回滚至不支持 `native` 引擎的旧制品前须先将对应绑定切回兼容版本。
+- **配置平滑过渡与排空门禁（ADR-0386 / ADR-0382 / #1855）**：`AIOPS_GATEWAY_ROLE` 默认保持 `compat`，现役 `41`/`jiejia`/`95` 无需立即改动 `.env` 即可升级，后续可按节点职责显式收紧为 `control-plane` 或 `customer-edge`；`41` 常规部署若遇排空数据库缺失或不可读将按 fail-closed 拒绝切换，紧急恢复场景请使用脚本显式强制或紧急回滚旁路。
 
 ## [1.44.1] - 2026-11-28
 
