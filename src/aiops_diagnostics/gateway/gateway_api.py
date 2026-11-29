@@ -294,6 +294,7 @@ class GatewayAPI:
         shortcut_manager: ShortcutManager | None = None,
     ) -> None:
         self.settings = settings
+        self.role_profile = getattr(settings, "role_profile", None)
         self.store = store
         self.runtime = runtime
         self.caller_resolver = caller_resolver
@@ -366,6 +367,11 @@ def create_gateway_app(
     """装配 FastAPI Gateway 应用、校验环境配置并挂载全部分域路由。"""
     selected_settings = settings or GatewayServerSettings.from_env()
     selected_settings.validate()
+    logging.getLogger("aiops.gateway").debug(
+        "gateway_app_validated environment=%s role=%s",
+        selected_settings.environment,
+        selected_settings.role,
+    )
     if selected_settings.knowledge_delegation_file:
         from aiops_diagnostics.knowledge.delegated_knowledge_client import load
 

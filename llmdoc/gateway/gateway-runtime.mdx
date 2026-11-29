@@ -1,5 +1,5 @@
 ---
-description: "Gateway 启动装配与运行边界：serve() 启动顺序与隔离闸、gateway_schema.startup 闸（同版漂移拒 boot）、SETTING_SOURCES 配置来源表与 missing-only-fallback、validate() 先 schema 闸再委托五组类型化子配置、部署身份不归一化、root-handler 日志修复、localized_copy_language 七端点语言日志、public_openapi 双白名单、routers/ 十三域模块单循环挂载、admin_cli 装配壳与 admin/ 分包、运行时执行器拆分、tdengine 只读代理边界"
+description: "Gateway 启动装配与运行边界：serve() 启动顺序与隔离闸、gateway_schema.startup 闸（同版漂移拒 boot）、SETTING_SOURCES 配置来源表与 missing-only-fallback、validate() 先 schema 闸再委托五组类型化子配置与 AIOPS_GATEWAY_ROLE 双角色 Profile（ADR-0386）、部署身份不归一化、root-handler 日志修复、localized_copy_language 七端点语言日志、public_openapi 双白名单、routers/ 十三域模块单循环挂载、admin_cli 装配壳与 admin/ 分包、运行时执行器拆分、tdengine 只读代理边界"
 kind: architecture
 relations:
   related:
@@ -43,6 +43,7 @@ code:
     - tests/gateway/test_standard_api_contract.py
     - tests/gateway/test_error_envelope_language.py
     - tests/gateway/test_agent_metrics.py
+    - tests/gateway/test_gateway_role_profiles.py
     - tests/gateway/test_setting_sources.py
 ---
 
@@ -54,13 +55,14 @@ code:
 
 - 隔离检查排第一且仅当 `M2LIVE_ISOLATION_ROOT` 设置时生效；拒绝即退出码 2。ADR-0039：隔离必须是产品启动路径内的闸——一个继承生产 `AIOPS_GATEWAY_DATABASE_FILE` 的试用实例会写穿生产 gateway.db，"业务只读"不等于"无副作用"。
 - `create_gateway_app` 内（`gateway/gateway_api.py`）：校验 → 建 store → `gateway_schema.startup` + `KeyOperations.clean_legacy()`（旧格式误存 token 按数据探测原位剥除——老程序回滚会再写，schema 版本代替不了探测）→ **`recover_interrupted_jobs()` 必须在 serving 之前**（不能放 `__init__`：短寿命 CLI 也开同一个库，会把活任务杀掉）→ resolver/authorizer 装配（集中于 `gateway/dependencies.py` 的 `build_dependencies`），各处注入失败一律 empty/fail-closed，绝不让"可选增强"变成放行。非 HTTP 装配面 `GatewayRuntime.__init__` 同样先过 schema 闸。
-- `GatewayRuntime` 本体只剩线程池、取消登记与共享 store 容器：聊天 QA 执行（Dify/节点两路线）在 `gateway/chat_job_runner.py`，试运行并发闸与范围构造在 `gateway/trial_job_runner.py`，健康/ops-analysis 执行器在 `health/`、`operator/` 包——找执行逻辑不要在 runtime 里翻。
+- `GatewayRuntime` 本体只剩线程池、取消登记与共享 store 容器：聊天 QA 执行（`dify`/`node`/`native` 三引擎）在 `gateway/chat_job_runner.py` 与 `gateway/native_agent_runtime.py`，试运行并发闸与范围构造在 `gateway/trial_job_runner.py`，健康/ops-analysis 执行器在 `health/`、`operator/` 包——找执行逻辑不要在 runtime 里翻。
 
 ## 配置合同
 
 - `gateway/gateway_config.py` (SETTING_SOURCES)：每个字段声明 env 名、是否可读文件、类型、默认——**"一个设置从哪里读"的唯一权威表**。`missing`-only-fallback：文件值仅在进程 env 缺省时补位；`KEY=`（空串）就是一个值；`file=False` 的字段永不读 production.env。显式点名却不存在的配置文件 = 启动失败。
-- `validate()` 最先是 schema 闸：对已存在的 `database_file`/`chat_route_bindings_file` 各跑 `gateway_schema.startup()`——**同版本漂移也拒绝启动**，bindings 独立成文件时受同一份结构合同管；随后委托 `gateway/gateway_config_groups.py` 的五组类型化冻结子配置分段校验（`http`/`knowledge`/`onboarding`/`caller_auth`/`dify`）。半配置对拒绝语义保留在组校验器内：成对出现的 URL+key、互斥通道（`company_jwt_key` XOR `check_token_url`）、source_key 要求至少一条校验通道且 ≥16 字符、bindings/manifest 在启动期全量校验。理由不变：半配置在运维上的表现是"永远 401"，与未配置无法区分，所以挡在启动期。
-- 分组是只读视图不是重写（ADR-0333）：平坦字段与 env 键名 100% 兼容，`http`/`caller_auth`/`dify`/`knowledge`/`onboarding` 只是属性投影；`load_data_sources()` 把 `common.config.Settings` 折进同一棵配置树。改配置仍改平坦字段，不要发明第二套键。
+- `validate()` 最先是 schema 闸：对已存在的 `database_file`/`chat_route_bindings_file` 各跑 `gateway_schema.startup()`——**同版本漂移也拒绝启动**，bindings 独立成文件时受同一份结构合同管；随后委托 `gateway/gateway_config_groups.py` 的五组类型化冻结子配置分段校验（`http`/`knowledge`/`onboarding`/`caller_auth`/`dify`）与 `role_profile`（`GatewayRoleProfile`，ADR-0386）双角色边界校验，全在打开/创建外部路由库之前完成。半配置对拒绝语义保留在组校验器内：成对出现的 URL+key、互斥通道（`company_jwt_key` XOR `check_token_url`）、source_key 要求至少一条校验通道且 ≥16 字符、bindings/manifest 在启动期全量校验。理由不变：半配置在运维上的表现是"永远 401"，与未配置无法区分，所以挡在启动期。
+- **双角色配置 Profile（ADR-0386）**：`AIOPS_GATEWAY_ROLE`（`SETTING_SOURCES["role"]`，`file=True`，默认 `compat`）支持 `compat` / `control-plane` / `customer-edge`，未知值或显式空串在 `validate()` 与 `http.validate()` 启动期 fail-closed 拒启。`compat` 100% 逐字兼容现役部署；`control-plane` 要求显式 `AIOPS_GATEWAY_ENVIRONMENT`、至少一项中心管理面锚点与 `dify_inner_api_*`/`ragflow_embedding_*` 成对自洽，且拒配 `knowledge_delegation_file`；`customer-edge` 要求显式 `AIOPS_GATEWAY_ENVIRONMENT`，启动期强制拒绝全部 25 项中心 Dify/RAGFlow/多环境目录字段，并静态检查进程环境与私有 `production.env` 中不得配置任何外联模型推理 API Key（含 `AIOPS_CODEX_API_KEY_ENV` 与 `AIOPS_PROVIDERS` 间接引用），同时完整放行客户边缘合法鉴权与只读委派配置。
+- 分组是只读视图不是重写（ADR-0333）：平坦字段与 env 键名 100% 兼容，`http`/`caller_auth`/`dify`/`knowledge`/`onboarding` 与 `role_profile` 只是属性投影；`load_data_sources()` 把 `common.config.Settings` 折进同一棵配置树。改配置仍改平坦字段，不要发明第二套键。
 - `deployment_environment.py`：`AIOPS_GATEWAY_ENVIRONMENT` 是部署身份，serve 时必填；只做合法性校验**不做归一化**（`prod.41`/`prod`/`41` 是三个不同身份）；workspace 查寻由部署身份派生环境，绝不从请求取（请求带 env = 400，跨环境查寻才是真正的越权路径）。ADR-0059。
 - `.env.example` 是 SETTING_SOURCES 合同面向运维的复述，逐键对应有测试钉住（镜像测试只收 `AIOPS_GATEWAY_*` 前缀键；`AIOPS_MYSQL_MALL_DATABASE` 这类非前缀键只有文件内断言——置空 = 该环境无商城侧证据）。
 
@@ -74,8 +76,7 @@ code:
 - `admin_cli.py` 只是薄装配壳（ADR-0339）：Typer 根 + `admin/{onboarding,dify,knowledge,maintenance}` 四个子包的 `register()`——**命令名全部未变，变的只是文件布局**：schema/reconcile/consumer-copy 族在 `admin/maintenance.py`，pull-dify/ensure-workspace/ensure-ready 族在 `admin/dify.py`，onboard-tenant/credential 轮换/knowledge 族在 `admin/knowledge.py`，`environment-*` 开通命令族在 `admin/onboarding.py`（语义归 [environment-onboarding](environment-onboarding.mdx)）。特权合同不变：`schema check|migrate --db`（check 只读报告、migrate 先 ensure 再 check）拒绝统一输出 `{"error":"SCHEMA_REFUSED","type":<类名>}`，不外泄可能携带用户 SQL 的原始错误；迁移类命令构造合成 ASSERTED ScopeContext，不走请求身份。
 - `tdengine_proxy.py`：独立部署的只读遥测代理——监听和上游都限回环（`is_loopback_host` 唯一回环规则）、仅 `iot` 库、仅 POST `/rest/sql/iot`、SQL 白名单（`SHOW STABLES`、精确 `GUN_QUERY` 或精确 `COMM_QUERY`——后者读 `charging-pile_comm` 帧、码表受 `COMM_ALLOWED_CODES_SQL` 收口）、≤168h、≤2000 行、无日志。`GUN_COLUMNS` 与 `COMM_*` 列/码常量同 `data/sources.py` 共享一份字节——两个独立部署，漂移会被在线代理拒绝，所以共享不复制。
 
-消费者账务回调接线由`_authorized_consumer_snapshot`区分合同：仅v6 agent回调传
-`include_composition=True`；旧callback默认False，均复用既有主体端点与调用方前后授权。
+消费者账务回调接线由 `_authorized_consumer_snapshot` 统一执行：按 ADR-0383 收敛至 `callback_version == 6`（`include_composition=True`，复用既有主体端点与调用方前后授权，旧 v1–5 回调已退役）。
 字段与图迁移规则见[consumer/consumer-chat](../consumer/consumer-chat.mdx)，无新路由或权限扩张。
 
 环境开通流水线（登记草稿→计划→任务账本→受管安装→登记→验证→发布的阶段合同、
@@ -85,8 +86,8 @@ code:
 ## Canonical anchors
 
 - `src/aiops_diagnostics/gateway_server.py` (serve)
-- `src/aiops_diagnostics/gateway/gateway_config.py` (SETTING_SOURCES, validate, _resolve_source)
-- `src/aiops_diagnostics/gateway/gateway_config_groups.py`（五组类型化子配置）
+- `src/aiops_diagnostics/gateway/gateway_config.py` (SETTING_SOURCES, validate, _resolve_source, role_profile)
+- `src/aiops_diagnostics/gateway/gateway_config_groups.py`（五组类型化子配置 + `GatewayRoleProfile` 双角色边界校验）
 - `src/aiops_diagnostics/gateway/gateway_schema.py` (startup)
 - `src/aiops_diagnostics/gateway/isolation_guard.py` (assert_isolated)
 - `src/aiops_diagnostics/gateway/gateway_api.py` (create_gateway_app 三段挂载骨架)

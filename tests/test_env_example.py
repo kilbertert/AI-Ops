@@ -122,3 +122,13 @@ def test_env_example_mirrors_the_setting_source_table() -> None:
     process_only = {s.env for s in SETTING_SOURCES.values() if not s.file} | derived
     for env, (line,) in key_lines.items():
         assert ("仅进程环境" in line) == (env in process_only), env
+
+
+def test_env_example_documents_dual_role_configuration_profiles() -> None:
+    """ADR-0386：.env.example 必须声明 AIOPS_GATEWAY_ROLE=compat 并按控制面与边缘面分组说明。"""
+    text = _template()
+    active = _active_lines(text)
+
+    assert "AIOPS_GATEWAY_ROLE=compat" in active
+    assert "control-plane" in text and "customer-edge" in text
+    assert "中心控制面" in text and "客户边缘" in text

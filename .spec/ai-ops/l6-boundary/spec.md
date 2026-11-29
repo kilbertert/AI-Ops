@@ -9,6 +9,7 @@ related:
   - src/aiops_diagnostics/gateway_server.py
   - src/aiops_diagnostics/gateway/isolation_guard.py
   - src/aiops_diagnostics/gateway/gateway_config.py
+  - src/aiops_diagnostics/gateway/gateway_config_groups.py
   - src/aiops_diagnostics/gateway/gateway_logging.py
   - src/aiops_diagnostics/admin_cli.py
   - src/aiops_diagnostics/tdengine_proxy.py
@@ -67,3 +68,10 @@ related:
 - **日志配置必须显式**：在这一层出现之前，网关根本没配过 logging——uvicorn 只给自身挂 handler，
   root 停在 WARNING 且无 handler，于是 `aiops.*` 的 INFO 一行都没出去过（实测 0 行）。
   给 root 挂 handler 是这一层的职责，且级别写错即启动失败。
+- **双角色配置 Profile 启动期 Fail-Closed 收敛（ADR-0386）**：`AIOPS_GATEWAY_ROLE` 合法取值固定为
+  `compat`（默认）、`control-plane` 与 `customer-edge`；未知值或显式空串在 `validate()` 启动期立即
+  拒启且不创建缺失的路由数据库。默认 `compat` 与现役部署逐字兼容；`control-plane` 强制显式
+  `AIOPS_GATEWAY_ENVIRONMENT`、至少一项中心管理面锚点与对项自洽，且拒配纯边缘 `knowledge_delegation_file`；
+  `customer-edge` 强制显式 `AIOPS_GATEWAY_ENVIRONMENT` 并 fail-closed 断言零中心 Dify/RAGFlow
+  管理凭据、零多环境管理目录与零外联模型推理 API Key（同时核查进程环境与可读私有 `production.env`，
+  报错仅列违规键名不泄密），完整放行客户边缘合法鉴权与只读委派配置。
