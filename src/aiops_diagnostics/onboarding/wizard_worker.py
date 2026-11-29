@@ -1260,15 +1260,13 @@ def run_pending_wizard_jobs(
     *,
     request: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """在空闲轮询周期认领并执行下一条 V2.1/Day-2 异步向导任务。"""
+    """优先认领并执行下一条 V2.1/Day-2 异步向导任务；空闲周期再同步版本目录至控制面。"""
     root_path = Path(root)
-    with suppress(Exception):
-        sync_release_catalog_to_central(root_path, central_target, request=request)
     claim_resp = request({"wizard_job": "claim"})
-    if not isinstance(claim_resp, dict):
-        return None
-    job = claim_resp.get("job")
+    job = claim_resp.get("job") if isinstance(claim_resp, dict) else None
     if not isinstance(job, dict) or not job.get("job_id"):
+        with suppress(Exception):
+            sync_release_catalog_to_central(root_path, central_target, request=request)
         return None
     action = str(job.get("action") or "")
     if action == "infra_provision":

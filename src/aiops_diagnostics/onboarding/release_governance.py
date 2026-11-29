@@ -40,6 +40,177 @@ _TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _TOOL_INGRESS_REALIP_RE = re.compile(
     r'if\s*\(\s*\$realip_remote_addr\s*!~\s*(?P<q>["\'])\^\((?P<alts>[^"\'\r\n]+)\)\$(?P=q)\s*\)'
 )
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_LEAD_BOLD_RE = re.compile(r"^\*\*(.+?)\*\*")
+_RELEASE_PREP_SUBJECT_RE = re.compile(r"^chore\(release\)\s*:", re.IGNORECASE)
+_CHANGELOG_CATEGORY_MAP: dict[str, str] = {
+    "added": "新增",
+    "changed": "变更",
+    "fixed": "修复",
+    "removed": "移除",
+    "security": "安全",
+    "notes": "注意事项",
+}
+_SUMMARY_PRIORITY_CATEGORIES = ("新增", "变更", "修复", "安全", "移除", "更新")
+
+
+def _join_wrapped_text(base: str, continuation: str) -> str:
+    if not base:
+        return continuation
+    if not continuation:
+        return base
+    sep = "" if (ord(base[-1]) > 127 and ord(continuation[0]) > 127) else " "
+    return f"{base}{sep}{continuation}"
+
+
+def _clean_markdown_links(text: str) -> str:
+    return _MD_LINK_RE.sub(r"\1", text).strip()
+
+
+def _is_release_prep_subject(subject: str) -> bool:
+    return bool(_RELEASE_PREP_SUBJECT_RE.match(str(subject or "").strip()))
+
+
+def _normalize_changelog_sections(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for sec in raw:
+        if not isinstance(sec, dict):
+            continue
+        category = str(sec.get("category") or "").strip() or "更新"
+        raw_items = sec.get("items")
+        if not isinstance(raw_items, list):
+            continue
+        items = [str(item).strip() for item in raw_items if str(item).strip()]
+        if items:
+            out.append({"category": category, "items": items})
+    return out
+
+
+def _derive_summary_from_sections(sections: list[dict[str, Any]], max_len: int = 140) -> str:
+    ordered: list[str] = []
+    for cat in _SUMMARY_PRIORITY_CATEGORIES:
+        for sec in sections:
+            if sec["category"] == cat:
+                ordered.extend(sec["items"])
+    if not ordered:
+        for sec in sections:
+            ordered.extend(sec["items"])
+
+    snippets: list[str] = []
+    seen: set[str] = set()
+    for item in ordered:
+        bold_match = _LEAD_BOLD_RE.match(item)
+        piece = bold_match.group(1) if bold_match else re.split(r"[。；\n]", item, maxsplit=1)[0]
+        cleaned = piece.replace("**", "").replace("`", "").strip(" ：:;-")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            snippets.append(cleaned)
+        if len(snippets) >= 3:
+            break
+    summary = "；".join(snippets)
+    if len(summary) > max_len:
+        summary = summary[: max_len - 1].rstrip(" ；，,:") + "…"
+    return summary
+
+
+def parse_release_notes_section(text: str, version: str) -> dict[str, Any] | None:
+    """从 `RELEASE-NOTES.md` 解析指定 SemVer 版本的面向用户发布说明与结构化分类条目。"""
+    ver = str(version or "").strip().lstrip("v")
+    if not text or not ver:
+        return None
+    heading_re = re.compile(rf"^## \[{re.escape(ver)}\](?:\s+-\s+(?P<date>\d{{4}}-\d{{2}}-\d{{2}}))?\s*$")
+    active_fence: str | None = None
+    in_section = False
+    release_date = ""
+    section_lines: list[str] = []
+
+    for raw_line in text.splitlines():
+        fence_match = _FENCE_RE.match(raw_line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif marker[0] == active_fence[0] and len(marker) >= len(active_fence):
+                active_fence = None
+            if in_section:
+                section_lines.append(raw_line)
+            continue
+        if active_fence is not None:
+            if in_section:
+                section_lines.append(raw_line)
+            continue
+        if not in_section:
+            matched = heading_re.match(raw_line)
+            if matched:
+                in_section = True
+                release_date = str(matched.group("date") or "")
+            continue
+        if raw_line.startswith("## ["):
+            break
+        section_lines.append(raw_line)
+
+    if not in_section:
+        return None
+
+    sections_by_cat: dict[str, list[str]] = {}
+    category_order: list[str] = []
+    current_category = "更新"
+    current_items: list[str] | None = None
+
+    def _ensure_category(cat: str) -> list[str]:
+        if cat not in sections_by_cat:
+            sections_by_cat[cat] = []
+            category_order.append(cat)
+        return sections_by_cat[cat]
+
+    for raw_line in section_lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(">"):
+            continue
+        if stripped.startswith("### "):
+            heading_key = stripped[4:].strip().lower()
+            current_category = _CHANGELOG_CATEGORY_MAP.get(heading_key, stripped[4:].strip() or "更新")
+            current_items = None
+            continue
+        sub_bullet = re.match(r"^\s{2,}[-*]\s+(.+)$", raw_line)
+        if sub_bullet:
+            cleaned = _clean_markdown_links(sub_bullet.group(1))
+            if not cleaned:
+                continue
+            items_list = _ensure_category(current_category)
+            if items_list and items_list[-1].rstrip().endswith(("：", ":")):
+                items_list[-1] = f"{items_list[-1].rstrip()}{cleaned}"
+            else:
+                items_list.append(cleaned)
+            current_items = items_list
+            continue
+        top_bullet = re.match(r"^[-*]\s+(.+)$", raw_line)
+        if top_bullet:
+            cleaned = _clean_markdown_links(top_bullet.group(1))
+            if not cleaned:
+                continue
+            items_list = _ensure_category(current_category)
+            items_list.append(cleaned)
+            current_items = items_list
+            continue
+        if current_items:
+            cleaned = _clean_markdown_links(stripped)
+            if cleaned:
+                current_items[-1] = _join_wrapped_text(current_items[-1], cleaned)
+
+    structured = [
+        {"category": cat, "items": sections_by_cat[cat]} for cat in category_order if sections_by_cat.get(cat)
+    ]
+    if not structured:
+        return None
+    return {
+        "summary": _derive_summary_from_sections(structured),
+        "changelog_sections": structured,
+        "release_date": release_date,
+    }
 
 
 class ReleaseGovernanceRefused(ValueError):
@@ -109,6 +280,7 @@ def save_release_catalog(assets_dir: Path, entries: list[dict[str, Any]]) -> dic
         clean["ingress_routes"] = routes
         clean["ingress_sha256"] = str(clean.get("ingress_sha256") or "")
         clean["tool_ingress_sha256"] = str(clean.get("tool_ingress_sha256") or "")
+        clean["changelog_sections"] = _normalize_changelog_sections(clean.get("changelog_sections"))
         raw_img_ref = str(clean.get("image_ref") or "").strip()
         if raw_img_ref and container_registry.is_valid_image_ref(raw_img_ref):
             reg_host, reg_repo, img_digest = container_registry.validate_image_ref(raw_img_ref)
@@ -128,12 +300,20 @@ def save_release_catalog(assets_dir: Path, entries: list[dict[str, Any]]) -> dic
         sanitized.append(clean)
 
     ensure_private_directory(assets_dir)
+    cat_path = _catalog_path(assets_dir)
+    if cat_path.is_file():
+        try:
+            existing = load_release_catalog(assets_dir)
+            if existing.get("entries") == sanitized and isinstance(existing.get("updated_at"), (int, float)):
+                return {"ok": True, "count": len(sanitized)}
+        except Exception:
+            pass
     payload = {
         "schema": RELEASE_CATALOG_SCHEMA,
         "updated_at": time.time(),
         "entries": sanitized,
     }
-    write_private_text(_catalog_path(assets_dir), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    write_private_text(cat_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return {"ok": True, "count": len(sanitized)}
 
 
@@ -414,7 +594,7 @@ def collect_git_annotated_releases(
     if tag_proc.returncode != 0:
         return []
 
-    releases: list[dict[str, Any]] = []
+    valid_tags: list[tuple[str, str]] = []
     for raw_tag in tag_proc.stdout.splitlines():
         tag = raw_tag.strip()
         if not is_valid_release_tag(tag):
@@ -431,14 +611,58 @@ def collect_git_annotated_releases(
         anc_proc = _git_output(repo_root, "merge-base", "--is-ancestor", revision, "origin/main")
         if anc_proc.returncode != 0:
             continue
+        valid_tags.append((tag, revision))
+        if len(valid_tags) >= limit + 1:
+            break
 
+    main_notes_proc = _git_output(repo_root, "show", "origin/main:RELEASE-NOTES.md")
+    main_notes_text = main_notes_proc.stdout if main_notes_proc.returncode == 0 else ""
+
+    releases: list[dict[str, Any]] = []
+    for idx, (tag, revision) in enumerate(valid_tags[:limit]):
+        version = tag[1:]
         meta_proc = _git_output(repo_root, "log", "-1", "--format=%cI%n%s", revision)
         released_at = ""
-        summary = ""
+        raw_subject = ""
         if meta_proc.returncode == 0:
             lines = meta_proc.stdout.splitlines()
             released_at = lines[0].strip() if len(lines) >= 1 else ""
-            summary = lines[1].strip() if len(lines) >= 2 else ""
+            raw_subject = lines[1].strip() if len(lines) >= 2 else ""
+
+        rev_notes_proc = _git_output(repo_root, "show", f"{revision}:RELEASE-NOTES.md")
+        parsed_notes = (
+            parse_release_notes_section(rev_notes_proc.stdout, version)
+            if rev_notes_proc.returncode == 0
+            else None
+        )
+        if parsed_notes is None and main_notes_text:
+            parsed_notes = parse_release_notes_section(main_notes_text, version)
+
+        if parsed_notes is not None:
+            summary = parsed_notes["summary"]
+            changelog_sections = parsed_notes["changelog_sections"]
+        else:
+            subjects: list[str] = []
+            if idx + 1 < len(valid_tags):
+                prev_rev = valid_tags[idx + 1][1]
+                range_proc = _git_output(
+                    repo_root, "log", "--no-merges", "-n", "15", "--format=%s", f"{prev_rev}..{revision}"
+                )
+                if range_proc.returncode == 0:
+                    subjects = [ln.strip() for ln in range_proc.stdout.splitlines() if ln.strip()]
+            elif raw_subject:
+                subjects = [raw_subject]
+                if _is_release_prep_subject(raw_subject):
+                    parent_proc = _git_output(
+                        repo_root, "log", "--no-merges", "-n", "2", "--format=%s", revision
+                    )
+                    if parent_proc.returncode == 0:
+                        subjects = [ln.strip() for ln in parent_proc.stdout.splitlines() if ln.strip()]
+            non_prep = [s for s in subjects if not _is_release_prep_subject(s)]
+            if non_prep:
+                subjects = non_prep
+            summary = subjects[0] if subjects else raw_subject
+            changelog_sections = [{"category": "版本变更", "items": subjects[:12]}] if subjects else []
 
         routes_proc = _git_output(
             repo_root, "show", f"{revision}:ops/nginx/environment-user-ingress-routes.txt"
@@ -472,7 +696,6 @@ def collect_git_annotated_releases(
             except ValueError:
                 tool_ingress_sha256 = ""
 
-        version = tag[1:]
         img_meta = (image_entries or {}).get(revision) if isinstance(image_entries, dict) else None
         clean_img = container_registry.sanitize_image_descriptor(img_meta) if img_meta else None
         releases.append(
@@ -484,6 +707,7 @@ def collect_git_annotated_releases(
                 "full_version": f"{version}+{revision[:12]}",
                 "released_at": released_at,
                 "summary": summary,
+                "changelog_sections": changelog_sections,
                 "ingress_routes": ingress_routes,
                 "ingress_sha256": ingress_sha256,
                 "tool_ingress_sha256": tool_ingress_sha256,
@@ -495,8 +719,6 @@ def collect_git_annotated_releases(
                 "distribution_mode": "oci" if clean_img else "unbuilt",
             }
         )
-        if len(releases) >= limit:
-            break
     return releases
 
 
@@ -578,6 +800,7 @@ def build_release_overview(
                 "full_version": entry.get("full_version") or f"{entry['version']}+{rev[:12]}",
                 "released_at": entry.get("released_at") or "",
                 "summary": entry.get("summary") or "",
+                "changelog_sections": _normalize_changelog_sections(entry.get("changelog_sections")),
                 "ingress_routes": list(entry.get("ingress_routes") or []),
                 "ingress_diff": diff,
                 "tool_ingress_sha256": target_tool_sha,
@@ -596,8 +819,14 @@ def build_release_overview(
     history = wizard_jobs.list_jobs_for_environment(
         registry_path,
         env,
-        actions=("release_probe", "environment_upgrade", "environment_rollback"),
-        limit=10,
+        actions=(
+            "infra_provision",
+            "publish_environment",
+            "release_probe",
+            "environment_upgrade",
+            "environment_rollback",
+        ),
+        limit=20,
     )
 
     return {
