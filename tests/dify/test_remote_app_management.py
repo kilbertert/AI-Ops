@@ -1,7 +1,8 @@
-"""单控制面跨环境 Dify 工作区、远端受管发布与退役旧开通顶栏测试（ADR-0372）。"""
+"""单控制面跨环境 Dify 工作区、远端受管发布与退役旧开通顶栏测试（ADR-0372 / ADR-0380）。"""
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import sqlite3
@@ -14,8 +15,8 @@ from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore, SetupConflict
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.gateway import gateway_schema
+from aiops_diagnostics.onboarding import app_bundle, remote_app_management, self_service_identity
 from aiops_diagnostics.onboarding import registry as env_registry
-from aiops_diagnostics.onboarding import remote_app_management, self_service_identity
 from aiops_diagnostics.onboarding.managed_apps import SelfService, draft_fingerprint
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
 
@@ -29,6 +30,14 @@ def _load_host_agent():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _exec_bundle(seeded: dict, subcmd: str, payload: dict) -> dict:
+    return app_bundle.execute_app_bundle(
+        {"schema": app_bundle.APP_BUNDLE_SCHEMA, "subcmd": subcmd, "payload": payload},
+        etc_root=seeded["etc_root"],
+        var_root=seeded["var_root"],
+    )
 
 
 def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
@@ -184,20 +193,19 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
     }
 
 
-def test_host_release_agent_app_lifecycle_commands(tmp_path: Path, monkeypatch) -> None:
-    """客户机 host_release_agent 5 条 SQLite 子命令：读态、乐观锁发布、历史版本、撤回/恢复与知识授权。"""
-    agent = _load_host_agent()
+def test_app_bundle_lifecycle_commands(tmp_path: Path) -> None:
+    """容器内 app_bundle 5 条标准 Store 子命令：读态、乐观锁发布、历史版本、撤回/恢复与知识授权。"""
     seeded = _seed_remote_host_dirs(tmp_path)
-    monkeypatch.setattr(agent, "ETC_BASE", seeded["etc_root"])
-    monkeypatch.setattr(agent, "VAR_BASE", seeded["var_root"])
 
-    st = agent.cmd_app_state(
+    st = _exec_bundle(
+        seeded,
+        "app-state",
         {
             "environment": seeded["env"],
             "tenant_id": seeded["tenant_id"],
             "app_id": seeded["op_app_id"],
             "entry": "operator",
-        }
+        },
     )
     assert st["ok"] is True
     assert st["route"]["agent_version_no"] == 1
@@ -205,7 +213,9 @@ def test_host_release_agent_app_lifecycle_commands(tmp_path: Path, monkeypatch) 
     assert st["granted_knowledge_base_ids"] == [seeded["kb_id"]]
 
     # 乐观锁冲突拒绝
-    conflict = agent.cmd_app_publish(
+    conflict = _exec_bundle(
+        seeded,
+        "app-publish",
         {
             "environment": seeded["env"],
             "tenant_id": seeded["tenant_id"],
@@ -216,13 +226,15 @@ def test_host_release_agent_app_lifecycle_commands(tmp_path: Path, monkeypatch) 
             "expected_revision": 99,
             "actor": "admin-1",
             "snapshot": {"node_manifest": json.dumps({"system_messages": ["新提示词"], "tools": []})},
-        }
+        },
     )
     assert conflict["ok"] is False
     assert conflict["conflict"] == "SETUP_ROUTE_CHANGED"
 
     # 正常发布 V2
-    pub = agent.cmd_app_publish(
+    pub = _exec_bundle(
+        seeded,
+        "app-publish",
         {
             "environment": seeded["env"],
             "tenant_id": seeded["tenant_id"],
@@ -235,24 +247,28 @@ def test_host_release_agent_app_lifecycle_commands(tmp_path: Path, monkeypatch) 
             "snapshot": {
                 "node_manifest": json.dumps({"system_messages": ["定制后的捷佳管家提示词"], "tools": []})
             },
-        }
+        },
     )
     assert pub["ok"] is True
     assert pub["version_no"] == 2
     assert pub["revision"] == 2
 
-    vers = agent.cmd_app_versions(
+    vers = _exec_bundle(
+        seeded,
+        "app-versions",
         {
             "environment": seeded["env"],
             "tenant_id": seeded["tenant_id"],
             "app_id": seeded["op_app_id"],
             "entry": "operator",
-        }
+        },
     )
     assert vers["versions"] == [2, 1]
 
     # 撤回 + 恢复 V1
-    retracted = agent.cmd_app_change_version(
+    retracted = _exec_bundle(
+        seeded,
+        "app-change-version",
         {
             "environment": seeded["env"],
             "tenant_id": seeded["tenant_id"],
@@ -262,13 +278,15 @@ def test_host_release_agent_app_lifecycle_commands(tmp_path: Path, monkeypatch) 
             "expected_revision": 2,
             "version_no": None,
             "actor": "admin-1",
-        }
+        },
     )
     assert retracted["ok"] is True
     assert retracted["state"] == "retracted"
     assert retracted["revision"] == 3
 
-    restored = agent.cmd_app_change_version(
+    restored = _exec_bundle(
+        seeded,
+        "app-change-version",
         {
             "environment": seeded["env"],
             "tenant_id": seeded["tenant_id"],
@@ -278,7 +296,7 @@ def test_host_release_agent_app_lifecycle_commands(tmp_path: Path, monkeypatch) 
             "expected_revision": 3,
             "version_no": 1,
             "actor": "admin-1",
-        }
+        },
     )
     assert restored["ok"] is True
     assert restored["state"] == "active"
@@ -286,33 +304,59 @@ def test_host_release_agent_app_lifecycle_commands(tmp_path: Path, monkeypatch) 
     assert restored["revision"] == 4
 
     # 知识库授权撤销与恢复
-    revoked = agent.cmd_app_knowledge_grant(
+    revoked = _exec_bundle(
+        seeded,
+        "app-knowledge-grant",
         {
             "environment": seeded["env"],
             "tenant_id": seeded["tenant_id"],
             "knowledge_base_id": seeded["kb_id"],
             "allowed": False,
             "actor": "admin-1",
-        }
+        },
     )
     assert revoked == {"ok": True, "id": seeded["kb_id"], "allowed": False}
-    st_after = agent.cmd_app_state(
+    st_after = _exec_bundle(
+        seeded,
+        "app-state",
         {
             "environment": seeded["env"],
             "tenant_id": seeded["tenant_id"],
             "app_id": seeded["con_app_id"],
             "entry": "consumer",
-        }
+        },
     )
     assert st_after["granted_knowledge_base_ids"] == []
 
 
+def test_host_release_agent_has_no_sqlite_or_app_commands() -> None:
+    """host_release_agent.py 回归纯宿主机容器/Nginx 执行器，严禁导入 sqlite3 或包含 cmd_app_*（ADR-0380）。"""
+    source = AGENT_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert "sqlite3" not in imported
+    assert "cmd_app_" not in source
+    assert "_open_gateway_db" not in source
+    assert "_drop_to_owner" not in source
+    agent = _load_host_agent()
+    assert set(agent._COMMANDS) == {
+        "probe",
+        "pull-verify",
+        "sync-nginx",
+        "switch",
+        "rollback",
+        "cold-install",
+    }
+
+
 def test_cross_env_workspace_and_remote_publish_isolation(tmp_path: Path, monkeypatch) -> None:
     """仅控制面显式 managers 可跨环境进入 jiejia 工作区并发布；普通租户账号严格拒绝。"""
-    agent = _load_host_agent()
     seeded = _seed_remote_host_dirs(tmp_path)
-    monkeypatch.setattr(agent, "ETC_BASE", seeded["etc_root"])
-    monkeypatch.setattr(agent, "VAR_BASE", seeded["var_root"])
 
     ctrl_db = tmp_path / "ctrl" / "gateway.db"
     ctrl_db.parent.mkdir(parents=True)
@@ -380,7 +424,7 @@ def test_cross_env_workspace_and_remote_publish_isolation(tmp_path: Path, monkey
 
     def fake_runner(env: str, subcmd: str, payload: dict):
         assert env == "jiejia"
-        return agent._COMMANDS[subcmd](payload)
+        return _exec_bundle(seeded, subcmd, payload)
 
     context = SimpleNamespace(
         settings=settings,
@@ -759,8 +803,10 @@ def test_node_all_targets_ignores_remote_environment_operator_apps(
     assert [t.app_id for t in loaded] == ["137cc417-f068-43c2-9d4a-43ebd254ea01"]
 
 
-def test_run_remote_app_command_shell_quotes_json_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SSH 远端命令由远端 sh 解析，JSON payload 必须整体 shlex.quote 防止按空格拆参。"""
+def test_run_remote_app_command_passes_bundle_over_docker_exec_stdin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SSH 远端经 docker exec -i 在容器内执行 environment-app-bundle，JSON 通过 stdin 透传（ADR-0380）。"""
     import shlex
     import subprocess
 
@@ -774,20 +820,29 @@ def test_run_remote_app_command_shell_quotes_json_payload(monkeypatch: pytest.Mo
 
     def _fake_ssh(conn_info, remote_args, *, stdin_text=None, timeout=30.0):
         captured["remote_args"] = remote_args
-        captured["stdin_len"] = len(stdin_text or "")
+        captured["stdin_text"] = stdin_text or ""
         return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout='{"ok": true}\n', stderr="")
 
     monkeypatch.setattr(remote_app_management.host_enrollment, "run_pinned_ssh", _fake_ssh)
     ctx = SimpleNamespace(
         settings=SimpleNamespace(environment_management_registry_file="/tmp/reg.json", environment="41")
     )
-    out = remote_app_management.run_remote_app_command(
-        ctx, "jiejia", "app-state", {"environment": "jiejia", "prompt": "含 空格 与 '引号'"}
-    )
+    payload = {"environment": "jiejia", "prompt": "含 空格 与 '引号'"}
+    out = remote_app_management.run_remote_app_command(ctx, "jiejia", "app-state", payload)
     assert out == {"ok": True}
-    assert captured["stdin_len"] > 1000
     args = captured["remote_args"]
     assert isinstance(args, list) and len(args) == 1
     parsed = shlex.split(args[0])
-    assert parsed[:3] == ["python3", "-", "app-state"]
-    assert json.loads(parsed[3]) == {"environment": "jiejia", "prompt": "含 空格 与 '引号'"}
+    assert parsed == [
+        "docker",
+        "exec",
+        "-i",
+        "aiops-access-jiejia",
+        "/opt/aiops/venv/bin/aiops-admin",
+        "environment-app-bundle",
+    ]
+    assert json.loads(str(captured["stdin_text"])) == {
+        "schema": app_bundle.APP_BUNDLE_SCHEMA,
+        "subcmd": "app-state",
+        "payload": payload,
+    }

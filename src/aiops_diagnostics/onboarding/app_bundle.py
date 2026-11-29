@@ -1,0 +1,558 @@
+"""容器内跨环境受管应用标准 Store 批处理执行器（ADR-0380）。
+
+设计目标：
+1. 彻底取代原宿主机 `host_release_agent.py` 跨进程降权裸写客户机 SQLite 的双轨实现；
+2. 由控制面经钉扎 SSH 触发客户机运行中容器内的 `aiops-admin environment-app-bundle`，
+   通过有界 stdin JSON 传递冻结快照并复用标准 Store 契约：
+   - `AgentStore` / `AgentConfig`（`agents`、`agent_versions`）
+   - `ChatRouteBindingStore`（`chat_route_bindings` 乐观锁发布/撤回/恢复）
+   - `SelfServiceStore`（经 `aiops_diagnostics.dify` 公开门面导入，`operator_apps`）
+   - `KnowledgeGrants`（`consumer_knowledge_grants`）
+   - `AgentRunStore` / `DifyRunStore`（渠道观测证据）
+3. 写入前强制校验目标 `gateway.db` 已存在并执行 `gateway_schema.ensure(db_path)`，
+   消除跨 Schema 版本盲写风险，且保持返回字段与原 `cmd_app_*` 100% 兼容。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from aiops_diagnostics.common.private_files import write_private_text
+from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
+from aiops_diagnostics.dify import (
+    SCENARIO_CONSUMER,
+    SCENARIO_OPERATOR,
+    DifyRunStore,
+    SelfServiceStore,
+    SetupConflict,
+)
+from aiops_diagnostics.execution.agent_runs import AgentRunStore
+from aiops_diagnostics.execution.chat_route_bindings import (
+    ENGINE_DIFY,
+    ENGINE_NODE,
+    ChatRouteBindingStore,
+    RouteBindingError,
+)
+from aiops_diagnostics.gateway import gateway_schema
+from aiops_diagnostics.publication.agent_lifecycle import (
+    Agent,
+    AgentConfig,
+    AgentConflict,
+    AgentNotFound,
+    AgentStore,
+)
+
+APP_BUNDLE_SCHEMA = "aiops-app-bundle/1"
+MAX_BUNDLE_BYTES = 512 * 1024
+
+SUPPORTED_SUBCMDS = frozenset(
+    {
+        "app-state",
+        "app-publish",
+        "app-versions",
+        "app-change-version",
+        "app-knowledge-grant",
+    }
+)
+
+_ENV_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?$")
+_APP_ID_RE = re.compile(r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$")
+_SCENARIO_BY_ENTRY: dict[str, str] = {
+    "operator": SCENARIO_OPERATOR,
+    "consumer": SCENARIO_CONSUMER,
+}
+
+
+class AppBundleError(ValueError):
+    """容器内受管应用 bundle 契约校验或前置条件拒绝异常（消息为稳定错误码）。"""
+
+
+def validate_environment(environment: Any) -> str:
+    if not isinstance(environment, str) or not _ENV_RE.fullmatch(environment):
+        raise AppBundleError("INVALID_ENVIRONMENT")
+    return environment
+
+
+def validate_app_id(app_id: Any, *, error_code: str = "INVALID_APP_ID") -> str:
+    if not isinstance(app_id, str) or not _APP_ID_RE.fullmatch(app_id):
+        raise AppBundleError(error_code)
+    return app_id
+
+
+def _require_entry(entry: Any, *, error_code: str) -> tuple[str, str]:
+    if not isinstance(entry, str) or entry not in _SCENARIO_BY_ENTRY:
+        raise AppBundleError(error_code)
+    return entry, _SCENARIO_BY_ENTRY[entry]
+
+
+def _require_str(payload: dict[str, Any], key: str, *, error_code: str, allow_empty: bool = False) -> str:
+    raw = payload.get(key)
+    if raw is None:
+        if allow_empty:
+            return ""
+        raise AppBundleError(error_code)
+    if not isinstance(raw, str):
+        raise AppBundleError(error_code)
+    if not allow_empty and not raw:
+        raise AppBundleError(error_code)
+    return raw
+
+
+def _require_int(value: Any, *, error_code: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AppBundleError(error_code)
+    return value
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _resolve_gateway_db(var_root: Path, env: str) -> Path:
+    db_path = var_root / f"aiops-access-{env}" / "gateway" / "gateway.db"
+    if not db_path.is_file():
+        raise AppBundleError("GATEWAY_DB_MISSING")
+    gateway_schema.ensure(db_path)
+    return db_path
+
+
+def _str_tuple(raw: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(item) for item in raw)
+    return fallback
+
+
+def _build_agent_config(
+    entry: str,
+    raw: Any,
+    *,
+    existing: AgentConfig | None = None,
+) -> AgentConfig:
+    data = raw if isinstance(raw, dict) else {}
+    default_type = "operations" if entry == "operator" else "customer"
+    default_contract = "diagnosis-v1" if entry == "operator" else "blocks-v1"
+    default_model = (existing.model if existing and existing.model else "") or "deepseek-v4-1-flash-261017"
+    raw_prompt = data.get("prompt", existing.prompt if existing else "")
+    raw_opening = data.get("opening_statement", existing.opening_statement if existing else "")
+    return AgentConfig(
+        agent_type=str(data.get("agent_type") or (existing.agent_type if existing else "") or default_type),
+        prompt="" if raw_prompt is None else str(raw_prompt),
+        knowledge_base_ids=_str_tuple(
+            data.get("knowledge_base_ids"),
+            existing.knowledge_base_ids if existing else (),
+        ),
+        model=str(data.get("model") or default_model),
+        output_contract=str(
+            data.get("output_contract") or (existing.output_contract if existing else "") or default_contract
+        ),
+        opening_questions=_str_tuple(
+            data.get("opening_questions"),
+            existing.opening_questions if existing else (),
+        ),
+        quick_commands=_str_tuple(
+            data.get("quick_commands"),
+            existing.quick_commands if existing else (),
+        ),
+        opening_statement="" if raw_opening is None else str(raw_opening),
+        suggested_questions=_str_tuple(
+            data.get("suggested_questions"),
+            existing.suggested_questions if existing else (),
+        ),
+        allowed_tools=_str_tuple(
+            data.get("allowed_tools"),
+            existing.allowed_tools if existing else (),
+        ),
+    )
+
+
+def _parse_targets(raw: Any, *, error_code: str) -> dict[str, Any]:
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise AppBundleError(error_code) from exc
+        if isinstance(parsed, dict):
+            return parsed
+    raise AppBundleError(error_code)
+
+
+def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
+    env = validate_environment(payload.get("environment"))
+    tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_QUERY")
+    app_id = validate_app_id(payload.get("app_id"), error_code="INVALID_APP_QUERY")
+    entry, scenario = _require_entry(payload.get("entry"), error_code="INVALID_APP_QUERY")
+
+    runtime_dir = etc_root / f"aiops-access-{env}" / "runtime"
+    op_manifest = _read_json_dict(runtime_dir / "operator-manifest.json") if entry == "operator" else {}
+    consumer_targets = _read_json_dict(runtime_dir / "consumer-targets.json") if entry == "consumer" else {}
+
+    db_path = _resolve_gateway_db(var_root, env)
+    self_service = SelfServiceStore(db_path)
+    routes = ChatRouteBindingStore(db_path)
+    agents = AgentStore(db_path)
+    grants = KnowledgeGrants(db_path)
+
+    app_row = self_service.app(app_id)
+    route_binding = routes.get(env, tenant_id, entry, scenario)
+    snapshot: dict[str, Any] | None = None
+    if route_binding is not None:
+        with contextlib.suppress(AgentNotFound):
+            snapshot = agents.version(
+                route_binding.agent_id, tenant_id, route_binding.agent_version_no
+            ).snapshot
+
+    granted_ids = sorted(grants.granted(tenant_id, env))
+    observed = False
+    try:
+        if entry == "operator":
+            observed = AgentRunStore(db_path).has_succeeded_for_tenant(tenant_id)
+        else:
+            observed = DifyRunStore(db_path).has_succeeded_for_tenant(tenant_id)
+    except Exception:  # noqa: BLE001 - fail-closed：观测表不可读按未接入处理
+        observed = False
+
+    return {
+        "ok": True,
+        "environment": env,
+        "app": app_row,
+        "route": asdict(route_binding) if route_binding is not None else None,
+        "snapshot": snapshot,
+        "granted_knowledge_base_ids": granted_ids,
+        "operator_manifest_template": op_manifest,
+        "consumer_targets": consumer_targets,
+        "channel_observed": observed,
+    }
+
+
+def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
+    _ = etc_root
+    env = validate_environment(payload.get("environment"))
+    tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_PUBLISH")
+    app_id = validate_app_id(payload.get("app_id"), error_code="INVALID_APP_PUBLISH")
+    workspace_id = _require_str(payload, "workspace_id", error_code="INVALID_APP_PUBLISH", allow_empty=True)
+    entry, scenario = _require_entry(payload.get("entry"), error_code="INVALID_APP_PUBLISH")
+    agent_name = _require_str(payload, "agent_name", error_code="INVALID_APP_PUBLISH")
+    expected_revision = _require_int(payload.get("expected_revision"), error_code="INVALID_APP_PUBLISH")
+    actor = _require_str(payload, "actor", error_code="INVALID_APP_PUBLISH", allow_empty=True) or (
+        "control-plane"
+    )
+    snapshot = payload.get("snapshot")
+    if not isinstance(snapshot, dict) or expected_revision < 0:
+        raise AppBundleError("INVALID_APP_PUBLISH")
+    workflow_id = _require_str(payload, "workflow_id", error_code="INVALID_APP_PUBLISH", allow_empty=True)
+    key_content = _require_str(payload, "key_content", error_code="INVALID_APP_PUBLISH", allow_empty=True)
+    targets = _parse_targets(payload.get("targets_json"), error_code="INVALID_APP_PUBLISH")
+
+    engine = ENGINE_NODE if entry == "operator" else ENGINE_DIFY
+    node_config_file = f"/etc/aiops-access-{env}/runtime/agent-runs.json" if entry == "operator" else ""
+    key_path = var_root / f"aiops-access-{env}" / "keys" / f"{app_id}.key"
+    workflow_key_ref = str(key_path) if entry == "consumer" else ""
+
+    db_path = _resolve_gateway_db(var_root, env)
+    self_service = SelfServiceStore(db_path)
+    routes = ChatRouteBindingStore(db_path)
+    agents = AgentStore(db_path)
+
+    existing_app = self_service.app(app_id)
+    if existing_app is not None and (
+        existing_app["tenant_id"] != tenant_id or existing_app["entry"] != entry
+    ):
+        return {"ok": False, "conflict": "SETUP_APP_CONFLICT"}
+
+    route_row = routes.get(env, tenant_id, entry, scenario)
+    current_rev = route_row.revision if route_row is not None else 0
+    if current_rev != expected_revision:
+        return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": current_rev}
+
+    if key_content and entry == "consumer":
+        write_private_text(key_path, key_content.strip() + "\n")
+
+    agent: Agent | None = None
+    if route_row is not None and route_row.app_id == app_id:
+        with contextlib.suppress(AgentNotFound):
+            agent = agents.get(route_row.agent_id, tenant_id)
+    if agent is None:
+        agent = next((item for item in agents.list(tenant_id) if item.name == agent_name), None)
+
+    try:
+        if agent is None:
+            agent_cfg = _build_agent_config(entry, payload.get("agent_config"))
+            agent = agents.create(
+                tenant_id,
+                agent_name,
+                f"Remote published {entry} agent",
+                agent_cfg,
+                actor,
+            )
+        else:
+            agent_cfg = _build_agent_config(entry, payload.get("agent_config"), existing=agent.config)
+            if agent.status == "published":
+                agent = agents.fork_draft(agent.agent_id, tenant_id, agent.revision)
+            elif agent.status != "draft":
+                return {"ok": False, "refused": "SETUP_AGENT_DISABLED"}
+            agent = agents.update(
+                agent.agent_id,
+                tenant_id,
+                agent.revision,
+                name=agent.name,
+                description=agent.description,
+                config=agent_cfg,
+            )
+
+        snap_payload = {
+            **snapshot,
+            "app_id": app_id,
+            "workspace_id": workspace_id,
+            "workflow_id": workflow_id,
+        }
+        version = agents.publish(agent.agent_id, tenant_id, agent.revision, snap_payload, actor)
+    except AgentConflict:
+        latest = routes.get(env, tenant_id, entry, scenario)
+        return {
+            "ok": False,
+            "conflict": "SETUP_ROUTE_CHANGED",
+            "current_revision": latest.revision if latest is not None else 0,
+        }
+
+    try:
+        updated_route = routes.publish(
+            environment=env,
+            tenant_id=tenant_id,
+            entry=entry,
+            scenario=scenario,
+            engine=engine,
+            agent_id=agent.agent_id,
+            agent_version_no=version.version_no,
+            app_id=app_id,
+            workflow_id=workflow_id,
+            workflow_key_ref=workflow_key_ref,
+            node_config_file=node_config_file,
+            expected_revision=expected_revision,
+            updated_by=actor,
+        )
+    except RouteBindingError as exc:
+        if exc.code == "ROUTE_BINDING_CONFLICT":
+            latest = routes.get(env, tenant_id, entry, scenario)
+            return {
+                "ok": False,
+                "conflict": "SETUP_ROUTE_CHANGED",
+                "current_revision": latest.revision if latest is not None else 0,
+            }
+        raise AppBundleError(exc.code) from exc
+
+    try:
+        self_service.register(
+            app_id=app_id,
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            agent_name=agent_name,
+            profile_id=f"operator-{env}" if entry == "operator" else "",
+            actor=actor,
+            entry=entry,
+            scenario=scenario,
+            environment=env,
+            targets=targets,
+        )
+    except SetupConflict as exc:
+        return {"ok": False, "conflict": str(exc)}
+
+    return {
+        "ok": True,
+        "version_no": version.version_no,
+        "revision": updated_route.revision,
+        "action": "published",
+        "app_id": app_id,
+        "agent_id": agent.agent_id,
+    }
+
+
+def _handle_app_versions(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
+    _ = etc_root
+    env = validate_environment(payload.get("environment"))
+    tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_VERSIONS")
+    app_id = validate_app_id(payload.get("app_id"), error_code="INVALID_APP_VERSIONS")
+    entry, scenario = _require_entry(payload.get("entry"), error_code="INVALID_APP_VERSIONS")
+    agent_name = _require_str(payload, "agent_name", error_code="INVALID_APP_VERSIONS", allow_empty=True)
+
+    db_path = _resolve_gateway_db(var_root, env)
+    routes = ChatRouteBindingStore(db_path)
+    agents = AgentStore(db_path)
+    self_service = SelfServiceStore(db_path)
+
+    route_row = routes.get(env, tenant_id, entry, scenario)
+    agent_id = route_row.agent_id if (route_row is not None and route_row.app_id == app_id) else ""
+    if not agent_id and agent_name:
+        found = next((item for item in agents.list(tenant_id) if item.name == agent_name), None)
+        if found is not None:
+            agent_id = found.agent_id
+    if not agent_id:
+        return {"ok": True, "versions": []}
+
+    with self_service.connection(write=False) as conn:
+        rows = conn.execute(
+            "SELECT version_no, snapshot_json FROM agent_versions "
+            "WHERE agent_id = ? AND tenant_id = ? ORDER BY version_no DESC",
+            (agent_id, tenant_id),
+        ).fetchall()
+    versions = [
+        int(row["version_no"])
+        for row in rows
+        if row["snapshot_json"] and json.loads(row["snapshot_json"]).get("app_id") == app_id
+    ]
+    return {"ok": True, "versions": versions}
+
+
+def _handle_app_change_version(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
+    _ = etc_root
+    env = validate_environment(payload.get("environment"))
+    tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_VERSION_CHANGE")
+    app_id = validate_app_id(payload.get("app_id"), error_code="INVALID_APP_VERSION_CHANGE")
+    workspace_id = _require_str(
+        payload, "workspace_id", error_code="INVALID_APP_VERSION_CHANGE", allow_empty=True
+    )
+    entry, scenario = _require_entry(payload.get("entry"), error_code="INVALID_APP_VERSION_CHANGE")
+    expected_revision = _require_int(
+        payload.get("expected_revision"), error_code="INVALID_APP_VERSION_CHANGE"
+    )
+    version_no = payload.get("version_no")
+    actor = _require_str(payload, "actor", error_code="INVALID_APP_VERSION_CHANGE", allow_empty=True) or (
+        "control-plane"
+    )
+
+    db_path = _resolve_gateway_db(var_root, env)
+    routes = ChatRouteBindingStore(db_path)
+    agents = AgentStore(db_path)
+
+    current = routes.get(env, tenant_id, entry, scenario)
+    if current is None or current.app_id != app_id or current.revision != expected_revision:
+        return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+
+    if version_no is None:
+        try:
+            retracted = routes.retract(
+                environment=env,
+                tenant_id=tenant_id,
+                entry=entry,
+                scenario=scenario,
+                expected_revision=expected_revision,
+                updated_by=actor,
+            )
+        except RouteBindingError as exc:
+            if exc.code in {"ROUTE_BINDING_CONFLICT", "ROUTE_BINDING_MISSING"}:
+                return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+            raise AppBundleError(exc.code) from exc
+        return {
+            "ok": True,
+            "app_id": app_id,
+            "entry": entry,
+            "revision": retracted.revision,
+            "state": retracted.state,
+            "action": "retracted",
+            "version_no": retracted.agent_version_no,
+        }
+
+    target_ver = _require_int(version_no, error_code="INVALID_APP_VERSION_CHANGE")
+    try:
+        snap = agents.version(current.agent_id, tenant_id, target_ver).snapshot
+    except AgentNotFound:
+        return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+    if not isinstance(snap, dict):
+        return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+    if snap.get("app_id") != app_id or (
+        snap.get("workspace_id") and snap.get("workspace_id") != workspace_id
+    ):
+        return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+
+    workflow_id = str(snap.get("workflow_id") or current.workflow_id or "")
+    try:
+        restored = routes.publish(
+            environment=env,
+            tenant_id=tenant_id,
+            entry=entry,
+            scenario=scenario,
+            engine=current.engine,
+            agent_id=current.agent_id,
+            agent_version_no=target_ver,
+            app_id=current.app_id,
+            workflow_id=workflow_id,
+            workflow_key_ref=current.workflow_key_ref,
+            node_config_file=current.node_config_file,
+            expected_revision=expected_revision,
+            updated_by=actor,
+        )
+    except RouteBindingError as exc:
+        if exc.code == "ROUTE_BINDING_CONFLICT":
+            return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+        raise AppBundleError(exc.code) from exc
+
+    return {
+        "ok": True,
+        "app_id": app_id,
+        "entry": entry,
+        "revision": restored.revision,
+        "state": restored.state,
+        "action": "restored",
+        "version_no": target_ver,
+    }
+
+
+def _handle_app_knowledge_grant(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
+    _ = etc_root
+    env = validate_environment(payload.get("environment"))
+    tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_KNOWLEDGE_GRANT")
+    kb_id = _require_str(payload, "knowledge_base_id", error_code="INVALID_KNOWLEDGE_GRANT")
+    allowed_raw = payload.get("allowed")
+    if not isinstance(allowed_raw, bool):
+        raise AppBundleError("INVALID_KNOWLEDGE_GRANT")
+    actor = _require_str(payload, "actor", error_code="INVALID_KNOWLEDGE_GRANT", allow_empty=True) or (
+        "control-plane"
+    )
+
+    db_path = _resolve_gateway_db(var_root, env)
+    grants = KnowledgeGrants(db_path)
+    if allowed_raw:
+        grants.grant(tenant_id, env, kb_id, actor)
+    else:
+        grants.revoke(tenant_id, env, kb_id)
+    return {"ok": True, "id": kb_id, "allowed": allowed_raw}
+
+
+_HANDLERS = {
+    "app-state": _handle_app_state,
+    "app-publish": _handle_app_publish,
+    "app-versions": _handle_app_versions,
+    "app-change-version": _handle_app_change_version,
+    "app-knowledge-grant": _handle_app_knowledge_grant,
+}
+
+
+def execute_app_bundle(
+    bundle: dict[str, Any],
+    *,
+    etc_root: Path = Path("/etc"),
+    var_root: Path = Path("/var/lib"),
+) -> dict[str, Any]:
+    """统一执行容器内跨环境受管应用 bundle 命令，返回 100% 兼容的结构化结果字典。"""
+    if not isinstance(bundle, dict):
+        raise AppBundleError("INVALID_APP_BUNDLE")
+    if bundle.get("schema") != APP_BUNDLE_SCHEMA:
+        raise AppBundleError("UNSUPPORTED_BUNDLE_SCHEMA")
+    subcmd = bundle.get("subcmd")
+    if not isinstance(subcmd, str) or subcmd not in SUPPORTED_SUBCMDS:
+        raise AppBundleError("UNSUPPORTED_BUNDLE_SUBCMD")
+    payload = bundle.get("payload")
+    if not isinstance(payload, dict):
+        raise AppBundleError("INVALID_BUNDLE_PAYLOAD")
+    return _HANDLERS[subcmd](payload, etc_root=Path(etc_root), var_root=Path(var_root))

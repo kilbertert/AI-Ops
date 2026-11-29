@@ -1,11 +1,13 @@
-"""单控制面（41）跨环境受管应用代理引擎（ADR-0372）。
+"""单控制面（41）跨环境受管应用代理引擎（ADR-0372 / ADR-0380）。
 
 设计原则：
 1. 客户机 `/var/lib/aiops-access-<env>/gateway/gateway.db` 是远端环境运行路由与历史版本的唯一真相源；
    控制面不在本地再存一份会漂移的镜像路由。
 2. Dify 管理员私钥、DSL 导出校验、模型/工具白名单编译、工作流发布均留在 41 控制面完成，
-   绝不向客户机扩散 Dify 私钥；客户机仅经已钉扎 SSH 运行 `host_release_agent.py` 写入已冻结快照。
-3. 客户机写入前降权至 `gateway.db` 真实属主 UID/GID，并按 `chat_route_bindings.revision` 做乐观锁校验，
+   绝不向客户机扩散 Dify 私钥；客户机仅经已钉扎 SSH 在运行中容器内调用
+   `aiops-admin environment-app-bundle`（stdin 传入有界 JSON bundle）写入已冻结快照。
+3. 容器内以服务自身 UID/GID 复用标准 Store 契约（`AgentStore`/`ChatRouteBindingStore`/
+   `SelfServiceStore`/`KnowledgeGrants`）并按 `chat_route_bindings.revision` 做乐观锁校验，
    写入后客户机 Gateway 每次请求热读 SQLite，无需重启容器。
 """
 
@@ -37,14 +39,20 @@ from aiops_diagnostics.dify import (
 )
 from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
-from aiops_diagnostics.onboarding import host_enrollment
+from aiops_diagnostics.onboarding import app_bundle, host_enrollment
 from aiops_diagnostics.onboarding import self_service_identity as auth
 
-_AGENT_SCRIPT_PATH = Path(__file__).resolve().parent / "host_release_agent.py"
 
-
-def _host_agent_source() -> str:
-    return _AGENT_SCRIPT_PATH.read_text(encoding="utf-8")
+def _is_upgrade_required_error(stderr: str, stdout: str = "") -> bool:
+    combined = f"{stderr}\n{stdout}"
+    if "UNSUPPORTED_BUNDLE_SCHEMA" in combined:
+        return True
+    lower = stderr.lower()
+    if "no such command" in lower:
+        return True
+    return "environment-app-bundle" in lower and any(
+        marker in lower for marker in ("not found", "unknown command", "unrecognized", "invalid choice")
+    )
 
 
 def run_remote_app_command(
@@ -55,7 +63,7 @@ def run_remote_app_command(
     *,
     timeout: float = 45.0,
 ) -> dict[str, Any]:
-    """经已钉扎客户机 SSH 执行 `host_release_agent.py <subcmd> <json>` 并返回解析后的结果。"""
+    """经已钉扎客户机 SSH 执行容器内 `aiops-admin environment-app-bundle` 并返回解析后的结果。"""
     runner = getattr(context, "remote_app_runner", None)
     if callable(runner):
         result = runner(environment, subcmd, payload)
@@ -63,16 +71,35 @@ def run_remote_app_command(
             raise auth.SetupRefused("SETUP_UNAVAILABLE")
         return result
 
+    try:
+        env = app_bundle.validate_environment(environment)
+    except app_bundle.AppBundleError as exc:
+        raise auth.SetupRefused(str(exc)) from exc
+    if subcmd not in app_bundle.SUPPORTED_SUBCMDS:
+        raise auth.SetupRefused("UNSUPPORTED_BUNDLE_SUBCMD")
+
     reg_path = auth.management_registry_path(context)
     if not reg_path:
         raise auth.SetupRefused("ENVIRONMENT_MANAGEMENT_UNAVAILABLE")
+    container_name = f"aiops-access-{env}"
+    bundle_stdin = json.dumps(
+        {
+            "schema": app_bundle.APP_BUNDLE_SCHEMA,
+            "subcmd": subcmd,
+            "payload": payload,
+        },
+        ensure_ascii=False,
+    )
     try:
-        conn_info = host_enrollment.load_enrolled_host_connection(reg_path, environment)
-        remote_cmd = f"python3 - {shlex.quote(subcmd)} {shlex.quote(json.dumps(payload, ensure_ascii=False))}"
+        conn_info = host_enrollment.load_enrolled_host_connection(reg_path, env)
+        remote_cmd = (
+            f"docker exec -i {shlex.quote(container_name)} "
+            "/opt/aiops/venv/bin/aiops-admin environment-app-bundle"
+        )
         proc = host_enrollment.run_pinned_ssh(
             conn_info,
             [remote_cmd],
-            stdin_text=_host_agent_source(),
+            stdin_text=bundle_stdin,
             timeout=timeout,
         )
     except host_enrollment.EnrollmentRefused as exc:
@@ -81,7 +108,12 @@ def run_remote_app_command(
         raise auth.SetupRefused("ENVIRONMENT_HOST_UNREACHABLE") from exc
 
     stdout = (proc.stdout or "").strip()
-    if proc.returncode != 0 or not stdout:
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        if _is_upgrade_required_error(stderr, stdout):
+            raise auth.SetupRefused("ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE")
+        raise auth.SetupRefused("SETUP_UNAVAILABLE")
+    if not stdout:
         raise auth.SetupRefused("SETUP_UNAVAILABLE")
     try:
         parsed = json.loads(stdout.splitlines()[-1])
