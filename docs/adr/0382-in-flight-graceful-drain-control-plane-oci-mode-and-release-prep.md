@@ -30,7 +30,7 @@ status: active
   - 客户机一键紧急回滚（`environment_rollback` / `cmd_rollback`）自动跳过在飞排空等待，确保故障止血零延迟。
 - **控制面 `41` 侧（`deploy/deploy-41.sh`）**：
   - 在既有 `src/` 同步远端块与新增受控 OCI 远端块中，于替换源码 / `container.env` 与重启 `aiops-gateway-41.service` **之前**，当非 `--rollback-to` 且未设置 `--force-drain` / `FORCE_DRAIN=1` 时，通过 `runuser -u aiops41` 以只读 URI（`file:<db>?mode=ro`）查询上述全部 4 张表（`agent_runs.state`、`async_jobs.status`、`assistant_questions.status`、`health_report_jobs.status`），按 `DRAIN_TIMEOUT_SEC`（默认 `45` 秒）轮询等待排空，遇 SQLite 锁竞争在截止窗口内重试、超时仍锁定时返回失败拒绝切换。
-  - 若超时仍有活跃任务，输出 `in-flight-drain=refused`、清理 `/tmp/sync-check` 与临时 tar 包并以非零状态码干净中止，**不替换源码、不改写配置、不重启旧服务**；若数据库不可读或表不存在，输出清晰说明并安全放行，避免误阻断冷初始化或 stub 测试环境。
+  - 若排空超时，或无法读取配置指向的 Gateway 数据库（含缺失或查询失败），输出对应原因和 `in-flight-drain=refused`，以非零状态中止，**不替换源码、不改写配置、不重启旧服务**。不再按原规则将不可读数据库视为可放行；只有成功读取且尚无相关表的初始化库可以放行。
   - 支持显式 `--force-drain` 参数（或 `FORCE_DRAIN=1` 环境变量）按需跳过排空；`--rollback-to <sha>` 紧急回滚同样自动跳过排空等待，保证故障恢复不被阻塞。
 
 ### 2. 控制面 `41` 受控 OCI 模式与防自举死锁
