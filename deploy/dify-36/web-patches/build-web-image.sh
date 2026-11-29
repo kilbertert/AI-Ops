@@ -57,18 +57,11 @@ check_sha web/app/components/plugins/plugin-detail-panel/tool-selector/component
 check_sha web/app/components/plugins/plugin-detail-panel/tool-selector/hooks/use-tool-selector.ts 5e89c75af8f052801ac6a173ad191c03429b967cba0d53340df2bf380bad469e
 
 check_sha web/app/components/apps/index.tsx f64172a2ce46876cc3e8769fe1dd06480ba97dd9aae270aafeac19dd4d6c204f
-check_sha web/app/components/app/configuration/configuration-view/index.tsx 2596b65ca35888c96c59f100b35a260e82af248459247ea13392deb713a63317
-check_sha web/app/components/app/configuration/hooks/configuration-lifecycle/publish.ts cd670e51bea2a49799835e7c218e97dd1955d27bfcb50a27904371c683608c92
 check_sha web/app/components/main-nav/routes.ts d137e7b31ee0b294cf430c90f67015fc04d8dd7aa06dff2992dc1abc86393a1d
 check_sha web/app/components/main-nav/components/nav-link.tsx 5f2e369b8d17d945a5a130512f9702835535efcf8d44f0fb4d93f22c394248f8
 check_sha web/app/components/main-nav/__tests__/index.spec.tsx 5e67ebce8e696ab5572286a81187b9cf6034e286e3d5e9054fcafa30cc146d61
 
 check_sha web/service/base.ts 25dd121901ade01cc075640b635157b463733a587e4ea75ae1343b925ded388e
-
-check_sha web/app/components/app/configuration/debug/debug-with-single-model/index.tsx 3eb5d650e640d09c43f8600581bbd6ddf488844e1239c03a420e2003961890e4
-
-check_sha web/service/debug.ts 784cb898a48d0ed4aae6b875b1d844d1095363e1a9997627a3fef05a51255a8c
-check_sha 'web/app/(commonLayout)/app/(appDetailLayout)/[appId]/logs/page.tsx' 54587a4877be2c9bddfc9ec6a1865184664d7e0d842608e6cbee937eee2266b4
 
 check_sha web/vite.config.ts 2f38f98a582b64bd1bf6d73384d1e66ea3fe9b9790f1bb4f287e0c164d18c54e
 
@@ -124,7 +117,6 @@ cp "$VERSION_DIR/aiops-liquid-glass.css" "$WORK/web/app/styles/aiops-liquid-glas
 cp "$VERSION_DIR/aiops-management.tsx" "$WORK/web/app/components/aiops-management.tsx"
 cp "$VERSION_DIR/aiops-management.ts" "$WORK/web/service/aiops-management.ts"
 cp "$VERSION_DIR/aiops-workflow-managed.tsx" "$WORK/web/app/components/aiops-workflow-managed.tsx"
-cp "$VERSION_DIR/aiops-operator-run-logs.tsx" "$WORK/web/app/components/aiops-operator-run-logs.tsx"
 
 echo "== 3. 把构建命令换成 webpack"
 # 关键：**用 webpack 而不是 Turbopack**。实测 Turbopack（上游默认）在本机会在

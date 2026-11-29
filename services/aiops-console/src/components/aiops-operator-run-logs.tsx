@@ -1,14 +1,9 @@
-'use client'
-
-import { Button } from '@langgenius/dify-ui/button'
 import { useEffect, useState } from 'react'
-import NativeLogs from '@/app/components/app/log-annotation'
-import { useStore as useAppStore } from '@/app/components/app/store'
-import { PageType } from '@/app/components/base/features/new-feature-panel/annotation-reply/type'
-import { manage, useManagedApp } from '@/service/aiops-management'
-import { LiquidGlassSurface } from './aiops-liquid-glass'
+import { manage } from '../lib/manage'
+import { LiquidGlassSurface } from './liquid-glass'
+import { Button } from './ui/button'
 
-type Event = {
+export type OperatorRunEvent = {
   phase: string
   at: string
   elapsed_ms: number
@@ -17,7 +12,8 @@ type Event = {
   status?: string
   detail?: string
 }
-type Run = {
+
+export type OperatorRunRecord = {
   run_id: string
   qa_id: string | null
   created_at: string
@@ -27,7 +23,7 @@ type Run = {
   result_expired: boolean
   delivery_mode?: 'diagnosis' | 'evidence_only' | null
   review_reason?: string | null
-  trace: Event[]
+  trace: OperatorRunEvent[]
   source: string
   agent_version: string | null
   gateway_version: string
@@ -50,6 +46,7 @@ type Run = {
   history_run_count?: number
   evidence_tools?: string[]
 }
+
 const labels: Record<string, string> = {
   issued: '已签发',
   running: '执行中',
@@ -136,19 +133,22 @@ const labels: Record<string, string> = {
   not_wired: '未启用执行清单',
   not_confirmed: '节点回报版本未核对一致',
 }
-const label = (code?: string | null) => {
+
+export const operatorReasonLabel = (code?: string | null) => {
   if (!code) return '未记录'
   // 组合码（operator_node_failed: tool_refused:x）先整串再退前缀查表。
   return labels[code] || labels[code.split(': ')[0]] || code
 }
+
 // detail 机器码→整句说明：结构化码（tools=N）单独成句，其余查表。
 const detailText = (code: string) => {
   const toolsMatch = code.match(/^tools=(\d+)$/)
   if (toolsMatch) return `携带 ${toolsMatch[1]} 个工具`
-  return label(code)
+  return operatorReasonLabel(code)
 }
-// 工具名→业务语义（operator_tools.json 的全集；未知工具名原样显示）。
-const toolLabels: Record<string, string> = {
+
+// 工具名→业务语义（operator_tools.json 的全集；未知工具名优先读动态声明再原样显示）。
+export const operatorToolLabels: Record<string, string> = {
   cpms_order_detail: '订单详情',
   cpms_order_tariff: '计费模板',
   cpms_order_billing: '计费明细',
@@ -160,16 +160,30 @@ const toolLabels: Record<string, string> = {
   cpms_charging_timeline: '充电时序',
   cpms_device_offline: '离线设备',
   cpms_order_communications: '订单通信',
+  cpms_order_settlement: '商城结算明细',
+  cpms_order_settlement_check: '结算金额核对',
 }
-const toolName = (tool?: string) => (tool ? toolLabels[tool] || tool : '工具')
+
+export const operatorToolName = (tool?: string, extraTitles?: Record<string, string>) => {
+  if (!tool) return '工具'
+  return extraTitles?.[tool] || operatorToolLabels[tool] || tool
+}
+
+const elapsed = (value: number | null) =>
+  value === null ? '未采集' : `${(value / 1000).toFixed(2)} 秒`
+
 // 每个 trace 事件翻成整句（ADR-0251 人话行）；callNo 是已完成的工具调用序号。
-const describe = (event: Event, callNo: number) => {
+const describe = (
+  event: OperatorRunEvent,
+  callNo: number,
+  extraTitles?: Record<string, string>,
+) => {
   const when = `${event.at} · `
   switch (event.phase) {
     case 'dispatch':
       return `${when}派发执行${event.detail ? `（${detailText(event.detail)}）` : ''}`
     case 'tool': {
-      const name = toolName(event.tool)
+      const name = operatorToolName(event.tool, extraTitles)
       if (event.status === 'running')
         return `${when}调用 ${name}… · 已进行 ${elapsed(event.elapsed_ms)}`
       const head = `${when}第 ${callNo} 次调用 ${name}：`
@@ -206,14 +220,15 @@ const describe = (event: Event, callNo: number) => {
       return `${when}${labels[event.phase] || event.phase} ${event.tool || ''} · ${labels[event.status || ''] || event.status || ''} · 累计 ${elapsed(event.elapsed_ms)}${event.detail ? ` · ${detailText(event.detail)}` : ''}`
   }
 }
-const stateLabel = (run: Run) =>
+
+const stateLabel = (run: OperatorRunRecord) =>
   run.state === 'succeeded' && run.delivery_mode === 'evidence_only'
     ? '仅交付证据（诊断未完成）'
     : labels[run.state] || run.state
-const elapsed = (value: number | null) =>
-  value === null ? '未采集' : `${(value / 1000).toFixed(2)} 秒`
+
 const brief = (text: string | null | undefined, limit = 24) =>
   text ? (text.length > limit ? `${text.slice(0, limit)}…` : text) : '—'
+
 const stamp = (name: string, value: string | null | undefined) =>
   value ? (
     <p>
@@ -221,12 +236,30 @@ const stamp = (name: string, value: string | null | undefined) =>
     </p>
   ) : null
 
-export function OperatorRunLogs({ appId }: { appId: string }) {
+export function OperatorRunLogs({
+  appId,
+  embedded = false,
+  toolTitles,
+}: {
+  appId: string
+  embedded?: boolean
+  toolTitles?: Record<string, string>
+}) {
   const [query, setQuery] = useState({ page: 1, run: '', refresh: 0 })
-  const [result, setResult] = useState<{ items: Run[]; has_more: boolean } | null>(null)
+  const [result, setResult] = useState<{ items: OperatorRunRecord[]; has_more: boolean } | null>(
+    null,
+  )
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    setQuery({ page: 1, run: '', refresh: 0 })
+    setResult(null)
+    setError('')
+  }, [appId])
+
   useEffect(() => {
     let active = true
+    if (!appId) return
     manage(
       query.run ? 'run-log' : 'run-logs',
       query.run
@@ -234,7 +267,16 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
         : { app_id: appId, page: query.page, limit: 20 },
     )
       .then((data) => {
-        if (active) setResult(query.run ? { items: [data], has_more: false } : data)
+        if (!active) return
+        if (query.run) {
+          setResult({ items: [data as OperatorRunRecord], has_more: false })
+        } else {
+          const list = data as { items?: OperatorRunRecord[]; has_more?: boolean }
+          setResult({
+            items: Array.isArray(list.items) ? list.items : [],
+            has_more: Boolean(list.has_more),
+          })
+        }
       })
       .catch((e) => {
         if (active) setError(e instanceof Error ? e.message : '日志暂时不可读')
@@ -243,28 +285,33 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
       active = false
     }
   }, [appId, query])
+
   const change = (page: number, run = '') => {
     setResult(null)
     setError('')
-    setQuery({ page, run, refresh: query.refresh + 1 })
+    setQuery((prev) => ({ page, run, refresh: prev.refresh + 1 }))
   }
+
   return (
-    <section aria-label="Java 运行日志" className="flex h-full flex-col gap-5 overflow-auto p-6">
+    <section
+      aria-label="Java 运行日志"
+      className={embedded ? 'flex flex-col gap-4' : 'flex h-full flex-col gap-5 overflow-auto p-6'}
+    >
       <LiquidGlassSurface
         as="header"
-        variant="hero"
+        variant={embedded ? 'card' : 'hero'}
         interactive
-        className="flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5"
+        className={`flex flex-wrap items-center justify-between gap-4 rounded-2xl ${embedded ? 'p-4' : 'p-5'}`}
       >
-        <div className="flex items-start gap-3.5">
+        <div className="flex items-start gap-3">
           <span
             aria-hidden="true"
-            className="aiops-glass-pill flex size-10 shrink-0 items-center justify-center rounded-xl text-text-accent"
+            className="aiops-glass-pill flex size-9 shrink-0 items-center justify-center rounded-xl text-text-accent"
           >
-            <span className="i-ri-terminal-box-line size-5" />
+            <span className="i-ri-terminal-box-line size-4" />
           </span>
           <div>
-            <h1 className="text-xl font-semibold text-text-primary">Java 运行日志</h1>
+            <h2 className="system-lg-semibold text-text-primary">Java 运行日志</h2>
             <p className="mt-0.5 system-xs-regular text-text-secondary">
               仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段。
             </p>
@@ -277,7 +324,7 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
             className="aiops-glass-pill-btn"
             onClick={() => change(query.page, query.run)}
           >
-            <span aria-hidden="true" className="mr-1.5 i-ri-refresh-line size-3.5" />
+            <span aria-hidden="true" className="i-ri-refresh-line size-3.5" />
             刷新日志
           </Button>
           {query.run && (
@@ -287,7 +334,7 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
               className="rounded-full!"
               onClick={() => change(query.page)}
             >
-              <span aria-hidden="true" className="mr-1.5 i-ri-arrow-left-line size-3.5" />
+              <span aria-hidden="true" className="i-ri-arrow-left-line size-3.5" />
               返回列表
             </Button>
           )}
@@ -408,7 +455,8 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
       {result &&
         query.run &&
         result.items.map((run) => {
-          const resamples = run.trace.filter((e) => e.phase === 'resample').length
+          const trace = Array.isArray(run.trace) ? run.trace : []
+          const resamples = trace.filter((e) => e.phase === 'resample').length
           return (
             <LiquidGlassSurface
               key={run.run_id}
@@ -416,7 +464,7 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
               className="flex flex-col gap-4 rounded-2xl p-5 sm:p-6"
             >
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-divider-subtle pb-3">
-                <h2 className="text-base font-semibold text-text-primary">运行详情</h2>
+                <h3 className="text-base font-semibold text-text-primary">运行详情</h3>
                 <span className="aiops-glass-pill rounded-full px-2.5 py-0.5 font-mono text-[11px] text-text-secondary">
                   {run.run_id}
                 </span>
@@ -430,7 +478,7 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
                 </p>
                 {run.reason && (
                   <p className="system-xs-medium text-text-warning">
-                    终态原因：{label(run.reason)}（{run.reason}）
+                    终态原因：{operatorReasonLabel(run.reason)}（{run.reason}）
                   </p>
                 )}
                 {run.review_reason && run.review_reason !== 'allowed' && (
@@ -439,7 +487,7 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
                     {run.delivery_mode === 'diagnosis'
                       ? '复核观察（答复已交付）'
                       : '诊断未完成原因'}
-                    ：{label(run.review_reason)}
+                    ：{operatorReasonLabel(run.review_reason)}
                   </p>
                 )}
                 {run.result_expired && (
@@ -464,17 +512,18 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
                   <p>
                     版本：{run.agent_version || '未核对'} · 节点回报：
                     {run.agent_version_observed || '未回报'} · 核对：
-                    {run.agent_version ? '一致' : label(run.agent_version_gap)} · Gateway：
-                    {run.gateway_version} · 节点构建：{run.node_build || '未回报'}
+                    {run.agent_version ? '一致' : operatorReasonLabel(run.agent_version_gap)} ·
+                    Gateway：{run.gateway_version} · 节点构建：{run.node_build || '未回报'}
                   </p>
                   <p>
                     结果指纹：{run.result_sha256 ? run.result_sha256.slice(0, 16) : '无'} ·
-                    历史上下文：
-                    {run.history_run_count ?? 0} 轮 · 重新生成：{resamples} 次
+                    历史上下文：{run.history_run_count ?? 0} 轮 · 重新生成：{resamples} 次
                   </p>
                   <p>
                     证据工具：
-                    {run.evidence_tools?.length ? run.evidence_tools.join('、') : '无'}
+                    {run.evidence_tools?.length
+                      ? run.evidence_tools.map((t) => operatorToolName(t, toolTitles)).join('、')
+                      : '无'}
                   </p>
                 </div>
 
@@ -487,7 +536,7 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
               </div>
 
               <div className="aiops-glass-card rounded-xl p-4">
-                {!run.trace.length ? (
+                {!trace.length ? (
                   <p className="system-xs-regular text-text-tertiary">阶段耗时未采集</p>
                 ) : (
                   <ol className="space-y-2.5 border-l-2 border-divider-accent/40 pl-4">
@@ -496,11 +545,11 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
                       // 摘要按工具名覆盖保存（ADR-0251）：内容属于该工具最近一次调用，
                       // 只挂到最后一个完成事件下，否则历史事件会背上后来才取得的结果。
                       const lastToolEvent = new Map<string, number>()
-                      run.trace.forEach((event, index) => {
+                      trace.forEach((event, index) => {
                         if (event.phase === 'tool' && event.status && event.status !== 'running')
                           lastToolEvent.set(event.tool || '', index)
                       })
-                      return run.trace.map((event, index) => {
+                      return trace.map((event, index) => {
                         if (event.phase === 'tool' && event.status && event.status !== 'running')
                           callNo += 1
                         const summary =
@@ -509,14 +558,14 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
                             : null
                         return (
                           <li
-                            key={`${event.at}:${event.phase}:${event.tool}:${event.status}:${event.elapsed_ms}`}
+                            key={`${event.at}:${event.phase}:${event.tool}:${event.status}:${event.elapsed_ms}:${index}`}
                             className="relative system-xs-medium text-text-primary"
                           >
                             <span
                               aria-hidden="true"
                               className="absolute top-1.5 -left-[21px] size-2 rounded-full bg-state-accent-solid ring-2 ring-components-panel-bg"
                             />
-                            {describe(event, callNo)}
+                            {describe(event, callNo, toolTitles)}
                             {summary && (
                               <p className="mt-1 ml-2 rounded-md bg-background-section-burn/65 px-2.5 py-1 font-mono text-[11px] text-text-tertiary">
                                 {Object.entries(summary)
@@ -538,12 +587,4 @@ export function OperatorRunLogs({ appId }: { appId: string }) {
   )
 }
 
-export default function AppLogs() {
-  const appId = useAppStore((state) => state.appDetail?.id || '')
-  const { status, error } = useManagedApp(appId)
-  if (error) return <p role="alert">{error}</p>
-  if (!status) return <p role="status">正在核对日志入口…</p>
-  if (status.managed && status.entry === 'operator')
-    return <OperatorRunLogs key={appId} appId={appId} />
-  return <NativeLogs pageType={PageType.log} />
-}
+export default OperatorRunLogs
