@@ -329,17 +329,24 @@ def render_tool_ingress_conf(
         f'    if ($realip_remote_addr !~ "^({allowed})$") {{ return 403; }}\n'
     )
     routes = re.sub(r"(^\s*location [^\n]+\{\n)", lambda m: m[1] + guard, node + consumer, flags=re.M)
-    return (
-        "# AI-Ops工具入口；只安装于已批准的TLS虚拟主机，不修改公司应用。\n"
-        "location ^~ /v1/internal/ {\n"
-        "    access_log off;\n    error_log /dev/null;\n"
-        "    client_max_body_size 256k;\n    proxy_pass_request_headers off;\n"
-        "    proxy_next_upstream off;\n    proxy_cache off;\n"
-        "    proxy_buffering off;\n    proxy_connect_timeout 5s;\n"
-        "    proxy_send_timeout 60s;\n    proxy_read_timeout 60s;\n"
-        + routes
-        + "\n    location ~ ^/v1/internal/ { return 404; }\n}\n"
+    header = "\n".join(
+        [
+            "# AI-Ops工具入口；只安装于已批准的TLS虚拟主机，不修改公司应用。",
+            "location ^~ /v1/internal/ {",
+            "    access_log off;",
+            "    error_log /dev/null;",
+            "    client_max_body_size 256k;",
+            "    proxy_pass_request_headers off;",
+            "    proxy_next_upstream off;",
+            "    proxy_cache off;",
+            "    proxy_buffering off;",
+            "    proxy_connect_timeout 5s;",
+            "    proxy_send_timeout 60s;",
+            "    proxy_read_timeout 60s;",
+            "",
+        ]
     )
+    return header + routes + "\n    location ~ ^/v1/internal/ { return 404; }\n}\n"
 
 
 def normalize_tool_ingress_conf(tool_conf: str, *, local_port: int | None = None) -> str:
