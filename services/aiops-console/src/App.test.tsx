@@ -142,6 +142,8 @@ describe('AI-Ops Standalone Console', () => {
     await waitFor(() => {
       expect(screen.getAllByText(/1\.43\.23\+c4dfba594c69/).length).toBeGreaterThan(0)
     })
+    expect(screen.queryByRole('button', { name: '回退至上一版本' })).toBeNull()
+    expect(screen.queryByText('一键安全回滚')).toBeNull()
   })
 
   it('shows environment login switch on foreign env and workspace buttons on current env', async () => {
@@ -681,6 +683,165 @@ describe('AI-Ops Standalone Console', () => {
       environment: 'jiejia',
       target_tag: 'v1.43.24',
       force_drain: true,
+    })
+  })
+
+  it('renders structured changelog, compact rollback trigger, and live-synchronized probe/change history', async () => {
+    const rollbackPayloads: Record<string, unknown>[] = []
+    const richOverview = {
+      ...mockReleases,
+      update_available: true,
+      rollback_target: {
+        version: '1.43.22+9e2ab7187f4c',
+        revision: '9e2ab7187f4c0000000000000000000000000000',
+        release_name: 'sha256:c081a637d5b1',
+        runtime_mode: 'docker',
+        recorded_at: 1795835725,
+        has_nginx_backup: false,
+      },
+      latest_release: {
+        tag: 'v1.46.0',
+        version: '1.46.0',
+        revision: 'd79968d08a8d33276dbf2a1cbc0d5b537401f3ef',
+        short_sha: 'd79968d08a8d',
+        full_version: '1.46.0+d79968d08a8d',
+        released_at: '2026-11-29T16:25:37+00:00',
+        summary: 'chore(release): prepare v1.46.0 release metadata (#1863)',
+        changelog_sections: [
+          {
+            category: '新增',
+            items: ['**客户边缘单跳签名只读工具端点**：新增 `POST /v1/internal/remote-tools/execute` 防篡改校验。'],
+          },
+          {
+            category: '修复',
+            items: ['**回滚单元恢复**：同步恢复升级前旧单元。'],
+          },
+        ],
+        ingress_routes: [],
+        ingress_diff: { changed: false, added_routes: [], removed_routes: [] },
+        image_ready: true,
+        image_digest: 'sha256:0a9e385d6a9b555cc927b758740c31a604f9dc771b73160866cc1b8f3947c6df',
+      },
+      available_releases: [
+        {
+          tag: 'v1.46.0',
+          version: '1.46.0',
+          revision: 'd79968d08a8d33276dbf2a1cbc0d5b537401f3ef',
+          short_sha: 'd79968d08a8d',
+          full_version: '1.46.0+d79968d08a8d',
+          released_at: '2026-11-29T16:25:37+00:00',
+          summary: 'chore(release): prepare v1.46.0 release metadata (#1863)',
+          changelog_sections: [
+            {
+              category: '新增',
+              items: ['**客户边缘单跳签名只读工具端点**：新增 `POST /v1/internal/remote-tools/execute` 防篡改校验。'],
+            },
+            {
+              category: '修复',
+              items: ['**回滚单元恢复**：同步恢复升级前旧单元。'],
+            },
+          ],
+          ingress_routes: [],
+          ingress_diff: { changed: false, added_routes: [], removed_routes: [] },
+          image_ready: true,
+          image_digest: 'sha256:0a9e385d6a9b555cc927b758740c31a604f9dc771b73160866cc1b8f3947c6df',
+        },
+        ...mockReleases.available_releases,
+      ],
+      history: [
+        {
+          job_id: 'wizjob_000000000000000000000000',
+          environment: 'jiejia',
+          action: 'release_probe',
+          state: 'queued',
+          passed: false,
+          updated_at: 1795969955,
+        },
+        {
+          job_id: 'wizjob_000000000000000000000001',
+          environment: 'jiejia',
+          action: 'release_probe',
+          state: 'completed',
+          passed: true,
+          current_version: '1.43.23+c4dfba594c69',
+          health_ok: true,
+          updated_at: 1795969948,
+        },
+        {
+          job_id: 'wizjob_000000000000000000000002',
+          environment: 'jiejia',
+          action: 'environment_upgrade',
+          state: 'completed',
+          passed: true,
+          target_tag: 'v1.43.23',
+          from_version: '1.43.22+9e2ab7187f4c',
+          to_version: '1.43.23+c4dfba594c69',
+          updated_at: 1795835740,
+        },
+      ],
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+        if (body.action === 'environment-drafts') {
+          return new Response(JSON.stringify(mockCatalogue), { status: 200 })
+        }
+        if (body.action === 'environment-wizard' && body.wizard_action === 'release_overview') {
+          return new Response(JSON.stringify(richOverview), { status: 200 })
+        }
+        if (body.action === 'environment-wizard' && body.wizard_action === 'environment_rollback') {
+          rollbackPayloads.push((body.wizard_payload || {}) as Record<string, unknown>)
+          return new Response(
+            JSON.stringify({
+              job_id: 'wizjob_000000000000000000000099',
+              environment: 'jiejia',
+              action: 'environment_rollback',
+              state: 'completed',
+              passed: true,
+              to_version: '1.43.22+9e2ab7187f4c',
+              steps: [],
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({ tasks: [], sources: [], plans: [] }), { status: 200 })
+      }),
+    )
+
+    window.history.pushState(null, '', '/aiops/environments')
+    render(<App />)
+
+    await waitFor(() => {
+      expect(screen.getByText('版本与发版')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByText('版本与发版'))
+
+    // 1. 展示结构化 Changelog，且不再显示原始 chore(release) 提交标题或独立“一键安全回滚”大卡片
+    expect(await screen.findByText('v1.46.0 版本更新说明')).toBeTruthy()
+    expect(screen.getByText('客户边缘单跳签名只读工具端点')).toBeTruthy()
+    expect(screen.getByText('回滚单元恢复')).toBeTruthy()
+    expect(screen.queryByText(/prepare v1\.46\.0 release metadata/)).toBeNull()
+    expect(screen.queryByText('一键安全回滚')).toBeNull()
+
+    // 2. 记录区展示探测版本与健康状态、中文化排队状态，并支持「仅看变更」过滤
+    expect(screen.getByText('本环境变更与探测记录')).toBeTruthy()
+    expect(screen.getAllByText('排队待执行').length).toBeGreaterThan(0)
+    expect(screen.getByText(/线上 1\.43\.23\+c4dfba594c69 · 健康正常/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /仅看变更/ }))
+    expect(screen.queryByText(/线上 1\.43\.23\+c4dfba594c69 · 健康正常/)).toBeNull()
+    expect(screen.getByText(/1\.43\.22\+9e2ab7187f4c → 1\.43\.23\+c4dfba594c69/)).toBeTruthy()
+
+    // 3. 顶部次级「回退至上一版本」按需展开二次确认并提交 environment_rollback
+    fireEvent.click(screen.getByRole('button', { name: '回退至上一版本' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认执行回滚' }))
+    await waitFor(() => {
+      expect(rollbackPayloads).toHaveLength(1)
+    })
+    expect(rollbackPayloads[0]).toEqual({
+      environment: 'jiejia',
+      confirm_rollback: true,
     })
   })
 })
