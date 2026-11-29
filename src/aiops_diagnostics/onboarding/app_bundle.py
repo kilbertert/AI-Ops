@@ -273,8 +273,11 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
     routes = ChatRouteBindingStore(db_path)
     agents = AgentStore(db_path)
 
-    # 整段检查 + agents 创建/发布 + routes CAS 推进 + operator_apps 登记同处单一 BEGIN IMMEDIATE 事务；
-    # 任一步发生冲突或拒绝均抛出 _BundleRollback 触发整体回滚，杜绝孤儿 agent_versions 残留。
+    # 检查、agents、routes CAS、operator_apps 与消费端密钥落盘同处单一 BEGIN IMMEDIATE 事务；
+    # 任一步冲突或密钥写盘失败均整事务回滚，不留孤儿版本也不暴露缺密钥路由。
+    should_write_key = bool(key_content and entry == "consumer")
+    prev_key_bytes = key_path.read_bytes() if (should_write_key and key_path.is_file()) else None
+    key_written = False
     try:
         with self_service.connection(write=True) as conn:
             existing_app = self_service.app(app_id, connection=conn)
@@ -396,11 +399,20 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                 )
             except SetupConflict as exc:
                 raise _BundleRollback({"ok": False, "conflict": str(exc)}) from None
+            if should_write_key:
+                write_private_text(key_path, key_content.strip() + "\n")
+                key_written = True
     except _BundleRollback as exc:
         return exc.response
-
-    if key_content and entry == "consumer":
-        write_private_text(key_path, key_content.strip() + "\n")
+    except Exception:
+        if key_written:
+            if prev_key_bytes is not None:
+                with contextlib.suppress(OSError):
+                    write_private_text(key_path, prev_key_bytes.decode("utf-8"))
+            else:
+                with contextlib.suppress(OSError):
+                    key_path.unlink()
+        raise
 
     return {
         "ok": True,
