@@ -15,6 +15,11 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.46.1] - 2026-11-29
+
+### Fixed
+- **对齐原生运行器 `ScopedAgentRunner` 在 Responses API 下的 `max_output_tokens` 推理预算（ADR-0385）**：OpenAI Responses API（`wire_api="responses"`，如 `41` 中心控制面 `baoyun` `/v1/responses`）将推理 token 与可见输出合并计入 `max_output_tokens`，导致未配 `max_tokens`（原默认 `2048`）或承接 Dify Chat Completions 遗留 `max_tokens=1000` 的 `engine="native"` 复杂订单/结算问答触发 `MODEL_OUTPUT_TRUNCATED`。将 `ScopedAgentRunner` 缺省上限提升至 `8192` 并在 `wire_api="responses"` 路径设置 `8192` 最小下限（更高显式配置与 `wire_api="chat"` 显式 `max_tokens` 保持原样透传）。
+
 ## [1.46.0] - 2026-11-29
 
 ### Added

@@ -89,6 +89,11 @@ SCOPE_ENVELOPE_HEADER = "X-AI-Ops-Scope-Envelope"
 MAX_SCOPE_ENVELOPE_BYTES = 4096
 #: 单次工具返回回喂给模型的最大文本字符数，防止上下文爆炸。
 MAX_TOOL_RESULT_CHARS = 32_000
+#: 原生运行器缺省单步最大输出 token 上限（覆盖推理链与结构化回复合并预算）。
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
+#: OpenAI Responses API（`/v1/responses`）将推理 token 与可见输出合并计入 `max_output_tokens`，
+#: 为避免历史 Dify Chat Completions 遗留的小 `max_tokens`（如 1000）饿死推理模型，设置最小下限。
+MIN_RESPONSES_MAX_OUTPUT_TOKENS = 8192
 #: ADR-0176 禁止出现在非订单自由参数中的危险字符。
 _ARGUMENT_FORBIDDEN_CHARS = ("%", "_", "\\", "\r", "\n")
 
@@ -1062,7 +1067,19 @@ class ScopedAgentRunner:
                 if self.spec.entry == ENTRY_CONSUMER
                 else min(self.spec.max_steps, MAX_OPERATOR_STEPS)
             )
-            max_tokens = int(self.spec.model_options.get("max_tokens", 2048))
+            raw_max_tokens = self.spec.model_options.get("max_tokens")
+            configured_max = (
+                int(raw_max_tokens)
+                if isinstance(raw_max_tokens, int)
+                and not isinstance(raw_max_tokens, bool)
+                and raw_max_tokens > 0
+                else DEFAULT_MAX_OUTPUT_TOKENS
+            )
+            max_tokens = (
+                max(configured_max, MIN_RESPONSES_MAX_OUTPUT_TOKENS)
+                if getattr(self.provider, "wire_api", "") == "responses"
+                else configured_max
+            )
             temperature = self.spec.model_options.get("temperature")
             top_p = self.spec.model_options.get("top_p")
             seed = self.spec.model_options.get("seed")
