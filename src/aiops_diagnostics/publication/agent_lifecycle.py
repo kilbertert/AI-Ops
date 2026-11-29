@@ -12,7 +12,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -197,12 +197,19 @@ class AgentStore:
         self._initialize()
 
     def create(
-        self, tenant_id: str, name: str, description: str, config: AgentConfig, created_by: str
+        self,
+        tenant_id: str,
+        name: str,
+        description: str,
+        config: AgentConfig,
+        created_by: str,
+        *,
+        connection: sqlite3.Connection | None = None,
     ) -> Agent:
         agent_id = "agt_" + uuid.uuid4().hex
         now = format_stored_time(now_utc())
-        with self._connection(write=True) as connection:
-            connection.execute(
+        with self._scope(connection, write=True) as conn:
+            conn.execute(
                 """
                 INSERT INTO agents (
                     agent_id, tenant_id, name, description, status, revision,
@@ -211,11 +218,11 @@ class AgentStore:
                 """,
                 (agent_id, tenant_id, name, description, _json(config.to_dict()), created_by, now, now),
             )
-        return self.get(agent_id, tenant_id)
+            return self.get(agent_id, tenant_id, connection=conn)
 
-    def get(self, agent_id: str, tenant_id: str) -> Agent:
-        with self._connection() as connection:
-            row = connection.execute(
+    def get(self, agent_id: str, tenant_id: str, *, connection: sqlite3.Connection | None = None) -> Agent:
+        with self._scope(connection) as conn:
+            row = conn.execute(
                 "SELECT * FROM agents WHERE agent_id = ? AND tenant_id = ?",
                 (agent_id, tenant_id),
             ).fetchone()
@@ -223,9 +230,9 @@ class AgentStore:
             raise AgentNotFound("agent not found")
         return _agent_from_row(row)
 
-    def list(self, tenant_id: str) -> list[Agent]:
-        with self._connection() as connection:
-            rows = connection.execute(
+    def list(self, tenant_id: str, *, connection: sqlite3.Connection | None = None) -> list[Agent]:
+        with self._scope(connection) as conn:
+            rows = conn.execute(
                 "SELECT * FROM agents WHERE tenant_id = ? ORDER BY created_at DESC",
                 (tenant_id,),
             ).fetchall()
@@ -240,10 +247,11 @@ class AgentStore:
         name: str,
         description: str,
         config: AgentConfig,
+        connection: sqlite3.Connection | None = None,
     ) -> Agent:
         now = format_stored_time(now_utc())
-        with self._connection(write=True) as connection:
-            updated = connection.execute(
+        with self._scope(connection, write=True) as conn:
+            updated = conn.execute(
                 """
                 UPDATE agents
                 SET name = ?, description = ?, config_json = ?, revision = revision + 1, updated_at = ?
@@ -252,13 +260,20 @@ class AgentStore:
                 (name, description, _json(config.to_dict()), now, agent_id, tenant_id, expected_revision),
             )
             if updated.rowcount != 1:
-                self._raise_update_error(connection, agent_id, tenant_id, expected_revision)
-        return self.get(agent_id, tenant_id)
+                self._raise_update_error(conn, agent_id, tenant_id, expected_revision)
+            return self.get(agent_id, tenant_id, connection=conn)
 
-    def fork_draft(self, agent_id: str, tenant_id: str, expected_revision: int) -> Agent:
+    def fork_draft(
+        self,
+        agent_id: str,
+        tenant_id: str,
+        expected_revision: int,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> Agent:
         now = format_stored_time(now_utc())
-        with self._connection(write=True) as connection:
-            row = connection.execute(
+        with self._scope(connection, write=True) as conn:
+            row = conn.execute(
                 "SELECT * FROM agents WHERE agent_id = ? AND tenant_id = ?",
                 (agent_id, tenant_id),
             ).fetchone()
@@ -266,7 +281,7 @@ class AgentStore:
                 raise AgentNotFound("agent not found")
             if row["status"] != "published" or int(row["revision"]) != expected_revision:
                 raise AgentConflict("agent revision or state changed")
-            updated = connection.execute(
+            updated = conn.execute(
                 """
                 UPDATE agents SET status = 'draft', revision = revision + 1, updated_at = ?
                 WHERE agent_id = ? AND tenant_id = ? AND status = 'published' AND revision = ?
@@ -275,7 +290,7 @@ class AgentStore:
             )
             if updated.rowcount != 1:
                 raise AgentConflict("agent revision or state changed")
-        return self.get(agent_id, tenant_id)
+            return self.get(agent_id, tenant_id, connection=conn)
 
     def publish(
         self,
@@ -284,10 +299,12 @@ class AgentStore:
         expected_revision: int,
         snapshot: dict[str, Any],
         published_by: str,
+        *,
+        connection: sqlite3.Connection | None = None,
     ) -> AgentVersion:
         now = format_stored_time(now_utc())
-        with self._connection(write=True) as connection:
-            row = connection.execute(
+        with self._scope(connection, write=True) as conn:
+            row = conn.execute(
                 "SELECT status, revision FROM agents WHERE agent_id = ? AND tenant_id = ?",
                 (agent_id, tenant_id),
             ).fetchone()
@@ -295,12 +312,12 @@ class AgentStore:
                 raise AgentNotFound("agent not found")
             if row["status"] != "draft" or int(row["revision"]) != expected_revision:
                 raise AgentConflict("agent revision or state changed")
-            current = connection.execute(
+            current = conn.execute(
                 "SELECT COALESCE(MAX(version_no), 0) AS version_no FROM agent_versions WHERE agent_id = ?",
                 (agent_id,),
             ).fetchone()
             version_no = int(current["version_no"]) + 1
-            connection.execute(
+            conn.execute(
                 """
                 INSERT INTO agent_versions
                     (agent_id, tenant_id, version_no, snapshot_json, published_by, published_at)
@@ -308,7 +325,7 @@ class AgentStore:
                 """,
                 (agent_id, tenant_id, version_no, _json(snapshot), published_by, now),
             )
-            connection.execute(
+            conn.execute(
                 """
                 UPDATE agents
                 SET status = 'published', published_version = ?, revision = revision + 1, updated_at = ?
@@ -345,9 +362,16 @@ class AgentStore:
             if deleted.rowcount != 1:
                 self._raise_update_error(connection, agent_id, tenant_id, expected_revision)
 
-    def version(self, agent_id: str, tenant_id: str, version_no: int) -> AgentVersion:
-        with self._connection() as connection:
-            row = connection.execute(
+    def version(
+        self,
+        agent_id: str,
+        tenant_id: str,
+        version_no: int,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> AgentVersion:
+        with self._scope(connection) as conn:
+            row = conn.execute(
                 """
                 SELECT * FROM agent_versions
                 WHERE agent_id = ? AND tenant_id = ? AND version_no = ?
@@ -379,6 +403,9 @@ class AgentStore:
         # 连接与锁纪律唯一渲染在 gateway_db（#573）；本 store 走 LEASE profile。
         with gateway_db.connection(self.path, write=write) as connection:
             yield connection
+
+    def _scope(self, connection: sqlite3.Connection | None, *, write: bool = False):
+        return nullcontext(connection) if connection is not None else self._connection(write=write)
 
 
 def allowed_models_from_settings(settings: Any) -> tuple[str, ...]:

@@ -738,3 +738,115 @@ def test_remote_app_command_docker_exec_stdin_and_upgrade_required_errors(
     )
     with pytest.raises(self_service_identity.SetupRefused, match="SETUP_UNAVAILABLE"):
         remote_app_management.run_remote_app_command(ctx, "jiejia", "app-state", payload)
+
+
+def test_app_publish_rolls_back_agent_version_on_route_or_register_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """当路由 CAS 或应用登记失败时，单事务回滚不得遗留孤儿 agent_versions、已推进版本号或覆盖密钥文件。"""
+    from aiops_diagnostics.dify import SetupConflict
+    from aiops_diagnostics.execution.chat_route_bindings import RouteBindingError
+
+    d = _prepare_target_host(tmp_path)
+    # 1. 先正常发布 v1（消费端，含初始密钥）
+    pub1 = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['con_uuid']}",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"consumer_service": {"callback_version": 6}},
+            "workflow_id": "wf-v1",
+            "key_content": "secret-v1",
+        },
+    )
+    assert pub1["ok"] is True and pub1["version_no"] == 1 and pub1["revision"] == 1
+    key_file = d["var_root"] / f"aiops-access-{d['env']}" / "keys" / f"{d['con_uuid']}.key"
+    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
+
+    # 2. 模拟 agents.publish() 之后 routes.publish() 发生 ROUTE_BINDING_CONFLICT
+    orig_route_publish = app_bundle.ChatRouteBindingStore.publish
+
+    def _boom_route_conflict(self, *args, **kwargs):
+        raise RouteBindingError("ROUTE_BINDING_CONFLICT", "concurrently moved")
+
+    monkeypatch.setattr(app_bundle.ChatRouteBindingStore, "publish", _boom_route_conflict)
+    res_conflict = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['con_uuid']}",
+            "expected_revision": 1,
+            "actor": "mgr-2",
+            "snapshot": {"consumer_service": {"callback_version": 7}},
+            "workflow_id": "wf-v2-rejected",
+            "key_content": "secret-v2-must-not-write",
+        },
+    )
+    assert res_conflict == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": 1}
+
+    # 断言：没有残留孤儿 v2，published_version 仍为 1，密钥文件未被覆盖
+    versions_after_route = _call(
+        d,
+        "app-versions",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "entry": "consumer",
+        },
+    )
+    assert versions_after_route == {"ok": True, "versions": [1]}
+    agent_after_route = AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"])
+    assert agent_after_route.published_version == 1
+    assert agent_after_route.status == "published"
+    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
+
+    # 3. 恢复 routes.publish，模拟 self_service.register() 抛 SetupConflict -> 同样整事务回滚
+    monkeypatch.setattr(app_bundle.ChatRouteBindingStore, "publish", orig_route_publish)
+
+    def _boom_register(self, *args, **kwargs):
+        raise SetupConflict("SETUP_APP_CONFLICT")
+
+    monkeypatch.setattr(app_bundle.SelfServiceStore, "register", _boom_register)
+    res_reg = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['con_uuid']}",
+            "expected_revision": 1,
+            "actor": "mgr-3",
+            "snapshot": {"consumer_service": {"callback_version": 8}},
+            "workflow_id": "wf-v3-rejected",
+            "key_content": "secret-v3-must-not-write",
+        },
+    )
+    assert res_reg == {"ok": False, "conflict": "SETUP_APP_CONFLICT"}
+    assert _call(
+        d,
+        "app-versions",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "entry": "consumer",
+        },
+    ) == {"ok": True, "versions": [1]}
+    assert AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"]).published_version == 1
+    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"

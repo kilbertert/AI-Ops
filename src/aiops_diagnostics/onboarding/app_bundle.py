@@ -72,6 +72,14 @@ class AppBundleError(ValueError):
     """容器内受管应用 bundle 契约校验或前置条件拒绝异常（消息为稳定错误码）。"""
 
 
+class _BundleRollback(Exception):
+    """内部控制流异常：用于触发单事务 LEASE 回滚并返回结构化冲突/拒绝响应。"""
+
+    def __init__(self, response: dict[str, Any]) -> None:
+        super().__init__(str(response.get("conflict") or response.get("refused") or "ROLLBACK"))
+        self.response = response
+
+
 def validate_environment(environment: Any) -> str:
     if not isinstance(environment, str) or not _ENV_RE.fullmatch(environment):
         raise AppBundleError("INVALID_ENVIRONMENT")
@@ -265,108 +273,134 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
     routes = ChatRouteBindingStore(db_path)
     agents = AgentStore(db_path)
 
-    existing_app = self_service.app(app_id)
-    if existing_app is not None and (
-        existing_app["tenant_id"] != tenant_id or existing_app["entry"] != entry
-    ):
-        return {"ok": False, "conflict": "SETUP_APP_CONFLICT"}
+    # 整段检查 + agents 创建/发布 + routes CAS 推进 + operator_apps 登记同处单一 BEGIN IMMEDIATE 事务；
+    # 任一步发生冲突或拒绝均抛出 _BundleRollback 触发整体回滚，杜绝孤儿 agent_versions 残留。
+    try:
+        with self_service.connection(write=True) as conn:
+            existing_app = self_service.app(app_id, connection=conn)
+            if existing_app is not None and (
+                existing_app["tenant_id"] != tenant_id or existing_app["entry"] != entry
+            ):
+                raise _BundleRollback({"ok": False, "conflict": "SETUP_APP_CONFLICT"})
 
-    route_row = routes.get(env, tenant_id, entry, scenario)
-    current_rev = route_row.revision if route_row is not None else 0
-    if current_rev != expected_revision:
-        return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": current_rev}
+            route_row = routes.get(env, tenant_id, entry, scenario, connection=conn)
+            current_rev = route_row.revision if route_row is not None else 0
+            if current_rev != expected_revision:
+                raise _BundleRollback(
+                    {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": current_rev}
+                )
+
+            agent: Agent | None = None
+            if route_row is not None and route_row.app_id == app_id:
+                with contextlib.suppress(AgentNotFound):
+                    agent = agents.get(route_row.agent_id, tenant_id, connection=conn)
+            if agent is None:
+                agent = next(
+                    (item for item in agents.list(tenant_id, connection=conn) if item.name == agent_name),
+                    None,
+                )
+
+            try:
+                if agent is None:
+                    agent_cfg = _build_agent_config(entry, payload.get("agent_config"))
+                    agent = agents.create(
+                        tenant_id,
+                        agent_name,
+                        f"Remote published {entry} agent",
+                        agent_cfg,
+                        actor,
+                        connection=conn,
+                    )
+                else:
+                    agent_cfg = _build_agent_config(entry, payload.get("agent_config"), existing=agent.config)
+                    if agent.status == "published":
+                        agent = agents.fork_draft(agent.agent_id, tenant_id, agent.revision, connection=conn)
+                    elif agent.status != "draft":
+                        raise _BundleRollback({"ok": False, "refused": "SETUP_AGENT_DISABLED"})
+                    agent = agents.update(
+                        agent.agent_id,
+                        tenant_id,
+                        agent.revision,
+                        name=agent.name,
+                        description=agent.description,
+                        config=agent_cfg,
+                        connection=conn,
+                    )
+
+                snap_payload = {
+                    **snapshot,
+                    "app_id": app_id,
+                    "workspace_id": workspace_id,
+                    "workflow_id": workflow_id,
+                }
+                version = agents.publish(
+                    agent.agent_id,
+                    tenant_id,
+                    agent.revision,
+                    snap_payload,
+                    actor,
+                    connection=conn,
+                )
+            except AgentConflict:
+                latest = routes.get(env, tenant_id, entry, scenario, connection=conn)
+                raise _BundleRollback(
+                    {
+                        "ok": False,
+                        "conflict": "SETUP_ROUTE_CHANGED",
+                        "current_revision": latest.revision if latest is not None else 0,
+                    }
+                ) from None
+
+            try:
+                updated_route = routes.publish(
+                    environment=env,
+                    tenant_id=tenant_id,
+                    entry=entry,
+                    scenario=scenario,
+                    engine=engine,
+                    agent_id=agent.agent_id,
+                    agent_version_no=version.version_no,
+                    app_id=app_id,
+                    workflow_id=workflow_id,
+                    workflow_key_ref=workflow_key_ref,
+                    node_config_file=node_config_file,
+                    expected_revision=expected_revision,
+                    updated_by=actor,
+                    connection=conn,
+                )
+            except RouteBindingError as exc:
+                if exc.code == "ROUTE_BINDING_CONFLICT":
+                    latest = routes.get(env, tenant_id, entry, scenario, connection=conn)
+                    raise _BundleRollback(
+                        {
+                            "ok": False,
+                            "conflict": "SETUP_ROUTE_CHANGED",
+                            "current_revision": latest.revision if latest is not None else 0,
+                        }
+                    ) from None
+                raise AppBundleError(exc.code) from exc
+
+            try:
+                self_service.register(
+                    app_id=app_id,
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    agent_name=agent_name,
+                    profile_id=f"operator-{env}" if entry == "operator" else "",
+                    actor=actor,
+                    entry=entry,
+                    scenario=scenario,
+                    environment=env,
+                    targets=targets,
+                    connection=conn,
+                )
+            except SetupConflict as exc:
+                raise _BundleRollback({"ok": False, "conflict": str(exc)}) from None
+    except _BundleRollback as exc:
+        return exc.response
 
     if key_content and entry == "consumer":
         write_private_text(key_path, key_content.strip() + "\n")
-
-    agent: Agent | None = None
-    if route_row is not None and route_row.app_id == app_id:
-        with contextlib.suppress(AgentNotFound):
-            agent = agents.get(route_row.agent_id, tenant_id)
-    if agent is None:
-        agent = next((item for item in agents.list(tenant_id) if item.name == agent_name), None)
-
-    try:
-        if agent is None:
-            agent_cfg = _build_agent_config(entry, payload.get("agent_config"))
-            agent = agents.create(
-                tenant_id,
-                agent_name,
-                f"Remote published {entry} agent",
-                agent_cfg,
-                actor,
-            )
-        else:
-            agent_cfg = _build_agent_config(entry, payload.get("agent_config"), existing=agent.config)
-            if agent.status == "published":
-                agent = agents.fork_draft(agent.agent_id, tenant_id, agent.revision)
-            elif agent.status != "draft":
-                return {"ok": False, "refused": "SETUP_AGENT_DISABLED"}
-            agent = agents.update(
-                agent.agent_id,
-                tenant_id,
-                agent.revision,
-                name=agent.name,
-                description=agent.description,
-                config=agent_cfg,
-            )
-
-        snap_payload = {
-            **snapshot,
-            "app_id": app_id,
-            "workspace_id": workspace_id,
-            "workflow_id": workflow_id,
-        }
-        version = agents.publish(agent.agent_id, tenant_id, agent.revision, snap_payload, actor)
-    except AgentConflict:
-        latest = routes.get(env, tenant_id, entry, scenario)
-        return {
-            "ok": False,
-            "conflict": "SETUP_ROUTE_CHANGED",
-            "current_revision": latest.revision if latest is not None else 0,
-        }
-
-    try:
-        updated_route = routes.publish(
-            environment=env,
-            tenant_id=tenant_id,
-            entry=entry,
-            scenario=scenario,
-            engine=engine,
-            agent_id=agent.agent_id,
-            agent_version_no=version.version_no,
-            app_id=app_id,
-            workflow_id=workflow_id,
-            workflow_key_ref=workflow_key_ref,
-            node_config_file=node_config_file,
-            expected_revision=expected_revision,
-            updated_by=actor,
-        )
-    except RouteBindingError as exc:
-        if exc.code == "ROUTE_BINDING_CONFLICT":
-            latest = routes.get(env, tenant_id, entry, scenario)
-            return {
-                "ok": False,
-                "conflict": "SETUP_ROUTE_CHANGED",
-                "current_revision": latest.revision if latest is not None else 0,
-            }
-        raise AppBundleError(exc.code) from exc
-
-    try:
-        self_service.register(
-            app_id=app_id,
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            agent_name=agent_name,
-            profile_id=f"operator-{env}" if entry == "operator" else "",
-            actor=actor,
-            entry=entry,
-            scenario=scenario,
-            environment=env,
-            targets=targets,
-        )
-    except SetupConflict as exc:
-        return {"ok": False, "conflict": str(exc)}
 
     return {
         "ok": True,
@@ -432,80 +466,87 @@ def _handle_app_change_version(payload: dict[str, Any], *, etc_root: Path, var_r
     )
 
     db_path = _resolve_gateway_db(var_root, env)
+    self_service = SelfServiceStore(db_path)
     routes = ChatRouteBindingStore(db_path)
     agents = AgentStore(db_path)
 
-    current = routes.get(env, tenant_id, entry, scenario)
-    if current is None or current.app_id != app_id or current.revision != expected_revision:
-        return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
-
-    if version_no is None:
-        try:
-            retracted = routes.retract(
-                environment=env,
-                tenant_id=tenant_id,
-                entry=entry,
-                scenario=scenario,
-                expected_revision=expected_revision,
-                updated_by=actor,
-            )
-        except RouteBindingError as exc:
-            if exc.code in {"ROUTE_BINDING_CONFLICT", "ROUTE_BINDING_MISSING"}:
-                return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
-            raise AppBundleError(exc.code) from exc
-        return {
-            "ok": True,
-            "app_id": app_id,
-            "entry": entry,
-            "revision": retracted.revision,
-            "state": retracted.state,
-            "action": "retracted",
-            "version_no": retracted.agent_version_no,
-        }
-
-    target_ver = _require_int(version_no, error_code="INVALID_APP_VERSION_CHANGE")
     try:
-        snap = agents.version(current.agent_id, tenant_id, target_ver).snapshot
-    except AgentNotFound:
-        return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
-    if not isinstance(snap, dict):
-        return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
-    if snap.get("app_id") != app_id or (
-        snap.get("workspace_id") and snap.get("workspace_id") != workspace_id
-    ):
-        return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+        with self_service.connection(write=True) as conn:
+            current = routes.get(env, tenant_id, entry, scenario, connection=conn)
+            if current is None or current.app_id != app_id or current.revision != expected_revision:
+                raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
 
-    workflow_id = str(snap.get("workflow_id") or current.workflow_id or "")
-    try:
-        restored = routes.publish(
-            environment=env,
-            tenant_id=tenant_id,
-            entry=entry,
-            scenario=scenario,
-            engine=current.engine,
-            agent_id=current.agent_id,
-            agent_version_no=target_ver,
-            app_id=current.app_id,
-            workflow_id=workflow_id,
-            workflow_key_ref=current.workflow_key_ref,
-            node_config_file=current.node_config_file,
-            expected_revision=expected_revision,
-            updated_by=actor,
-        )
-    except RouteBindingError as exc:
-        if exc.code == "ROUTE_BINDING_CONFLICT":
-            return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
-        raise AppBundleError(exc.code) from exc
+            if version_no is None:
+                try:
+                    retracted = routes.retract(
+                        environment=env,
+                        tenant_id=tenant_id,
+                        entry=entry,
+                        scenario=scenario,
+                        expected_revision=expected_revision,
+                        updated_by=actor,
+                        connection=conn,
+                    )
+                except RouteBindingError as exc:
+                    if exc.code in {"ROUTE_BINDING_CONFLICT", "ROUTE_BINDING_MISSING"}:
+                        raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}) from None
+                    raise AppBundleError(exc.code) from exc
+                return {
+                    "ok": True,
+                    "app_id": app_id,
+                    "entry": entry,
+                    "revision": retracted.revision,
+                    "state": retracted.state,
+                    "action": "retracted",
+                    "version_no": retracted.agent_version_no,
+                }
 
-    return {
-        "ok": True,
-        "app_id": app_id,
-        "entry": entry,
-        "revision": restored.revision,
-        "state": restored.state,
-        "action": "restored",
-        "version_no": target_ver,
-    }
+            target_ver = _require_int(version_no, error_code="INVALID_APP_VERSION_CHANGE")
+            try:
+                snap = agents.version(current.agent_id, tenant_id, target_ver, connection=conn).snapshot
+            except AgentNotFound:
+                raise _BundleRollback({"ok": False, "refused": "SETUP_VERSION_MISMATCH"}) from None
+            if not isinstance(snap, dict):
+                raise _BundleRollback({"ok": False, "refused": "SETUP_VERSION_MISMATCH"})
+            if snap.get("app_id") != app_id or (
+                snap.get("workspace_id") and snap.get("workspace_id") != workspace_id
+            ):
+                raise _BundleRollback({"ok": False, "refused": "SETUP_VERSION_MISMATCH"})
+
+            workflow_id = str(snap.get("workflow_id") or current.workflow_id or "")
+            try:
+                restored = routes.publish(
+                    environment=env,
+                    tenant_id=tenant_id,
+                    entry=entry,
+                    scenario=scenario,
+                    engine=current.engine,
+                    agent_id=current.agent_id,
+                    agent_version_no=target_ver,
+                    app_id=current.app_id,
+                    workflow_id=workflow_id,
+                    workflow_key_ref=current.workflow_key_ref,
+                    node_config_file=current.node_config_file,
+                    expected_revision=expected_revision,
+                    updated_by=actor,
+                    connection=conn,
+                )
+            except RouteBindingError as exc:
+                if exc.code == "ROUTE_BINDING_CONFLICT":
+                    raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}) from None
+                raise AppBundleError(exc.code) from exc
+
+            return {
+                "ok": True,
+                "app_id": app_id,
+                "entry": entry,
+                "revision": restored.revision,
+                "state": restored.state,
+                "action": "restored",
+                "version_no": target_ver,
+            }
+    except _BundleRollback as exc:
+        return exc.response
 
 
 def _handle_app_knowledge_grant(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
