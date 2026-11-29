@@ -609,6 +609,7 @@ def test_customer_ingress_rollback_restores_missing_files(tmp_path, monkeypatch,
     if outcome != "post-switch":
         monkeypatch.setattr(host_release_agent, "_wait_for_drain", blocked)
     else:
+
         def bad_health(*_args, **_kwargs):
             raise RuntimeError("fixture health failed")
 
