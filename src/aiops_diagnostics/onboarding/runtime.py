@@ -10,7 +10,14 @@ from pathlib import Path
 
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.private_files import validate_private_directory, validate_private_file
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
+from aiops_diagnostics.dify import (
+    ConsoleApiSettings,
+    DifyConsoleAdmin,
+    SelfServiceStore,
+)
+from aiops_diagnostics.dify import (
+    declared_dataset_ids as _declared_dataset_ids,
+)
 from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig
 from aiops_diagnostics.gateway import gateway_db
@@ -152,7 +159,7 @@ def render(settings, payload, node_file, *, allow_renewal=False):
             environment_consumer.verify(console, settings, request, scope, result["app_id"])
         else:
             mc = app.get("model_config") or {}
-            from aiops_diagnostics.dify.dify_dsl_pull import _declared_dataset_ids
+            # _declared_dataset_ids 已从 aiops_diagnostics.dify 门面导入
 
             tools = mc.get("agent_mode", {}).get("tools", [])
             if (
@@ -315,11 +322,10 @@ def register_installed(settings, expected_sha256, receipt_fd, *, observe_only=Fa
     import fcntl
     import stat
 
-    from aiops_diagnostics.dify.self_service_config import profiles
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
     from aiops_diagnostics.gateway import gateway_schema
     from aiops_diagnostics.onboarding.artifacts import runtime_files
     from aiops_diagnostics.onboarding.projection import validate_candidate
+    from aiops_diagnostics.onboarding.self_service_config import profiles
 
     root = Path(f"/etc/aiops-access-{settings.environment}")
     app = Path(f"/opt/aiops-access-{settings.environment}")

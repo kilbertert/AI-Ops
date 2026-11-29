@@ -9,12 +9,16 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
+from aiops_diagnostics.dify import (
+    DifyInnerApi,
+    DifyWorkspacePort,
+    InnerApiSettings,
+    SetupConflict,
+    entry_scenario,
+)
 from aiops_diagnostics.execution.node_publication import NodeRouteConflict
-
-from . import dual_entry
-from . import self_service_identity as auth
-from .self_service import SelfService
-from .self_service_store import SetupConflict
+from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.onboarding.managed_apps import SelfService
 
 
 class AppRequest(BaseModel):
@@ -68,7 +72,7 @@ def register(app, context):
                 profile_id="" if entry == "consumer" else row["profile_id"],
                 actor="managed-adoption",
                 entry=entry,
-                scenario=dual_entry.scenario(entry),
+                scenario=entry_scenario(entry),
                 environment=row["environment"] or context.settings.execution_environment,
                 targets=json.loads(row.get("targets_json") or "{}") if entry == "consumer" else None,
             )
@@ -151,9 +155,6 @@ def register(app, context):
         auth.require_target(context, caller, tenant)
         from aiops_diagnostics.common.bounded_http import ErrorMapping, RequestSpec, json_body, request_json
 
-        from .dify_inner_api import DifyInnerApi, InnerApiSettings
-        from .dify_tenant_access import grant_tenant_access
-
         def _refuse(_failure):
             return auth.SetupRefused("SETUP_IDENTITY_MISMATCH")
 
@@ -181,15 +182,16 @@ def register(app, context):
             or identity.get("company_user_id") != caller.user_id
         ):
             raise auth.SetupRefused("SETUP_IDENTITY_MISMATCH")
-        grant_tenant_access(
-            tenant_id=tenant,
-            environment=env,
+        DifyWorkspacePort(
             workspaces=context.dify_workspaces,
             inner=DifyInnerApi(
                 InnerApiSettings(
                     context.settings.dify_inner_api_base_url, context.settings.dify_inner_api_key
                 )
             ),
+        ).grant_tenant_access(
+            tenant_id=tenant,
+            environment=env,
             account_id=payload.account_id,
             email=payload.email,
         )
@@ -259,7 +261,7 @@ def register(app, context):
             auth.identity(context, session), payload.app_id, payload.revision, payload.version_no
         )
 
-    from .operator_run_logs_api import register as register_run_logs
+    from aiops_diagnostics.gateway.routers.operator_run_logs import register as register_run_logs
 
     register_run_logs(app, context, service, session)
 

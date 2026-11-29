@@ -25,7 +25,7 @@ from aiops_diagnostics.conversation.faq import (
     PlatformDecision,
     PlatformDirectoryError,
 )
-from aiops_diagnostics.dify.dify_debug_identity import (
+from aiops_diagnostics.dify import (
     PRODUCTION_IDENTITY,
     DifyIdentity,
     debug_dify_identity,

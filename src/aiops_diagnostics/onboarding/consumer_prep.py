@@ -9,11 +9,10 @@ from urllib.parse import urlencode
 
 from aiops_diagnostics.consumer import agent_contract as flow
 from aiops_diagnostics.consumer.consumer_publication import workflow_of
-from aiops_diagnostics.dify import self_service_config, self_service_prepare
-from aiops_diagnostics.dify import self_service_identity as auth
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+from aiops_diagnostics.dify import DifyWorkspaces, workflow_content
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-from aiops_diagnostics.onboarding import candidate_knowledge
+from aiops_diagnostics.onboarding import candidate_knowledge, self_service_config, self_service_prepare
+from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding.knowledge_connection import binding as connection_binding
 
 
@@ -66,7 +65,7 @@ def sources(context, caller, app_id=None):
 
 
 def document(source, library):
-    from aiops_diagnostics.dify.self_service_prepare import consumer_source_ids, rebind_knowledge
+    from aiops_diagnostics.onboarding.self_service_prepare import consumer_source_ids, rebind_knowledge
 
     doc = {"workflow": copy.deepcopy(source["workflow"])}
     doc["workflow"]["graph"].pop("viewport", None)
@@ -127,7 +126,7 @@ def binding(settings, source):
 
 
 def dependencies(console, settings, request, scope):
-    from aiops_diagnostics.dify.self_service_prepare import consumer_models, consumer_plugin
+    from aiops_diagnostics.onboarding.self_service_prepare import consumer_models, consumer_plugin
 
     doc = document(request["consumer_source"], scope[3])
     consumer_models(console, scope[2], doc, profile(settings, request["consumer_source"]))
@@ -148,7 +147,7 @@ def dependencies(console, settings, request, scope):
 def verify(console, settings, request, scope, app_id):
     import yaml
 
-    from aiops_diagnostics.dify.dify_dsl_pull import workflow_content
+    # workflow_content 已从 aiops_diagnostics.dify 门面导入
 
     expected = workflow_content(yaml.safe_dump(document(request["consumer_source"], scope[3])))
     observed = console._call(scope[2], "/console/api/apps/" + app_id + "/workflows/draft")

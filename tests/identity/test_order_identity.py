@@ -194,6 +194,7 @@ _ALLOWED_ALPHABET_LITERALS = {
     "common/order_reference.py": 4,  # 「消息点了哪几单」的判据，另一个问题
     "common/config.py": 3,  # 配置键名 / 密钥槽名
     "common/redaction.py": 5,  # 脱敏模式（口令、Bearer、sk-、手机号……）
+    "common/scalar_rules.py": 1,  # REFERENCE_PATTERN（逻辑引用，下沉自 drafts）
     "consumer/knowledge_access.py": 2,  # 目录 token / libraries 键
     "consumer/consumer_publication.py": 2,  # tenant_id / 行键白名单
     "conversation/conversation_store.py": 2,  # scope 指纹 / 智能体版本
@@ -202,10 +203,10 @@ _ALLOWED_ALPHABET_LITERALS = {
     "dify/dify_app_registry.py": 1,  # 应用 id
     "dify/dify_dsl_client.py": 1,  # 应用 id
     "dify/dify_workspaces.py": 1,  # 应用 id
-    "dify/operator_run_logs_api.py": 1,  # run_id；app_id 沿用十六进制 UUID 形状，不匹配本字母表
-    "dify/self_service_api.py": 1,  # knowledge_base_id
-    "dify/self_service_identity.py": 1,
+    "gateway/routers/dify_management.py": 1,  # knowledge_base_id（原 dify/self_service_api.py）
+    "gateway/routers/operator_run_logs.py": 1,  # run_id；app_id 沿用十六进制 UUID 形状，不匹配本字母表
     "onboarding/management.py": 2,  # 环境与公司租户编号，无订单匹配
+    "onboarding/self_service_identity.py": 1,  # 租户编号（原 dify/self_service_identity.py）
     "execution/chat_execution.py": 3,  # 智能体 id / libraries 键 ×2
     "gateway/routers/files.py": 1,  # 附件上传表单中的 conversation_id 格式白名单，非订单号
     "gateway/schemas.py": 10,  # 拒绝码 / conv_ / code / agent_id / knowledge / tenant /
@@ -213,7 +214,6 @@ _ALLOWED_ALPHABET_LITERALS = {
     "gateway/user_ingress_manifest.py": 1,  # signed_id 签名媒体 URI 形状正则（order_no 已复用 ORDER_ID_ATOM）
     "onboarding/registry.py": 3,  # 租户、管理员主体编号及审计操作人，非订单
     "onboarding/business.py": 4,  # case_ref/设备id/run证据id/节点id；订单字段调用is_order_identifier
-    "onboarding/drafts.py": 1,  # 部署目标/凭据逻辑引用，不是订单号
     "onboarding/artifacts.py": 1,  # 冷安装运行工件的租户id，与环境目录合同一致
     "onboarding/container_registry.py": 4,  # OCI 镜像引用/Registry/仓库路径/slug 白名单，非订单号
     "onboarding/data_preflight.py": 2,  # SQL 库表/用户名标识符与 MySQL 客户端主机白名单，非订单号

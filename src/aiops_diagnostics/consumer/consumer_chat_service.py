@@ -9,9 +9,13 @@ from typing import Any
 from aiops_diagnostics.consumer import legacy_callbacks
 from aiops_diagnostics.consumer.consumer_binding import deliverable_binding, require_pinned
 from aiops_diagnostics.conversation.conversation_store import TurnCompletionMetadata
-from aiops_diagnostics.dify.dify_chat_workflow import DifyWorkflowError, load_workflow_key
-from aiops_diagnostics.dify.dify_chatflow import DifyChatflowClient
-from aiops_diagnostics.dify.dify_run_store import DifyRunSpec, still_valid
+from aiops_diagnostics.dify import (
+    DifyChatflowClient,
+    DifyRunSpec,
+    DifyWorkflowError,
+    load_workflow_key,
+    still_valid,
+)
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.agent_runs import scope_to_json
 from aiops_diagnostics.execution.run_deliverability import deliverable

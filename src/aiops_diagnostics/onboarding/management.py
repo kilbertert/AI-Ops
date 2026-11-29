@@ -12,11 +12,16 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from aiops_diagnostics.common.http_auth import validate_internal_token
-from aiops_diagnostics.dify import self_service_identity as auth
-from aiops_diagnostics.dify.dify_ensure_workspace import EnsureError, ensure_workspace, reconcile_by_name
-from aiops_diagnostics.dify.dify_inner_api import DifyInnerApi, InnerApiSettings
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError, DifyWorkspaces
-from aiops_diagnostics.dify.self_service_store import SetupConflict
+from aiops_diagnostics.dify import (
+    DifyInnerApi,
+    DifyWorkspaceError,
+    DifyWorkspaces,
+    EnsureError,
+    InnerApiSettings,
+    SetupConflict,
+    ensure_workspace,
+    reconcile_by_name,
+)
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import candidate_preparation as environment_candidate_preparation
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
@@ -36,6 +41,7 @@ from aiops_diagnostics.onboarding import (
 from aiops_diagnostics.onboarding import orchestration as environment_onboarding
 from aiops_diagnostics.onboarding import overview as environment_overview
 from aiops_diagnostics.onboarding import plans as environment_plans
+from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding import tasks as environment_tasks
 from aiops_diagnostics.onboarding.context import (
     COLD_ACTION,

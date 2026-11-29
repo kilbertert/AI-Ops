@@ -28,8 +28,7 @@ from aiops_diagnostics.conversation.faq import (
 )
 from aiops_diagnostics.data.charging_status import read_charging_status
 from aiops_diagnostics.data.sources import scoped_mysql_source
-from aiops_diagnostics.dify.dify_run_store import DifyRunStore
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+from aiops_diagnostics.dify import DifyRunStore, DifyWorkspaces, KeyOperations
 from aiops_diagnostics.execution.agent_runs import (
     AgentRun,
     AgentRunStore,
@@ -375,7 +374,7 @@ def create_gateway_app(
 
         load(selected_settings.knowledge_delegation_file, selected_settings.execution_environment)
     if selected_settings.operator_profiles_file:
-        from aiops_diagnostics.dify.self_service_config import profiles
+        from aiops_diagnostics.onboarding.self_service_config import profiles
 
         profiles(selected_settings)
     if selected_settings.chat_node_targets_file:
@@ -389,7 +388,7 @@ def create_gateway_app(
         ):
             raise ValueError("managed node routes must share the gateway version database")
     selected_store = store or GatewayStore(selected_settings.database_file)
-    from aiops_diagnostics.dify.service_keys import KeyOperations
+    # KeyOperations 已从 aiops_diagnostics.dify 门面导入
     from aiops_diagnostics.gateway import gateway_schema
 
     gateway_schema.startup(selected_store.path)
@@ -520,7 +519,7 @@ def create_gateway_app(
     deps = build_dependencies(context, api_module)
 
     # 1) Dify 自助管理、环境目录与管家运行日志路由
-    from aiops_diagnostics.dify.self_service_api import register as register_self_service
+    from aiops_diagnostics.gateway.routers.dify_management import register as register_self_service
 
     context.self_service_operator_identity = lambda session: authenticated_operator_console(context, session)
     register_self_service(app, context)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aiops_diagnostics.common.private_files import validate_private_file
 from aiops_diagnostics.consumer.consumer_knowledge import load_content
-from aiops_diagnostics.dify.dify_chat_workflow import WORKFLOW_ID_PATTERN
+from aiops_diagnostics.dify import WORKFLOW_ID_PATTERN
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.identity.order_visibility import tenant_matches
 
@@ -25,7 +25,7 @@ def managed_target(settings, tenant_id: str, app_id: str):
     受管行是**新客户的第一权威**：页面开通的客户端应用不会再去手改一个 0600 文件。
     按应用取（不是按租户取第一条）—— 一个客户可以同时有现役正式版和新草稿。
     """
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import SelfServiceStore
 
     environment = settings.execution_environment
     if not getattr(settings, "database_file", ""):

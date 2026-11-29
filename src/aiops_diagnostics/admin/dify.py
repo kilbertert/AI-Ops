@@ -67,18 +67,17 @@ def pull_dify(
       哪个租户/入口"是运行时注册表的事（`[[dify_apps]]` + `admin reconcile`，见 #584）。
       两件事混在一起会让一次拉取顺手改掉线上路由。
     """
-    from aiops_diagnostics.dify.dify_dsl_pull import (
-        DifyDslError,
-        DifyDslSource,
-        pull_agent_draft,
-        resolve_pulled_config,
-    )
+    from aiops_diagnostics.dify import DifyDslError, DifyDslSource
     from aiops_diagnostics.publication.agent_lifecycle import (
         AgentManager,
         AgentStore,
         allowed_models_from_settings,
     )
     from aiops_diagnostics.publication.agent_manifest import admin_context
+    from aiops_diagnostics.publication.dify_dsl_sync import (
+        pull_agent_draft,
+        resolve_pulled_config,
+    )
 
     settings = common._reconcile_settings(ctx.obj.get("config_file") if ctx.obj else None)
     # 控制台三键与 `admin reconcile` 读**同一个文件**；守卫与 `sync-from-dify` 共用一份，
@@ -105,7 +104,7 @@ def pull_dify(
         allowed_models=allowed_models_from_settings(settings),
     )
     context = admin_context(tenant)
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from aiops_diagnostics.dify import DifyWorkspaces
 
     workspaces = DifyWorkspaces(database)
     resolved_workspace = common._workspace_for(workspaces, tenant, console.environment)
@@ -123,7 +122,7 @@ def pull_dify(
             # ⚠️ 走的是**真跑那条同一个函数**。这里曾经自己映射一遍，于是真跑会
             # 保留库中知识库绑定、干跑却报空的 —— 同一份输入两个答案。凡是
             # "干跑与真跑各算一次"的地方都会这样漂，所以只有一处算。
-            from aiops_diagnostics.dify.dify_dsl_pull import resolve_pulled_config
+            from aiops_diagnostics.publication.dify_dsl_sync import resolve_pulled_config
 
             config = resolve_pulled_config(
                 manager,
@@ -230,19 +229,20 @@ def sync_from_dify(
     **为什么不是自动定时跑**：正因为 Dify 没有草稿区，定时跑会**把运营打字打到一半的
     正文推上线**。所以这是一条**显式动作**，由知道"我改完了"的人触发。
     """
-    from aiops_diagnostics.dify.dify_app_registry import DifyAppRegistry
-    from aiops_diagnostics.dify.dify_dsl_pull import (
+    from aiops_diagnostics.dify import (
+        DifyAppRegistry,
         DifyDslError,
         DifyDslSource,
-        sync_binding_from_dify,
+        DifyWorkspaceError,
+        DifyWorkspaces,
     )
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError, DifyWorkspaces
     from aiops_diagnostics.publication.agent_lifecycle import (
         AgentManager,
         AgentStore,
         allowed_models_from_settings,
     )
     from aiops_diagnostics.publication.agent_manifest import admin_context
+    from aiops_diagnostics.publication.dify_dsl_sync import sync_binding_from_dify
 
     console, database = common._dify_console_and_db(ctx, db)
     settings = common._reconcile_settings(ctx.obj.get("config_file") if ctx.obj else None)
@@ -380,14 +380,17 @@ def ensure_workspace_command(
     `failed` 重走一次；`unknown` 或租约过期的 `creating` **先按名字对账**，命中 1 个就补
     UUID（不重建）、命中 0 个才重建、命中 >1 个拒绝并要人工。
     """
-    from aiops_diagnostics.dify.dify_ensure_workspace import (
+    from aiops_diagnostics.dify import (
         PLATFORM_OWNER_EMAIL,
+        DifyInnerApi,
+        DifyWorkspaces,
         EnsureError,
+        InnerApiSettings,
         ensure_workspace,
-        render,
     )
-    from aiops_diagnostics.dify.dify_inner_api import DifyInnerApi, InnerApiSettings
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from aiops_diagnostics.dify import (
+        render_workspace_outcome as render,
+    )
 
     settings = common._settings_with_config_file(ctx)
 
@@ -466,9 +469,13 @@ def grant_tenant_access_command(
     **按需跑，不要批量**：25 个 `ROLE_ADMIN` 里 18 个半年以上没登录过，全量 join 等于
     给休眠账号开每一个租户的 workspace 访问权。
     """
-    from aiops_diagnostics.dify.dify_inner_api import DifyInnerApi, InnerApiSettings
-    from aiops_diagnostics.dify.dify_tenant_access import GrantError, grant_tenant_access
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from aiops_diagnostics.dify import (
+        DifyInnerApi,
+        DifyWorkspaces,
+        GrantError,
+        InnerApiSettings,
+        grant_tenant_access,
+    )
 
     settings = common._settings_with_config_file(ctx)
     if not settings.environment:
@@ -528,15 +535,16 @@ def ensure_ready_command(
     模型凭据来自 ``AIOPS_GATEWAY_DIFY_WORKSPACE_MODEL_API_KEY`` —— **代码里没有默认值**，
     缺了就退非零并说去哪填。Dify 会拿它做真校验，假 key 回 ``DIFY_CREDENTIAL_INVALID``。
     """
-    from aiops_diagnostics.dify.dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
-    from aiops_diagnostics.dify.dify_ensure_workspace import EnsureError
-    from aiops_diagnostics.dify.dify_workspace_ready import (
+    from aiops_diagnostics.dify import (
         DEFAULT_APP_NAME,
+        ConsoleApiSettings,
+        DifyConsoleAdmin,
+        DifyWorkspaces,
+        EnsureError,
         ReadySettings,
         bundled_template,
         ensure_ready,
     )
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
 
     settings = common._settings_with_config_file(ctx)
     if not settings.environment:
@@ -612,9 +620,12 @@ def ensure_node_provider_command(
     工具集变了（新增或改名）时，provider 的 schema 一定会变。``--migrate`` 是这条变更的
     显式出路：不加它就是一次明确报错，加了它就是一次可审计的运营动作。
     """
-    from aiops_diagnostics.dify.dify_app_registry import DifyAppRegistry
-    from aiops_diagnostics.dify.dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from aiops_diagnostics.dify import (
+        ConsoleApiSettings,
+        DifyAppRegistry,
+        DifyConsoleAdmin,
+        DifyWorkspaces,
+    )
     from aiops_diagnostics.execution.node_publication import target_for
     from aiops_diagnostics.operator.ops_provider import ensure_node_provider
 

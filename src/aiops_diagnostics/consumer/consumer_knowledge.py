@@ -316,7 +316,7 @@ def require_available(runtime, caller, binding):
 
 def workspace_libraries(runtime, tenant, workspace):
     """目录能力只能读取本环境已登记应用的授权库，不扩为管理凭据。"""
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import SelfServiceStore
 
     rows = [
         row

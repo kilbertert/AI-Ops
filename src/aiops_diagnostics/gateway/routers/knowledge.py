@@ -9,9 +9,15 @@ from typing import Any
 from fastapi import Depends, FastAPI, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from aiops_diagnostics.dify import dify_knowledge_datasets, knowledge_connection
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError
+from aiops_diagnostics.dify import (
+    ConsoleApiSettings,
+    DifyConsoleAdmin,
+    DifyStudioPort,
+    DifyWorkspaceError,
+    ensure_knowledge_connection,
+    libraries_for_dify,
+    sync_knowledge_datasets,
+)
 from aiops_diagnostics.gateway.dependencies import GatewayDeps
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.schemas import KnowledgeSourceRequest
@@ -179,17 +185,19 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         except Exception:  # noqa: BLE001 - upstream unavailable degrades cleanly
             return {"created": 0, "tenant_id": tenant_id, "unavailable": True}
 
-        libraries = dify_knowledge_datasets.libraries_for(tenant_id, owned)
-        console = DifyConsoleAdmin(
-            ConsoleApiSettings(settings.dify_console_base_url, settings.dify_console_api_key)
+        studio = DifyStudioPort(
+            console=DifyConsoleAdmin(
+                ConsoleApiSettings(settings.dify_console_base_url, settings.dify_console_api_key)
+            )
         )
+        libraries = libraries_for_dify(tenant_id, owned)
 
         def converge() -> Any:
-            workspace_api_id = knowledge_connection.ensure(console, workspace.strip(), settings)
-            return dify_knowledge_datasets.run(
+            workspace_api_id = ensure_knowledge_connection(studio.console, workspace.strip(), settings)
+            return sync_knowledge_datasets(
                 workspace_id=workspace.strip(),
                 libraries=libraries,
-                console=console,
+                console=studio.console,
                 external_knowledge_api_id=workspace_api_id,
                 dry_run=False,
                 retire_orphans=True,

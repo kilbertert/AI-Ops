@@ -30,9 +30,7 @@ from aiops_diagnostics.data import sources as data_sources
 from aiops_diagnostics.data.sources import (
     scoped_live_sources,  # noqa: F401 - 由领域 runner 经 runtime_mod 读取，保留测试 monkeypatch 入口
 )
-from aiops_diagnostics.dify.dify_app_registry import DifyAppRegistry
-from aiops_diagnostics.dify.dify_run_store import DifyRunStore
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+from aiops_diagnostics.dify import DifyAppRegistry, DifyRunStore, DifyWorkspaces
 from aiops_diagnostics.execution import chat_data_grant, chat_execution
 from aiops_diagnostics.execution.agent_runs import AgentRunStore
 from aiops_diagnostics.gateway import chat_job_runner, gateway_schema, trial_job_runner

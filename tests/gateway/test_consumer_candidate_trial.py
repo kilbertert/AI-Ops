@@ -27,7 +27,7 @@ def test_control_target_trial_and_callback_do_not_open_normal_admission(tmp_path
     import httpx
 
     from aiops_diagnostics.consumer import consumer_trial
-    from aiops_diagnostics.dify.self_service_prepare import IMPORT_NAMESPACE
+    from aiops_diagnostics.dify import IMPORT_NAMESPACE
 
     (tmp_path / "control").mkdir()
     (tmp_path / "target").mkdir()
@@ -52,7 +52,7 @@ def test_control_target_trial_and_callback_do_not_open_normal_admission(tmp_path
         )
         graph = candidate()
         source = SimpleNamespace()
-        from aiops_diagnostics.dify.dify_dsl_pull import DifyDslSource
+        from aiops_diagnostics.dify import DifyDslSource
 
         source = DifyDslSource("https://console.example", "app", "synthetic-console", "workspace")
         dsl = yaml.safe_dump({"kind": "app", "version": "0.7.0", "workflow": graph})

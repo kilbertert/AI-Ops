@@ -20,7 +20,6 @@ from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from aiops_diagnostics.dify import self_service_identity as auth
 from aiops_diagnostics.dify.self_service_store import SetupConflict
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.onboarding import (
@@ -31,6 +30,7 @@ from aiops_diagnostics.onboarding import (
     wizard_provision,
     wizard_worker,
 )
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
 
 def _setup_registry(tmp_path: Path) -> Path:
@@ -574,12 +574,12 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
     monkeypatch.setattr(wizard_provision, "NODE_RUNTIME_ENV_ROOT", node_root)
     monkeypatch.setattr(wizard_provision, "_ensure_kb_pair", lambda *_a, **_k: ("kb-c-1", "kb-o-1"))
     monkeypatch.setattr(
-        wizard_provision.dify_ensure_workspace,
+        wizard_provision,
         "ensure_workspace",
         lambda **_k: SimpleNamespace(workspace_id="ws-jiejia"),
     )
     monkeypatch.setattr(wizard_provision, "DifyConsoleAdmin", _FakeConsole)
-    monkeypatch.setattr(wizard_provision.knowledge_connection, "ensure", lambda *_a, **_k: None)
+    monkeypatch.setattr(wizard_provision, "ensure_knowledge_connection", lambda *_a, **_k: None)
     monkeypatch.setattr(wizard_provision.operator_prep, "model", lambda _s: {"credential_file": str(op_cred)})
     monkeypatch.setattr(wizard_provision.self_service_prepare, "model_credentials", lambda *_a, **_k: None)
     monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_models", lambda *_a, **_k: [])
@@ -611,7 +611,7 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
         p.chmod(0o600)
         return str(p)
 
-    monkeypatch.setattr(wizard_provision.service_keys, "ensure", _fake_ensure_key)
+    monkeypatch.setattr(wizard_provision, "ensure_service_key", _fake_ensure_key)
 
     from aiops_diagnostics.consumer import consumer_publication
 
@@ -990,12 +990,12 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     monkeypatch.setattr(wizard_provision, "NODE_RUNTIME_ENV_ROOT", node_root)
     monkeypatch.setattr(wizard_provision, "_ensure_kb_pair", lambda *_a, **_k: ("kb-c-1", "kb-o-1"))
     monkeypatch.setattr(
-        wizard_provision.dify_ensure_workspace,
+        wizard_provision,
         "ensure_workspace",
         lambda **_k: SimpleNamespace(workspace_id="ws-jiejia"),
     )
     monkeypatch.setattr(wizard_provision, "DifyConsoleAdmin", lambda *_a, **_k: fake_console)
-    monkeypatch.setattr(wizard_provision.knowledge_connection, "ensure", lambda *_a, **_k: None)
+    monkeypatch.setattr(wizard_provision, "ensure_knowledge_connection", lambda *_a, **_k: None)
     monkeypatch.setattr(wizard_provision.operator_prep, "model", lambda _s: {"credential_file": str(cred)})
     monkeypatch.setattr(wizard_provision.self_service_prepare, "model_credentials", lambda *_a, **_k: None)
     monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_models", lambda *_a, **_k: [])
@@ -1017,7 +1017,7 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         "profile",
         lambda *_a, **_k: {"model": {"credential_file": str(cred)}},
     )
-    monkeypatch.setattr(wizard_provision.service_keys, "ensure", _fake_ensure_key)
+    monkeypatch.setattr(wizard_provision, "ensure_service_key", _fake_ensure_key)
     monkeypatch.setattr(
         consumer_publication,
         "flags_of",

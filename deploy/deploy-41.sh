@@ -561,7 +561,7 @@ if [ "\$mutate_rc" = 0 ]; then
   if runuser -u aiops41 -- env PYTHONPATH=/tmp/sync-check /opt/aiops-41/.venv/bin/python - <<'PY'
 import os
 from dotenv import dotenv_values
-from aiops_diagnostics.dify.dify_dsl_pull import DifyDslClient, DifyDslSource
+from aiops_diagnostics.dify import DifyDslClient, DifyDslSource
 from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
 os.environ.update({k: v for k, v in dotenv_values("/etc/aiops-41/gateway.env", interpolate=False).items() if v is not None})
 settings = GatewayServerSettings.from_env()

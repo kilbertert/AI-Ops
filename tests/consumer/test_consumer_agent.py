@@ -356,7 +356,8 @@ def test_agent_trial_uses_same_tools_and_rechecks_selected_objects(tmp_path, mon
             def export_dsl(self, *args, **kwargs):
                 return yaml.safe_dump({"app": {"mode": "advanced-chat"}, "workflow": copy.deepcopy(workflow)})
 
-        monkeypatch.setattr("aiops_diagnostics.dify.dify_dsl_pull.DifyDslClient", Draft)
+        monkeypatch.setattr("aiops_diagnostics.gateway.dify_publish_ops.DifyDslClient", Draft)
+        monkeypatch.setattr("aiops_diagnostics.publication.dify_dsl_sync.DifyDslClient", Draft)
         monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyDslClient", Draft)
         from dataclasses import replace
 

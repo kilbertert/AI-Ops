@@ -728,8 +728,7 @@ def build_service(settings: LoginProxySettings) -> LoginService:
     directory = None
     inner = None
     if settings.gateway_url and settings.inner_api_base_url:
-        from aiops_diagnostics.dify.dify_inner_api import DifyInnerApi, InnerApiSettings
-        from aiops_diagnostics.dify.dify_workspace_directory import GatewayWorkspaceClient
+        from aiops_diagnostics.dify import DifyInnerApi, GatewayWorkspaceClient, InnerApiSettings
 
         directory = GatewayWorkspaceClient(
             base_url=settings.gateway_url,

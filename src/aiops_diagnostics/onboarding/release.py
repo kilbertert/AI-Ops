@@ -5,15 +5,14 @@ from pathlib import Path
 
 from aiops_diagnostics.common.private_files import validate_private_file, write_private_text
 from aiops_diagnostics.consumer.consumer_publication import bootstrap_config
-from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-from aiops_diagnostics.dify.dify_dsl_pull import SyncOutcome, commit_workflow_snapshot
-from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+from aiops_diagnostics.dify import DifyAppBinding, SelfServiceStore
 from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.execution.node_capabilities import require_compatible
 from aiops_diagnostics.knowledge.delegated_knowledge_client import for_application
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
 from aiops_diagnostics.publication.agent_manifest import admin_context
+from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome, commit_workflow_snapshot
 
 
 def context_for(settings):
@@ -21,7 +20,7 @@ def context_for(settings):
     from types import SimpleNamespace
 
     from aiops_diagnostics.common.config import Settings
-    from aiops_diagnostics.dify.self_service_config import approved_model_names
+    from aiops_diagnostics.onboarding.self_service_config import approved_model_names
     from aiops_diagnostics.publication.agent_lifecycle import (
         AgentManager,
         AgentStore,

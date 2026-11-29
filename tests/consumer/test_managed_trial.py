@@ -8,9 +8,10 @@ import pytest
 from execution.test_app_runtime_dify_entry import dify_chat
 from execution.test_app_runtime_node_entry import _Resolver
 
-from aiops_diagnostics.dify import self_service_identity as auth
 from aiops_diagnostics.gateway import gateway_api as api
+from aiops_diagnostics.onboarding import self_service_identity as auth
 from consumer.test_consumer_knowledge_flow import Workflow
+from consumer.test_consumer_model_failure import real_classifier
 from consumer.test_consumer_publication import APP, Console, prepare
 
 HEADERS = {"Authorization": "Bearer trial-key", "X-AIOps-Console-Session": "company-session"}
@@ -355,7 +356,6 @@ def test_trial_failure_exposes_a_readable_reason(managed_trial, monkeypatch):
 
 def test_trial_preserves_classifier_quota_without_echoing_provider(managed_trial, monkeypatch):
     from consumer.test_consumer_intent_client import server
-    from consumer.test_consumer_model_failure import real_classifier
 
     f = managed_trial
     with server({"error": {"code": "insufficient_quota", "message": "private-provider-body"}}, 429) as (

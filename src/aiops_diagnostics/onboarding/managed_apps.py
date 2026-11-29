@@ -18,20 +18,40 @@ from pathlib import Path
 
 import yaml
 
+from aiops_diagnostics.dify import (
+    DIFY_WORKSPACE_UNRESOLVED,
+    SCENARIO_CONSUMER,
+    SCENARIO_OPERATOR,
+    ConsoleApiSettings,
+    DifyAppBinding,
+    DifyAppRegistry,
+    DifyConsoleAdmin,
+    DifyDslClient,
+    DifyDslSource,
+    DifyRunStore,
+    DifyWorkspaceError,
+    DifyWorkspaces,
+    SelfServiceStore,
+    SetupConflict,
+    ensure_service_key,
+    entry_channel_state,
+    entry_readiness,
+    entry_scenario,
+    load_entry_channels,
+    workflow_content,
+)
+from aiops_diagnostics.dify import (
+    declared_dataset_ids as _declared_dataset_ids,
+)
 from aiops_diagnostics.execution import execution_manifest, node_publication
 from aiops_diagnostics.execution.agent_runs import AgentRunStore
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+from aiops_diagnostics.onboarding import remote_app_management
+from aiops_diagnostics.onboarding import self_service_config as config
+from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.onboarding import self_service_prepare as prepare
 from aiops_diagnostics.publication.agent_manifest import admin_context
-
-from . import dual_entry, remote_app_management, service_keys
-from . import self_service_config as config
-from . import self_service_identity as auth
-from . import self_service_prepare as prepare
-from .dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
-from .dify_dsl_pull import DifyDslSource, _declared_dataset_ids
-from .dify_run_store import DifyRunStore
-from .dify_workspaces import DIFY_WORKSPACE_UNRESOLVED, DifyWorkspaceError, DifyWorkspaces
-from .self_service_store import SelfServiceStore, SetupConflict
+from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome, sync_workflow_from_dify
 
 
 class SelfService:
@@ -84,15 +104,13 @@ class SelfService:
             "profile_id": profile_id,
             "revision": 1,
             "entry": "operator",
-            "scenario": dual_entry.SCENARIO_OPERATOR,
+            "scenario": SCENARIO_OPERATOR,
             "environment": self.settings.execution_environment,
             "targets_json": "{}",
         }
 
     def _adopt_consumer(self, app_id: str):
         """现役客户端应用：注册表里有绑定、且管理表里有一条 active 的客户端路由。"""
-        from aiops_diagnostics.dify.dify_app_registry import DifyAppRegistry
-
         binding = next(
             (
                 b
@@ -127,7 +145,7 @@ class SelfService:
             "profile_id": "",
             "revision": 1,
             "entry": "consumer",
-            "scenario": dual_entry.SCENARIO_CONSUMER,
+            "scenario": SCENARIO_CONSUMER,
             "environment": self.settings.execution_environment,
             "targets_json": json.dumps(targets, ensure_ascii=False, sort_keys=True),
         }
@@ -216,7 +234,7 @@ class SelfService:
         return self.route_for(tenant, "operator")
 
     def route_for(self, tenant: str, entry: str):
-        return self.routes.get(self.settings.execution_environment, tenant, entry, dual_entry.scenario(entry))
+        return self.routes.get(self.settings.execution_environment, tenant, entry, entry_scenario(entry))
 
     # ── 状态 ──────────────────────────────────────────────────────────
 
@@ -284,7 +302,6 @@ class SelfService:
             model = ""
         try:
             from aiops_diagnostics.consumer import consumer_publication
-            from aiops_diagnostics.dify.dify_dsl_pull import DifyDslClient, workflow_content
 
             source = DifyDslSource(
                 self.settings.dify_console_base_url,
@@ -318,13 +335,13 @@ class SelfService:
             "channel": channel["state"],
             "channel_note": channel["note"],
             "draft_sha256": draft_sha256,
-            "readiness": dual_entry.readiness(
+            "readiness": entry_readiness(
                 {"app_id": row["app_id"], "published": published, "state": ""}, channel
             ),
         }
 
     def _channels(self):
-        return dual_entry.channels(
+        return load_entry_channels(
             getattr(self.settings, "environment_manifest_file", ""),
             self.settings.execution_environment,
         )
@@ -332,8 +349,8 @@ class SelfService:
     def _channel_state(self, tenant_id: str, entry: str) -> dict:
         declared = self._channels()
         if (tenant_id, entry) in declared:
-            return dual_entry.channel_state(declared, tenant_id, entry)
-        return dual_entry.channel_state(
+            return entry_channel_state(declared, tenant_id, entry)
+        return entry_channel_state(
             declared, tenant_id, entry, observed=self._channel_observed(tenant_id, entry)
         )
 
@@ -475,12 +492,6 @@ class SelfService:
     def _publish_consumer(self, caller, row, revision: int, expected_draft=None):
         from aiops_diagnostics.consumer import consumer_documents, consumer_publication
         from aiops_diagnostics.consumer.consumer_knowledge import owned_libraries
-        from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-        from aiops_diagnostics.dify.dify_dsl_pull import (
-            DifyDslClient,
-            sync_workflow_from_dify,
-            workflow_content,
-        )
         from aiops_diagnostics.publication.route_advancement import advance_route_binding
 
         targets = json.loads(row.get("targets_json") or "{}")
@@ -500,7 +511,7 @@ class SelfService:
             raise auth.SetupRefused("SETUP_CONSUMER_CONTENT_REQUIRED")
         if expected_draft is not None and expected_draft != consumer_publication.workflow_of(workflow):
             raise SetupConflict("SETUP_DRAFT_CHANGED")
-        service_keys.ensure(
+        ensure_service_key(
             self.console,
             self.settings.chat_dify_key_dir,
             row["workspace_id"],
@@ -592,8 +603,6 @@ class SelfService:
                 action = "retracted"
                 version_no = current.agent_version_no
             else:
-                from .dify_dsl_pull import SyncOutcome
-
                 snapshot = self.context.agent_manager.store.version(
                     current.agent_id, current.tenant_id, version
                 ).snapshot
@@ -630,7 +639,6 @@ class SelfService:
                         self.context, outcome, binding, t, revision, register_source=True
                     )
                 else:
-                    from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
                     from aiops_diagnostics.publication.route_advancement import advance_route_binding
 
                     advance_route_binding(

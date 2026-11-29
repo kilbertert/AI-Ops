@@ -32,7 +32,7 @@ def _key_ref_for(key_dir: str, app_id: str) -> str:
 
     发布只推路径、不读密钥；但一条指向不存在文件的路径等于"发布了也跑不起来"。
     """
-    from aiops_diagnostics.dify.dify_chat_workflow import load_workflow_key
+    from aiops_diagnostics.dify import load_workflow_key
 
     if not key_dir:
         return ""

@@ -75,13 +75,15 @@ def test_sync_uses_current_workspace_api(tmp_path, monkeypatch):
         _KBClient,
     )
 
-    from aiops_diagnostics.dify import dify_knowledge_datasets, knowledge_connection
+    from aiops_diagnostics.gateway.routers import knowledge as kb_router
 
     seen = []
     monkeypatch.setattr(
-        knowledge_connection, "ensure", lambda console, ws, settings: "own-api" if ws == WORKSPACE else None
+        kb_router,
+        "ensure_knowledge_connection",
+        lambda console, ws, settings: "own-api" if ws == WORKSPACE else None,
     )
-    monkeypatch.setattr(dify_knowledge_datasets, "run", lambda **kw: seen.append(kw) or {"applied": []})
+    monkeypatch.setattr(kb_router, "sync_knowledge_datasets", lambda **kw: seen.append(kw) or {"applied": []})
     client, workspaces = _client(tmp_path, kb=_KBClient([]))
     _insert_workspace(workspaces)
     assert (

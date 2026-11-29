@@ -43,6 +43,7 @@ from typing import Any
 
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file
 from aiops_diagnostics.data.order_status import KNOWN_STATUS_CODES, StatusRole, role_of
+from aiops_diagnostics.dify import key_file_for_app as key_file_for_app
 from aiops_diagnostics.execution.agent_runs import (
     SUCCEEDED,
     AgentRun,
@@ -238,7 +239,7 @@ def _parse_binding(row: object) -> ChatBinding:
             raise ChatBindingError("consumer service requires a Dify Chatflow")
         agent_id, version = row.get("agent_id", ""), row.get("agent_version_no", 0)
         app_id = row.get("app_id", "")
-        from aiops_diagnostics.dify.dify_chat_workflow import WORKFLOW_ID_PATTERN
+        from aiops_diagnostics.dify import WORKFLOW_ID_PATTERN
 
         if not isinstance(app_id, str) or not WORKFLOW_ID_PATTERN.fullmatch(app_id):
             raise ChatBindingError("consumer service requires an app UUID")
@@ -303,7 +304,7 @@ def _validate_dify_binding(binding: ChatBinding) -> None:
     会让一个 Dify 抖动变成网关起不来。真正"是不是那个已发布 workflow"由执行记录在
     调用前后各核对一次（见 `dify_chat_workflow`）。
     """
-    from aiops_diagnostics.dify.dify_chat_workflow import WORKFLOW_ID_PATTERN, load_workflow_key
+    from aiops_diagnostics.dify import WORKFLOW_ID_PATTERN, load_workflow_key
 
     if WORKFLOW_ID_PATTERN.fullmatch(binding.workflow_id) is None:
         raise ChatBindingError("chat execution binding workflow id is malformed")
@@ -338,15 +339,6 @@ def _validate_binding_files(binding: ChatBinding) -> None:
     # 于是「节点只领了业务、整轮没跑完」会被记成成功。这正是复核必修 2。
     if manifest is None:
         raise ChatBindingError("chat execution binding requires an execution manifest")
-
-
-def key_file_for_app(key_dir: str | Path, app_id: str) -> str:
-    """一个 Dify app 的 Service API 凭据文件：`<key_dir>/<app_id>.key`。
-
-    发布**不搬运凭据**：那是运维预置的 0600 文件，发布只按 app_id 推出它的路径。
-    这样"发布"这个过程从头到尾不需要读到密钥 —— 也就没有把它写进表的可能。
-    """
-    return str(Path(str(key_dir)).expanduser().absolute() / f"{app_id}.key")
 
 
 def validate_consumer_snapshot(
@@ -632,14 +624,14 @@ def binding_for_key(settings: GatewaySettingsLike, key: str | None) -> ChatBindi
 
 
 def trial_binding(settings, app_id):
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import SelfServiceStore
 
     if not getattr(settings, "operator_profiles_file", ""):
         return None
     row = SelfServiceStore(settings.database_file).app(app_id)
     if not row or row["entry"] != "operator" or row["environment"] != settings.execution_environment:
         return None
-    from aiops_diagnostics.dify.self_service_config import profiles
+    from aiops_diagnostics.onboarding.self_service_config import profiles
 
     profile = profiles(settings)[row["profile_id"]]
     target = profile["target"]

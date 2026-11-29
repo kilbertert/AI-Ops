@@ -37,7 +37,7 @@ def trial_run_context(runtime: Any) -> ScopeContext:
 
 def trial_context_for(runtime: Any, initiator: Any) -> ScopeContext:
     """发起人的按人范围：公司身份 → 运营商站点范围（与路由共用同一 ScopeContext）。"""
-    from aiops_diagnostics.dify.dify_trial import build_trial_scope
+    from aiops_diagnostics.dify import build_trial_scope
 
     return build_trial_scope(initiator, operator_scope=runtime._trial_operator_scope)
 

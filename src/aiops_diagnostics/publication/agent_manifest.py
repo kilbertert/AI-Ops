@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from aiops_diagnostics.dify.dify_app_registry import (
+from aiops_diagnostics.dify import (
     DifyAppBinding,
     DifyAppRegistry,
     DifyAppRegistryError,
@@ -361,7 +361,7 @@ def reconcile_dify_registry(
     (:func:`load_manifest`), so both halves fail together and before any write.
     """
     _require_no_source_switch(registry, manifest)
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import SelfServiceStore
 
     managed = {(a["tenant_id"], "operator") for a in SelfServiceStore(registry.path).apps()}
     current = {(b.tenant_id, b.business_entry): b for b in registry.all()}

@@ -509,7 +509,7 @@ def test_the_bundled_template_passes_the_repos_own_dsl_validators() -> None:
     """
     import yaml
 
-    from aiops_diagnostics.dify.dify_dsl_pull import _require_supported_version
+    from aiops_diagnostics.dify.dify_dsl_mapping import _require_supported_version
     from aiops_diagnostics.dify.dify_workspace_ready import bundled_template
 
     parsed = yaml.safe_load(bundled_template())

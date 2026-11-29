@@ -60,42 +60,19 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 
+from aiops_diagnostics.common.platform_constants import (
+    AUTO_KNOWLEDGE_PREFIX as AUTO_PREFIX,  # noqa: F401 - 对外公开常量
+)
+from aiops_diagnostics.common.platform_constants import (
+    AUTO_KNOWLEDGE_SEPARATOR as AUTO_SEPARATOR,  # noqa: F401 - 对外公开常量
+)
+from aiops_diagnostics.common.platform_constants import (
+    auto_knowledge_id as auto_knowledge_id,
+)
+from aiops_diagnostics.common.platform_constants import (
+    parse_auto_knowledge_id as parse_auto_knowledge_id,
+)
 from aiops_diagnostics.gateway.gateway_config import DifyKnowledgeBinding, parse_dify_knowledge_bindings
-
-#: 自动登记的 `knowledge_id` 前缀。改它等于让所有已配置的 app 404 —— 这是约定，不是旋钮。
-AUTO_PREFIX = "tenant-"
-#: 租户与单个库之间的分隔符。**第一次**出现处切分，所以租户 id 里即使含冒号也不会被
-#: 错切到库那一段之外（库 id 是 RAGFlow 的，不含冒号）。
-AUTO_SEPARATOR = ":"
-
-
-def auto_knowledge_id(tenant_id: str, dataset_id: str = "") -> str:
-    """The stable name a tenant's libraries are reachable under.
-
-    Without ``dataset_id``: the tenant-level id that merges everything the tenant
-    owns (the #925 form, unchanged). With it: exactly that one library (#1000).
-    """
-    base = f"{AUTO_PREFIX}{tenant_id}"
-    return f"{base}{AUTO_SEPARATOR}{dataset_id}" if dataset_id else base
-
-
-def parse_auto_knowledge_id(knowledge_id: str) -> tuple[str, str] | None:
-    """``knowledge_id`` → ``(tenant_id, dataset_id)``; ``dataset_id`` is ``""``
-    for the tenant-level form. ``None`` = not an automatically derived id.
-
-    The **only** place this string is taken apart: every route resolves through
-    :meth:`KnowledgeSourceResolver.resolve`. A malformed derived id (``tenant-x:``)
-    answers ``None`` — the same answer as "never registered" — so it cannot be
-    used to probe what exists upstream.
-    """
-    if not knowledge_id.startswith(AUTO_PREFIX):
-        return None
-    tenant_id, separator, dataset_id = knowledge_id[len(AUTO_PREFIX) :].partition(AUTO_SEPARATOR)
-    if not tenant_id:
-        return None
-    if separator and not dataset_id:
-        return None
-    return tenant_id, dataset_id
 
 
 @dataclass(frozen=True, slots=True)

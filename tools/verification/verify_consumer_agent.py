@@ -11,7 +11,7 @@ import yaml
 
 from aiops_diagnostics.consumer.agent_contract import AGENT_PLUGIN, publication_settings
 from aiops_diagnostics.consumer.knowledge_access import PROVIDER, KnowledgeGrants, catalogue_token
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
+from aiops_diagnostics.dify import ConsoleApiSettings, DifyConsoleAdmin
 
 
 def verify(root, base, env, setup, model, check):

@@ -6,9 +6,16 @@ import hmac
 import json
 import math
 
+from aiops_diagnostics.common.scalar_rules import REFERENCE_PATTERN
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces, _identifier
-from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+from aiops_diagnostics.dify import (
+    DifyWorkspaces,
+    SelfServiceStore,
+    dify_records,
+)
+from aiops_diagnostics.dify import (
+    normalize_workspace_identifier as _identifier,
+)
 from aiops_diagnostics.gateway.deployment_environment import canonical_environment
 from aiops_diagnostics.knowledge.knowledge_retrieval import (
     KbServiceClient,
@@ -16,7 +23,6 @@ from aiops_diagnostics.knowledge.knowledge_retrieval import (
     normalize_search_response,
 )
 from aiops_diagnostics.knowledge.tenant_scope import knowledge_tenant
-from aiops_diagnostics.onboarding.drafts import REFERENCE_PATTERN
 
 PREFIX = "kdx_"
 MEDIA_PREFIX = "dify-delegated:"
@@ -154,7 +160,7 @@ def catalogue(context, scope):
 
 
 def retrieve(context, scope, request):
-    from aiops_diagnostics.dify.dify_knowledge_api import dify_records
+    # dify_records 已从 aiops_diagnostics.dify 公开门面导入
 
     if request.knowledge_id != identifier(scope):
         raise DelegationRefused("KNOWLEDGE_DELEGATION_REFUSED")

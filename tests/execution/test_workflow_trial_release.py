@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from aiops_diagnostics.dify import DifyDslSource
 from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-from aiops_diagnostics.dify.dify_dsl_pull import DifyDslSource
-from aiops_diagnostics.dify.dify_workflow_trial import WorkflowTrial
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.agent_runs import scope_to_json
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+from aiops_diagnostics.execution.dify_workflow_trial import WorkflowTrial
 from aiops_diagnostics.gateway.gateway_runtime import JobRegistration
 from execution.test_app_runtime_dify_entry import ORDER_A, WORKFLOW_ID, _DifyStub, _Resolver, dify_chat
 
@@ -61,9 +61,11 @@ def live_trial(tmp_path, monkeypatch):
                 export_dsl=lambda **kw: DSL,
             )
             monkeypatch.setattr(
-                "aiops_diagnostics.dify.dify_workflow_trial.DifyConsoleAdmin", lambda _: admin
+                "aiops_diagnostics.execution.dify_workflow_trial.DifyConsoleAdmin", lambda _: admin
             )
-            monkeypatch.setattr("aiops_diagnostics.dify.dify_workflow_trial.DifyDslClient", lambda _: console)
+            monkeypatch.setattr(
+                "aiops_diagnostics.execution.dify_workflow_trial.DifyDslClient", lambda _: console
+            )
             trial = WorkflowTrial(DSL, DifyDslSource(base, APP, "synthetic", "workspace"), route)
             row = runtime.start_trial("operator", ORDER_A, trial, "zh")
             trial_id = row["diagnosis_id"]

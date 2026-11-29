@@ -13,9 +13,16 @@ from aiops_diagnostics.common.private_files import validate_private_directory, w
 from aiops_diagnostics.consumer.agent_contract import agent_publication_settings as publication_settings
 from aiops_diagnostics.consumer.consumer_publication import flags_of, frozen_settings
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
-from aiops_diagnostics.dify import dify_console_admin, dify_dsl_pull, service_keys
-from aiops_diagnostics.dify.self_service_prepare import consumer_plugin
-from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+from aiops_diagnostics.dify import (
+    ConsoleApiSettings,
+    DifyConsoleAdmin,
+    DifyDslClient,
+    DifyDslSource,
+    SelfServiceStore,
+    ensure_service_key,
+    list_service_keys,
+    workflow_content,
+)
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.knowledge import knowledge_delegation
 from aiops_diagnostics.onboarding import (
@@ -30,6 +37,7 @@ from aiops_diagnostics.onboarding import (
 )
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
 from aiops_diagnostics.onboarding import context as management
+from aiops_diagnostics.onboarding.self_service_prepare import consumer_plugin
 
 ACTION = "environment-publish"
 
@@ -440,23 +448,21 @@ def central_bundle(context, request, spec, readiness, identifier, *, observe_onl
         knowledge_delegation.active(
             settings, knowledge_delegation.parse_id(existing["knowledge"]["capabilities"][0]["knowledge_id"])
         )
-        console = dify_console_admin.DifyConsoleAdmin(
-            dify_console_admin.ConsoleApiSettings(
-                settings.dify_console_base_url, settings.dify_console_api_key
-            )
+        console = DifyConsoleAdmin(
+            ConsoleApiSettings(settings.dify_console_base_url, settings.dify_console_api_key)
         )
         app = existing["apps"]["consumer"]
-        client = dify_dsl_pull.DifyDslClient(
-            dify_dsl_pull.DifyDslSource(
+        client = DifyDslClient(
+            DifyDslSource(
                 settings.dify_console_base_url,
                 app["app_id"],
                 settings.dify_console_api_key,
                 existing["workspace_id"],
             )
         )
-        if dify_dsl_pull.workflow_content(client.export_dsl(workflow_id=app["workflow_id"])) != app[
-            "workflow"
-        ] or app["key"] not in service_keys.list_keys(console, existing["workspace_id"], app["app_id"]):
+        if workflow_content(client.export_dsl(workflow_id=app["workflow_id"])) != app["workflow"] or app[
+            "key"
+        ] not in list_service_keys(console, existing["workspace_id"], app["app_id"]):
             raise ValueError("published content or credential changed")
         return {"path": str(secret), "sha256": hashlib.sha256(secret.read_bytes()).hexdigest()}
     if observe_only and not intent.exists():
@@ -466,16 +472,16 @@ def central_bundle(context, request, spec, readiness, identifier, *, observe_onl
         consumer = json.loads(tasks._row(conn, request["children"]["consumer-prepare"])["request"])
     workspace, tenant, env = spec["consumer"]["workspace_id"], spec["tenant_id"], spec["environment"]
     library = spec["consumer"]["knowledge_base_id"]
-    console = dify_console_admin.DifyConsoleAdmin(
-        dify_console_admin.ConsoleApiSettings(settings.dify_console_base_url, settings.dify_console_api_key)
+    console = DifyConsoleAdmin(
+        ConsoleApiSettings(settings.dify_console_base_url, settings.dify_console_api_key)
     )
     document = environment_consumer.document(consumer["consumer_source"], library)
-    source = dify_dsl_pull.DifyDslSource(
+    source = DifyDslSource(
         settings.dify_console_base_url, spec["consumer"]["app_id"], settings.dify_console_api_key, workspace
     )
-    client = dify_dsl_pull.DifyDslClient(source)
+    client = DifyDslClient(source)
     exported = client.export_dsl()
-    workflow = dify_dsl_pull.workflow_content(exported)
+    workflow = workflow_content(exported)
     # Dify导出补回变量自身selector；比对沿用候选摘要的规范化口径，冻结体仍按导出原样保存。
     if consumer_trial.candidate_workflow_sha(exported) != consumer_trial.candidate_workflow_sha(
         yaml.safe_dump(document)
@@ -533,12 +539,12 @@ def central_bundle(context, request, spec, readiness, identifier, *, observe_onl
     )
     capability = knowledge_delegation.issue(settings, env, tenant, source.app_id, library)
     authorize()
-    key = service_keys.ensure(
+    key = ensure_service_key(
         console, settings.chat_dify_key_dir, workspace, source.app_id, database=settings.database_file
     )
     detail = console._call(workspace, "/console/api/apps/" + source.app_id)
     published = (detail.get("workflow") or {}).get("id")
-    if published and dify_dsl_pull.workflow_content(client.export_dsl(workflow_id=published)) == workflow:
+    if published and workflow_content(client.export_dsl(workflow_id=published)) == workflow:
         workflow_id = published
     elif observe_only:
         raise ValueError("Dify publication not confirmed")
@@ -548,7 +554,7 @@ def central_bundle(context, request, spec, readiness, identifier, *, observe_onl
         if not client.publish_workflow():
             raise ValueError("Dify publication unconfirmed")
         workflow_id = client.published_workflow_id()
-        if dify_dsl_pull.workflow_content(client.export_dsl(workflow_id=workflow_id)) != workflow:
+        if workflow_content(client.export_dsl(workflow_id=workflow_id)) != workflow:
             raise ValueError("Dify publication changed")
     detail = console._call(workspace, "/console/api/apps/" + source.app_id)
     if detail.get("enable_site") is not False:
@@ -624,10 +630,8 @@ def connect(context, bundle):
     doc, digest = runtime._private_json(bundle["path"])
     if digest != bundle["sha256"]:
         raise ValueError("release bundle changed")
-    console = dify_console_admin.DifyConsoleAdmin(
-        dify_console_admin.ConsoleApiSettings(
-            context.settings.dify_console_base_url, context.settings.dify_console_api_key
-        )
+    console = DifyConsoleAdmin(
+        ConsoleApiSettings(context.settings.dify_console_base_url, context.settings.dify_console_api_key)
     )
     consumer_plugin(
         console,

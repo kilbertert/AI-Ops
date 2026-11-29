@@ -7,8 +7,14 @@ import time
 from aiops_diagnostics.common.bounded_http import ErrorMapping, RequestSpec, request_json
 from aiops_diagnostics.consumer.consumer_publication import frozen_settings, workflow_of
 from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiError, ConsoleApiSettings, DifyConsoleAdmin
-from aiops_diagnostics.dify.dify_dsl_pull import DifyDslClient, DifyDslSource, workflow_content
+from aiops_diagnostics.dify import (
+    ConsoleApiError,
+    ConsoleApiSettings,
+    DifyConsoleAdmin,
+    DifyDslClient,
+    DifyDslSource,
+    workflow_content,
+)
 from aiops_diagnostics.execution.agent_runs import scope_from_json
 from aiops_diagnostics.execution.chat_route_bindings import RouteBinding
 from aiops_diagnostics.execution.run_deliverability import deliverable

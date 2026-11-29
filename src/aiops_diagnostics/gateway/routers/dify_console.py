@@ -9,19 +9,20 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Header, Request, status
 
 from aiops_diagnostics.consumer import consumer_intent, consumer_trial
-from aiops_diagnostics.dify import self_service_config, self_service_identity
-from aiops_diagnostics.dify.dify_debug_identity import DifyIdentity
-from aiops_diagnostics.dify.dify_dsl_pull import DifyDslSource
-from aiops_diagnostics.dify.dify_knowledge_api import (
+from aiops_diagnostics.dify import (
     DIFY_KNOWLEDGE_LIST_PATH,
     DIFY_RETRIEVAL_PATH,
+    DIFY_WORKSPACE_UNRESOLVED,
+    DifyDslSource,
+    DifyIdentity,
     DifyRequestError,
+    DifyWorkspaceError,
+    SelfServiceStore,
+    TrialInitiator,
+    TrialRefused,
     dify_records,
     parse_dify_retrieval_request,
 )
-from aiops_diagnostics.dify.dify_trial import TrialInitiator, TrialRefused
-from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaceError
-from aiops_diagnostics.dify.self_service_store import SelfServiceStore
 from aiops_diagnostics.execution import chat_execution, node_publication
 from aiops_diagnostics.gateway.dependencies import GatewayDeps, request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
@@ -37,7 +38,7 @@ from aiops_diagnostics.knowledge.knowledge_retrieval import (
     KnowledgeSearchUnavailable,
     normalize_search_response,
 )
-from aiops_diagnostics.onboarding import candidate_knowledge
+from aiops_diagnostics.onboarding import candidate_knowledge, self_service_config, self_service_identity
 from aiops_diagnostics.operator import operator_cpms
 
 
@@ -312,7 +313,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 ) from exc
 
         from aiops_diagnostics.common.platform_constants import DIFY_PLATFORM_WORKSPACE_ID
-        from aiops_diagnostics.dify.dify_workspaces import DIFY_WORKSPACE_UNRESOLVED
+        # DIFY_WORKSPACE_UNRESOLVED 已从 aiops_diagnostics.dify 门面导入
 
         if tenant_id == DIFY_PLATFORM_WORKSPACE_ID:
             platform_ws = ""

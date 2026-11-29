@@ -9,13 +9,19 @@ from urllib.parse import urlencode
 import yaml
 
 from aiops_diagnostics.common.private_files import validate_private_file
+from aiops_diagnostics.dify import (
+    DIFY_IMPORT_NAMESPACE as IMPORT_NAMESPACE,
+)
+from aiops_diagnostics.dify import (
+    DifyInnerApi,
+    DifyWorkspaces,
+    InnerApiSettings,
+    SetupRefused,
+    ensure_knowledge_connection,
+    ensure_workspace,
+)
 from aiops_diagnostics.knowledge.tenant_scope import namespace_for
 from aiops_diagnostics.operator.ops_provider import ensure_node_provider
-
-from .dify_ensure_workspace import ensure_workspace
-from .dify_inner_api import DifyInnerApi, InnerApiSettings
-from .dify_workspaces import DifyWorkspaces
-from .self_service_identity import SetupRefused
 
 
 def workspace(settings, tenant, name, console):
@@ -205,12 +211,10 @@ def knowledge(context, tenant_id, *, environment="", before_step=None):
 
 
 def knowledge_connection(context, workspace_id, console):
-    from .knowledge_connection import ensure
-
     result = []
 
     def work():
-        result.append(ensure(console, workspace_id, context.settings))
+        result.append(ensure_knowledge_connection(console, workspace_id, context.settings))
 
     guard = context.runtime.knowledge_dataset_sync_guard
     guard.run(work=work)
@@ -345,12 +349,6 @@ def consumer_source_ids(document: dict) -> tuple[str, ...]:
             except ValueError:
                 return ()
     return ()
-
-
-#: 幂等导入的命名空间。与 `deploy/dify-36/patches/1.17.1/09-idempotent-app-import.patch`
-#: 里的那个常量**必须逐字相同**：应用 id 由补丁按 `uuid5(NS, tenant_id + ":" + request_id)`
-#: 派生，我们只是提前算出同一个值用于核对。
-IMPORT_NAMESPACE = "6e5a60f0-9495-4c43-a714-d954c2609aeb"
 
 
 def consumer_request_id(job_id):

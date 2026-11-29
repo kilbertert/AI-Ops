@@ -182,7 +182,7 @@ def installation(context, spec):
         or registration["consumer_app_id"] != spec["consumer"]["app_id"]
     ):
         raise ValueError("validation resource changed")
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import SelfServiceStore
 
     store = SelfServiceStore(settings.database_file, readonly=True)
     for entry in ("operator", "consumer"):

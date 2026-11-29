@@ -114,7 +114,7 @@ def plan_knowledge_migration_command(
     """
     import json as _json
 
-    from aiops_diagnostics.dify.dify_knowledge_migration import plan
+    from aiops_diagnostics.dify import plan_knowledge_migration as plan
 
     try:
         dataset_rows = _json.loads(datasets)
@@ -146,15 +146,16 @@ def onboard_tenant_command(
 
     它**不建**任何知识库、不改任何智能体、不动 Dify 的 app。
     """
-    from aiops_diagnostics.dify.dify_ensure_workspace import (
+    from aiops_diagnostics.dify import (
         PLATFORM_OWNER_EMAIL,
+        DifyInnerApi,
+        DifyWorkspaces,
         EnsureError,
+        InnerApiSettings,
     )
-    from aiops_diagnostics.dify.dify_ensure_workspace import (
+    from aiops_diagnostics.dify import (
         ensure_workspace as _ensure_workspace,
     )
-    from aiops_diagnostics.dify.dify_inner_api import DifyInnerApi, InnerApiSettings
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
     from aiops_diagnostics.gateway.gateway_store import GatewayStore
     from aiops_diagnostics.knowledge.kb_onboarding import KbAdminClient, OnboardError, onboard_tenant
 
@@ -295,7 +296,7 @@ def rotate_ragflow_credential_command(
 
     独立命令而不是开户的一个开关：开户必须保持"再跑一次什么都不变"，轮换不能是它的副作用。
     """
-    from aiops_diagnostics.dify.dify_inner_api import InnerApiError  # noqa: F401 - 保持帮助一致的导入形状
+    from aiops_diagnostics.dify import InnerApiError  # noqa: F401 - 保持帮助一致的导入形状
     from aiops_diagnostics.gateway.gateway_store import GatewayStore
     from aiops_diagnostics.knowledge.kb_onboarding import KbAdminClient, OnboardError, rotate_credential
 
@@ -358,19 +359,21 @@ def sync_knowledge_datasets_command(
 
     退出码：0 成功（含全无变化）/ 1 有拒绝或失败 / 2 缺配置。
     """
-    from aiops_diagnostics.dify.dify_console_admin import (
+    from aiops_diagnostics.dify import (
         ConsoleApiError,
         ConsoleApiSettings,
         DifyConsoleAdmin,
+        DifyWorkspaces,
     )
-    from aiops_diagnostics.dify.dify_knowledge_datasets import (
-        SyncError,
-        libraries_for,
+    from aiops_diagnostics.dify import (
+        DifyDatasetSyncError as SyncError,
     )
-    from aiops_diagnostics.dify.dify_knowledge_datasets import (
-        run as sync_run,
+    from aiops_diagnostics.dify import (
+        libraries_for_dify as libraries_for,
     )
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+    from aiops_diagnostics.dify import (
+        sync_knowledge_datasets as sync_run,
+    )
     from aiops_diagnostics.gateway.gateway_store import GatewayStore
     from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
 

@@ -20,13 +20,13 @@ from operations.test_operator_cpms import operator as operator  # noqa: F401
 
 from aiops_diagnostics.consumer import consumer_publication
 from aiops_diagnostics.dify import dual_entry
-from aiops_diagnostics.dify import self_service_identity as auth
-from aiops_diagnostics.dify import self_service_prepare as prepare
 from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
 from aiops_diagnostics.dify.dify_run_store import DifyRunStore
 from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
-from aiops_diagnostics.dify.self_service import SelfService
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.onboarding import self_service_prepare as prepare
+from aiops_diagnostics.onboarding.managed_apps import SelfService
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
 from aiops_diagnostics.publication.agent_manifest import admin_context
 
@@ -271,7 +271,8 @@ def dual(operator, monkeypatch, tmp_path):  # noqa: F811
         return "workspace-" + tenant.lower()
 
     monkeypatch.setattr(prepare, "workspace", workspace)
-    monkeypatch.setattr("aiops_diagnostics.dify.dify_dsl_pull.DifyDslClient", Dsl)
+    monkeypatch.setattr("aiops_diagnostics.onboarding.managed_apps.DifyDslClient", Dsl)
+    monkeypatch.setattr("aiops_diagnostics.publication.dify_dsl_sync.DifyDslClient", Dsl)
     # 管家发布器自己也要导一次 DSL 取模型名：同一个分发器给它同一份文档。
     monkeypatch.setattr("aiops_diagnostics.execution.node_publication.DifyDslClient", Dsl)
     service.console = Console()
@@ -653,7 +654,7 @@ def test_outdated_provider_schema_is_reported_as_its_own_reason():
     import tempfile
     from pathlib import Path
 
-    prepare_module = sys.modules["aiops_diagnostics.dify.self_service_prepare"]
+    prepare_module = sys.modules["aiops_diagnostics.onboarding.self_service_prepare"]
     manifest = Path(tempfile.mkdtemp()) / "exec-manifest.json"
     manifest.write_text(json.dumps({"tools": []}))
     manifest.chmod(0o600)

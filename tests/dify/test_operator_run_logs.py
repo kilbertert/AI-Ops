@@ -10,11 +10,11 @@ from pathlib import Path
 import pytest
 from operations.test_operator_cpms import APP, operator, scope  # noqa: F401
 
-from aiops_diagnostics.dify import self_service_identity as auth
 from aiops_diagnostics.execution import operator_run_logs as logs
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.identity.scope_context import DataScope
+from aiops_diagnostics.onboarding import self_service_identity as auth
 
 OTHER_APP = "11111111-2222-3333-4444-555555555555"
 HEADERS = {"Authorization": "Bearer log-machine", "X-AIOps-Console-Session": "fixture-session"}

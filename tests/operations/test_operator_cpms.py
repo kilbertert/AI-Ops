@@ -863,10 +863,9 @@ def test_publish_retract_restore_use_operator_route_via_http(operator, monkeypat
 
     from execution.test_node_capabilities import record_ready
 
-    from aiops_diagnostics.dify import self_service_identity as auth
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
-    from aiops_diagnostics.dify.self_service import draft_fingerprint
-    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.dify import DifyWorkspaces, SelfServiceStore
+    from aiops_diagnostics.onboarding import self_service_identity as auth
+    from aiops_diagnostics.onboarding.managed_apps import draft_fingerprint
 
     f = operator
     f["settings"].environment = "env-a"

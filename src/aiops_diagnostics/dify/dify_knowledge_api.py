@@ -22,9 +22,26 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
-from aiops_diagnostics.knowledge.knowledge_retrieval import RetrievedChunk
+
+class _MediaResource(Protocol):
+    url: str
+    kind: str
+    mime_type: str
+
+
+class _MediaItem(Protocol):
+    resource: _MediaResource
+
+
+class _RetrievedChunk(Protocol):
+    content: str
+    score: float | None
+    title: str
+    reference_id: str
+    media: Sequence[_MediaItem]
+
 
 #: Dify appends ``/retrieval`` itself, so the operator's "API Endpoint" is our
 #: base path and this is the route it reaches.
@@ -126,7 +143,7 @@ def parse_dify_retrieval_request(
 
 
 def dify_records(
-    chunks: Sequence[RetrievedChunk],
+    chunks: Sequence[_RetrievedChunk],
     *,
     score_threshold: float = 0.0,
     public_base_url: str = "",

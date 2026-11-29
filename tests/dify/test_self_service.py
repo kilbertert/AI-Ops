@@ -7,10 +7,10 @@ import pytest
 from operations.test_operator_cpms import APP
 from operations.test_operator_cpms import operator as operator
 
-from aiops_diagnostics.dify import self_service_identity as auth
-from aiops_diagnostics.dify import self_service_prepare as prepare
-from aiops_diagnostics.dify.self_service import SelfService
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore, SetupConflict
+from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.onboarding import self_service_prepare as prepare
+from aiops_diagnostics.onboarding.managed_apps import SelfService
 
 REAL_DEPENDENCIES = prepare.dependencies
 REAL_KNOWLEDGE = prepare.knowledge
@@ -183,7 +183,7 @@ def test_publish_conflict_does_not_change_pointer(managed):
 
 
 def test_dependencies_activate_model_before_marking_ready(managed, monkeypatch):
-    from aiops_diagnostics.dify.self_service_config import profiles
+    from aiops_diagnostics.onboarding.self_service_config import profiles
 
     f, _, _, _, _ = managed
     profile = profiles(f["settings"])["default"]
@@ -235,7 +235,7 @@ def test_workspace_access_requires_own_tenant_or_platform_directory(managed):
 def test_platform_member_join_rejects_another_dify_account(managed, monkeypatch):
     f, _, caller, _, _ = managed
     from aiops_diagnostics.common import bounded_http
-    from aiops_diagnostics.dify import dify_tenant_access
+    from aiops_diagnostics.dify import ports as dify_ports
 
     f["settings"].dify_publish_api_key = "management-key"
     monkeypatch.setattr(f["ctx"].self_service, "workspace", lambda *_: "TENANT-B")
@@ -248,7 +248,7 @@ def test_platform_member_join_rejects_another_dify_account(managed, monkeypatch)
         },
     )
     joined = []
-    monkeypatch.setattr(dify_tenant_access, "grant_tenant_access", lambda **kw: joined.append(kw))
+    monkeypatch.setattr(dify_ports, "grant_tenant_access", lambda **kw: joined.append(kw))
     payload = {
         "workspace_id": APP,
         "account_id": "aaaaaaaa-bbbb-cccc-dddd-bbbbbbbbbbbb",
@@ -402,7 +402,7 @@ def test_workspace_bridge_uses_current_profile_and_switches_only_after_authoriza
 def test_consumer_model_approval_validates_private_credentials_and_duplicate_identity(managed):
     from pathlib import Path
 
-    from aiops_diagnostics.dify.self_service_config import profiles
+    from aiops_diagnostics.onboarding.self_service_config import profiles
 
     f, *_ = managed
     path = Path(f["settings"].operator_profiles_file)

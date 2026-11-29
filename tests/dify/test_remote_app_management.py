@@ -10,13 +10,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from aiops_diagnostics.dify import remote_app_management, self_service_identity
 from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
-from aiops_diagnostics.dify.self_service import SelfService, draft_fingerprint
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore, SetupConflict
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.gateway import gateway_schema
 from aiops_diagnostics.onboarding import registry as env_registry
+from aiops_diagnostics.onboarding import remote_app_management, self_service_identity
+from aiops_diagnostics.onboarding.managed_apps import SelfService, draft_fingerprint
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -648,10 +648,10 @@ def test_knowledge_hop_and_sync_resolve_customer_environment(
             return []
 
     monkeypatch.setattr(kr, "KbServiceClient", _CapturingKbClient)
-    monkeypatch.setattr(kb_router.knowledge_connection, "ensure", lambda *_a, **_kw: "ext-api-1")
+    monkeypatch.setattr(kb_router, "ensure_knowledge_connection", lambda *_a, **_kw: "ext-api-1")
     monkeypatch.setattr(
-        kb_router.dify_knowledge_datasets,
-        "run",
+        kb_router,
+        "sync_knowledge_datasets",
         lambda **_kw: {"applied": [], "retired": [], "orphans": []},
     )
 
@@ -706,9 +706,9 @@ def test_node_all_targets_ignores_remote_environment_operator_apps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """控制面启动加载本机节点目标时，必须忽略远端客户环境的 operator_apps 行。"""
-    from aiops_diagnostics.dify import self_service_config
     from aiops_diagnostics.dify.self_service_store import SelfServiceStore
     from aiops_diagnostics.execution import node_publication
+    from aiops_diagnostics.onboarding import self_service_config
 
     db_file = tmp_path / "control.db"
     store = SelfServiceStore(db_file)

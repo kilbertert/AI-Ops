@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "content"))
 
 from aiops_diagnostics.consumer.knowledge_access import PROVIDER, catalogue_token
-from aiops_diagnostics.dify.dify_console_admin import ConsoleApiSettings, DifyConsoleAdmin
+from aiops_diagnostics.dify import ConsoleApiSettings, DifyConsoleAdmin
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/dify-console-bridge"))
 
