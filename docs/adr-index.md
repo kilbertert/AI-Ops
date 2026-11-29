@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 133 份核心架构决策**（其中 132 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 134 份核心架构决策**（其中 133 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -79,7 +79,7 @@
 | [ADR-0367](adr/0367-dify-edge-sidecars-acr-convergence.md) | 36 双侧边车收敛为单一共享 ACR 镜像 `aiops-dify-edge`（双容器 UID 隔离）与唯一架构入口 | 已采纳 |
 | [ADR-0368](adr/0368-decouple-aiops-admin-console-from-dify-web.md) | `/aiops/*` 独立管理工作台迁出 Dify Next.js 至 `services/aiops-console/`，由边缘桥同源托管 | 已采纳 |
 | [ADR-0369](adr/0369-retire-legacy-dify-edge-bundles-and-add-request-tracing.md) | 退役旧 `build-bundle.sh` / `deploy.sh` / systemd 资产，补全图标与 `X-Request-Id` 跨跳追踪 | 已采纳 |
-| [ADR-0372](adr/0372-single-control-plane-cross-env-dify-management-and-retire-legacy-tenant-setup.md) | 控制面 `41` 经固定密钥 SSH 远端维护客户机 Gateway（提示词编辑/发布/回滚）并彻底退役旧版 `/apps` 顶部「复制并开通客户 AI 服务」 | 已采纳（跨环境单账号混排部分由 ADR-0373 修订） |
+| [ADR-0372](adr/0372-single-control-plane-cross-env-dify-management-and-retire-legacy-tenant-setup.md) | 控制面 `41` 经固定密钥 SSH 远端维护客户机 Gateway（提示词编辑/发布/回滚）并彻底退役旧版 `/apps` 顶部「复制并开通客户 AI 服务」 | 已采纳（跨环境单账号混排部分由 ADR-0373 修订；远端写入载体演进见 ADR-0380） |
 | [ADR-0373](adr/0373-per-environment-console-login-and-scoped-tenant-directory.md) | 恢复 `/signin` 按业务环境独立登录与控制面目录自动同步，严格按环境隔离 Dify 账号与工作区（环境内 `system` 看本环境全部租户、各租户独立登录） | 已采纳 |
 | [ADR-0375](adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) | 退役旧版 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 与桥层旧路由，清理 `operator_setup_jobs` 死队列并收敛开场白与受管应用真源（取代 ADR-0018） | 已采纳 |
 | [ADR-0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md) | 将 `dify/` 收口为单向外部协议适配器与三大深模块门面（`DifyWorkspacePort`/`DifyStudioPort`/`DifyChatRuntimePort`），迁出平台控制面并新增 AST 接缝回归锁 | 已采纳 |
@@ -148,7 +148,7 @@
 | [ADR-0252](adr/0252-answer-review-observe-only.md) | 管家答复语义复核处于观察记录模式，不阻断诊断交付 | Accepted |
 | [ADR-0374](adr/0374-operator-mall-settlement-verification.md) | 管家端商城结算金额只读取证、6 大清分规则确定性核验与诚实待验证边界 | 已采纳 |
 
-## 六、多环境开通、版本发布与容器分发（19 份）
+## 六、多环境开通、版本发布与容器分发（20 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -171,6 +171,7 @@
 | [ADR-0361](adr/0361-day2-environment-release-upgrade-and-rollback.md) | 已上线客户环境 Day-2 零命令行版本升级与原子安全回滚 | 已采纳 |
 | [ADR-0363](adr/0363-customer-gateway-oci-container-distribution.md) | 客户机 Gateway 通过阿里云 ACR 标准 OCI 容器镜像分发与无损切换 | 已采纳 |
 | [ADR-0379](adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md) | 退役控制面离线 wheelhouse 制品池与 4 个孤立网关脚本，按 Tab 拆解独立管理台 `aiops-environments.tsx` 并校准发布术语与 V2.1/V1 文档边界 | 已采纳 |
+| [ADR-0380](adr/0380-unify-remote-app-publication-via-container-store-bundle.md) | 消除 `host_release_agent.py` 跨进程裸 SQLite 双写，统一经容器内 `aiops-admin environment-app-bundle`（`aiops-app-bundle/1`）复用标准 Store 契约完成远端受管应用发布与回滚 | 已采纳 |
 
 ## 七、仓库治理、测试分层、CI 与归档规则（15 份）
 
@@ -196,7 +197,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0379`**（`0378` 已由并行 PR 预留占用）。新增 ADR **必须从 `0380` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0380`**（`0378` 已由并行 PR 预留占用）。新增 ADR **必须从 `0381` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

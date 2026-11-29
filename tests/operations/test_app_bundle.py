@@ -1,0 +1,895 @@
+"""容器内跨环境受管应用标准 Store 批处理（app_bundle）与 CLI / SSH 契约测试（ADR-0380）。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from aiops_diagnostics.admin_cli import admin_app
+from aiops_diagnostics.dify import DifyRunSpec, DifyRunStore, SelfServiceStore
+from aiops_diagnostics.execution.agent_runs import AgentRunConfig, AgentRunStore
+from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+from aiops_diagnostics.gateway import gateway_schema
+from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
+from aiops_diagnostics.onboarding import app_bundle, remote_app_management, self_service_identity
+from aiops_diagnostics.publication.agent_lifecycle import AgentStore
+
+
+def _prepare_target_host(tmp_path: Path, env: str = "jiejia") -> dict[str, Any]:
+    etc_root = tmp_path / "etc"
+    var_root = tmp_path / "var"
+    runtime_dir = etc_root / f"aiops-access-{env}" / "runtime"
+    gw_dir = var_root / f"aiops-access-{env}" / "gateway"
+    runtime_dir.mkdir(parents=True)
+    gw_dir.mkdir(parents=True)
+    db_path = gw_dir / "gateway.db"
+    gateway_schema.ensure(db_path)
+
+    manifest_tpl = {
+        "schema": "aiops-node-agent/2",
+        "history_policy": "recent-12",
+        "model": {
+            "provider_key": "deepseek",
+            "adapter_key": "openai",
+            "model_key": "deepseek-v4-1-flash-261017",
+            "endpoint": "https://api.example/v1",
+        },
+        "model_options": {"temperature": 0.1, "max_tokens": 4096},
+        "system_messages": ["默认管家提示词"],
+        "tools": [],
+    }
+    (runtime_dir / "operator-manifest.json").write_text(
+        json.dumps(manifest_tpl, ensure_ascii=False), encoding="utf-8"
+    )
+    (runtime_dir / "consumer-targets.json").write_text(
+        json.dumps({"live_order_status": True, "live_billing_record": False}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return {
+        "etc_root": etc_root,
+        "var_root": var_root,
+        "db_path": db_path,
+        "env": env,
+        "tenant_id": "1990990768688599040",
+        "workspace_id": "c8c0a12f-7e0c-4564-8f40-cb1bc212bca0",
+        "op_uuid": "71a466cc-7298-58ef-bad2-7f6031239e8e",
+        "con_uuid": "47e64e25-1588-5f4f-b350-97e37963fcc1",
+        "native_op": "native-operator-jiejia-1990990768688599040",
+        "native_con": "native-consumer-jiejia-1990990768688599040",
+        "kb_id": "fe180a36e97b11f1a026f1f706dc4043",
+    }
+
+
+def _call(env_dirs: dict[str, Any], subcmd: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return app_bundle.execute_app_bundle(
+        {"schema": app_bundle.APP_BUNDLE_SCHEMA, "subcmd": subcmd, "payload": payload},
+        etc_root=env_dirs["etc_root"],
+        var_root=env_dirs["var_root"],
+    )
+
+
+def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_path: Path) -> None:
+    """5 条子命令全链路：UUID 与 native-* app_id、消费端 0600 密钥、撤回/恢复、知识授权与渠道观测。"""
+    d = _prepare_target_host(tmp_path)
+
+    # 1. 初始读态：未发布路由，模板与目标清单正确返回
+    st0 = _call(
+        d,
+        "app-state",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "entry": "operator",
+        },
+    )
+    assert st0["ok"] is True
+    assert st0["route"] is None
+    assert st0["snapshot"] is None
+    assert st0["granted_knowledge_base_ids"] == []
+    assert st0["operator_manifest_template"]["model"]["model_key"] == "deepseek-v4-1-flash-261017"
+    assert st0["channel_observed"] is False
+
+    # 2. UUID 管家首次发布 V1 + 迭代 V2
+    pub1 = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "agent_name": "operator-jiejia",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"node_manifest": json.dumps({"system_messages": ["v1"], "tools": []})},
+            "agent_config": {
+                "agent_type": "operations",
+                "prompt": "v1",
+                "knowledge_base_ids": [],
+                "model": "deepseek-v4-1-flash-261017",
+                "output_contract": "diagnosis-v1",
+            },
+        },
+    )
+    assert pub1["ok"] is True
+    assert pub1["version_no"] == 1
+    assert pub1["revision"] == 1
+    assert pub1["action"] == "published"
+
+    pub2 = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "agent_name": "operator-jiejia",
+            "expected_revision": 1,
+            "actor": "mgr-1",
+            "snapshot": {"node_manifest": json.dumps({"system_messages": ["v2"], "tools": []})},
+        },
+    )
+    assert pub2["ok"] is True
+    assert pub2["version_no"] == 2
+    assert pub2["revision"] == 2
+    assert pub2["agent_id"] == pub1["agent_id"]
+
+    # 核对通过标准 Store 写入的数据可被标准 Store 完整读回
+    agent_rec = AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"])
+    assert agent_rec.status == "published"
+    assert agent_rec.published_version == 2
+    route_rec = ChatRouteBindingStore(d["db_path"]).get(
+        d["env"], d["tenant_id"], "operator", "operator_order_diagnosis"
+    )
+    assert route_rec is not None and route_rec.revision == 2 and route_rec.agent_version_no == 2
+    assert SelfServiceStore(d["db_path"]).app(d["op_uuid"]) is not None
+
+    vers = _call(
+        d,
+        "app-versions",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "entry": "operator",
+        },
+    )
+    assert vers == {"ok": True, "versions": [2, 1]}
+
+    # 3. 撤回 + 恢复 V1
+    retracted = _call(
+        d,
+        "app-change-version",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "expected_revision": 2,
+            "version_no": None,
+            "actor": "mgr-1",
+        },
+    )
+    assert retracted == {
+        "ok": True,
+        "app_id": d["op_uuid"],
+        "entry": "operator",
+        "revision": 3,
+        "state": "retracted",
+        "action": "retracted",
+        "version_no": 2,
+    }
+
+    restored = _call(
+        d,
+        "app-change-version",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "expected_revision": 3,
+            "version_no": 1,
+            "actor": "mgr-1",
+        },
+    )
+    assert restored == {
+        "ok": True,
+        "app_id": d["op_uuid"],
+        "entry": "operator",
+        "revision": 4,
+        "state": "active",
+        "action": "restored",
+        "version_no": 1,
+    }
+
+    # 4. 零 Dify native-operator-* 接管同一环境管家路由（ADR-0377 兼容）
+    pub_native = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["native_op"],
+            "workspace_id": "",
+            "entry": "operator",
+            "agent_name": f"operator-{d['native_op']}",
+            "expected_revision": 4,
+            "actor": "sys-1",
+            "snapshot": {"node_manifest": json.dumps({"system_messages": ["native-v1"], "tools": []})},
+        },
+    )
+    assert pub_native["ok"] is True
+    assert pub_native["version_no"] == 1
+    assert pub_native["revision"] == 5
+    assert pub_native["agent_id"] != pub1["agent_id"]
+    native_vers = _call(
+        d,
+        "app-versions",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["native_op"],
+            "entry": "operator",
+        },
+    )
+    assert native_vers == {"ok": True, "versions": [1]}
+
+    # 5. 消费端 UUID 与 native-consumer-* 发布 + 0600 密钥原子写入
+    con_pub = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['con_uuid']}",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"consumer_service": {"callback_version": 6}},
+            "workflow_id": "wf-100",
+            "key_content": "  app-secret-key-xyz  ",
+            "targets_json": json.dumps({"knowledge_base_ids": [d["kb_id"]], "live_order_status": True}),
+        },
+    )
+    assert con_pub["ok"] is True and con_pub["revision"] == 1
+    key_file = d["var_root"] / f"aiops-access-{d['env']}" / "keys" / f"{d['con_uuid']}.key"
+    assert key_file.is_file()
+    assert key_file.read_text(encoding="utf-8") == "app-secret-key-xyz\n"
+    assert (os.stat(key_file).st_mode & 0o777) == 0o600
+
+    con_native_pub = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["native_con"],
+            "workspace_id": "",
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['native_con']}",
+            "expected_revision": 1,
+            "actor": "mgr-1",
+            "snapshot": {"consumer_service": {"callback_version": 6}},
+            "workflow_id": "wf-101",
+        },
+    )
+    assert con_native_pub["ok"] is True and con_native_pub["revision"] == 2
+
+    # 6. 知识库授权与撤销
+    g1 = _call(
+        d,
+        "app-knowledge-grant",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "knowledge_base_id": d["kb_id"],
+            "allowed": True,
+            "actor": "mgr-1",
+        },
+    )
+    assert g1 == {"ok": True, "id": d["kb_id"], "allowed": True}
+    st_con = _call(
+        d,
+        "app-state",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "entry": "consumer",
+        },
+    )
+    assert st_con["granted_knowledge_base_ids"] == [d["kb_id"]]
+    assert st_con["consumer_targets"] == {"live_order_status": True, "live_billing_record": False}
+
+    g2 = _call(
+        d,
+        "app-knowledge-grant",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "knowledge_base_id": d["kb_id"],
+            "allowed": False,
+            "actor": "mgr-1",
+        },
+    )
+    assert g2 == {"ok": True, "id": d["kb_id"], "allowed": False}
+    st_con2 = _call(
+        d,
+        "app-state",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "entry": "consumer",
+        },
+    )
+    assert st_con2["granted_knowledge_base_ids"] == []
+
+    # 7. 渠道成功运行观测：复用标准 AgentRunStore / DifyRunStore（修正旧裸 SQL 错列名）
+    run_cfg_path = tmp_path / "agent-runs.json"
+    run_cfg_path.write_text(
+        json.dumps(
+            {
+                "environment": d["env"],
+                "snail_base_url": "http://127.0.0.1:1",
+                "snail_app_id": "aiops-jiejia",
+                "snail_app_token": "tok-jiejia",
+                "snail_agent_id": 7,
+                "snail_open_id": "open-id-jiejia",
+                "expected_node_id": "node-1",
+                "nodes": [
+                    {
+                        "node_id": "node-1",
+                        "environment": d["env"],
+                        "active": True,
+                        "token_sha256": hashlib.sha256(b"node-token-0123456789").hexdigest(),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_cfg_path.chmod(0o600)
+    subject = SubjectRecord(b_user_id="op-1", c_user_id="", tenant_id=d["tenant_id"])
+    scope = ScopeContext.build(
+        caller=subject,
+        subject=subject,
+        delegated=False,
+        effective_tenant_id=d["tenant_id"],
+        data_scope=DataScope(type="self"),
+        roles=frozenset(),
+        permissions=frozenset({"aiops:orders:read"}),
+        resolved_at=datetime(2026, 11, 1, tzinfo=UTC),
+    )
+    run_store = AgentRunStore(d["db_path"])
+    run = run_store.issue(
+        scope=scope,
+        order_no="ORD-1",
+        config=AgentRunConfig.load(run_cfg_path),
+        gateway_version="1.45.0",
+    )
+    assert run_store.claim(run.run_id) is True
+    assert run_store.complete(run.run_id, snapshot={"ok": True}, actual_node_id="node-1", node_build="b1")
+    st_op_obs = _call(
+        d,
+        "app-state",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["native_op"],
+            "entry": "operator",
+        },
+    )
+    assert st_op_obs["channel_observed"] is True
+
+    dify_runs = DifyRunStore(d["db_path"])
+    dify_runs.issue_spec(
+        DifyRunSpec(
+            run_id="run-con-1",
+            qa_id="qa-1",
+            scope_fingerprint="fp-con",
+            scope_json="{}",
+            binding_key=f"consumer_service:{d['env']}:{d['tenant_id']}",
+            order_no="ORD-2",
+            environment=d["env"],
+            tenant_id=d["tenant_id"],
+            app_id=d["con_uuid"],
+            workflow_id="wf-100",
+            grant_id="grant-1",
+        )
+    )
+    assert dify_runs.bind_workflow("run-con-1", workflow_run_id="wfr-1", task_id="task-1") is True
+    assert dify_runs.succeed("run-con-1") is True
+    st_con_obs = _call(
+        d,
+        "app-state",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "entry": "consumer",
+        },
+    )
+    assert st_con_obs["channel_observed"] is True
+
+
+def test_app_bundle_cas_conflict_and_version_mismatch_refusal(tmp_path: Path) -> None:
+    """CAS 冲突（SETUP_ROUTE_CHANGED）与版本不匹配拒绝（SETUP_VERSION_MISMATCH）保持 fail-closed。"""
+    d = _prepare_target_host(tmp_path)
+    pub = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "agent_name": "operator-jiejia",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"node_manifest": json.dumps({"system_messages": ["v1"], "tools": []})},
+        },
+    )
+    assert pub["ok"] is True
+
+    # 过期 revision 发布被 CAS 拒绝且不产生多余版本
+    stale = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "agent_name": "operator-jiejia",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"node_manifest": json.dumps({"system_messages": ["stale"], "tools": []})},
+        },
+    )
+    assert stale == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": 1}
+    assert _call(
+        d,
+        "app-versions",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "entry": "operator",
+        },
+    ) == {"ok": True, "versions": [1]}
+
+    # 跨租户/跨端占用同一 app_id 返回 SETUP_APP_CONFLICT
+    app_conflict = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": "other-tenant",
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "agent_name": "operator-other",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"node_manifest": "{}"},
+        },
+    )
+    assert app_conflict == {"ok": False, "conflict": "SETUP_APP_CONFLICT"}
+
+    # 撤回/恢复时 revision 过期返回 SETUP_ROUTE_CHANGED
+    stale_change = _call(
+        d,
+        "app-change-version",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "expected_revision": 99,
+            "version_no": None,
+            "actor": "mgr-1",
+        },
+    )
+    assert stale_change == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+
+    # 恢复不存在的版本号返回 SETUP_VERSION_MISMATCH
+    missing_ver = _call(
+        d,
+        "app-change-version",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "expected_revision": 1,
+            "version_no": 42,
+            "actor": "mgr-1",
+        },
+    )
+    assert missing_ver == {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+
+    # workspace_id 不匹配拒绝恢复
+    wrong_ws = _call(
+        d,
+        "app-change-version",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["op_uuid"],
+            "workspace_id": "00000000-0000-0000-0000-000000000000",
+            "entry": "operator",
+            "expected_revision": 1,
+            "version_no": 1,
+            "actor": "mgr-1",
+        },
+    )
+    assert wrong_ws == {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+
+
+def test_app_bundle_rejects_invalid_schema_subcmd_env_app_id_and_missing_db(tmp_path: Path) -> None:
+    """非法 schema、未登记子命令、非法环境/app_id 与缺失 gateway.db 均 fail-closed 拒绝。"""
+    d = _prepare_target_host(tmp_path)
+
+    with pytest.raises(app_bundle.AppBundleError, match="UNSUPPORTED_BUNDLE_SCHEMA"):
+        app_bundle.execute_app_bundle(
+            {"schema": "aiops-app-bundle/99", "subcmd": "app-state", "payload": {}},
+            etc_root=d["etc_root"],
+            var_root=d["var_root"],
+        )
+
+    with pytest.raises(app_bundle.AppBundleError, match="UNSUPPORTED_BUNDLE_SUBCMD"):
+        app_bundle.execute_app_bundle(
+            {"schema": app_bundle.APP_BUNDLE_SCHEMA, "subcmd": "probe", "payload": {}},
+            etc_root=d["etc_root"],
+            var_root=d["var_root"],
+        )
+
+    with pytest.raises(app_bundle.AppBundleError, match="INVALID_ENVIRONMENT"):
+        _call(
+            d,
+            "app-state",
+            {"environment": "../bad", "tenant_id": "t1", "app_id": d["op_uuid"], "entry": "operator"},
+        )
+
+    with pytest.raises(app_bundle.AppBundleError, match="INVALID_APP_QUERY"):
+        _call(
+            d,
+            "app-state",
+            {"environment": d["env"], "tenant_id": "t1", "app_id": "native-admin-bad", "entry": "operator"},
+        )
+
+    missing_env_db = d["var_root"] / "aiops-access-otherenv" / "gateway" / "gateway.db"
+    with pytest.raises(app_bundle.AppBundleError, match="GATEWAY_DB_MISSING"):
+        _call(
+            d,
+            "app-state",
+            {
+                "environment": "otherenv",
+                "tenant_id": "t1",
+                "app_id": d["op_uuid"],
+                "entry": "operator",
+            },
+        )
+    assert not missing_env_db.exists()
+
+
+def test_admin_cli_environment_app_bundle_roundtrip_and_guards(tmp_path: Path) -> None:
+    """aiops-admin environment-app-bundle Typer CLI 往返：合法执行、非法 schema 与超限 stdin 拒绝。"""
+    d = _prepare_target_host(tmp_path)
+    runner = CliRunner()
+    base_args = [
+        "environment-app-bundle",
+        "--etc-root",
+        str(d["etc_root"]),
+        "--var-root",
+        str(d["var_root"]),
+    ]
+
+    # 正常 app-publish 往返
+    pub_bundle = {
+        "schema": app_bundle.APP_BUNDLE_SCHEMA,
+        "subcmd": "app-publish",
+        "payload": {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["native_op"],
+            "workspace_id": "",
+            "entry": "operator",
+            "agent_name": f"operator-{d['native_op']}",
+            "expected_revision": 0,
+            "actor": "cli-test",
+            "snapshot": {"node_manifest": json.dumps({"system_messages": ["CLI 发版"], "tools": []})},
+        },
+    }
+    ok_res = runner.invoke(admin_app, base_args, input=json.dumps(pub_bundle, ensure_ascii=False))
+    assert ok_res.exit_code == 0, ok_res.output
+    parsed = json.loads(ok_res.stdout)
+    assert parsed["ok"] is True
+    assert parsed["version_no"] == 1
+    assert parsed["revision"] == 1
+
+    # 非法 schema 返回非零并在 stderr/output 输出 UNSUPPORTED_BUNDLE_SCHEMA
+    bad_schema = runner.invoke(
+        admin_app,
+        base_args,
+        input=json.dumps({"schema": "aiops-app-bundle/2", "subcmd": "app-state", "payload": {}}),
+    )
+    assert bad_schema.exit_code == 1
+    assert "UNSUPPORTED_BUNDLE_SCHEMA" in bad_schema.output
+
+    # 超出 512 KiB stdin 上限立即拒绝
+    oversized = "x" * (app_bundle.MAX_BUNDLE_BYTES + 16)
+    too_big = runner.invoke(admin_app, base_args, input=oversized)
+    assert too_big.exit_code == 1
+    assert "BUNDLE_TOO_LARGE" in too_big.output
+
+
+def test_remote_app_command_docker_exec_stdin_and_upgrade_required_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_remote_app_command 经 docker exec -i 传 stdin JSON bundle，旧容器明确提示需先升级。"""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        remote_app_management.host_enrollment,
+        "load_enrolled_host_connection",
+        lambda reg_path, env: {"environment": env, "address": "127.0.0.1"},
+    )
+    ctx = SimpleNamespace(
+        settings=SimpleNamespace(environment_management_registry_file="/tmp/reg.json", environment="41")
+    )
+
+    def _ok_ssh(_conn, remote_args, *, stdin_text="", timeout=45.0):
+        captured["remote_args"] = remote_args
+        captured["stdin_text"] = stdin_text
+        captured["timeout"] = timeout
+        return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout='{"ok": true}\n', stderr="")
+
+    monkeypatch.setattr(remote_app_management.host_enrollment, "run_pinned_ssh", _ok_ssh)
+    payload = {"environment": "jiejia", "prompt": "含 空格、换行\n与 '单引号' \"双引号\""}
+    out = remote_app_management.run_remote_app_command(ctx, "jiejia", "app-state", payload)
+    assert out == {"ok": True}
+    assert captured["remote_args"] == [
+        "docker exec -i aiops-access-jiejia /opt/aiops/venv/bin/aiops-admin environment-app-bundle"
+    ]
+    assert shlex.split(captured["remote_args"][0]) == [
+        "docker",
+        "exec",
+        "-i",
+        "aiops-access-jiejia",
+        "/opt/aiops/venv/bin/aiops-admin",
+        "environment-app-bundle",
+    ]
+    assert json.loads(captured["stdin_text"]) == {
+        "schema": app_bundle.APP_BUNDLE_SCHEMA,
+        "subcmd": "app-state",
+        "payload": payload,
+    }
+
+    # 非法环境名在触发 SSH 前就被白名单拦截
+    with pytest.raises(self_service_identity.SetupRefused, match="INVALID_ENVIRONMENT"):
+        remote_app_management.run_remote_app_command(ctx, "jiejia;rm -rf /", "app-state", payload)
+
+    # 旧容器无 environment-app-bundle 子命令 -> 明确要求先走 OCI 升级
+    monkeypatch.setattr(
+        remote_app_management.host_enrollment,
+        "run_pinned_ssh",
+        lambda *_a, **_k: subprocess.CompletedProcess(
+            args=["ssh"],
+            returncode=2,
+            stdout="",
+            stderr="Error: No such command 'environment-app-bundle'.\n",
+        ),
+    )
+    with pytest.raises(
+        self_service_identity.SetupRefused, match="ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"
+    ):
+        remote_app_management.run_remote_app_command(ctx, "jiejia", "app-state", payload)
+
+    # schema 版本不兼容 -> 同样提示需升级
+    monkeypatch.setattr(
+        remote_app_management.host_enrollment,
+        "run_pinned_ssh",
+        lambda *_a, **_k: subprocess.CompletedProcess(
+            args=["ssh"],
+            returncode=1,
+            stdout="",
+            stderr='{"ok": false, "error": "UNSUPPORTED_BUNDLE_SCHEMA"}\n',
+        ),
+    )
+    with pytest.raises(
+        self_service_identity.SetupRefused, match="ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"
+    ):
+        remote_app_management.run_remote_app_command(ctx, "jiejia", "app-state", payload)
+
+    # 容器未运行等非版本兼容错误维持 SETUP_UNAVAILABLE
+    monkeypatch.setattr(
+        remote_app_management.host_enrollment,
+        "run_pinned_ssh",
+        lambda *_a, **_k: subprocess.CompletedProcess(
+            args=["ssh"],
+            returncode=1,
+            stdout="",
+            stderr="Error response from daemon: No such container: aiops-access-jiejia\n",
+        ),
+    )
+    with pytest.raises(self_service_identity.SetupRefused, match="SETUP_UNAVAILABLE"):
+        remote_app_management.run_remote_app_command(ctx, "jiejia", "app-state", payload)
+
+
+def test_app_publish_rolls_back_agent_version_on_route_or_register_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """当路由 CAS 或应用登记失败时，单事务回滚不得遗留孤儿 agent_versions、已推进版本号或覆盖密钥文件。"""
+    from aiops_diagnostics.dify import SetupConflict
+    from aiops_diagnostics.execution.chat_route_bindings import RouteBindingError
+
+    d = _prepare_target_host(tmp_path)
+    # 1. 先正常发布 v1（消费端，含初始密钥）
+    pub1 = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['con_uuid']}",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"consumer_service": {"callback_version": 6}},
+            "workflow_id": "wf-v1",
+            "key_content": "secret-v1",
+        },
+    )
+    assert pub1["ok"] is True and pub1["version_no"] == 1 and pub1["revision"] == 1
+    key_file = d["var_root"] / f"aiops-access-{d['env']}" / "keys" / f"{d['con_uuid']}.key"
+    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
+
+    # 2. 模拟 agents.publish() 之后 routes.publish() 发生 ROUTE_BINDING_CONFLICT
+    orig_route_publish = app_bundle.ChatRouteBindingStore.publish
+
+    def _boom_route_conflict(self, *args, **kwargs):
+        raise RouteBindingError("ROUTE_BINDING_CONFLICT", "concurrently moved")
+
+    monkeypatch.setattr(app_bundle.ChatRouteBindingStore, "publish", _boom_route_conflict)
+    res_conflict = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['con_uuid']}",
+            "expected_revision": 1,
+            "actor": "mgr-2",
+            "snapshot": {"consumer_service": {"callback_version": 7}},
+            "workflow_id": "wf-v2-rejected",
+            "key_content": "secret-v2-must-not-write",
+        },
+    )
+    assert res_conflict == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": 1}
+
+    # 断言：没有残留孤儿 v2，published_version 仍为 1，密钥文件未被覆盖
+    versions_after_route = _call(
+        d,
+        "app-versions",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "entry": "consumer",
+        },
+    )
+    assert versions_after_route == {"ok": True, "versions": [1]}
+    agent_after_route = AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"])
+    assert agent_after_route.published_version == 1
+    assert agent_after_route.status == "published"
+    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
+
+    # 3. 恢复 routes.publish，模拟 self_service.register() 抛 SetupConflict -> 同样整事务回滚
+    monkeypatch.setattr(app_bundle.ChatRouteBindingStore, "publish", orig_route_publish)
+
+    def _boom_register(self, *args, **kwargs):
+        raise SetupConflict("SETUP_APP_CONFLICT")
+
+    monkeypatch.setattr(app_bundle.SelfServiceStore, "register", _boom_register)
+    res_reg = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['con_uuid']}",
+            "expected_revision": 1,
+            "actor": "mgr-3",
+            "snapshot": {"consumer_service": {"callback_version": 8}},
+            "workflow_id": "wf-v3-rejected",
+            "key_content": "secret-v3-must-not-write",
+        },
+    )
+    assert res_reg == {"ok": False, "conflict": "SETUP_APP_CONFLICT"}
+    assert _call(
+        d,
+        "app-versions",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "entry": "consumer",
+        },
+    ) == {"ok": True, "versions": [1]}
+    assert AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"]).published_version == 1
+    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
+
+    # 4. 首次发布消费端应用时若 write_private_text 抛 OSError -> DB 整事务回滚，不暴露缺密钥路由
+    d_disk = _prepare_target_host(tmp_path / "disk_fail", env="diskfail")
+
+    def _boom_disk(*_args, **_kwargs):
+        raise OSError("ENOSPC")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(app_bundle, "write_private_text", _boom_disk)
+    with pytest.raises(OSError, match="ENOSPC"):
+        _call(
+            d_disk,
+            "app-publish",
+            {
+                "environment": d_disk["env"],
+                "tenant_id": d_disk["tenant_id"],
+                "app_id": d_disk["con_uuid"],
+                "workspace_id": d_disk["workspace_id"],
+                "entry": "consumer",
+                "agent_name": f"consumer-{d_disk['con_uuid']}",
+                "expected_revision": 0,
+                "actor": "mgr-disk",
+                "snapshot": {"consumer_service": {"callback_version": 6}},
+                "workflow_id": "wf-disk-fail",
+                "key_content": "secret-disk-fail",
+            },
+        )
+    assert (
+        ChatRouteBindingStore(d_disk["db_path"]).get(
+            d_disk["env"], d_disk["tenant_id"], "consumer", "consumer_order_diagnosis"
+        )
+        is None
+    )
+    assert _call(
+        d_disk,
+        "app-versions",
+        {
+            "environment": d_disk["env"],
+            "tenant_id": d_disk["tenant_id"],
+            "app_id": d_disk["con_uuid"],
+            "entry": "consumer",
+        },
+    ) == {"ok": True, "versions": []}
