@@ -289,8 +289,24 @@ def still_authorized(binding, run, *, trial=False) -> bool:
         return binding.route_revision == run.route_revision
     if binding.app_id != run.publication_app_id:
         return False
+    is_native_run = getattr(run, "expected_node_id", "") == "native-inproc"
+    if is_native_run != (getattr(binding, "engine", "") == "native"):
+        return False
     if trial or str(run.chat_binding).startswith("operator-trial:"):
         return binding.route_revision == run.route_revision
+    if getattr(binding, "engine", "") == "native":
+        from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
+
+        try:
+            frozen_spec = AgentSpec.from_dict(json.loads(run.execution_manifest or "{}"))
+            current_spec = AgentSpec.from_dict(binding.agent_spec)
+        except (ValueError, TypeError, AgentSpecError):
+            return False
+        return (
+            frozen_spec.fingerprint() == run.expected_agent_version
+            and frozen_spec.model == current_spec.model
+            and set(frozen_spec.allowed_tools) <= set(current_spec.allowed_tools)
+        )
     try:
         frozen = execution_manifest.from_text(run.execution_manifest)
         current_text = binding.manifest_text

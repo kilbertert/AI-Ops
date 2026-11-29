@@ -95,7 +95,7 @@ def metadata(run, *, question=None):
         else None,
         "review_reason": review_reason,
         "trace": trace,
-        "source": "java",
+        "source": "native" if run.node_build == "native" else "java",
         "gateway_version": run.gateway_version,
         "node_build": run.node_build,
         "agent_version": run.expected_agent_version if run.exec_config_confirmed else None,

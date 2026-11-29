@@ -628,9 +628,13 @@ class SelfService:
             snapshot = self.context.agent_manager.store.version(
                 route.agent_id, row["tenant_id"], route.agent_version_no
             ).snapshot
-            manifest = json.loads(snapshot["node_manifest"])
-            published_prompt = node_publication.business_prompt(manifest["system_messages"][0])
-            published_tools = [item["name"] for item in manifest["tools"]]
+            if snapshot.get("node_manifest"):
+                manifest = json.loads(snapshot["node_manifest"])
+                published_prompt = node_publication.business_prompt(manifest["system_messages"][0])
+                published_tools = [item["name"] for item in manifest["tools"]]
+            elif isinstance(snapshot.get("agent_spec"), dict):
+                published_prompt = str(snapshot["agent_spec"].get("system_prompt") or "")
+                published_tools = list(snapshot["agent_spec"].get("allowed_tools") or [])
         return {
             "published_prompt": published_prompt,
             "published_tools": published_tools,
@@ -721,7 +725,9 @@ class SelfService:
         try:
             if entry == "operator":
                 return AgentRunStore(self.settings.database_file).has_succeeded_for_tenant(tenant_id)
-            return DifyRunStore(self.settings.database_file).has_succeeded_for_tenant(tenant_id)
+            return DifyRunStore(self.settings.database_file).has_succeeded_for_tenant(
+                tenant_id
+            ) or AgentRunStore(self.settings.database_file).has_succeeded_for_consumer_tenant(tenant_id)
         except Exception:  # noqa: BLE001 - fail-closed：查不出来按未接入显示
             return False
 
@@ -944,15 +950,23 @@ class SelfService:
             ).fetchall()
         return [v["version_no"] for v in versions if json.loads(v["snapshot_json"]).get("app_id") == app_id]
 
-    def change_version(self, caller, app_id: str, revision: int, version=None):
+    def change_version(self, caller, app_id: str, revision: int, version=None, *, engine: str | None = None):
         with self.lock:
             row = self.authorize_app(caller, app_id)
             if self.is_remote_app(row):
+                if engine == "native":
+                    raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
+                if engine is not None:
+                    expected_remote = "dify" if row["entry"] == "consumer" else "node"
+                    if version is None or engine != expected_remote:
+                        raise SetupConflict("INVALID_ROUTE_ENGINE")
                 return remote_app_management.remote_change_version(self, caller, row, revision, version)
             current = self.route_for(row["tenant_id"], row["entry"])
             if not current or current.app_id != app_id or current.revision != revision:
                 raise SetupConflict("SETUP_ROUTE_CHANGED")
             if version is None:
+                if engine is not None:
+                    raise SetupConflict("INVALID_ROUTE_ENGINE")
                 retired = self.routes.retract(
                     environment=current.environment,
                     tenant_id=current.tenant_id,
@@ -963,32 +977,58 @@ class SelfService:
                 )
                 if current.entry == "operator":
                     self.context.operator_cpms.retract(current)
+                if (
+                    current.engine in {"dify", "native"}
+                    and getattr(self.context, "runtime", None) is not None
+                ):
+                    self.context.runtime.settle_retracted_runs(route=current)
                 action = "retracted"
                 version_no = current.agent_version_no
             else:
+                allowed_engines = {"dify", "native"} if current.entry == "consumer" else {"node", "native"}
+                if engine is not None and engine not in allowed_engines:
+                    raise SetupConflict("INVALID_ROUTE_ENGINE")
                 snapshot = self.context.agent_manager.store.version(
                     current.agent_id, current.tenant_id, version
                 ).snapshot
                 if snapshot.get("app_id") != app_id or snapshot.get("workspace_id") != row["workspace_id"]:
                     raise auth.SetupRefused("SETUP_VERSION_MISMATCH")
+                has_workflow = bool(str(snapshot.get("workflow_id") or "").strip())
                 if current.entry == "consumer":
+                    target_engine = engine or ("dify" if has_workflow else "native")
                     from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
 
                     frozen = snapshot.get("consumer_service")
-                    callback_version = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
-                    if (
-                        type(callback_version) is not int
-                        or callback_version < MIN_SERVICEABLE_CALLBACK_VERSION
-                    ):
-                        raise SetupConflict("CONSUMER_VERSION_UPGRADE_REQUIRED")
-                    if callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
-                        raise SetupConflict("CONSUMER_VERSION_UNSUPPORTED")
+                    if target_engine == "dify":
+                        if not has_workflow:
+                            raise SetupConflict("SETUP_VERSION_MISMATCH")
+                        callback_version = (
+                            frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
+                        )
+                        if (
+                            type(callback_version) is not int
+                            or callback_version < MIN_SERVICEABLE_CALLBACK_VERSION
+                        ):
+                            raise SetupConflict("CONSUMER_VERSION_UPGRADE_REQUIRED")
+                        if callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+                            raise SetupConflict("CONSUMER_VERSION_UNSUPPORTED")
+                    else:
+                        from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
+
+                        try:
+                            parsed_spec = AgentSpec.from_dict(snapshot.get("agent_spec"))
+                        except AgentSpecError as exc:
+                            raise SetupConflict("AGENT_SPEC_INVALID") from exc
+                        if parsed_spec.entry != "consumer":
+                            raise SetupConflict("AGENT_SPEC_INVALID")
                     content = frozen.get("content") if isinstance(frozen, dict) else None
                     if isinstance(content, dict) and content.get("environment") not in (
                         None,
                         current.environment,
                     ):
                         raise auth.SetupRefused("SETUP_VERSION_ENVIRONMENT_MISMATCH")
+                else:
+                    target_engine = engine or ("node" if snapshot.get("node_manifest") else "native")
                 outcome = SyncOutcome(
                     row["tenant_id"],
                     current.entry,
@@ -1000,17 +1040,40 @@ class SelfService:
                     agent_id=current.agent_id,
                 )
                 if current.entry == "operator":
-                    execution_manifest.from_text(snapshot["node_manifest"])
-                    binding = config.app_binding(self.settings, app_id)
-                    t = node_publication.managed_target(
-                        self.settings, row["profile_id"], app_id, row["tenant_id"]
-                    )
-                    from aiops_diagnostics.execution.node_capabilities import require_compatible
+                    if target_engine == "node":
+                        if not snapshot.get("node_manifest"):
+                            raise SetupConflict("SETUP_VERSION_MISMATCH")
+                        execution_manifest.from_text(snapshot["node_manifest"])
+                        binding = config.app_binding(self.settings, app_id)
+                        t = node_publication.managed_target(
+                            self.settings, row["profile_id"], app_id, row["tenant_id"]
+                        )
+                        from aiops_diagnostics.execution.node_capabilities import require_compatible
 
-                    require_compatible(self.settings.database_file, t, json.loads(snapshot["node_manifest"]))
-                    node_publication.advance(
-                        self.context, outcome, binding, t, revision, register_source=True
-                    )
+                        require_compatible(
+                            self.settings.database_file, t, json.loads(snapshot["node_manifest"])
+                        )
+                        node_publication.advance(
+                            self.context, outcome, binding, t, revision, register_source=True
+                        )
+                    else:
+                        from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
+                        from aiops_diagnostics.publication.route_advancement import advance_route_binding
+
+                        try:
+                            parsed_spec = AgentSpec.from_dict(snapshot.get("agent_spec"))
+                        except AgentSpecError as exc:
+                            raise SetupConflict("AGENT_SPEC_INVALID") from exc
+                        if parsed_spec.entry != "operator":
+                            raise SetupConflict("AGENT_SPEC_INVALID")
+                        advance_route_binding(
+                            self.context,
+                            outcome,
+                            DifyAppBinding(row["tenant_id"], "operator", app_id, row["agent_name"]),
+                            initiator=(caller.user_id, "", ""),
+                            expected_revision=revision,
+                            engine="native",
+                        )
                 else:
                     from aiops_diagnostics.publication.route_advancement import advance_route_binding
 
@@ -1020,7 +1083,14 @@ class SelfService:
                         DifyAppBinding(row["tenant_id"], "consumer", app_id, row["agent_name"]),
                         initiator=(caller.user_id, "", ""),
                         expected_revision=revision,
+                        engine=target_engine,
                     )
+                if (
+                    current.engine == "native"
+                    and target_engine != "native"
+                    and getattr(self.context, "runtime", None) is not None
+                ):
+                    self.context.runtime.settle_retracted_runs(route=current)
                 retired = self.route_for(row["tenant_id"], row["entry"])
                 action = "restored"
                 version_no = version

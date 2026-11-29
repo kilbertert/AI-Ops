@@ -645,6 +645,82 @@ class GatewayRuntime:
             parent_qa_id=parent_qa_id,
         )
 
+    def start_native_agent_qa(
+        self,
+        context: ScopeContext,
+        question: str,
+        *,
+        binding: Any,
+        language: str = DEFAULT_LANGUAGE,
+        order_no: str = "",
+        conversation_turn: tuple[str, str, int] | None = None,
+        conversation_context: dict[str, Any] | None = None,
+        operator_service: Any = None,
+        bearer: str = "",
+        authorize: Any = None,
+        cpms_base_url: str = "",
+        attachments: list[dict[str, Any]] | None = None,
+        agent_id: str = "operator_main",
+        attempt_no: int = 1,
+        parent_qa_id: str | None = None,
+        claim_id: str | None = None,
+        is_trial: bool = False,
+        trial_spec: Any = None,
+        qa_events: Any = None,
+    ) -> dict[str, Any]:
+        """派发双端统一的中心原生 ``ScopedAgentRunner`` 异步问答任务（ADR-0385）。"""
+        attachment_ids = [
+            str(item["file_id"])
+            for item in (attachments or [])
+            if isinstance(item, dict) and item.get("file_id")
+        ]
+        qa = self.store.create_assistant_question(
+            context.scope_fingerprint,
+            question,
+            internal_run_id=chat_execution.NATIVE_RUN_PREFIX
+            + (order_no or getattr(binding, "entry", "agent")),
+            tenant_id=context.effective_tenant_id,
+            agent_id=agent_id if getattr(binding, "entry", "") == "operator" else None,
+            attachment_ids=attachment_ids or None,
+            attempt_no=max(1, int(attempt_no)),
+            parent_qa_id=parent_qa_id,
+        )
+        registration = JobRegistration(
+            conversation_turn=conversation_turn,
+            route_type="qa",
+            preserve_completed=int(attempt_no) > 1,
+            claim_id=claim_id,
+        )
+        self._qa_registrations[qa["qa_id"]] = registration
+        future = self._executor.submit(
+            chat_job_runner.execute_native_agent_qa,
+            self,
+            qa["qa_id"],
+            context,
+            language,
+            registration,
+            question,
+            binding,
+            gateway_version=package_version(),
+            order_no=order_no,
+            conversation_context=conversation_context,
+            operator_service=operator_service,
+            bearer=bearer,
+            authorize=authorize,
+            cpms_base_url=cpms_base_url,
+            attachments=attachments,
+            agent_id=agent_id,
+            attempt_no=attempt_no,
+            parent_qa_id=parent_qa_id,
+            is_trial=is_trial,
+            trial_spec=trial_spec,
+            qa_events=qa_events,
+        )
+        self._futures[qa["qa_id"]] = future
+        future.add_done_callback(lambda _: self._futures.pop(qa["qa_id"], None))
+        future.add_done_callback(lambda _: self._qa_registrations.pop(qa["qa_id"], None))
+        return qa
+
     def start_chat_order_qa(
         self,
         context: ScopeContext,
@@ -656,13 +732,18 @@ class GatewayRuntime:
         conversation: dict[str, Any] | None = None,
         conversation_turn_no: int | None = None,
     ) -> dict[str, Any]:
+        engine = getattr(binding, "engine", "node")
+        if engine == chat_execution.ENGINE_NATIVE:
+            raise chat_execution.ChatRunUnavailable(
+                "NATIVE_SCENARIO_UNSUPPORTED",
+                "native consumer execution only supports consumer_service scenario",
+                http_status=409,
+            )
         qa = self.store.create_assistant_question(
             context.scope_fingerprint,
             question,
             internal_run_id=(
-                chat_execution.DIFY_RUN_PREFIX
-                if getattr(binding, "engine", "node") == "dify"
-                else chat_execution.CHAT_RUN_PREFIX
+                chat_execution.DIFY_RUN_PREFIX if engine == "dify" else chat_execution.CHAT_RUN_PREFIX
             )
             + order_no,
             tenant_id=context.effective_tenant_id,
@@ -676,11 +757,7 @@ class GatewayRuntime:
             route_type="qa",
         )
         self._qa_registrations[qa["qa_id"]] = registration
-        worker = (
-            self._execute_chat_dify_qa
-            if getattr(binding, "engine", "node") == "dify"
-            else self._execute_chat_order_qa
-        )
+        worker = self._execute_chat_dify_qa if engine == "dify" else self._execute_chat_order_qa
         future = self._executor.submit(
             worker,
             qa["qa_id"],

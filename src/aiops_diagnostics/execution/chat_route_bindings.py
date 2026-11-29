@@ -63,6 +63,7 @@ STATES = (STATE_ACTIVE, STATE_RETRACTED)
 #: 判别仍然只在 `chat_execution.ENGINES` 那处定义，本模块只负责存。
 ENGINE_NODE = "node"
 ENGINE_DIFY = "dify"
+ENGINE_NATIVE = "native"
 
 
 class RouteBindingError(RuntimeError):
@@ -181,7 +182,7 @@ class ChatRouteBindingStore:
         新行（此前没有绑定）用 `expected_revision=0` 表达"我认为这里还是空的"。
         并发改写会以 `ROUTE_BINDING_CONFLICT` 失败，而不是后写覆盖先写。
         """
-        if engine not in (ENGINE_NODE, ENGINE_DIFY):
+        if engine not in (ENGINE_NODE, ENGINE_DIFY, ENGINE_NATIVE):
             raise RouteBindingError("ROUTE_ENGINE_UNKNOWN", "unknown engine")
         now = format_stored_time(now_utc())
         with self._scope(connection, write=True) as conn:
