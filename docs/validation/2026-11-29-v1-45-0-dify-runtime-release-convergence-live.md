@@ -33,7 +33,7 @@
 | 环境与检查项 | 请求与目标 | 实测响应 / 状态 | 判定 |
 |---|---|---|---|
 | `41` 内网健康与版本 | `GET http://172.18.0.1:8788/health` | `HTTP 200`，`{"ok":true,"service":"aiops-gateway","version":"1.45.0+1108f1fd0df6","api_version":"v1","platform":"linux","business_mutations":"disabled"}`；`aiops-gateway-41.service` `active (running)`（`MainPID=531905`） | 通过 |
-| `41` 已退役 Dify / 试运行路由（ADR-0375 / ADR-0377） | `POST /v1/dify/{publish,retract,restore,versions,trial,trial/result}`、`POST /v1/dify/trial/probe-id/cancel`、`GET /v1/dify/{versions,trial/result}`、`POST /v1/operator/publish` | 全部 10 组请求返回 **`HTTP 404`**（`{"detail":"Not Found"}`） | 通过 |
+| `41` 已退役 Dify / 试运行路由（ADR-0375 / ADR-0377） | `POST /v1/dify/{publish,retract,restore,versions,trial,trial/result}`、`POST /v1/dify/trial/probe-id/cancel`、`GET /v1/dify/{versions,trial/result}`、`POST /v1/operator/publish` | 8 条路径共 10 组请求全部返回 **`HTTP 404`**（`{"detail":"Not Found"}`） | 通过 |
 | `41` 新受控管理 / 工作台路由鉴权守卫 | 无管理凭据 `POST /v1/dify/management/{studio/apps,operator/studio,run-logs}`（`application/json`） | 全部 3 条路由返回 **`HTTP 403`**（`{"error":{"code":"SETUP_CREDENTIAL_REQUIRED"}}`，非 `404`/`500`） | 通过 |
 | `41` 公网入口（`https://api.mall.qushiyun.com`） | 经 `36` 跨机请求 `GET /v1/openapi.json`；无令牌 `POST /v1/assistant/questions`（携 `X-Business-Entry: operator` 与默认 `consumer`） | `GET /v1/openapi.json` → **`HTTP 200`**（`55,074 B`）；`operator` 无令牌 → **`HTTP 401 ACCESS_TOKEN_REQUIRED`**；默认 `consumer` 无会话 → **`HTTP 401 INVALID_ACCESS_TOKEN`** | 通过 |
 | `36` 容器运行与镜像摘要一致性 | `docker inspect` 核对 `deploy-web-1`、`aiops-dify-console-bridge`、`aiops-dify-login-proxy` | 3 只容器全部 `Status=running`、`Running=true`、`RestartCount=0`；`RepoDigests` 与本次目标 Web（`@sha256:46fe3189...`）/ Edge（`@sha256:db92aee0...`）摘要逐字一致；`deploy-api-1`/`worker`/`nginx` 维持原运行时长未重启 | 通过 |
