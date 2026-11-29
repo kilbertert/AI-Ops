@@ -127,6 +127,11 @@ def test_independent_admin_entry_uses_selected_private_config(tmp_path, monkeypa
         ("post", "/v1/agents/old/debug-run"),
         ("post", "/v1/dify/tools/order_snapshot"),
         ("post", "/v1/dify/ops/tenant/order_list"),
+        ("post", "/v1/dify/publish"),
+        ("post", "/v1/dify/retract"),
+        ("post", "/v1/dify/restore"),
+        ("post", "/v1/dify/versions"),
+        ("post", "/v1/operator/publish"),
     ],
 )
 def test_retired_routes_are_absent(tmp_path, method, path):

@@ -198,14 +198,24 @@ else: raise TimeoutError('formal answer')
             assert order in text and marker in text, text
             page.screenshot(path=str(root / (prefix + "-preview.png")), full_page=True)
             assert marker not in formal_answer(), "草稿提前影响正式版本"
-            with page.expect_response(lambda r: r.url.endswith("/__aiops/publish")) as publication:
-                page.locator("#aiops-publish-btn").click()
-            assert publication.value.json()["published"] is True
+            with page.expect_response(
+                lambda r: (
+                    r.url.endswith("/__aiops/manage") and r.request.post_data_json.get("action") == "publish"
+                )
+            ) as publication:
+                page.get_by_role("button", name="发布到客户端", exact=True).click()
+            assert publication.value.status == 200
             assert marker in formal_answer(), "发布后正式入口没有采用页面提示词"
-            page.once("dialog", lambda dialog: dialog.accept(str(ready["version_no"])))
-            with page.expect_response(lambda r: r.url.endswith("/__aiops/restore")) as restoration:
-                page.locator("#aiops-restore-btn").click()
-            assert restoration.value.json()["published"] is True
+            page.get_by_text("版本操作", exact=True).click()
+            page.get_by_role("button", name="查看历史", exact=True).click()
+            page.get_by_label("历史版本").select_option(str(ready["version_no"]))
+            with page.expect_response(
+                lambda r: (
+                    r.url.endswith("/__aiops/manage") and r.request.post_data_json.get("action") == "version"
+                )
+            ) as restoration:
+                page.get_by_role("button", name="恢复所选版本", exact=True).click()
+            assert restoration.value.status == 200
             assert marker not in formal_answer(), "恢复后未回到原提示词"
             return {"passed": True, "scope": prefix + " editor, preview, publish, restore; synthetic model"}
         finally:

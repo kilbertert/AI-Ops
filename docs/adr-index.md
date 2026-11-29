@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前生效的 129 份核心架构决策**（按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 130 份核心架构决策**（其中 129 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -19,6 +19,7 @@
 | **Dify Web 前端扩展与分发** | [ADR-0365](adr/0365-dify-web-acr-oci-distribution.md)、[ADR-0366](adr/0366-retire-nginx-subfilter-js-injection.md)：`deploy/dify-36/web-patches/` 编译入 `aiops-dify-web` ACR `@sha256` 镜像，RAGFlow 卡与发布条均为 React 组件 | Nginx `sub_filter` 运行时野生 JS 脚本注入（已在 ADR-0366 退役） |
 | **工作区与登录隔离模型** | 短期演进与目标设计：[ADR-0023](adr/0023-dify-login-proxy-signs-console-sessions.md)（自签会话）、[ADR-0059](adr/0059-one-workspace-per-tenant-per-environment.md) + [ADR-0068](adr/0068-claim-before-create-and-two-kinds-of-failure.md) + [ADR-0072](adr/0072-login-proxy-provisions-per-tenant.md)（按租户×环境分配 workspace） | 早期的单一全局工作区假设（`ADR-0056` 已到期并归档） |
 | **环境 95 独立重建实验** | [环境 95 事实清单](agents/env-95-facts.md)：95 已改回接入平台目录，旧 95 重建方案已撤回（见 [环境目录规范](agents/environment-registry.md)） | `ADR-0257`/`0260`/`0262`/`0263`/`0264` 95 专项重建方案（已撤回/归档） |
+| **应用发布、撤回与开场白真源** | [ADR-0375](adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md)：统一经 `/v1/dify/management/*`（双凭据 + 租户/应用归属 + `revision` 乐观锁）与 `/__aiops/manage` 管理，开场白优先读 `chat_route_bindings` 活动路由 | 旧单密钥/会话路由 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish`、桥层 `/__aiops/{publish,retract,restore,versions,trial*}` 与 `operator_setup_jobs` 异步队列（`ADR-0018` 已被 ADR-0375 取代） |
 
 ---
 
@@ -42,11 +43,11 @@
 | [ADR-0320](adr/0320-registry-entry-dispatches-caller-chains.md) | 登记表按申报入口分派本环境凭据链，operator 令牌走本环境 UPMS | 已采纳 |
 | [ADR-0332](adr/0332-platform-and-manager-admission-under-environment-registry.md) | 启用运行目录后的平台账号与目录管理员登录准入边界 | 已采纳 |
 
-## 二、Dify @ 36 架构与边缘侧边车（33 份）
+## 二、Dify @ 36 架构与边缘侧边车（34 份，含 1 份墓碑冷静期）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
-| [ADR-0018](adr/0018-operator-publish-route-shared-key.md) | 运营自助发布走独立写端点 + 共享密钥，作用域限定注册表 | 已采纳 |
+| [ADR-0018](adr/0018-operator-publish-route-shared-key.md) | 运营自助发布走独立写端点 + 共享密钥，作用域限定注册表 | 已被 ADR-0375 取代（墓碑冷静期） |
 | [ADR-0019](adr/0019-tool-allowlist-enforced-in-executor.md) | 工具白名单由 Dify 声明、执行器强制，按提供方与 `operationId` 对齐 | 已采纳（已修订） |
 | [ADR-0020](adr/0020-dify-owns-the-zh-master-of-starters.md) | 开场白与预设问题以 Dify 存中文母版，多语言由产物提供 | 已采纳 |
 | [ADR-0022](adr/0022-dify-trial-runs-the-same-path.md) | 控制台试运行复用正式执行链路，仅切换输入草稿与作用域 | 已采纳 |
@@ -79,6 +80,7 @@
 | [ADR-0369](adr/0369-retire-legacy-dify-edge-bundles-and-add-request-tracing.md) | 退役旧 `build-bundle.sh` / `deploy.sh` / systemd 资产，补全图标与 `X-Request-Id` 跨跳追踪 | 已采纳 |
 | [ADR-0372](adr/0372-single-control-plane-cross-env-dify-management-and-retire-legacy-tenant-setup.md) | 控制面 `41` 经固定密钥 SSH 远端维护客户机 Gateway（提示词编辑/发布/回滚）并彻底退役旧版 `/apps` 顶部「复制并开通客户 AI 服务」 | 已采纳（跨环境单账号混排部分由 ADR-0373 修订） |
 | [ADR-0373](adr/0373-per-environment-console-login-and-scoped-tenant-directory.md) | 恢复 `/signin` 按业务环境独立登录与控制面目录自动同步，严格按环境隔离 Dify 账号与工作区（环境内 `system` 看本环境全部租户、各租户独立登录） | 已采纳 |
+| [ADR-0375](adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) | 退役旧版 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 与桥层旧路由，清理 `operator_setup_jobs` 死队列并收敛开场白与受管应用真源（取代 ADR-0018） | 已采纳 |
 
 ## 三、Gateway、Schema、执行节点与电池健康（18 份）
 
@@ -190,7 +192,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0371`**。新增 ADR **必须从 `0372` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0375`**。新增 ADR **必须从 `0376` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

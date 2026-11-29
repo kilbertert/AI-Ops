@@ -254,14 +254,19 @@ def verify_operator(root, base, env, setup, check):
                 result.check_returncode()
 
             patch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-            code, published = stack.http_json(
-                f["gateway_base"] + "/v1/dify/publish",
-                "POST",
-                {"app_id": app_id},
-                {"Authorization": "Bearer " + stack.PUBLISH_KEY},
+            from aiops_diagnostics.dify.self_service import SelfService, draft_fingerprint
+            from aiops_diagnostics.dify.self_service_identity import ManagerIdentity
+
+            service = SelfService(f["app"].state.gateway)
+            mc = service.console._call(workspace, "/console/api/apps/" + app_id)["model_config"]
+            published = service.publish(
+                ManagerIdentity("verify-stack", "TENANT-A", True, ""),
+                app_id,
+                0,
+                draft_fingerprint(mc),
             )
-            (work / "publication.json").write_text(json.dumps({"http": code, "body": published}))
-            check("管家隔离应用已发布", code == 200)
+            (work / "publication.json").write_text(json.dumps({"http": 200, "body": published}))
+            check("管家隔离应用已发布", bool(published.get("version_no")))
             origin = (
                 "http://"
                 + subprocess.check_output(

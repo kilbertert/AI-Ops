@@ -97,8 +97,148 @@ def prepare(env, monkeypatch, tmp_path):
     return runtime, kb, content, ChatRouteBindingStore(env["db"])
 
 
-def publish(env):
-    return env["client"].post("/v1/dify/publish", headers=PUBLISH, json={"app_id": APP})
+class _OpResult:
+    """兼容既有测试断言的轻量发布/撤回/恢复结果包装。"""
+
+    def __init__(self, status_code: int, payload: dict):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = json.dumps(payload, ensure_ascii=False)
+
+    def json(self) -> dict:
+        return self._payload
+
+
+def publish(env, app_id: str = APP):
+    from pathlib import Path
+
+    from aiops_diagnostics.consumer import consumer_documents, consumer_knowledge, consumer_publication
+    from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
+    from aiops_diagnostics.dify import dify_dsl_pull as pull
+    from aiops_diagnostics.publication.route_advancement import advance_route_binding
+
+    context = env["app"].state.gateway
+    binding = next(
+        (item for item in context.runtime.dify_app_registry.all() if item.app_id == app_id),
+        None,
+    )
+    if binding is None:
+        return _OpResult(404, {"error": {"code": "DIFY_APP_NOT_BOUND"}})
+    workspace_id = context.dify_workspaces.resolve(binding.tenant_id, context.settings.environment)
+    source = pull.DifyDslSource(
+        base_url=context.settings.dify_console_base_url,
+        app_id=binding.app_id,
+        api_key=context.settings.dify_console_api_key,
+        workspace_id=workspace_id,
+    )
+    target = consumer_publication.target_for(context.settings, binding)
+    routes = ChatRouteBindingStore(Path(context.settings.chat_route_bindings_file))
+    current = routes.get(
+        context.settings.execution_environment,
+        binding.tenant_id,
+        binding.business_entry,
+        consumer_publication.route_scenario(context.settings, binding),
+    )
+    expected_revision = current.revision if current is not None else 0
+    try:
+        dsl = pull.DifyDslClient(source).export_dsl()
+        outcome = pull.sync_workflow_from_dify(
+            context.agent_manager,
+            admin_context(binding.tenant_id),
+            binding,
+            source,
+            consumer_settings=consumer_publication.frozen_settings(
+                target,
+                documents=consumer_documents.enabled(pull.workflow_content(dsl)),
+            ),
+            consumer_callback_base=context.settings.public_base_url,
+            consumer_libraries=lambda: consumer_knowledge.owned_libraries(
+                context.runtime, binding.tenant_id, binding.app_id
+            ),
+        )
+    except ConsumerFlowError as exc:
+        return _OpResult(409, {"error": {"code": "CONSUMER_FLOW_INVALID", "message": str(exc)}})
+    except Exception as exc:  # noqa: BLE001
+        return _OpResult(409, {"error": {"code": "DIFY_PUBLISH_REJECTED", "message": str(exc)}})
+    advance_route_binding(
+        context, outcome, binding, initiator=("fixture", "", ""), expected_revision=expected_revision
+    )
+    return _OpResult(
+        200,
+        {
+            "app_id": outcome.app_id,
+            "tenant_id": outcome.tenant_id,
+            "business_entry": outcome.business_entry,
+            "agent_name": outcome.agent_name,
+            "action": outcome.action,
+            "version_no": outcome.version_no,
+            "note": outcome.note,
+        },
+    )
+
+
+def retract(env, app_id: str = APP):
+    from pathlib import Path
+
+    from aiops_diagnostics.consumer import consumer_publication
+
+    context = env["app"].state.gateway
+    binding = next(
+        (item for item in context.runtime.dify_app_registry.all() if item.app_id == app_id),
+        None,
+    )
+    routes = ChatRouteBindingStore(Path(context.settings.chat_route_bindings_file))
+    scenario = consumer_publication.route_scenario(context.settings, binding)
+    current = routes.get(
+        context.settings.execution_environment, binding.tenant_id, binding.business_entry, scenario
+    )
+    retired = routes.retract(
+        environment=context.settings.execution_environment,
+        tenant_id=binding.tenant_id,
+        entry=binding.business_entry,
+        scenario=scenario,
+        expected_revision=current.revision,
+    )
+    context.runtime.settle_retracted_runs(route=current)
+    return _OpResult(
+        200,
+        {"app_id": app_id, "state": retired.state, "revision": retired.revision},
+    )
+
+
+def restore(env, version_no: int, app_id: str = APP):
+    from pathlib import Path
+
+    from aiops_diagnostics.consumer import consumer_publication
+    from aiops_diagnostics.dify.dify_dsl_pull import SyncOutcome
+    from aiops_diagnostics.publication.route_advancement import advance_route_binding
+
+    context = env["app"].state.gateway
+    binding = next(
+        (item for item in context.runtime.dify_app_registry.all() if item.app_id == app_id),
+        None,
+    )
+    routes = ChatRouteBindingStore(Path(context.settings.chat_route_bindings_file))
+    scenario = consumer_publication.route_scenario(context.settings, binding)
+    row = routes.get(
+        context.settings.execution_environment, binding.tenant_id, binding.business_entry, scenario
+    )
+    snapshot = context.agent_manager.store.version(row.agent_id, binding.tenant_id, version_no).snapshot
+    outcome = SyncOutcome(
+        binding.tenant_id,
+        binding.business_entry,
+        app_id,
+        binding.agent_name,
+        "synced",
+        version_no,
+        workflow_id=snapshot["workflow_id"],
+        agent_id=row.agent_id,
+        route_scenario=row.scenario,
+    )
+    advance_route_binding(
+        context, outcome, binding, initiator=("fixture", "", ""), expected_revision=row.revision
+    )
+    return _OpResult(200, {"app_id": app_id, "action": "synced", "version_no": version_no})
 
 
 def test_publish_draft_retract_restore_control_the_original_app(tmp_path, monkeypatch):
@@ -123,13 +263,11 @@ def test_publish_draft_retract_restore_control_the_original_app(tmp_path, monkey
         revision = routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE).revision
         assert publish(env).json()["action"] == "unchanged"
         assert routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE).revision == revision
-        retracted = env["client"].post("/v1/dify/retract", headers=PUBLISH, json={"app_id": APP})
+        retracted = retract(env)
         assert retracted.status_code == 200, retracted.text
         assert ask(env).status_code == 410
         assert done(env, qa_two).status_code == 410
-        restored = env["client"].post(
-            "/v1/dify/restore", headers=PUBLISH, json={"app_id": APP, "version_no": version_one}
-        )
+        restored = restore(env, version_one)
         assert restored.status_code == 200, restored.text
         final = done(env, ask(env).json()["qa_id"]).json()
         assert final["result"]["blocks"][0]["text"] == "按设备提示启动。"
@@ -225,9 +363,7 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
                 "aiops_diagnostics.consumer.consumer_knowledge.require_available", check_selected
             )
         if retract_during_trial:
-            Workflow.after = lambda: env["client"].post(
-                "/v1/dify/retract", headers=PUBLISH, json={"app_id": APP}
-            )
+            Workflow.after = lambda: retract(env)
         result = env["client"].post(
             "/v1/dify/trial",
             headers={"Authorization": "Bearer trial-key"},
@@ -277,7 +413,7 @@ def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
         assert deleted == ["99999999-9999-9999-9999-999999999999"]
         assert routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE) == before
         assert done(env, ask(env).json()["qa_id"]).json()["result"]["blocks"][0]["text"] == "按设备提示启动。"
-        env["client"].post("/v1/dify/retract", headers=PUBLISH, json={"app_id": APP})
+        retract(env)
         assert (
             env["client"]
             .get("/v1/dify/trial/" + trial_id, headers={"Authorization": "Bearer trial-key"})
@@ -300,30 +436,20 @@ def test_wf01_publishes_beside_an_existing_node_without_changing_it(publication,
     assert routes.by_key(old.key) == row_before
 
 
-def test_old_node_still_needs_its_own_publication_target(publication, monkeypatch):
+def test_legacy_publish_http_endpoints_do_not_mutate_routes(publication, monkeypatch):
+    """ADR-0375：旧 /v1/dify/{publish,retract,restore} 路由已退役（404），不影响现有路由。"""
     env = publication
     old = publish_node(env, 0)
-    env["settings"].chat_node_targets_file = ""
+    routes = ChatRouteBindingStore(env["db"])
+    before = routes.by_key(old.key)
     env["settings"].dify_publish_api_key = "publication-key"
     env["settings"].dify_console_base_url = "https://dify.invalid"
     env["settings"].dify_console_api_key = "console-key"
-    monkeypatch.setattr(env["context"].dify_workspaces, "resolve", lambda *args: "workspace-a")
-    response = env["client"].post("/v1/dify/publish", headers=PUBLISH, json={"app_id": old.app_id})
-    assert response.status_code == 409, response.text
-    assert response.json()["error"]["code"] == "NODE_TARGET_MISSING"
-
-
-def test_same_app_cannot_silently_move_its_node_route_to_wf01(publication, monkeypatch, tmp_path):
-    env = publication
-    old = publish_node(env, 0)
-    _, _, _, routes = prepare(env, monkeypatch, tmp_path)
-    target = tmp_path / "consumer-targets.json"
-    body = json.loads(target.read_text())
-    body["targets"][0]["app_id"] = old.app_id
-    target.write_text(json.dumps(body))
-    env["context"].runtime.dify_app_registry.put(DifyAppBinding("TENANT-A", "consumer", old.app_id, "WF01"))
-    before = routes.by_key(old.key)
-    response = env["client"].post("/v1/dify/publish", headers=PUBLISH, json={"app_id": old.app_id})
-    assert response.status_code == 409, response.text
-    assert response.json()["error"]["code"] == "CONSUMER_ROUTE_MIGRATION_REQUIRED"
+    for path, body in (
+        ("/v1/dify/publish", {"app_id": old.app_id}),
+        ("/v1/dify/retract", {"app_id": old.app_id}),
+        ("/v1/dify/restore", {"app_id": old.app_id, "version_no": 1}),
+    ):
+        response = env["client"].post(path, headers=PUBLISH, json=body)
+        assert response.status_code == 404, response.text
     assert routes.by_key(old.key) == before

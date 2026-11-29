@@ -53,7 +53,6 @@ def _assert_no_inflight_work(conn) -> None:
     ]
     checks += [
         ("chat_dify_runs", "state", ("queued", "issued", "running")),
-        ("operator_setup_jobs", "state", ("pending", "running")),
     ]
     for table, column, states in checks:
         placeholders = ",".join("?" for _ in states)

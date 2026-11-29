@@ -85,7 +85,6 @@ class GatewayDeps:
     operator_diagnosis_identity: Callable[..., tuple[ScopeContext, PlatformDecision]]
     shortcut_identity: Callable[..., tuple[ScopeContext, PlatformDecision]]
     dify_shared_credential: Callable[..., DifyIdentity]
-    dify_publish_credential: Callable[..., None]
     dify_workspace_credential: Callable[..., None]
     dify_trial_credential: Callable[..., None]
     libraries_for_tenant: Callable[[GatewayServerSettings, GatewayRuntime], Any]
@@ -322,22 +321,6 @@ def build_dependencies(context: Any, api: Any) -> GatewayDeps:
             return DifyIdentity(name="candidate", candidate_scope=scope)
         raise StandardAPIError(status.HTTP_403_FORBIDDEN, "DIFY_CREDENTIAL_REJECTED", "credential rejected")
 
-    def dify_publish_credential(
-        authorization: Annotated[str | None, Header()] = None,
-    ) -> None:
-        configured = context.settings.dify_publish_api_key
-        if not configured:
-            raise StandardAPIError(status.HTTP_404_NOT_FOUND, "DIFY_PUBLISH_UNAVAILABLE", "route not found")
-        if not authorization or not authorization.startswith("Bearer "):
-            raise StandardAPIError(
-                status.HTTP_401_UNAUTHORIZED, "DIFY_CREDENTIAL_REQUIRED", "bearer credential required"
-            )
-        presented = authorization.removeprefix("Bearer ").strip()
-        if not secrets.compare_digest(configured.encode("utf-8"), presented.encode("utf-8")):
-            raise StandardAPIError(
-                status.HTTP_403_FORBIDDEN, "DIFY_CREDENTIAL_REJECTED", "credential rejected"
-            )
-
     def dify_workspace_credential(
         token: Annotated[str | None, Header(alias=INTERNAL_TOKEN_HEADER)] = None,
         timestamp: Annotated[str | None, Header(alias=TIMESTAMP_HEADER)] = None,
@@ -416,7 +399,6 @@ def build_dependencies(context: Any, api: Any) -> GatewayDeps:
         operator_diagnosis_identity=operator_diagnosis_identity,
         shortcut_identity=shortcut_identity,
         dify_shared_credential=dify_shared_credential,
-        dify_publish_credential=dify_publish_credential,
         dify_workspace_credential=dify_workspace_credential,
         dify_trial_credential=dify_trial_credential,
         libraries_for_tenant=libraries_for_tenant,

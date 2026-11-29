@@ -40,7 +40,6 @@ from aiops_diagnostics.execution.agent_runs import (
 from aiops_diagnostics.gateway import caller_auth_wiring as _auth_wiring
 from aiops_diagnostics.gateway import consumer_chat_dispatch as _chat_dispatch
 from aiops_diagnostics.gateway import conversation_helpers as _conv_helpers
-from aiops_diagnostics.gateway import dify_publish_ops as _publish_ops
 from aiops_diagnostics.gateway import request_observation
 from aiops_diagnostics.gateway import response_views as _views
 from aiops_diagnostics.gateway.caller_auth_wiring import (
@@ -152,16 +151,7 @@ from aiops_diagnostics.gateway.dify_publish_ops import (
     _publish_allowlist as _publish_allowlist,
 )
 from aiops_diagnostics.gateway.dify_publish_ops import (
-    _publish_initiator as _publish_initiator,
-)
-from aiops_diagnostics.gateway.dify_publish_ops import (
     _record_publish_audit as _record_publish_audit,
-)
-from aiops_diagnostics.gateway.dify_publish_ops import (
-    _restore_bound_app as _restore_bound_app,
-)
-from aiops_diagnostics.gateway.dify_publish_ops import (
-    _sync_bound_app,
 )
 from aiops_diagnostics.gateway.dify_publish_ops import (
     _tenant_in_scope as _tenant_in_scope,
@@ -341,20 +331,6 @@ class GatewayAPI:
         self.download_center = DownloadCenterClient.from_settings(settings)
         self.qa_events = QAEventStore(store.path)
         self.assistant_feedback = AssistantFeedbackStore(store.path)
-
-
-def _publish_bound_app(
-    context: Any,
-    app_id: str,
-    *,
-    initiator: tuple[str, str, str] = ("", "", ""),
-) -> dict[str, Any]:
-    return _publish_ops._publish_bound_app(
-        context,
-        app_id,
-        initiator=initiator,
-        sync_bound_app_fn=_sync_bound_app,
-    )
 
 
 def _inject_runtime_hook(runtime: Any, method_name: str, dependency: Any) -> None:

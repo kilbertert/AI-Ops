@@ -396,7 +396,6 @@ _CRITERION_LEDGER: dict[str, set[tuple[str, str]]] = {
         ("identity/data_scope_rule.py", "entry_data_scope"),
         ("identity/company_token_auth.py", "resolve"),
         ("identity/caller_auth.py", "resolve"),
-        ("gateway/routers/dify_console.py", "operator_publish"),
     },
     "is_tenant_level_account": {
         ("identity/data_scope_rule.py", "entry_data_scope"),

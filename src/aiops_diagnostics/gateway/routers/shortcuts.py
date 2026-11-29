@@ -49,10 +49,62 @@ def _shortcut_error(exc: ShortcutError) -> StandardAPIError:
     return StandardAPIError(status.HTTP_422_UNPROCESSABLE_ENTITY, exc.code, str(exc))
 
 
+def _route_binding_version(context: Any, tenant_id: str, entry: str) -> tuple[str, tuple[str, int] | None]:
+    """优先从当前环境 ``chat_route_bindings`` 读取该租户入口的已发布版本（ADR-0375）。
+
+    返回 ``(status, target)``：
+    - ``("active", (agent_id, version_no))``：命中当前生效路由；
+    - ``("retracted", None)``：该入口已显式撤回，不得回退 ``dify_app_registry``；
+    - ``("absent", None)``：当前环境无路由记录（或未配置路由环境），允许回退兼容路径。
+    """
+    from pathlib import Path
+
+    from aiops_diagnostics.dify import dual_entry
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+
+    settings = getattr(context, "settings", None)
+    database = str(
+        getattr(settings, "chat_route_bindings_file", "") or getattr(settings, "database_file", "") or ""
+    )
+    environment = str(getattr(settings, "execution_environment", "") or "")
+    if not database or not environment:
+        return "absent", None
+    db_path = Path(database).expanduser().absolute()
+    if not db_path.is_file():
+        return "absent", None
+    routes = ChatRouteBindingStore(db_path)
+    primary = None
+    if entry in dual_entry.ENTRIES:
+        primary = routes.get(environment, tenant_id, entry, dual_entry.scenario(entry))
+    if primary is not None:
+        if primary.active and primary.agent_id and primary.agent_version_no:
+            return "active", (primary.agent_id, primary.agent_version_no)
+        if not primary.active:
+            return "retracted", None
+    saw_retracted = False
+    for candidate in routes.all():
+        if (
+            candidate.environment != environment
+            or candidate.tenant_id != tenant_id
+            or candidate.entry != entry
+        ):
+            continue
+        if candidate.active and candidate.agent_id and candidate.agent_version_no:
+            return "active", (candidate.agent_id, candidate.agent_version_no)
+        if not candidate.active:
+            saw_retracted = True
+    return ("retracted", None) if saw_retracted else ("absent", None)
+
+
 def _dify_starters(
     context: Any, caller: Any, business_entry: str, language: str
 ) -> tuple[str | None, tuple[str, ...] | None]:
-    """运营在 Dify 里写的开场白，仅对 ``zh`` 且仅读取已发布快照。"""
+    """运营在 Dify 里写的开场白，仅对 ``zh`` 且仅读取已发布快照。
+
+    优先读取当前环境 active 的 ``chat_route_bindings``（使 jiejia 等独立环境原生生效，
+    且不依赖 ``dify_app_registry.is_configured()`` 的隐式全机相变），无记录时再回退
+    ``dify_app_registry``。
+    """
     if language != DEFAULT_LANGUAGE:
         return None, None
     tenant_id = str(getattr(caller, "effective_tenant_id", "") or "")
@@ -61,19 +113,30 @@ def _dify_starters(
         return None, None
     try:
         runtime = context.runtime
-        store = getattr(runtime, "agent_store", None)
-        registry = getattr(runtime, "dify_app_registry", None)
-        if store is None or registry is None or not registry.is_configured():
+        store = getattr(runtime, "agent_store", None) or getattr(
+            getattr(context, "agent_manager", None), "store", None
+        )
+        if store is None:
             return None, None
-        from aiops_diagnostics.publication.qa_rag import select_customer_agent
+        route_state, route_target = _route_binding_version(context, tenant_id, entry)
+        if route_state == "retracted":
+            return None, None
+        if route_state == "active" and route_target is not None:
+            agent_id, version_no = route_target
+            version = store.version(agent_id, tenant_id, version_no)
+        else:
+            registry = getattr(runtime, "dify_app_registry", None)
+            if registry is None:
+                return None, None
+            binding = registry.lookup(tenant_id, entry)
+            if binding is None:
+                return None, None
+            from aiops_diagnostics.publication.qa_rag import select_customer_agent
 
-        registered_name, configured = runtime._registered_agent(tenant_id, entry)
-        if not configured or registered_name is None:
-            return None, None
-        selection = select_customer_agent(store, tenant_id, agent_name=registered_name)
-        if selection is None:
-            return None, None
-        version = store.version(selection.agent_id, tenant_id, selection.version_no)
+            selection = select_customer_agent(store, tenant_id, agent_name=binding.agent_name)
+            if selection is None:
+                return None, None
+            version = store.version(selection.agent_id, tenant_id, selection.version_no)
         opening = str(version.snapshot.get("opening_statement") or "").strip()
         suggested = tuple(
             str(item).strip()

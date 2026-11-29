@@ -110,16 +110,18 @@ def managed(operator, monkeypatch, tmp_path):
     return f, service, caller, mc, calls
 
 
-def test_job_lease_and_changed_request_are_rejected(tmp_path):
+def test_legacy_setup_job_queue_methods_are_retired_while_schema_stays_v4(tmp_path):
+    from aiops_diagnostics.gateway import gateway_schema
+
     store = SelfServiceStore(tmp_path / "db")
-    body = {"tenant_id": "B", "tenant_name": "B", "name": "管家"}
-    row = store.create("u", "same", body)
-    with pytest.raises(SetupConflict):
-        store.create("u", "same", {**body, "name": "不同"})
-    assert store.claim(row["id"], "one")
-    assert not store.claim(row["id"], "two")
-    with pytest.raises(SetupConflict):
-        store.save(row["id"], "two", step="publish", resources={})
+    assert gateway_schema.VERSION == 4
+    for retired in ("recover", "create", "request", "pending", "get", "recent", "claim", "save"):
+        assert not hasattr(store, retired), f"retired operator_setup_jobs method still present: {retired}"
+    with store.connection(write=False) as db:
+        row = db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='operator_setup_jobs'"
+        ).fetchone()
+    assert row is not None, "operator_setup_jobs table must remain in v4 schema for rollback safety"
 
 
 def test_company_identity_requires_both_platform_permissions(monkeypatch):
@@ -178,29 +180,6 @@ def test_publish_conflict_does_not_change_pointer(managed):
     with pytest.raises(SetupConflict, match="DRAFT_CHANGED"):
         service.publish(caller, APP, before.revision, expected_draft="0" * 64)
     assert service.route("TENANT-A") == before
-
-
-def test_restart_exposes_retry_without_losing_resources(tmp_path):
-    store = SelfServiceStore(tmp_path / "db")
-    job = store.create("user", "request", {"tenant_id": "T", "tenant_name": "T", "name": "N"})
-    store.claim(job["id"], "worker")
-    store.save(job["id"], "worker", step="application", resources={"workspace_id": "WS"})
-    store.recover()
-    row = store.get(job["id"])
-    assert row["state"] == "failed" and json.loads(row["resources_json"])["workspace_id"] == "WS"
-    assert store.claim(job["id"], "new-worker")
-
-
-def test_lost_lease_prevents_old_worker_writes(tmp_path):
-    store = SelfServiceStore(tmp_path / "db")
-    job = store.create("user", "key", {"tenant_id": "T"})
-    assert store.claim(job["id"], "old")
-    with store.connection() as db:
-        db.execute("UPDATE operator_setup_jobs SET lease_until=0 WHERE id=?", (job["id"],))
-    assert store.claim(job["id"], "new")
-    with pytest.raises(SetupConflict, match="SETUP_LEASE_LOST"):
-        store.save(job["id"], "old", step="complete", resources={})
-    assert store.get(job["id"])["lease_owner"] == "new"
 
 
 def test_dependencies_activate_model_before_marking_ready(managed, monkeypatch):

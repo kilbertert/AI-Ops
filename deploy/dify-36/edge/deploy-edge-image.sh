@@ -250,8 +250,8 @@ probe_service() {
     if [ "$svc" = "bridge" ]; then
       local running c1 c2 c_env
       running=$(docker inspect -f '{{.State.Running}}' aiops-dify-console-bridge 2>/dev/null || echo false)
-      c1=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:10118/__aiops/publish" || true)
-      c2=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:10008/__aiops/publish" || true)
+      c1=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:10118/__aiops/manage" || true)
+      c2=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:10008/__aiops/manage" || true)
       c_env=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:10008/aiops/environments" || true)
       if [ "$running" = "true" ] && [ "$c1" = "403" ] && [ "$c2" = "403" ] && [ "$c_env" = "307" ]; then
         ok=1
