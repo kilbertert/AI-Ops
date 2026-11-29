@@ -2869,3 +2869,74 @@ def test_spec_only_backfill_never_reactivates_retracted_routes(tmp_path: Path) -
     assert c_exc.value.code == "ROUTE_BINDING_RETRACTED"
     still_c = routes.get("test", "T1", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
     assert still_c is not None and still_c.active is False
+
+
+@pytest.mark.parametrize(
+    ("wire_api", "model_options", "expected_max_tokens"),
+    [
+        ("responses", {"max_tokens": 1000}, 8192),
+        ("responses", {"max_tokens": 0}, 8192),
+        ("responses", {}, 8192),
+        ("responses", {"max_tokens": 16384}, 16384),
+        ("chat", {"max_tokens": 512}, 512),
+        ("chat", {}, 8192),
+        ("chat", {"max_tokens": 0}, 8192),
+    ],
+)
+def test_scoped_agent_runner_responses_api_max_output_tokens_floor(
+    wire_api: str, model_options: dict[str, Any], expected_max_tokens: int
+) -> None:
+    """Responses API 对合并推理与输出施加 8192 下限；Chat API 显式 max_tokens 原样透传。"""
+    spec = AgentSpec(
+        entry="consumer",
+        system_prompt="help",
+        model="deepseek-v4-flash",
+        allowed_tools=("support",),
+        model_options=model_options,
+    )
+    captured: list[int] = []
+
+    def fake_step(**kwargs: Any) -> ModelTurnResult:
+        captured.append(int(kwargs["max_output_tokens"]))
+        return ModelTurnResult(content="已核实", tool_calls=(), finish_reason="stop", usage={})
+
+    class _PassGuard(LiveTurnGuard):
+        def verify_active(self, runtime: Any) -> None:
+            del runtime
+
+        def authorize_evidence(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+    pass_guard = _PassGuard(
+        caller=_consumer_scope("T1"),
+        binding=ChatBinding(
+            environment="test",
+            tenant_id="T1",
+            entry="consumer",
+            scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+            engine=chat_execution.ENGINE_NATIVE,
+            agent_id="agt_1",
+            app_id="11111111-2222-3333-4444-555555555555",
+            agent_spec=spec.to_dict(),
+        ),
+    )
+    runner = ScopedAgentRunner(
+        spec=spec,
+        provider=ProviderConfig(
+            name="p", base_url="http://127.0.0.1:1", model="deepseek-v4-flash", wire_api=wire_api
+        ),
+        api_key="k",
+        guard=pass_guard,
+        tool_executor=SimpleNamespace(),
+        model_step=fake_step,
+    )
+    res = runner.run(
+        runtime=SimpleNamespace(),
+        caller=_consumer_scope("T1"),
+        run=None,
+        qa_id=f"qa_tok_{wire_api}",
+        question="查客服",
+        language="zh",
+    )
+    assert res.status == "completed"
+    assert captured == [expected_max_tokens]
