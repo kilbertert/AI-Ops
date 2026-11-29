@@ -1017,22 +1017,35 @@ class OperatorCpms:
         binding = chat_execution.binding_for_key(self.context.settings, run.chat_binding)
         if not still_authorized(binding, run, trial=bool((run.snapshot or {}).get("trial"))) or expired(run):
             raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
-        config = AgentRunConfig.load(Path(binding.config_file))
-        if execution_manifest.from_text(run.execution_manifest).identity != run.expected_agent_version:
-            raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
-        run = self.context.agent_run_store.get(run.run_id)
-        if run is None or not deliverable(run) or not run.exec_config_confirmed or not run.snapshot:
-            raise OperatorRefused("OPERATOR_RESULT_UNAVAILABLE")
-        if (
-            (config.environment, config.snail_app_id, str(config.snail_agent_id), config.expected_node_id)
-            != (run.environment, run.app_id, run.agent_id, run.expected_node_id)
-            or run.actual_node_id != run.expected_node_id
-            or not any(
-                node.active and node.node_id == run.actual_node_id and node.environment == run.environment
-                for node in config.node_token_hashes.values()
-            )
-        ):
-            raise OperatorRefused("OPERATOR_NODE_CHANGED")
+        if cpms_task_store._is_native_operator_run(binding, run):
+            from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
+
+            try:
+                spec = AgentSpec.from_dict(json.loads(run.execution_manifest or "{}"))
+            except (ValueError, TypeError, AgentSpecError) as exc:
+                raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH") from exc
+            if spec.fingerprint() != run.expected_agent_version:
+                raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
+            run = self.context.agent_run_store.get(run.run_id)
+            if run is None or not deliverable(run) or not run.exec_config_confirmed or not run.snapshot:
+                raise OperatorRefused("OPERATOR_RESULT_UNAVAILABLE")
+        else:
+            config = AgentRunConfig.load(Path(binding.config_file))
+            if execution_manifest.from_text(run.execution_manifest).identity != run.expected_agent_version:
+                raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
+            run = self.context.agent_run_store.get(run.run_id)
+            if run is None or not deliverable(run) or not run.exec_config_confirmed or not run.snapshot:
+                raise OperatorRefused("OPERATOR_RESULT_UNAVAILABLE")
+            if (
+                (config.environment, config.snail_app_id, str(config.snail_agent_id), config.expected_node_id)
+                != (run.environment, run.app_id, run.agent_id, run.expected_node_id)
+                or run.actual_node_id != run.expected_node_id
+                or not any(
+                    node.active and node.node_id == run.actual_node_id and node.environment == run.environment
+                    for node in config.node_token_hashes.values()
+                )
+            ):
+                raise OperatorRefused("OPERATOR_NODE_CHANGED")
         if operator_agent.is_agent(run):
             scope = operator_scope(caller, allow_empty=True)
             for item in run.snapshot.get("evidence", {}).values():
@@ -1057,3 +1070,86 @@ class OperatorCpms:
                 "retrieval_status": "unavailable",
             }
         raise OperatorRefused("OPERATOR_RESULT_UNAVAILABLE")
+
+
+def execute_operator_tool(service, task, run, tool, arguments=None):
+    """进程内直调管家受控只读工具（ADR-0385，免去 Java 执行节点 HTTP 往返）。
+
+    复用 ``_grant`` 参数与 ADR-0176 订单绑定校验 + ``cpms_proxy.proxy_inner`` 取数与确定性核算
+    （含 ``order_billing.verify`` / ``order_settlement.verify`` / ``order_analysis``）+
+    ``task.delivered`` 与 ``_summarize_tool``，返回 ``(evidence_entry, response_payload, latest_run)``。
+    """
+    from aiops_diagnostics.operator import offline_tool
+
+    run_id = run.run_id
+    arguments = dict(arguments or {})
+    task, run, _ = service.authorize_execution(run_id, tool=tool)
+    if tool == offline_tool.NAME:
+        arguments = offline_tool.arguments(service, task, run, arguments)
+    elif tool in {"cpms_order_amount_check", "cpms_order_process_stats", "cpms_order_settlement_check"}:
+        if arguments or not run.order_no:
+            raise OperatorRefused("OPERATOR_ANALYSIS_INVALID")
+    elif "order_no" in _declared(tool).inputs:
+        if set(arguments) - {"order_no"}:
+            raise OperatorRefused("OPERATOR_TOOL_ARGUMENTS_INVALID")
+        _, _, observed_orders = offline_tool.selectors(offline_tool.prior_data(service, task))
+        requested_order = arguments.get("order_no")
+        reference_text = task.question
+        if task.attachments:
+            from aiops_diagnostics.operator.attachments import attachment_reference_text
+
+            extra_text = attachment_reference_text(task.attachments)
+            if extra_text:
+                reference_text = reference_text + "\n" + extra_text
+        candidate = operator_agent.order_candidate(
+            arguments,
+            reference_text,
+            task.selected_order,
+            requested_order
+            if len(observed_orders) == 1 and requested_order in observed_orders
+            else (run.order_no or task.active_order),
+        )
+        with task.lock:
+            if run.order_no and run.order_no != candidate:
+                raise OperatorRefused("OPERATOR_ORDER_CONFLICT")
+            detail = service._authorized_order(task, candidate, expected_site=task.order_site_id)
+            if not service.context.agent_run_store.bind_operator_order(run_id, candidate):
+                raise OperatorRefused("OPERATOR_ORDER_CONFLICT")
+            task.order_site_id = detail["data"]["siteId"]
+            run = service.context.agent_run_store.get(run_id)
+            arguments = {"order_no": candidate}
+    else:
+        arguments = validate_tool_arguments(tool, arguments, task.question)
+
+    if tool == "cpms_station_plan":
+        previous = service._previous_plan(task)
+        changed = any(
+            key in previous and arguments.get(key, previous[key]) != previous[key] for key in ("name", "date")
+        )
+        if previous and arguments and not changed:
+            arguments = {**previous, **arguments}
+
+    task.arguments.setdefault(tool, arguments)
+    if task.arguments[tool] != arguments:
+        raise OperatorRefused("OPERATOR_TOOL_ARGUMENTS_CHANGED")
+    if run.state == "issued" and not service.context.agent_run_store.claim(run_id):
+        raise OperatorRefused("OPERATOR_CLAIM_CONFLICT")
+
+    values = run_values(tool, run.order_no, arguments)
+    req = tool_request(tool, values)
+    response = cpms_proxy.proxy_inner(
+        service,
+        run_id,
+        task.grant,
+        req["path"],
+        req["query"],
+        req["method"],
+        cpms_get_fn=cpms_get,
+        tsdata_query_fn=tsdata_query,
+    )
+    with task.lock:
+        task.delivered.add(tool)
+        evidence_entry = {k: v for k, v in (task.evidence.get(tool) or {}).items() if k != "response"}
+    service._summarize_tool(run_id, task, tool)
+    latest_run = service.context.agent_run_store.get(run_id) or run
+    return evidence_entry, response, latest_run

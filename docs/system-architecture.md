@@ -33,9 +33,9 @@ flowchart TD
   V --> G
 ```
 
-两条执行链各有一个工具循环主控；按 [ADR 0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md)，管家链的 SOP/工具编排、原生 JSON 轮询预览、直连发布与运行日志已迁入独立管理工作台 `services/aiops-console/`（`/aiops/*`，会话鉴权经 `login-proxy` 与 Dify 容器故障域隔离），业务模型循环运行在 Java 节点；Dify 在本阶段仅承接 C 端客服（`consumer`）工作流编排与执行。
-Gateway不因模型失败自动换引擎，也不恢复旧Python执行器。固定FAQ、健康报告和运维聚合是独立产品面，
-不经过这两条聊天循环的每一个步骤。实现入口见[README模块索引](../README.md#三系统模块与依赖关系)。
+两条执行链各有一个工具循环主控；按 [ADR 0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md)，管家链的 SOP/工具编排、原生 JSON 轮询预览、直连发布与运行日志已迁入独立管理工作台 `services/aiops-console/`（`/aiops/*`，会话鉴权经 `login-proxy` 与 Dify 容器故障域隔离），现役 `engine="node"` 运行在 Java 节点、`engine="dify"` 运行在 Dify 官方 Agent。按 [ADR 0385](adr/0385-unified-declarative-agent-spec-and-scoped-agent-runner.md)，系统新增双端统一声明式 `AgentSpec`（`publication/agent_spec.py`，并存于 `agent_versions.snapshot_json["agent_spec"]`）与中心受控原生运行器 `ScopedAgentRunner`（`execution/scoped_agent_runner.py` + `execution/tool_catalog.py` + `common/model_request.py:chat_tool_step`），以 `engine="native"` 按租户/版本显式启用（本地进程内直调受控工具与确定性核算器、远端经签名只读 `RemoteToolExecutor` 守住「模型 API Key 留中心、客户机 DB 凭据留客户机」边界），与现役 `dify`/`node` 平行共存并支持经版本恢复秒级回滚。
+Gateway不因模型失败自动换引擎，也不恢复旧Python Thin Harness 执行器。固定FAQ、健康报告和运维聚合是独立产品面，
+不经过聊天循环的每一个步骤。实现入口见[README模块索引](../README.md#三系统模块与依赖关系)。
 
 ## 客服链：一个问题可组合多种证据
 

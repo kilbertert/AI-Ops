@@ -219,6 +219,23 @@ def _workflow_trial_draft(
             )
         except ValueError as exc:
             raise StandardAPIError(409, "CONSUMER_FLOW_INVALID", str(exc)) from exc
+        if row.engine == chat_execution.ENGINE_NATIVE:
+            from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
+            from aiops_diagnostics.publication.agent_spec import AgentSpecError
+            from aiops_diagnostics.publication.dify_dsl_sync import compile_dsl_to_agent_spec
+
+            try:
+                spec = compile_dsl_to_agent_spec(dsl, entry="consumer", consumer_settings=frozen)
+            except (ValueError, AgentSpecError) as exc:
+                raise StandardAPIError(409, "CONSUMER_FLOW_INVALID", str(exc)) from exc
+            return NativeAgentTrial(
+                spec=spec,
+                route=row,
+                question=question,
+                source=source,
+                content=frozen.get("content") if isinstance(frozen.get("content"), dict) else None,
+                draft=draft,
+            )
         return ConsumerTrial(dsl, source, row, frozen, question, draft=draft)
     return WorkflowTrial(dsl, source, row)
 

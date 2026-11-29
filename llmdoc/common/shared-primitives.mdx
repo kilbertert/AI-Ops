@@ -59,7 +59,7 @@ code:
 - `scalar_rules.py`：**外部标量读取与存储时间的唯一权威**（docstring 列了它取代的七个互相矛盾的时间解析器）。`as_datetime`/`as_integer` 永不抛；`parse_stored_time` 会抛；`format_stored_time` UTC+offset；`now_utc`；`unique_json_object`（ADR-0384 下沉）供 JSON 解析拒绝重复键。
 - `environment_registry.py` & `business_environments.py`（ADR-0384 下沉自 `onboarding/`，纯标准库零第三方依赖）：只读环境/租户登记冻结视图（`EnvironmentRegistry`/`EnvironmentRegistryError`/`require_registered`/`for_settings`）与已批准业务环境端点清单，写路径仍归 `onboarding/registry.py`。
 - `redaction.py`：`SENSITIVE_KEY` 正则集、`redact_url_credentials`、`redact_text(preserve=)`、`sanitize_data`（上下文保留）、`contains_secret`、`truncate`（`ERROR_TEXT_LIMIT`）。
-- `model_request.py`：`structured_request` 一次性结构化调用（无子进程/线程/工具循环）；原因分类：`quota_exhausted`/`auth_rejected` 不可重试，`rate_limited`/`transport_unavailable`/`invalid_response`/`upstream_error` 可重试。
+- `model_request.py`：`structured_request` 一次性结构化调用（无子进程/线程/工具循环）与 `chat_tool_step`/`tool_turn_request` 双协议（`chat`/`responses`）Function Calling + 流式增量回调原语（ADR-0385，纯标准库 `bounded_http`，支持逐帧 `cancel_check`）；原因分类：`quota_exhausted`/`auth_rejected`/`cancelled` 不可重试，`rate_limited`/`transport_unavailable`/`invalid_response`/`upstream_error` 可重试。
 - `order_reference.py`：`order_candidates`——粘贴订单优先于形状命中；数字段按区间归并；剥尾部句读；`MIN_BARE_DIGITS=15`。网关与 preview bridge 共用同一份实现。
 
 ## 语言

@@ -55,6 +55,7 @@ def advance_route_binding(
     *,
     initiator: tuple[str, str, str],
     expected_revision: int | None = None,
+    engine: str = "dify",
 ) -> None:
     """发布成功之后，把（环境，租户，入口，场景）的正式指针推到这一版。
 
@@ -62,17 +63,20 @@ def advance_route_binding(
 
     * 没有配 `AIOPS_GATEWAY_CHAT_ROUTE_BINDINGS_FILE`：这个环境还没接管管理指针，
       发布只冻结版本（与今天逐字一致）；
-    * `version_no` 缺失或 `workflow_id` 取不到：拿不到"哪一版、哪张图"就没有可切的东西；
+    * `version_no` 缺失或（``engine=="dify"`` 时）`workflow_id` 取不到：拿不到可切身份；
     * 已有发布者在本轮期间改过指针（`revision` 变化）：CAS 失败，不覆盖别人的发布。
 
-    成功时写入的身份是**三列分开**的：`app_id` 是应用、`workflow_id` 是图、
-    版本是本地那一条快照。把同一个值填进多列，等于三列都在撒谎。
+    ``engine == "native"``（ADR-0385）支持按租户/版本显式启用原生运行器，跳过 Dify
+    ``workflow_id``/``workflow_key_ref`` 强制要求，并校验冻结快照中的 ``agent_spec``。
     """
     database = str(getattr(context.settings, "chat_route_bindings_file", "") or "")
     environment = str(getattr(context.settings, "execution_environment", "") or "")
     if not database or not environment:
         return
-    if not getattr(outcome, "workflow_id", ""):
+    if engine not in {chat_execution.ENGINE_DIFY, chat_execution.ENGINE_NATIVE}:
+        raise StandardAPIError(status.HTTP_400_BAD_REQUEST, "ROUTE_ENGINE_UNKNOWN", "unknown engine")
+    workflow_id = str(getattr(outcome, "workflow_id", "") or "")
+    if engine == chat_execution.ENGINE_DIFY and not workflow_id:
         return
     version_no = outcome.version_no
     if not isinstance(version_no, int):
@@ -90,26 +94,34 @@ def advance_route_binding(
 
     key_dir = str(getattr(context.settings, "chat_dify_key_dir", "") or "")
     entry = str(getattr(binding, "business_entry", "") or "consumer")
-    scenario = getattr(outcome, "route_scenario", "") or route_scenario(context.settings, binding)
-    if not key_dir:
-        raise StandardAPIError(
-            status.HTTP_409_CONFLICT,
-            "DIFY_KEY_DIR_UNSET",
-            "the app service key directory is not configured on this server",
-        )
-    if not str(getattr(context.settings, "dify_chat_base_url", "") or ""):
-        raise StandardAPIError(
-            status.HTTP_409_CONFLICT,
-            "DIFY_CHAT_BASE_URL_UNSET",
-            "the dify chat base url is not configured on this server",
-        )
+    scenario = getattr(outcome, "route_scenario", "") or (
+        chat_execution.SCENARIO_OPERATOR_DIAGNOSIS
+        if entry == "operator"
+        else route_scenario(context.settings, binding)
+    )
+    if engine == chat_execution.ENGINE_DIFY:
+        if not key_dir:
+            raise StandardAPIError(
+                status.HTTP_409_CONFLICT,
+                "DIFY_KEY_DIR_UNSET",
+                "the app service key directory is not configured on this server",
+            )
+        if not str(getattr(context.settings, "dify_chat_base_url", "") or ""):
+            raise StandardAPIError(
+                status.HTTP_409_CONFLICT,
+                "DIFY_CHAT_BASE_URL_UNSET",
+                "the dify chat base url is not configured on this server",
+            )
     if _declared_in_file(context.settings, environment, binding.tenant_id, entry, scenario):
         raise StandardAPIError(
             status.HTTP_409_CONFLICT,
             "CHAT_ROUTE_BINDING_COLLIDES_WITH_FILE",
             "this route is still declared in the bindings file",
         )
-    if scenario == chat_execution.SCENARIO_CONSUMER_SERVICE and getattr(context, "agent_manager", None):
+    snapshot: Any = None
+    if (
+        scenario == chat_execution.SCENARIO_CONSUMER_SERVICE or engine == chat_execution.ENGINE_NATIVE
+    ) and getattr(context, "agent_manager", None):
         from aiops_diagnostics.publication.agent_lifecycle import AgentError
 
         try:
@@ -120,42 +132,62 @@ def advance_route_binding(
             raise StandardAPIError(
                 status.HTTP_409_CONFLICT,
                 "CONSUMER_VERSION_UNAVAILABLE",
-                "selected consumer version is unavailable",
+                "selected version is unavailable",
             ) from exc
-        frozen = snapshot.get("consumer_service") if isinstance(snapshot, dict) else None
-        from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+    if engine == chat_execution.ENGINE_NATIVE and snapshot is not None:
+        from aiops_diagnostics.publication.agent_spec import AgentSpecError, extract_from_snapshot
 
-        callback_version = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
-        if type(callback_version) is not int or callback_version < MIN_SERVICEABLE_CALLBACK_VERSION:
+        try:
+            spec = extract_from_snapshot(snapshot)
+        except AgentSpecError as exc:
             raise StandardAPIError(
                 status.HTTP_409_CONFLICT,
-                "CONSUMER_VERSION_UPGRADE_REQUIRED",
-                f"consumer callback_version < {MIN_SERVICEABLE_CALLBACK_VERSION} is retired; "
-                "upgrade and publish a v6 workflow instead",
-            )
-        if callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+                "NATIVE_AGENT_SPEC_INVALID",
+                "selected version agent_spec is invalid",
+            ) from exc
+        if spec is None or spec.entry != entry:
             raise StandardAPIError(
                 status.HTTP_409_CONFLICT,
-                "CONSUMER_VERSION_UNSUPPORTED",
-                f"consumer callback_version == {callback_version} is unsupported; "
-                f"only v{MIN_SERVICEABLE_CALLBACK_VERSION} is supported",
+                "NATIVE_AGENT_SPEC_MISSING",
+                "selected version has no matching agent_spec",
             )
-        content = frozen.get("content") if isinstance(frozen, dict) else None
-        if isinstance(content, dict) and content.get("environment") not in (None, environment):
-            raise StandardAPIError(
-                status.HTTP_409_CONFLICT,
-                "CONSUMER_VERSION_ENVIRONMENT_MISMATCH",
-                "selected version belongs to another execution environment",
-            )
+    if scenario == chat_execution.SCENARIO_CONSUMER_SERVICE and isinstance(snapshot, dict):
+        frozen = snapshot.get("consumer_service")
+        if engine == chat_execution.ENGINE_DIFY or isinstance(frozen, dict):
+            from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
+
+            callback_version = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
+            if type(callback_version) is not int or callback_version < MIN_SERVICEABLE_CALLBACK_VERSION:
+                raise StandardAPIError(
+                    status.HTTP_409_CONFLICT,
+                    "CONSUMER_VERSION_UPGRADE_REQUIRED",
+                    f"consumer callback_version < {MIN_SERVICEABLE_CALLBACK_VERSION} is retired; "
+                    "upgrade and publish a v6 workflow instead",
+                )
+            if callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+                raise StandardAPIError(
+                    status.HTTP_409_CONFLICT,
+                    "CONSUMER_VERSION_UNSUPPORTED",
+                    f"consumer callback_version == {callback_version} is unsupported; "
+                    f"only v{MIN_SERVICEABLE_CALLBACK_VERSION} is supported",
+                )
+            content = frozen.get("content") if isinstance(frozen, dict) else None
+            if isinstance(content, dict) and content.get("environment") not in (None, environment):
+                raise StandardAPIError(
+                    status.HTTP_409_CONFLICT,
+                    "CONSUMER_VERSION_ENVIRONMENT_MISMATCH",
+                    "selected version belongs to another execution environment",
+                )
 
     store = ChatRouteBindingStore(Path(database).expanduser().absolute())
     existing = store.get(environment, binding.tenant_id, entry, scenario)
     if (
         outcome.action == "unchanged"
         and existing is not None
+        and existing.engine == engine
         and existing.agent_id == outcome.agent_id
         and existing.agent_version_no == version_no
-        and existing.workflow_id == outcome.workflow_id
+        and existing.workflow_id == workflow_id
     ):
         if expected_revision is not None and existing.revision != expected_revision:
             raise StandardAPIError(409, "ROUTE_BINDING_CONFLICT", "route binding moved")
@@ -174,12 +206,14 @@ def advance_route_binding(
             tenant_id=binding.tenant_id,
             entry=entry,
             scenario=scenario,
-            engine="dify",
+            engine=engine,
             agent_id=outcome.agent_id,
             agent_version_no=version_no,
             app_id=binding.app_id,
-            workflow_id=outcome.workflow_id,
-            workflow_key_ref=_key_ref_for(key_dir, binding.app_id),
+            workflow_id=workflow_id,
+            workflow_key_ref=_key_ref_for(key_dir, binding.app_id)
+            if engine == chat_execution.ENGINE_DIFY
+            else "",
             expected_revision=expected_revision,
             updated_by=initiator[0] or initiator[1] or "",
         )

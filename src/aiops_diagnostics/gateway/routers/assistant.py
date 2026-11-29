@@ -121,19 +121,27 @@ def _try_operator_cpms_route(
         context, caller, binding, conversation, trial=False, agent_id=resolved_agent_id
     )
     order = payload.order_no or ""
-    target = next(
-        (
-            r
-            for r in node_publication.all_targets(context.settings)
-            if r.entry == "operator"
-            and r.app_id == binding.app_id
-            and api._tenant_in_scope(r.tenant_id, caller.effective_tenant_id)
-            and r.environment == binding.environment
-        ),
-        None,
-    )
-    if target is None:
-        raise operator_cpms.OperatorRefused("OPERATOR_TARGET_MISSING")
+    is_native = binding.engine == chat_execution.ENGINE_NATIVE
+    target = None
+    cpms_base_url = ""
+    if is_native:
+        from aiops_diagnostics.operator.cpms_task_store import _native_operator_cpms_base
+
+        cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
+    else:
+        target = next(
+            (
+                r
+                for r in node_publication.all_targets(context.settings)
+                if r.entry == "operator"
+                and r.app_id == binding.app_id
+                and api._tenant_in_scope(r.tenant_id, caller.effective_tenant_id)
+                and r.environment == binding.environment
+            ),
+            None,
+        )
+        if target is None:
+            raise operator_cpms.OperatorRefused("OPERATOR_TARGET_MISSING")
     authorization = request.headers.get("Authorization")
     source = request.headers.get(SOURCE_KEY_HEADER)
 
@@ -160,25 +168,46 @@ def _try_operator_cpms_route(
         attachment_ids=attachment_ids or None,
         claim_id=claim_id,
     )
+    conv_turn = (
+        (conversation["conversation_id"], caller.scope_fingerprint, turn_no)
+        if conversation is not None and turn_no is not None
+        else None
+    )
     try:
-        qa = context.runtime.start_operator_cpms(
-            context.operator_cpms,
-            caller,
-            binding,
-            order,
-            payload.question,
-            bearer=(authorization or "").removeprefix("Bearer "),
-            authorize=authenticated_operator_task,
-            base=target.cpms_base_url,
-            proxy=target.proxy_base_url,
-            language=language,
-            agent_id=resolved_agent_id,
-            attachments=resolved_attachments,
-            conversation_turn=(conversation["conversation_id"], caller.scope_fingerprint, turn_no)
-            if conversation is not None and turn_no is not None
-            else None,
-            claim_id=claim_id,
-        )
+        if is_native:
+            qa = context.runtime.start_native_agent_qa(
+                caller,
+                payload.question,
+                binding=binding,
+                language=language,
+                order_no=order,
+                conversation_turn=conv_turn,
+                operator_service=context.operator_cpms,
+                bearer=(authorization or "").removeprefix("Bearer "),
+                authorize=authenticated_operator_task,
+                cpms_base_url=cpms_base_url,
+                attachments=resolved_attachments,
+                agent_id=resolved_agent_id,
+                claim_id=claim_id,
+                qa_events=context.qa_events,
+            )
+        else:
+            qa = context.runtime.start_operator_cpms(
+                context.operator_cpms,
+                caller,
+                binding,
+                order,
+                payload.question,
+                bearer=(authorization or "").removeprefix("Bearer "),
+                authorize=authenticated_operator_task,
+                base=target.cpms_base_url,
+                proxy=target.proxy_base_url,
+                language=language,
+                agent_id=resolved_agent_id,
+                attachments=resolved_attachments,
+                conversation_turn=conv_turn,
+                claim_id=claim_id,
+            )
     except Exception:
         api._release_conversation_turn(context, conversation, turn_no, claim_id=claim_id)
         raise
@@ -215,10 +244,11 @@ def _try_consumer_chatflow_route(
         if service_binding is None:
             return None
 
+        is_native = service_binding.engine == chat_execution.ENGINE_NATIVE
         if payload.photo_id and (not service_binding.photo_enabled or payload.order_no):
             raise StandardAPIError(400, "PHOTO_NOT_ALLOWED", "photo input is unavailable for this request")
         api._require_consumer_self_order(caller, "consumer", "pending")
-        if service_binding.callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+        if not is_native and service_binding.callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
             raise StandardAPIError(
                 409,
                 "CONSUMER_VERSION_UPGRADE_REQUIRED",
@@ -244,17 +274,40 @@ def _try_consumer_chatflow_route(
             )
         turn_no = api._begin_conversation_turn(context, caller, conversation, "qa", payload.question)
         try:
-            qa = context.runtime.start_consumer_chatflow(
-                caller,
-                payload.question,
-                binding=service_binding,
-                conversation=conversation,
-                conversation_turn_no=turn_no,
-                language=language,
-                order_no=live_order,
-                data_kind="agent",
-                photo_id=payload.photo_id or "",
-            )
+            if is_native:
+                from aiops_diagnostics.gateway.native_agent_runtime import (
+                    native_consumer_conversation_context,
+                )
+
+                conv_ctx = native_consumer_conversation_context(
+                    context.runtime, caller, conversation, turn_no, selected_order=live_order
+                )
+                qa = context.runtime.start_native_agent_qa(
+                    caller,
+                    payload.question,
+                    binding=service_binding,
+                    language=language,
+                    order_no=live_order,
+                    conversation_turn=(
+                        (conversation["conversation_id"], caller.scope_fingerprint, turn_no)
+                        if turn_no is not None
+                        else None
+                    ),
+                    conversation_context=conv_ctx,
+                    qa_events=context.qa_events,
+                )
+            else:
+                qa = context.runtime.start_consumer_chatflow(
+                    caller,
+                    payload.question,
+                    binding=service_binding,
+                    conversation=conversation,
+                    conversation_turn_no=turn_no,
+                    language=language,
+                    order_no=live_order,
+                    data_kind="agent",
+                    photo_id=payload.photo_id or "",
+                )
         except Exception:
             api._release_conversation_turn(context, conversation, turn_no)
             raise
@@ -476,10 +529,11 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         except (ValueError, RuntimeError) as exc:
             raise api._runtime_unavailable("QA_UNAVAILABLE", "general answer unavailable", exc) from exc
         for qa in questions:
-            if str(qa.get("internal_run_id") or "").startswith(operator_cpms.PREFIX):
+            internal = str(qa.get("internal_run_id") or "")
+            if internal.startswith((operator_cpms.PREFIX, chat_execution.NATIVE_RUN_PREFIX)):
                 try:
                     api._require_current_chat_order(context, caller, qa, request)
-                except (operator_cpms.OperatorRefused, chat_execution.ChatRunUnavailable):
+                except (operator_cpms.OperatorRefused, chat_execution.ChatRunUnavailable, StandardAPIError):
                     qa["result"] = None
         response.headers["Cache-Control"] = "no-store"
         return {

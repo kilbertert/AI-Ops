@@ -66,6 +66,9 @@ CHAT_RUN_PREFIX = "consumer-order-chat-node:"
 #: 完全不同 —— 一个看 `agent_runs`，一个看 `chat_dify_runs`。
 DIFY_RUN_PREFIX = "consumer-order-chat-dify:"
 
+#: 中心原生运行器（ADR-0385，``engine="native"``）的 QA 前缀，复用 ``agent_runs`` 账本。
+NATIVE_RUN_PREFIX = "native-agent:"
+
 #: 绑定表的 schema。不匹配就拒绝整份文件，不做兼容读取。
 BINDINGS_SCHEMA = "aiops-chat-execution/1"
 
@@ -88,11 +91,12 @@ SNAPSHOT_FIELDS = frozenset({"order_no", "status_code", "status_role", "observed
 MAX_BINDINGS_BYTES = 262144
 
 #: 这条登记把请求交给**哪个引擎**。`node` 是已交付的客户执行节点路线，`dify` 是
-#: APP-RUNTIME-02 的 Workflow 路线。**一条登记只能指向一个引擎** —— 没有隐式优先级，
-#: 也不存在"节点失败就试 Dify"（ADR-0079：一次请求只有一个模型循环，无故障自动跨路线回落）。
+#: APP-RUNTIME-02 的 Workflow 路线，`native` 是 ADR-0385 中心受控原生运行器路线。
+#: **一条登记只能指向一个引擎** —— 没有隐式优先级，也不存在故障自动跨路线回落（ADR-0079）。
 ENGINE_NODE = "node"
 ENGINE_DIFY = "dify"
-ENGINES = (ENGINE_NODE, ENGINE_DIFY)
+ENGINE_NATIVE = "native"
+ENGINES = (ENGINE_NODE, ENGINE_DIFY, ENGINE_NATIVE)
 
 
 class ChatBindingError(ValueError):
@@ -158,6 +162,8 @@ class ChatBinding:
     live_billing_record: bool = False
     photo_enabled: bool = False
     callback_version: int = MIN_SERVICEABLE_CALLBACK_VERSION
+    #: 仅 ``engine == "native"`` 使用：冻结的双端统一声明式 ``AgentSpec`` 字典（ADR-0385）。
+    agent_spec: dict[str, Any] | None = None
 
     @property
     def key(self) -> str:
@@ -215,7 +221,7 @@ def _parse_binding(row: object) -> ChatBinding:
     required = ["environment", "tenant_id", "entry", "scenario"]
     if engine == ENGINE_NODE:
         required += ["config_file", "manifest_file"]
-    else:
+    elif engine == ENGINE_DIFY:
         required += ["workflow_id", "workflow_key_file"]
     values: dict[str, str] = {}
     for field in required:
@@ -227,12 +233,45 @@ def _parse_binding(row: object) -> ChatBinding:
         # Dify 专属键出现在节点登记上，说明有人以为它在起作用 —— 拒绝比忽略诚实。
         if row.get("workflow_id") or row.get("workflow_key_file"):
             raise ChatBindingError("node chat execution binding must not declare a workflow")
-    elif row.get("config_file") or row.get("manifest_file"):
-        # 反过来同理：Dify 登记带节点配置，会让读者以为它还在跑节点。
-        raise ChatBindingError("dify chat execution binding must not declare node config")
+    elif engine == ENGINE_DIFY:
+        if row.get("config_file") or row.get("manifest_file"):
+            # 反过来同理：Dify 登记带节点配置，会让读者以为它还在跑节点。
+            raise ChatBindingError("dify chat execution binding must not declare node config")
+    else:
+        if row.get("config_file") or row.get("manifest_file") or row.get("workflow_key_file"):
+            raise ChatBindingError("native chat execution binding must not declare node or dify key files")
     if row.get("active") is False:
         # 停用一条绑定就是把它从这里拿掉；留一条 active:false 会让人以为它还在生效。
         raise ChatBindingError("inactive chat execution bindings must be removed")
+    if engine == ENGINE_NATIVE:
+        from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
+
+        if values["entry"] not in {ENTRY_CONSUMER, "operator"}:
+            raise ChatBindingError("native chat execution binding entry must be consumer or operator")
+        if values["scenario"] not in {
+            SCENARIO_CONSUMER_SERVICE,
+            SCENARIO_OWN_ORDER_STATUS,
+            SCENARIO_OPERATOR_DIAGNOSIS,
+        }:
+            raise ChatBindingError("unsupported chat execution binding scenario")
+        try:
+            spec = AgentSpec.from_dict(row.get("agent_spec"))
+        except AgentSpecError as exc:
+            raise ChatBindingError(f"native chat execution binding agent_spec is invalid: {exc}") from exc
+        if spec.entry != values["entry"]:
+            raise ChatBindingError("native agent_spec entry differs from binding entry")
+        return ChatBinding(
+            engine=ENGINE_NATIVE,
+            agent_id=str(row.get("agent_id") or ""),
+            app_id=str(row.get("app_id") or ""),
+            agent_version_no=int(row.get("agent_version_no") or 0),
+            knowledge_base_ids=spec.knowledge_base_ids,
+            live_order_status=spec.live_order_status,
+            live_billing_record=spec.live_billing_record,
+            content_snapshot=spec.content_snapshot,
+            agent_spec=spec.to_dict(),
+            **values,
+        )
     if values["entry"] != ENTRY_CONSUMER:
         raise ChatBindingError("chat execution binding entry must be consumer")
     if values["scenario"] == SCENARIO_CONSUMER_SERVICE:
@@ -291,11 +330,26 @@ def _parse_binding(row: object) -> ChatBinding:
 
 
 def _validate_binding(binding: ChatBinding) -> None:
-    """这条绑定**此刻**是否真的可执行。按引擎分流，两种引擎的判据互不借用。"""
+    """这条绑定**此刻**是否真的可执行。按引擎分流，各引擎的判据互不借用。"""
     if binding.engine == ENGINE_DIFY:
         _validate_dify_binding(binding)
         return
+    if binding.engine == ENGINE_NATIVE:
+        _validate_native_binding(binding)
+        return
     _validate_binding_files(binding)
+
+
+def _validate_native_binding(binding: ChatBinding) -> None:
+    """原生引擎登记：仅校验冻结 ``AgentSpec`` 结构与入口一致性，不要求节点配置或 Dify 密钥文件。"""
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
+
+    try:
+        spec = AgentSpec.from_dict(binding.agent_spec)
+    except AgentSpecError as exc:
+        raise ChatBindingError(f"native chat execution binding agent_spec is invalid: {exc}") from exc
+    if spec.entry != binding.entry:
+        raise ChatBindingError("native agent_spec entry differs from binding entry")
 
 
 def _validate_dify_binding(binding: ChatBinding) -> None:
@@ -407,7 +461,55 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
             app_id=row.app_id,
             route_revision=row.revision,
         )
-        if binding.scenario == SCENARIO_CONSUMER_SERVICE:
+        if binding.engine == ENGINE_NATIVE:
+            from dataclasses import replace
+
+            from aiops_diagnostics.publication.agent_lifecycle import AgentError, AgentStore
+            from aiops_diagnostics.publication.agent_spec import (
+                AgentSpecError,
+                extract_from_snapshot,
+            )
+
+            try:
+                snapshot = (
+                    AgentStore(store.path).version(row.agent_id, row.tenant_id, row.agent_version_no).snapshot
+                )
+            except AgentError as exc:
+                raise ChatBindingError("native publication version is unavailable") from exc
+            try:
+                spec = extract_from_snapshot(snapshot)
+            except AgentSpecError as exc:
+                raise ChatBindingError(f"native publication agent_spec is invalid: {exc}") from exc
+            if spec is None:
+                raise ChatBindingError("native publication has no agent_spec")
+            frozen = snapshot.get("consumer_service") if isinstance(snapshot, dict) else None
+            content_snapshot = spec.content_snapshot
+            photo_enabled = False
+            callback_version = MIN_SERVICEABLE_CALLBACK_VERSION
+            if isinstance(frozen, dict):
+                if isinstance(frozen.get("content"), dict):
+                    content_snapshot = frozen["content"]
+                    if (
+                        content_snapshot.get("tenant_id") != row.tenant_id
+                        or content_snapshot.get("environment") != row.environment
+                        or content_snapshot.get("state") != "published"
+                    ):
+                        raise ChatBindingError("native consumer content scope mismatch")
+                photo_enabled = bool(frozen.get("photo_enabled", False))
+                if type(frozen.get("callback_version")) is int:
+                    callback_version = frozen["callback_version"]
+            binding = replace(
+                binding,
+                workflow_key_file="",
+                agent_spec=spec.to_dict(),
+                knowledge_base_ids=spec.knowledge_base_ids,
+                live_order_status=spec.live_order_status,
+                live_billing_record=spec.live_billing_record,
+                content_snapshot=content_snapshot,
+                photo_enabled=photo_enabled,
+                callback_version=callback_version,
+            )
+        elif binding.scenario == SCENARIO_CONSUMER_SERVICE:
             from dataclasses import replace
 
             from aiops_diagnostics.publication.agent_lifecycle import AgentError, AgentStore
@@ -434,7 +536,7 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
                 live_order_status=frozen["live_order_status"],
                 live_billing_record=frozen["live_billing_record"],
             )
-        if binding.engine == ENGINE_NODE:
+        elif binding.engine == ENGINE_NODE:
             from dataclasses import replace
 
             from aiops_diagnostics.publication.agent_lifecycle import AgentError, AgentStore
@@ -455,7 +557,7 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
 
 
 def binding_for_version(path: str | Path, row, version_no: int, key_dir: str = "") -> ChatBinding:
-    """按**签发时那一版**重建绑定：内容、workflow_id、知识库都来自不可变快照。
+    """按**签发时那一版**重建绑定：内容、workflow_id、知识库与 ``agent_spec`` 都来自不可变快照。
 
     为什么不能用当前行重建：Dify 每次发布都会生成新的 `workflow_id`，而旧 run 的绑定里存的是
     它签发时那个。用当前行重建会得到一个"看起来正确、其实是新版"的绑定 —— 那正是复核说的
@@ -472,6 +574,47 @@ def binding_for_version(path: str | Path, row, version_no: int, key_dir: str = "
         .version(row.agent_id, row.tenant_id, version_no)
         .snapshot
     )
+    if row.engine == ENGINE_NATIVE:
+        from aiops_diagnostics.publication.agent_spec import AgentSpecError, extract_from_snapshot
+
+        try:
+            spec = extract_from_snapshot(snapshot)
+        except AgentSpecError as exc:
+            raise ChatBindingError("pinned native publication version is invalid") from exc
+        if spec is None or (snapshot.get("app_id") and snapshot.get("app_id") != row.app_id):
+            raise ChatBindingError("pinned publication version is unavailable")
+        frozen = snapshot.get("consumer_service") if isinstance(snapshot, dict) else None
+        content_snapshot = spec.content_snapshot
+        photo_enabled = False
+        callback_version = MIN_SERVICEABLE_CALLBACK_VERSION
+        if isinstance(frozen, dict):
+            if isinstance(frozen.get("content"), dict):
+                content_snapshot = frozen["content"]
+            photo_enabled = bool(frozen.get("photo_enabled", False))
+            if type(frozen.get("callback_version")) is int:
+                callback_version = frozen["callback_version"]
+        binding = ChatBinding(
+            environment=row.environment,
+            tenant_id=row.tenant_id,
+            entry=row.entry,
+            scenario=row.scenario,
+            engine=ENGINE_NATIVE,
+            workflow_id=str(snapshot.get("workflow_id") or ""),
+            workflow_key_file="",
+            agent_version_no=version_no,
+            agent_id=row.agent_id,
+            app_id=row.app_id,
+            route_revision=row.revision,
+            callback_version=callback_version,
+            photo_enabled=photo_enabled,
+            content_snapshot=content_snapshot,
+            knowledge_base_ids=spec.knowledge_base_ids,
+            live_order_status=spec.live_order_status,
+            live_billing_record=spec.live_billing_record,
+            agent_spec=spec.to_dict(),
+        )
+        _validate_binding(binding)
+        return binding
     frozen = snapshot.get("consumer_service")
     if (
         snapshot.get("app_id") != row.app_id
@@ -931,6 +1074,12 @@ def answer_matches_snapshot(result: Any, snapshot: dict[str, Any], *, language: 
 __all__ = [
     "BINDINGS_SCHEMA",
     "CHAT_RUN_PREFIX",
+    "DIFY_RUN_PREFIX",
+    "ENGINE_DIFY",
+    "ENGINE_NATIVE",
+    "ENGINE_NODE",
+    "ENGINES",
+    "NATIVE_RUN_PREFIX",
     "ChatBinding",
     "ChatBindingError",
     "ChatRunUnavailable",

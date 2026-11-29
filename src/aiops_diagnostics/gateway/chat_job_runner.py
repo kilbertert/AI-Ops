@@ -237,20 +237,45 @@ def settle_retracted_runs(runtime: Any, *, route: Any) -> dict[str, Any]:
                     user=f"aiops:{run.grant_id}",
                 )
         settled.append(run.run_id)
-    if getattr(route, "engine", "dify") == "node" and runtime.agent_run_store is not None:
+    if getattr(route, "engine", "dify") in {"node", "native"} and runtime.agent_run_store is not None:
         with runtime.agent_run_store._connection() as connection:
             rows = connection.execute(
                 "SELECT run_id, qa_id FROM agent_runs WHERE chat_binding=? "
                 "AND route_revision<=? AND state IN ('issued','running')",
                 (route.key, route.revision),
             ).fetchall()
+        qa_events_store = None
+        if rows:
+            with contextlib.suppress(Exception):
+                from aiops_diagnostics.operator.qa_events import QAEventStore
+
+                qa_events_store = QAEventStore(runtime.store.path)
         for row in rows:
             runtime.agent_run_store.revoke(row["run_id"], "retracted_by_operator")
-            if row["qa_id"]:
-                if row["qa_id"].startswith("tr_"):
-                    runtime.store.update_standard_diagnosis(row["qa_id"], status="cancelled")
+            qa_id = row["qa_id"]
+            if qa_id:
+                registration = runtime._qa_registrations.get(qa_id)
+                if registration is not None:
+                    registration.cancelled = True
+                    runtime._interrupt_registered_turn(registration)
+                    if not qa_id.startswith("tr_"):
+                        runtime._release_conversation_turn(
+                            registration.conversation_turn,
+                            preserve_completed=registration.preserve_completed,
+                            claim_id=registration.claim_id,
+                        )
+                if qa_id.startswith("tr_"):
+                    runtime.store.update_standard_diagnosis(qa_id, status="cancelled")
                 else:
-                    runtime.store.update_assistant_question(row["qa_id"], status="cancelled")
+                    runtime.store.update_assistant_question(qa_id, status="cancelled")
+                    if qa_events_store is not None:
+                        with contextlib.suppress(Exception):
+                            if not qa_events_store.has_terminal_event(qa_id):
+                                qa_events_store.append(
+                                    qa_id,
+                                    "run_cancelled",
+                                    {"status": "cancelled", "elapsed_ms": 0},
+                                )
             settled.append(row["run_id"])
     return {"settled_runs": settled}
 
@@ -420,4 +445,234 @@ def execute_chat_order_qa(
             question,
             answer,
             metadata=TurnCompletionMetadata(status_qa_id=qa_id),
+        )
+
+
+def execute_native_agent_qa(
+    runtime: Any,
+    qa_id: str,
+    context: ScopeContext,
+    language: str,
+    registration: Any,
+    question: str,
+    binding: Any,
+    *,
+    gateway_version: str,
+    order_no: str = "",
+    conversation_context: dict[str, Any] | None = None,
+    operator_service: Any = None,
+    bearer: str = "",
+    authorize: Any = None,
+    cpms_base_url: str = "",
+    attachments: list[dict[str, Any]] | None = None,
+    agent_id: str = "operator_main",
+    attempt_no: int = 1,
+    parent_qa_id: str | None = None,
+    is_trial: bool = False,
+    trial_spec: Any = None,
+    qa_events: Any = None,
+) -> None:
+    """后台执行双端统一的中心原生 ``ScopedAgentRunner``（ADR-0385，零 5 跳回旋镖）。"""
+    from aiops_diagnostics.execution import chat_execution
+    from aiops_diagnostics.execution.agent_runs import OPERATION_CONSUMER_NATIVE
+    from aiops_diagnostics.gateway import native_agent_runtime
+    from aiops_diagnostics.operator.qa_events import QAEventStore
+    from aiops_diagnostics.publication.agent_spec import ENTRY_OPERATOR, AgentSpec
+
+    store = runtime.agent_run_store
+    if store is None:
+        runtime._release_conversation_turn(
+            registration.conversation_turn,
+            preserve_completed=registration.preserve_completed,
+            claim_id=registration.claim_id,
+        )
+        runtime.store.update_assistant_question(qa_id, status="failed", error_code="AGENT_RUN_DISABLED")
+        return
+    if registration.cancelled:
+        runtime._release_conversation_turn(
+            registration.conversation_turn,
+            preserve_completed=registration.preserve_completed,
+            claim_id=registration.claim_id,
+        )
+        return
+    if not runtime.store.update_assistant_question(qa_id, status="running"):
+        return
+
+    resolved_qa_events = qa_events
+    if resolved_qa_events is None:
+        with contextlib.suppress(Exception):
+            resolved_qa_events = QAEventStore(runtime.store.path)
+
+    run_id: str | None = None
+    cancel_event = threading.Event()
+    registration.interrupt = cancel_event.set
+    try:
+        spec = trial_spec if trial_spec is not None else AgentSpec.from_dict(binding.agent_spec)
+        is_operator = spec.entry == ENTRY_OPERATOR
+        run = store.issue_native(
+            scope=context,
+            order_no=order_no,
+            environment=binding.environment or str(runtime.gateway_settings.execution_environment or ""),
+            app_id=binding.app_id,
+            agent_id=binding.agent_id or agent_id,
+            gateway_version=gateway_version,
+            expected_agent_version=spec.fingerprint(),
+            chat_binding=binding.key,
+            execution_manifest=spec.canonical_json(),
+            route_revision=int(getattr(binding, "route_revision", 0) or 0),
+            publication_app_id=binding.app_id,
+            operation="operator_agent" if is_operator else OPERATION_CONSUMER_NATIVE,
+            language=language,
+        )
+        run_id = run.run_id
+        store.bind_qa(run.run_id, qa_id)
+
+        def _cancelled() -> bool:
+            return bool(registration.cancelled or cancel_event.is_set())
+
+        if _cancelled():
+            store.revoke(run.run_id, "cancelled_by_caller")
+            runtime._release_conversation_turn(
+                registration.conversation_turn,
+                preserve_completed=registration.preserve_completed,
+                claim_id=registration.claim_id,
+            )
+            runtime.store.update_assistant_question(qa_id, status="cancelled")
+            if resolved_qa_events is not None:
+                with contextlib.suppress(Exception):
+                    if not resolved_qa_events.has_terminal_event(qa_id):
+                        resolved_qa_events.append(
+                            qa_id, "run_cancelled", {"status": "cancelled", "elapsed_ms": 0}
+                        )
+            return
+
+        if is_operator:
+            if operator_service is None or authorize is None:
+                raise chat_execution.ChatRunUnavailable(
+                    "OPERATOR_RUNTIME_UNAVAILABLE", "管家运行依赖缺失", http_status=503
+                )
+            runner_result = native_agent_runtime.run_operator_native_turn(
+                runtime,
+                service=operator_service,
+                caller=context,
+                binding=binding,
+                run=run,
+                qa_id=qa_id,
+                question=question,
+                language=language,
+                bearer=bearer,
+                authorize=authorize,
+                cpms_base_url=cpms_base_url,
+                selected_order=order_no,
+                attachments=attachments,
+                conversation_turn=registration.conversation_turn,
+                agent_id=agent_id,
+                attempt_no=attempt_no,
+                parent_qa_id=parent_qa_id,
+                claim_id=registration.claim_id,
+                is_trial=is_trial,
+                trial_spec=trial_spec,
+                qa_events=resolved_qa_events,
+                cancel_check=_cancelled,
+            )
+        else:
+            conv_turn = registration.conversation_turn
+            runner_result = native_agent_runtime.run_consumer_native_turn(
+                runtime,
+                caller=context,
+                binding=binding,
+                run=run,
+                qa_id=qa_id,
+                question=question,
+                language=language,
+                selected_order=order_no,
+                conversation_context=conversation_context,
+                qa_events=resolved_qa_events,
+                cancel_check=_cancelled,
+                conversation_id=conv_turn[0] if conv_turn else None,
+                turn_no=conv_turn[2] if conv_turn else None,
+            )
+    except chat_execution.ChatRunUnavailable as exc:
+        if run_id is not None:
+            with contextlib.suppress(Exception):
+                store.fail(run_id, exc.code.lower())
+        _LOGGER.warning("native agent route rejected: %s: %s", exc.code, exc)
+        runtime._release_conversation_turn(
+            registration.conversation_turn,
+            preserve_completed=registration.preserve_completed,
+            claim_id=registration.claim_id,
+        )
+        runtime.store.update_assistant_question(qa_id, status="failed", error_code=exc.code)
+        if resolved_qa_events is not None:
+            with contextlib.suppress(Exception):
+                if not resolved_qa_events.has_terminal_event(qa_id):
+                    resolved_qa_events.append(
+                        qa_id,
+                        "run_failed",
+                        {"status": "failed", "elapsed_ms": 0, "error_code": exc.code},
+                    )
+        return
+    except Exception as exc:  # noqa: BLE001 - 未预期异常收敛为 failed，不静默回退旧引擎
+        if run_id is not None:
+            with contextlib.suppress(Exception):
+                store.fail(run_id, "unexpected_error")
+        _LOGGER.warning("native agent route failed: %s: %s", type(exc).__name__, exc)
+        runtime._release_conversation_turn(
+            registration.conversation_turn,
+            preserve_completed=registration.preserve_completed,
+            claim_id=registration.claim_id,
+        )
+        runtime.store.update_assistant_question(qa_id, status="failed", error_code="QA_FAILED")
+        if resolved_qa_events is not None:
+            with contextlib.suppress(Exception):
+                if not resolved_qa_events.has_terminal_event(qa_id):
+                    resolved_qa_events.append(
+                        qa_id,
+                        "run_failed",
+                        {"status": "failed", "elapsed_ms": 0, "error_code": "QA_FAILED"},
+                    )
+        return
+
+    if runner_result.status == "cancelled":
+        runtime._release_conversation_turn(
+            registration.conversation_turn,
+            preserve_completed=registration.preserve_completed,
+            claim_id=registration.claim_id,
+        )
+        runtime.store.update_assistant_question(qa_id, status="cancelled")
+        return
+
+    if runner_result.status != "completed" or runner_result.answer is None:
+        code = runner_result.error_code or "NATIVE_AGENT_FAILED"
+        runtime._release_conversation_turn(
+            registration.conversation_turn,
+            preserve_completed=registration.preserve_completed,
+            claim_id=registration.claim_id,
+        )
+        runtime.store.update_assistant_question(qa_id, status="failed", error_code=code)
+        return
+
+    if not runtime.store.update_assistant_question(qa_id, status="completed", result=runner_result.answer):
+        return
+    citations = list((runner_result.answer or {}).get("citations") or [])
+    with contextlib.suppress(Exception):
+        runtime._complete_conversation_turn(
+            registration.conversation_turn,
+            question,
+            runner_result.answer,
+            metadata=TurnCompletionMetadata(
+                status_qa_id=qa_id,
+                active_order_no=runner_result.bound_order_no or order_no or None,
+                attempt_no=attempt_no,
+                parent_qa_id=parent_qa_id,
+                attachment_ids=[
+                    str(a["file_id"]) for a in (attachments or []) if isinstance(a, dict) and a.get("file_id")
+                ]
+                or None,
+                citations=citations or None,
+                elapsed_ms=runner_result.elapsed_ms,
+                delivery_mode=runner_result.delivery_mode,
+                preserve_completed=registration.preserve_completed,
+                claim_id=registration.claim_id,
+            ),
         )

@@ -343,9 +343,6 @@ def register(app, context, api=None):
         caller, bearer = console_operator_identity()
         if not gw_api._tenant_in_scope(row["tenant_id"], caller.effective_tenant_id):
             raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
-        target = node_publication.managed_target(
-            context.settings, row["profile_id"], payload.app_id, row["tenant_id"]
-        )
         binding = chat_execution.trial_binding(context.settings, payload.app_id)
         if binding is None:
             binding = chat_execution.select_binding(
@@ -353,12 +350,45 @@ def register(app, context, api=None):
             )
         if binding is None or binding.app_id != payload.app_id:
             raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
-        try:
-            manifest = node_publication.compile_native_operator_manifest(
-                target, payload.prompt, payload.tools
+
+        is_native = binding.engine == chat_execution.ENGINE_NATIVE
+        target = None
+        manifest = None
+        draft_spec = None
+        cpms_base_url = ""
+        if is_native:
+            from aiops_diagnostics.operator.cpms_task_store import _native_operator_cpms_base
+            from aiops_diagnostics.publication.agent_spec import (
+                AgentSpec,
+                AgentSpecError,
+                compile_operator_to_spec,
             )
-        except ValueError as exc:
-            raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
+
+            cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
+            try:
+                base_spec = AgentSpec.from_dict(binding.agent_spec)
+                draft_spec = compile_operator_to_spec(
+                    system_prompt=payload.prompt,
+                    model=base_spec.model,
+                    allowed_tools=payload.tools,
+                    model_options=base_spec.model_options,
+                    max_steps=base_spec.max_steps,
+                    opening_statement=base_spec.opening_statement,
+                    suggested_questions=base_spec.suggested_questions,
+                    content_snapshot=base_spec.content_snapshot,
+                )
+            except (ValueError, AgentSpecError) as exc:
+                raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
+        else:
+            target = node_publication.managed_target(
+                context.settings, row["profile_id"], payload.app_id, row["tenant_id"]
+            )
+            try:
+                manifest = node_publication.compile_native_operator_manifest(
+                    target, payload.prompt, payload.tools
+                )
+            except ValueError as exc:
+                raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
 
         def current_console_scope():
             current, token = console_operator_identity()
@@ -375,25 +405,43 @@ def register(app, context, api=None):
         )
         conversation = gw_api._operator_conversation(context, caller, binding, previous, trial=True)
         turn_no = gw_api._begin_conversation_turn(context, caller, conversation, "qa", payload.question)
+        conv_turn = (
+            conversation["conversation_id"],
+            caller.scope_fingerprint,
+            turn_no,
+        )
         try:
-            qa = context.runtime.start_operator_cpms(
-                context.operator_cpms,
-                caller,
-                binding,
-                payload.order_no,
-                payload.question,
-                bearer=bearer,
-                authorize=current_console_scope,
-                base=target.cpms_base_url,
-                proxy=target.proxy_base_url,
-                conversation_turn=(
-                    conversation["conversation_id"],
-                    caller.scope_fingerprint,
-                    turn_no,
-                ),
-                language=language,
-                trial_manifest=manifest,
-            )
+            if is_native:
+                qa = context.runtime.start_native_agent_qa(
+                    caller,
+                    payload.question,
+                    binding=binding,
+                    language=language,
+                    order_no=payload.order_no,
+                    conversation_turn=conv_turn,
+                    operator_service=context.operator_cpms,
+                    bearer=bearer,
+                    authorize=current_console_scope,
+                    cpms_base_url=cpms_base_url,
+                    is_trial=True,
+                    trial_spec=draft_spec,
+                    qa_events=context.qa_events,
+                )
+            else:
+                qa = context.runtime.start_operator_cpms(
+                    context.operator_cpms,
+                    caller,
+                    binding,
+                    payload.order_no,
+                    payload.question,
+                    bearer=bearer,
+                    authorize=current_console_scope,
+                    base=target.cpms_base_url,
+                    proxy=target.proxy_base_url,
+                    conversation_turn=conv_turn,
+                    language=language,
+                    trial_manifest=manifest,
+                )
         except Exception:
             gw_api._release_conversation_turn(context, conversation, turn_no)
             raise
@@ -442,7 +490,9 @@ def register(app, context, api=None):
     ):
         gw_api, caller, bearer, run = _resolve_operator_preview_run(payload, session)
         qa = context.store.get_assistant_question(payload.trial_id, caller.scope_fingerprint)
-        if qa is None or not str(qa.get("internal_run_id", "")).startswith(operator_cpms.PREFIX):
+        if qa is None or not str(qa.get("internal_run_id", "")).startswith(
+            (operator_cpms.PREFIX, chat_execution.NATIVE_RUN_PREFIX)
+        ):
             raise StandardAPIError(404, "TRIAL_NOT_FOUND", "trial not found")
         progress = context.operator_cpms.progress(caller, payload.trial_id, qa)
         result = None
@@ -496,7 +546,7 @@ def _backfill_knowledge_grants(context, service):
     settings = context.settings
     grants = KnowledgeGrants(settings.database_file)
     for route in service.routes.all():
-        if route.entry != "consumer" or not route.active or route.engine != "dify":
+        if route.entry != "consumer" or not route.active or route.engine not in {"dify", "native"}:
             continue
         try:
             snapshot = context.agent_manager.store.version(
@@ -505,7 +555,12 @@ def _backfill_knowledge_grants(context, service):
         except Exception:  # noqa: BLE001 - 读不到版本只是少补一次授权，不影响启动
             continue
         frozen = snapshot.get("consumer_service") or {}
-        for knowledge_base_id in frozen.get("knowledge_base_ids") or []:
+        spec_kb = (
+            (snapshot.get("agent_spec") or {}).get("knowledge_base_ids")
+            if isinstance(snapshot.get("agent_spec"), dict)
+            else None
+        )
+        for knowledge_base_id in frozen.get("knowledge_base_ids") or spec_kb or []:
             if not isinstance(knowledge_base_id, str) or not knowledge_base_id:
                 continue
             grants.grant(

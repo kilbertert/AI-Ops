@@ -15,14 +15,14 @@ code:
 
 一句话：用户提问，**模型负责理解、选择和表达；系统负责身份、范围、计算、预算、取消与结果交付**。这是充电业务只读助手——退款、停充、改单、重放、重启不在任何工具面内；发布工作流属于配置生命周期，不是模型获得了业务写权限。
 
-## 两条工具循环链
+## 工具循环执行引擎（`dify` / `node` 与按租户显式启用的 `native`）
 
 | 链 | 入口 | 循环主控 | 账本 | 预算 |
 |---|---|---|---|---|
-| 客服链（consumer） | `POST /v1/assistant/questions` platform=consumer | Dify 官方 Agent（`callback_version=6` 硬闸） | `chat_dify_runs` | 8 次工具调用 |
-| 管家链（operator） | 同上 platform=operator → `operator-agent/1` | Java 执行节点（Spring AI） | `agent_runs` | 12 次模型调用（节点侧） |
+| 客服链（consumer） | `POST /v1/assistant/questions` platform=consumer | Dify 官方 Agent（`engine="dify"`, `callback_version=6`）或中心 `ScopedAgentRunner`（`engine="native"`, ADR-0385） | `chat_dify_runs` / `agent_runs` | 8 次工具调用 |
+| 管家链（operator） | 同上 platform=operator → `operator-agent/1` / `aiops-agent-spec/1` | Java 执行节点（`engine="node"`）或中心 `ScopedAgentRunner`（`engine="native"`, ADR-0385） | `agent_runs` | 12 轮模型迭代 |
 
-两条链共用同一套身份/范围/授权/交付机制；固定 FAQ、健康报告、运维聚合是独立产品面，不经过聊天循环的每一步（见 [analytics/bounded-read-surfaces](analytics/bounded-read-surfaces.mdx)）。Gateway 不因模型失败自动换引擎，也不恢复已退役的 Python 执行器。
+双端共用同一套身份/范围/授权/`TurnGuard`/交付机制；按 ADR-0385，声明式 `AgentSpec` 冻结在既有 `agent_versions.snapshot_json["agent_spec"]`（Schema v4 零改动），`engine="native"` 与现役 `dify`/`node` 平行共存并支持经版本恢复秒级回滚；模型 API Key 永不离开中心控制面，远端客户机通过单一签名只读 `RemoteToolExecutor` 取证确保 DB 凭据永不上交。固定 FAQ、健康报告、运维聚合是独立产品面，不经过聊天循环的每一步（见 [analytics/bounded-read-surfaces](analytics/bounded-read-surfaces.mdx)）。Gateway 不因模型失败自动换引擎，也不恢复已退役的 Python Thin Harness 执行器。
 
 ## 跨域不变量（每条都有单一权威实现）
 

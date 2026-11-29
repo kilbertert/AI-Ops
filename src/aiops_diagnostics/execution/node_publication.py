@@ -371,7 +371,16 @@ def publish_frozen(manager, admin, binding, workspace_id, text, config):
         "app_id": binding.app_id,
         "workspace_id": workspace_id,
     }
-    # 既有 AgentConfig 继续服务其他入口；节点 SOP 独立保存在同一不可变版本中。
+    try:
+        from aiops_diagnostics.publication.agent_spec import (
+            AgentSpecError,
+            compile_operator_manifest_to_spec,
+        )
+
+        snapshot["agent_spec"] = compile_operator_manifest_to_spec(text).to_dict()
+    except AgentSpecError:
+        pass
+    # 既有 AgentConfig 继续服务其他入口；节点 SOP 与统一 AgentSpec 独立保存在同一不可变版本中。
     config_from_snapshot(snapshot)
     draft = (
         manager.fork_draft(admin, agent.agent_id, expected_revision=agent.revision)

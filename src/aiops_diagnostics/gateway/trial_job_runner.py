@@ -99,6 +99,10 @@ def cancel_trial(runtime: Any, context: ScopeContext, trial_id: str) -> dict[str
     run = runtime.dify_run_store.by_qa(trial_id)
     if run:
         runtime.dify_run_store.cancel(run.run_id, "cancelled_by_caller")
+    if runtime.agent_run_store is not None:
+        agent_run = runtime.agent_run_store.by_qa(trial_id)
+        if agent_run is not None:
+            runtime.agent_run_store.revoke(agent_run.run_id, "cancelled_by_caller")
     registration = runtime._qa_registrations.get(trial_id)
     if registration:
         registration.cancelled = True

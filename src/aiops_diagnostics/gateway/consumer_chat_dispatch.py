@@ -465,6 +465,49 @@ def _require_workflow_trial_result(
         ):
             raise StandardAPIError(503, "TRIAL_EVIDENCE_UNAVAILABLE", "node trial evidence differs")
         return
+    if report.get("engine") == chat_execution.ENGINE_NATIVE or report.get("native_run_id"):
+        run = context.agent_run_store.by_qa(trial["diagnosis_id"]) if context.agent_run_store else None
+        if run is None or run.scope_fingerprint != caller.scope_fingerprint:
+            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
+        latest = context.agent_run_store.get(run.run_id)
+        if latest is None or not deliverable(latest) or not isinstance(latest.snapshot, dict):
+            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
+        snap = latest.snapshot
+        if trial.get("order_no"):
+            _require_visible_order(
+                context, caller, trial["order_no"], order_authorization_fn=order_authorization_fn
+            )
+        for call in snap.get("calls") or ():
+            for oid in ((call or {}).get("result") or {}).get("order_ids") or ():
+                if oid:
+                    _require_visible_order(
+                        context, caller, str(oid), order_authorization_fn=order_authorization_fn
+                    )
+        if not latest.order_no and report.get("knowledge_base_ids"):
+            try:
+                consumer_knowledge_selection.require_owned(
+                    report.get("knowledge_base_ids", []),
+                    consumer_knowledge.owned_libraries(
+                        context.runtime,
+                        caller.effective_tenant_id,
+                        latest.publication_app_id or latest.app_id,
+                    ),
+                )
+            except ValueError as exc:
+                raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "所选知识库授权已变化") from exc
+        rendered = snap.get("rendered_result") or {}
+        expected_summary = "\n\n".join(
+            str(b.get("text") or "")
+            for b in (rendered.get("blocks") or ())
+            if isinstance(b, dict) and b.get("kind") == "text"
+        )
+        if (
+            report.get("summary") != expected_summary
+            or report.get("native_run_id") != latest.run_id
+            or report.get("agent_spec_sha256") != latest.expected_agent_version
+        ):
+            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
+        return
     located = context.dify_run_store.by_qa(trial["diagnosis_id"])
     if (
         trial.get("internal_run_id") != "dify-workflow-trial"
@@ -674,6 +717,40 @@ def _is_node_chat_qa(qa) -> bool:
     return str(qa.get("internal_run_id") or "").startswith(chat_execution.CHAT_RUN_PREFIX)
 
 
+def _is_native_agent_qa(qa) -> bool:
+    return str(qa.get("internal_run_id") or "").startswith(chat_execution.NATIVE_RUN_PREFIX)
+
+
+def _require_current_native_agent_qa(context, caller, qa, request, *, hooks: ChatDispatchHooks):
+    """中心原生 ``ScopedAgentRunner`` 问答回读守卫（C 端与管家端共用 ``agent_runs``）。"""
+    from aiops_diagnostics.gateway.native_agent_runtime import native_run_readback_allowed
+    from aiops_diagnostics.operator import operator_cpms
+
+    store = context.agent_run_store
+    run = store.by_qa(qa["qa_id"]) if store is not None else None
+    if run is not None and run.scope_fingerprint == caller.scope_fingerprint and run.language:
+        qa["language"] = run.language
+    if qa["status"] != "completed":
+        return
+    if run is None:
+        raise StandardAPIError(503, "CHARGING_STATUS_EVIDENCE_UNAVAILABLE", "evidence unavailable")
+    if run.operation == "operator_agent":
+        hooks.require_operator_company_token(request)
+        expected = context.operator_cpms.authorize_readback(
+            caller, qa["qa_id"], request.headers.get("Authorization", "").removeprefix("Bearer ")
+        )
+        if expected != qa.get("result"):
+            raise operator_cpms.OperatorRefused("OPERATOR_RESULT_MISMATCH")
+        return
+    authenticated_chat_order_reader(
+        context, caller, request, authenticate_caller_fn=hooks.authenticate_caller
+    )
+    try:
+        native_run_readback_allowed(context.runtime, caller, qa)
+    except chat_execution.ChatRunUnavailable as exc:
+        raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
+
+
 def _is_consumer_run(context: Any, run_id: str) -> bool:
     """这条 run 是 C 端运行还是管家运行。"""
     run = context.agent_run_store.peek(run_id)
@@ -710,6 +787,8 @@ def _require_current_chat_order(context, caller, qa, request, *, hooks: ChatDisp
             return consumer_chat_service.require_result(context.runtime, caller, qa)
         except chat_execution.ChatRunUnavailable as exc:
             raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
+    if _is_native_agent_qa(qa):
+        return _require_current_native_agent_qa(context, caller, qa, request, hooks=hooks)
     if _is_node_chat_qa(qa):
         return _require_current_chat_node_order(context, caller, qa, request, hooks=hooks)
     internal = str(qa.get("internal_run_id") or "")

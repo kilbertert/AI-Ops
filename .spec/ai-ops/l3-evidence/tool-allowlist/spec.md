@@ -6,12 +6,14 @@ code:
 related:
   - src/aiops_diagnostics/execution/execution_manifest.py
   - src/aiops_diagnostics/execution/node_publication.py
+  - src/aiops_diagnostics/execution/tool_catalog.py
+  - src/aiops_diagnostics/publication/agent_spec.py
 ---
 # tool-allowlist
 
 ## raw source
 
-旧七工具及共享租户 provider 已退役；管家节点工具由 `src/aiops_diagnostics/operator/operator_tools.json` 唯一声明，由任务绑定与发布清单共同约束。
+旧七工具及共享租户 provider 已退役；管家节点工具由 `src/aiops_diagnostics/operator/operator_tools.json` 唯一声明，由任务绑定、发布清单与双端统一 `AgentSpec` / `tool_catalog.py`（ADR-0385）共同约束，C 端与管家端工具目录按 `entry` 严格隔离。
 
 ## 不变量
 
