@@ -300,6 +300,15 @@ WantedBy=multi-user.target
                 raise ValueError("installation identity mismatch")
         return value
 
+    def uses_legacy_unit(self):
+        trusted(self.unit)
+        unit = self.unit.read_text()
+        if unit == self.unit_text():
+            return False
+        if unit == self.unit_text(include_legacy_codex_key_dir=True):
+            return True
+        raise ValueError("unit ownership drift")
+
     def check_paths(self):
         for path in (self.root, self.root / "releases", self.config):
             if path.exists() or path.is_symlink():
@@ -307,12 +316,7 @@ WantedBy=multi-user.target
         if self.state.exists() or self.state.is_symlink():
             trusted(self.state, owner=self.account.pw_uid, private=True)
         if self.unit.exists() or self.unit.is_symlink():
-            trusted(self.unit)
-            if self.unit.read_text() not in {
-                self.unit_text(),
-                self.unit_text(include_legacy_codex_key_dir=True),
-            }:
-                raise ValueError("unit ownership drift")
+            self.uses_legacy_unit()
             if self.command("systemctl", "show", self.name, "-p", "DropInPaths", "--value"):
                 raise ValueError("unit overrides require separate delivery")
         path = self.config / "production.env"
@@ -1025,6 +1029,9 @@ WantedBy=multi-user.target
                 self.check_database(release)
                 self.check_current(old, pending)
                 self.switch(release)
+                if pending.get("previous_unit_legacy") and not self.uses_legacy_unit():
+                    write(self.unit, self.unit_text(include_legacy_codex_key_dir=True))
+                    self.unit.chmod(0o644)
                 self.command("systemctl", "daemon-reload")
                 self.command("systemctl", "start", self.name)
             self.health(old["version"])
@@ -1076,6 +1083,7 @@ WantedBy=multi-user.target
         ):
             raise ValueError("candidate unit already exists")
         old = self.read_record("installed.json") if (self.root / "installed.json").exists() else None
+        previous_unit_legacy = False
         desired = {
             **meta,
             "environment": self.environment,
@@ -1172,10 +1180,8 @@ WantedBy=multi-user.target
                     and incoming["revision"] <= previous_registry["revision"]
                 ):
                     raise ValueError("registry revision must increase")
-            if (
-                self.unit.read_text() != self.unit_text()
-                or digest(self.config / "production.env") != old["config_sha256"]
-            ):
+            previous_unit_legacy = self.uses_legacy_unit()
+            if digest(self.config / "production.env") != old["config_sha256"]:
                 raise ValueError("unit or configuration drift")
             if expected_config_sha is not None and expected_config_sha != old["config_sha256"]:
                 raise ValueError("stale expected configuration")
@@ -1240,7 +1246,17 @@ WantedBy=multi-user.target
             self.record("pending.json", {**desired, "previous": old, "phase": "preparing"})
         try:
             return self.prepare(
-                archive, sha, python, config, minor, meta, old, desired, registry_file, runtime_archive
+                archive,
+                sha,
+                python,
+                config,
+                minor,
+                meta,
+                old,
+                desired,
+                registry_file,
+                runtime_archive,
+                previous_unit_legacy=previous_unit_legacy,
             )
         except BaseException:
             if (self.root / "pending.json").exists():
@@ -1259,6 +1275,8 @@ WantedBy=multi-user.target
         desired,
         registry_file=None,
         runtime_archive=None,
+        *,
+        previous_unit_legacy=False,
     ):
         if not old:
             self.config.mkdir(mode=0o755)
@@ -1482,9 +1500,17 @@ WantedBy=multi-user.target
         if old:
             self.check_registry(old)
             self.check_runtime(old)
+            if self.uses_legacy_unit() != previous_unit_legacy:
+                raise ValueError("unit changed during candidate validation")
         if runtime_archive is not None:
             self.check_runtime(old or {}, desired)
-        self.record("pending.json", {**desired, "previous": old, "phase": "switching"})
+        switching = {
+            **desired,
+            "previous": old,
+            "phase": "switching",
+            "previous_unit_legacy": previous_unit_legacy,
+        }
+        self.record("pending.json", switching)
         try:
             if old:
                 self.stop(self.name)
@@ -1509,12 +1535,7 @@ WantedBy=multi-user.target
                     }
                     self.record(
                         "pending.json",
-                        {
-                            **desired,
-                            "previous": old,
-                            "phase": "switching",
-                            "schema_upgrade": schema_upgrade,
-                        },
+                        {**switching, "schema_upgrade": schema_upgrade},
                     )
                     self.migrate_schema_database(release, upgrade_report["current_version"])
                     migrated_db = self.state / "gateway/gateway.db"
@@ -1527,12 +1548,7 @@ WantedBy=multi-user.target
                     }
                     self.record(
                         "pending.json",
-                        {
-                            **desired,
-                            "previous": old,
-                            "phase": "switching",
-                            "schema_upgrade": schema_upgrade,
-                        },
+                        {**switching, "schema_upgrade": schema_upgrade},
                     )
             write(self.unit, self.unit_text())
             self.unit.chmod(0o644)

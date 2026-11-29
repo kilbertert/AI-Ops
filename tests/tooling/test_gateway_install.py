@@ -214,6 +214,52 @@ def test_cold_repeat_and_upgrade_keep_owned_state(host):
     assert not (inst.root / "pending.json").exists()
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_legacy_managed_unit_upgrade_and_rollback(host, monkeypatch, failure):
+    apply(host)
+    inst, *_, active = host
+    legacy = inst.unit_text(include_legacy_codex_key_dir=True)
+    inst.unit.write_text(legacy)
+    old = (inst.root / "current").readlink()
+    assert apply(host)["result"] == "unchanged"
+    assert inst.unit.read_text() == legacy
+
+    health = inst.health
+
+    def fail_after_switch(version, **kwargs):
+        if not kwargs.get("port") and version.startswith("1.0.1"):
+            assert inst.unit.read_text() == inst.unit_text()
+            raise RuntimeError("injected post-switch health failure")
+        return health(version, **kwargs)
+
+    if failure:
+        monkeypatch.setattr(inst, "health", fail_after_switch)
+        with pytest.raises(RuntimeError, match="injected post-switch health failure"):
+            apply(next_bundle(host))
+        assert (inst.root / "current").readlink() == old
+        assert inst.unit.read_text() == legacy
+    else:
+        assert apply(next_bundle(host))["result"] == "installed"
+        assert (inst.root / "current").readlink() != old
+        assert inst.unit.read_text() == inst.unit_text()
+    assert inst.name in active
+    assert not (inst.root / "pending.json").exists()
+
+
+def test_edited_legacy_unit_is_still_refused_without_stopping_service(host):
+    apply(host)
+    inst, _, _, _, calls, active = host
+    edited = inst.unit_text(include_legacy_codex_key_dir=True) + "# local change\n"
+    inst.unit.write_text(edited)
+    before = len(calls)
+    with pytest.raises(ValueError, match="unit ownership drift"):
+        apply(next_bundle(host))
+    assert inst.unit.read_text() == edited
+    assert inst.name in active
+    assert not any(c[:2] in (("systemctl", "stop"), ("systemctl", "start")) for c in calls[before:])
+    assert not (inst.root / "pending.json").exists()
+
+
 @pytest.mark.parametrize("failure", ["candidate", "installed", "schema"])
 def test_failed_upgrade_preserves_old_version_and_state(host, monkeypatch, failure):
     apply(host)
