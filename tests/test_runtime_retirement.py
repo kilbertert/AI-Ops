@@ -11,7 +11,7 @@ from common.source_ast_cache import iter_python_files, parse_source_ast
 from consumer.test_consumer_chat_service import Client, configure, done
 from consumer.test_consumer_live_context import wire
 from consumer.test_consumer_semantic_routing import semantic
-from dify.test_dify_trial import ORDER, TRIAL_KEY, _client, _post
+from dify.test_dify_trial import ORDER, TRIAL_KEY, _client
 from execution.test_app_runtime_dify_entry import HEADERS, ORDER_A, dify_chat
 
 RETIRED_MODULES = frozenset(
@@ -132,6 +132,9 @@ def test_independent_admin_entry_uses_selected_private_config(tmp_path, monkeypa
         ("post", "/v1/dify/restore"),
         ("post", "/v1/dify/versions"),
         ("post", "/v1/operator/publish"),
+        ("post", "/v1/dify/trial"),
+        ("get", "/v1/dify/trial/tr_old"),
+        ("post", "/v1/dify/trial/qa_old/cancel"),
     ],
 )
 def test_retired_routes_are_absent(tmp_path, method, path):
@@ -177,22 +180,57 @@ def test_unconfigured_business_route_does_not_create_a_python_job(tmp_path, monk
 )
 def test_trial_rejects_python_drafts_and_caller_scope(tmp_path, extra):
     client, runtime = _client(tmp_path)
-    assert _post(client, **extra).status_code == 422
+    body = {
+        "order_no": ORDER,
+        "app_id": "11111111-2222-3333-4444-555555555555",
+        "question": "怎么充电",
+        **extra,
+    }
+    assert (
+        client.post(
+            "/v1/dify/management/trial",
+            json=body,
+            headers={"Authorization": "Bearer " + TRIAL_KEY},
+        ).status_code
+        == 422
+    )
     assert runtime.started == []
 
 
 def test_trial_authentication_and_binding_are_required(tmp_path):
     client, runtime = _client(tmp_path)
-    body = {"order_no": ORDER, "app_id": "11111111-2222-3333-4444-555555555555"}
-    assert client.post("/v1/dify/trial", json=body).status_code == 401
+    body = {"order_no": ORDER, "app_id": "11111111-2222-3333-4444-555555555555", "question": "怎么充电"}
+    # 旧 /v1/dify/trial* 已按 ADR-0377 彻底退役（无论是否携带 trial key 均 404）。
     assert (
-        client.post("/v1/dify/trial", json=body, headers={"Authorization": "Bearer wrong"}).status_code == 403
+        client.post("/v1/dify/trial", json=body, headers={"Authorization": "Bearer " + TRIAL_KEY}).status_code
+        == 404
     )
-    assert _post(client).status_code in (404, 409)
+    assert (
+        client.get("/v1/dify/trial/tr_old", headers={"Authorization": "Bearer " + TRIAL_KEY}).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/v1/dify/trial/qa_old/cancel",
+            json={"app_id": body["app_id"]},
+            headers={"Authorization": "Bearer " + TRIAL_KEY},
+        ).status_code
+        == 404
+    )
+    # 现役受管客户端试运行 /v1/dify/management/trial 仍强制凭据与绑定校验。
+    assert client.post("/v1/dify/management/trial", json=body).status_code == 401
+    assert (
+        client.post(
+            "/v1/dify/management/trial", json=body, headers={"Authorization": "Bearer wrong"}
+        ).status_code
+        == 403
+    )
     assert runtime.started == []
     client, _ = _client(tmp_path, dify_trial_api_key="", dify_trial_debug_tenant="")
     assert (
-        client.post("/v1/dify/trial", json=body, headers={"Authorization": "Bearer " + TRIAL_KEY}).status_code
+        client.post(
+            "/v1/dify/management/trial", json=body, headers={"Authorization": "Bearer " + TRIAL_KEY}
+        ).status_code
         == 404
     )
 

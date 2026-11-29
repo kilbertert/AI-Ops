@@ -973,21 +973,60 @@ def test_publish_retract_restore_use_operator_route_via_http(operator, monkeypat
     assert f["state"]["calls"] == []
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_operator_trial_uses_draft_without_changing_publication(operator, monkeypatch, native):
-    from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
+def enable_operator_studio(f, monkeypatch, tmp_path, *, app_id=APP):
+    """启用原生管家工作台测试环境（零 Dify 工作区、零 Dify DSL 导出，ADR-0377）。"""
+    from dataclasses import asdict
 
-    f = operator
+    from aiops_diagnostics.onboarding import self_service_identity as auth
+
     f["settings"].environment = "env-a"
-    f["settings"].dify_trial_api_key = "trial-only"
-    with DifyWorkspaces(f["db"])._connection(write=True) as c:
-        c.execute(
-            "INSERT INTO dify_workspaces "
-            "(tenant_id,environment,workspace_id,setup_state,created_at,updated_at) "
-            "VALUES (?,?,?,'ready',?,?)",
-            ("TENANT-A", "env-a", "workspace", "2026-10-26", "2026-10-26"),
+    f["settings"].dify_publish_api_key = "publish-only"
+    secret = tmp_path / "studio-model.json"
+    secret.write_text(
+        json.dumps(
+            {
+                "api_key": "fixture",
+                "endpoint_url": "https://model.example/v1",
+                "max_tokens_to_sample": "4096",
+                "function_calling_type": "tool_call",
+                "stream_function_calling": "supported",
+            }
         )
-    seen = []
+    )
+    secret.chmod(0o600)
+    profile = {
+        "id": "default",
+        "name": "标准管家",
+        "target": {k: v for k, v in asdict(f["target"]).items() if k not in {"app_id", "tenant_id"}},
+        "model": {
+            "plugin": "model@fixture",
+            "provider": "model/provider",
+            "name": "aiops-api",
+            "credential_file": str(secret),
+            "completion_params": {"max_tokens": 4096},
+        },
+    }
+    profiles_file = tmp_path / "studio-profiles.json"
+    profiles_file.write_text(json.dumps({"schema": "operator-profiles/1", "profiles": [profile]}))
+    profiles_file.chmod(0o600)
+    f["settings"].operator_profiles_file = str(profiles_file)
+    f["ctx"].self_service.store.register(
+        app_id=app_id,
+        tenant_id="TENANT-A",
+        workspace_id="",
+        agent_name="operator-" + app_id,
+        profile_id="default",
+        actor="OPERATOR-A",
+        entry="operator",
+        environment="env-a",
+    )
+
+    def _fake_identity(_ctx, session, **_kw):
+        if session != "valid-session":
+            raise auth.SetupRefused("SETUP_IDENTITY_MISMATCH")
+        return auth.ManagerIdentity("OPERATOR-A", "TENANT-A", False, "operator-private", "env-a")
+
+    monkeypatch.setattr(auth, "identity", _fake_identity)
     monkeypatch.setattr(
         f["ctx"].operator_cpms,
         "console_identity",
@@ -997,50 +1036,59 @@ def test_operator_trial_uses_draft_without_changing_publication(operator, monkey
             else {}
         ),
     )
+    return {"Authorization": "Bearer publish-only", "X-AIOps-Console-Session": "valid-session"}
+
+
+@pytest.mark.parametrize("app_id", [APP, "native-operator-env-a-tenant-a"])
+def test_operator_trial_uses_draft_without_changing_publication(operator, monkeypatch, tmp_path, app_id):
+    f = operator
+    head = enable_operator_studio(f, monkeypatch, tmp_path, app_id=app_id)
+    # 断言零 Dify 调用：即便 DifyDslClient 抛异常也不影响原生管家预览。
+    monkeypatch.setattr(
+        node_publication,
+        "DifyDslClient",
+        lambda *_: (_ for _ in ()).throw(AssertionError("native operator preview must not call Dify")),
+    )
+    seen = []
 
     def dispatch(_, cfg, run):
         seen.append(f["ctx"].agent_run_store.get(run).execution_manifest)
         return node(f, run)
 
     monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    f["candidate"]["prompt"] = "TRIAL_ONLY"
-    head = {"Authorization": "Bearer trial-only", "X-AIOps-Console-Session": "valid-session"}
-    payload = {"app_id": APP, "order_no": ORDER}
-    if native:
-        payload["operator_preview"] = {
-            "pre_prompt": "UNSAVED_NATIVE_DRAFT",
-            "tools": [
-                {"tool_name": name, "provider_id": "provider-id", "provider_type": "api", "enabled": True}
-                for name in operator_cpms.TOOL_NAMES
-            ],
-        }
-    response = f["client"].post("/v1/dify/trial", headers=head, json=payload)
+    payload = {
+        "app_id": app_id,
+        "prompt": "UNSAVED_NATIVE_DRAFT",
+        "tools": list(operator_cpms.TOOL_NAMES),
+        "question": "请分析本次订单异常原因",
+        "order_no": ORDER,
+    }
+    response = f["client"].post("/v1/dify/management/operator/preview", headers=head, json=payload)
     assert response.status_code == 202, response.text
     trial = response.json()["trial_id"]
     for _ in range(200):
-        result = f["client"].get("/v1/dify/trial/" + trial, headers=head)
+        result = f["client"].post(
+            "/v1/dify/management/operator/preview/result",
+            headers=head,
+            json={"app_id": app_id, "trial_id": trial},
+        )
         assert result.status_code == 200, result.text
         if result.json()["status"] not in {"queued", "running"}:
             break
         time.sleep(0.01)
     assert result.json()["status"] == "completed", result.text
-    from dify_console_bridge.bridge import _trial_report_text
-
-    panel = _trial_report_text(result.json(), "completed")
+    panel = result.json()["result"]["report"]["summary"]
     snapshot = f["ctx"].agent_run_store.by_qa(trial).snapshot
     # 完成时按运行语言渲染并**冻结**；面板就是那份冻结文本。
-    # 判据必须取冻结值本身：`snapshot.get("rendered_result") or render_report(...)`
-    # 是**测试自己重算一遍**，`rendered_report` 一旦缺失它就悄悄退回重算，于是
-    # 「历史答复不被升级改写」这条永远成立 —— 被保护的行为一次都没被执行。
     assert snapshot.get("rendered_result"), "完成的 run 没有冻结正文，历史回读会随渲染器漂移"
     assert panel == snapshot["rendered_result"]["blocks"][0]["text"]
     assert "Communication interrupted" in panel
     assert "订单详情" in panel and "充电监测样本" in panel
-    assert ("UNSAVED_NATIVE_DRAFT" if native else "TRIAL_ONLY") in seen[0]
+    assert "UNSAVED_NATIVE_DRAFT" in seen[0]
     current = chat_execution.select_binding(
         f["settings"], scope(), entry="operator", scenario=operator_cpms.SCENARIO
     )
-    assert current == f["route"] and "TRIAL_ONLY" not in current.manifest_text
+    assert current == f["route"] and "UNSAVED_NATIVE_DRAFT" not in current.manifest_text
 
 
 def test_node_provider_has_real_paths_and_no_shared_credentials():
@@ -1066,38 +1114,35 @@ def test_node_provider_has_real_paths_and_no_shared_credentials():
     }
 
 
-@pytest.mark.parametrize("fault", ["no-login", "foreign-tool", "injected-token"])
-def test_native_preview_rejects_before_business(operator, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["no-login", "foreign-tool", "injected-field", "prompt-too-long"])
+def test_native_preview_rejects_before_business(operator, monkeypatch, tmp_path, fault):
     f = operator
-    f["settings"].dify_trial_api_key = "trial-only"
-    draft = {
-        "pre_prompt": "preview",
-        "tools": [
-            {
-                "provider_id": "provider-id",
-                "provider_type": "api",
-                "tool_name": "cpms_order_detail",
-                "enabled": True,
-            }
-        ],
+    head = enable_operator_studio(f, monkeypatch, tmp_path)
+    payload = {
+        "app_id": APP,
+        "prompt": "preview",
+        "tools": ["cpms_order_detail"],
+        "question": "请分析订单",
+        "order_no": ORDER,
     }
+    headers = dict(head)
+    if fault == "no-login":
+        headers.pop("X-AIOps-Console-Session")
     if fault == "foreign-tool":
-        draft["tools"][0]["tool_name"] = "refund"
-    if fault == "injected-token":
-        draft["tools"][0]["bearer"] = "supplied"
+        payload["tools"] = ["refund"]
+    if fault == "injected-field":
+        payload["bearer"] = "supplied"
+    if fault == "prompt-too-long":
+        payload["prompt"] = "x" * 16001
     before = len(f["state"]["calls"])
-    response = f["client"].post(
-        "/v1/dify/trial",
-        headers={"Authorization": "Bearer trial-only"},
-        json={"app_id": APP, "order_no": ORDER, "operator_preview": draft},
-    )
+    response = f["client"].post("/v1/dify/management/operator/preview", headers=headers, json=payload)
     assert response.status_code in {403, 422}
     assert len(f["state"]["calls"]) == before
 
 
-def test_native_cancel_only_owns_trial_and_revokes_grants(operator, monkeypatch):
+def test_native_cancel_only_owns_trial_and_revokes_grants(operator, monkeypatch, tmp_path):
     f = operator
-    f["settings"].dify_trial_api_key = "trial-only"
+    head = enable_operator_studio(f, monkeypatch, tmp_path)
     pending = threading.Event()
     entered = threading.Event()
 
@@ -1107,24 +1152,27 @@ def test_native_cancel_only_owns_trial_and_revokes_grants(operator, monkeypatch)
 
     monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
     monkeypatch.setattr(
-        "aiops_diagnostics.gateway.gateway_api.authenticated_operator_console",
-        lambda ctx, session: (f["resolver"].current, "operator-private"),
+        f["ctx"],
+        "self_service_operator_identity",
+        lambda session: (f["resolver"].current, "operator-private"),
     )
     try:
         response = request(f["client"])
         qa = response.json()["qa_id"]
         assert entered.wait(2)
         run = f["ctx"].agent_run_store.by_qa(qa)
-        head = {"Authorization": "Bearer trial-only", "X-AIOps-Console-Session": "valid"}
-        cancel = "/v1/dify/trial/" + qa + "/cancel"
-        body = {"app_id": APP}
+        cancel = "/v1/dify/management/operator/preview/cancel"
+        body = {"app_id": APP, "trial_id": qa}
         assert f["client"].post(cancel, headers=head, json=body).status_code == 404  # 正式任务不是试用。
         f["ctx"].operator_cpms.tasks[run.run_id].trial = True
         original = f["resolver"].current
         f["resolver"].current = scope(user="OTHER")
         assert f["client"].post(cancel, headers=head, json=body).status_code == 404
         f["resolver"].current = original
-        assert f["client"].post(cancel, headers=head, json={"app_id": "foreign-app"}).status_code == 404
+        foreign_app = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+        assert f["client"].post(
+            cancel, headers=head, json={"app_id": foreign_app, "trial_id": qa}
+        ).status_code in {403, 404}
         response = f["client"].post(cancel, headers=head, json=body)
         assert response.status_code == 200 and response.json()["status"] == "cancelled"
         assert f["ctx"].agent_run_store.get(run.run_id).state == "revoked"

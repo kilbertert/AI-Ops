@@ -359,10 +359,32 @@ def _upsert_control_registry(
     )
 
 
+def prepare_native_operator_defaults(
+    database_file: Path,
+    *,
+    environment: str,
+    tenant_id: str,
+    profile_id: str,
+    actor: str,
+    workspace_id: str = "",
+) -> dict[str, Any]:
+    """零 Dify 依赖初始化新租户管家默认配置（ADR-0377）。"""
+    return operator_prep.prepare_native_operator(
+        database_file,
+        environment=environment,
+        tenant_id=tenant_id,
+        profile_id=profile_id,
+        actor=actor,
+        workspace_id=workspace_id,
+    )
+
+
 def prepare_control_plane_bundle(
     context: Any,
     registry_path: str | Path,
     payload: dict[str, Any],
+    *,
+    native_operator: bool = False,
 ) -> dict[str, Any]:
     """在 41 进程内幂等装配 Dify 工作区、双知识库、双应用、keys 与客户机运行制品包。"""
     settings = context.settings
@@ -540,36 +562,40 @@ def prepare_control_plane_bundle(
     )
 
     op_model = operator_prep.model(settings)
-    self_service_prepare.model_credentials(console, workspace_id, op_model)
-    ensure_node_provider(console, workspace_id, f"https://{api_domain}", reconcile=True)
-    providers = console._call(workspace_id, "/console/api/workspaces/current/tool-providers?type=api")
-    provider_id = next(p["id"] for p in providers if p.get("name") == "cpms-node")
-
+    use_native_operator = bool(native_operator or payload.get("native_operator"))
     apps_resp = console._call(workspace_id, "/console/api/apps?page=1&limit=100")
     existing_apps = list(apps_resp.get("data") or []) if isinstance(apps_resp, dict) else []
 
-    op_app_name = f"aiops-operator-{env}"
-    op_app = next(
-        (a for a in existing_apps if a.get("name") == op_app_name and a.get("mode") == "agent-chat"),
-        None,
-    )
-    if op_app is None:
-        op_req_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"wiz-op:{env}:{tenant_id}"))
-        op_app_id = self_service_prepare.create_app(
-            console,
-            workspace_id,
-            op_req_id,
-            {
-                "name": op_app_name,
-                "prompt": operator_agent.sop(),
-                "tools": [t.name for t in operator_tools.tools()],
-            },
-            {"model": op_model},
-            provider_id,
-            candidate=False,
-        )
+    if use_native_operator:
+        op_app_id = operator_prep.native_operator_app_id(env, tenant_id)
     else:
-        op_app_id = str(op_app["id"])
+        self_service_prepare.model_credentials(console, workspace_id, op_model)
+        ensure_node_provider(console, workspace_id, f"https://{api_domain}", reconcile=True)
+        providers = console._call(workspace_id, "/console/api/workspaces/current/tool-providers?type=api")
+        provider_id = next(p["id"] for p in providers if p.get("name") == "cpms-node")
+
+        op_app_name = f"aiops-operator-{env}"
+        op_app = next(
+            (a for a in existing_apps if a.get("name") == op_app_name and a.get("mode") == "agent-chat"),
+            None,
+        )
+        if op_app is None:
+            op_req_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"wiz-op:{env}:{tenant_id}"))
+            op_app_id = self_service_prepare.create_app(
+                console,
+                workspace_id,
+                op_req_id,
+                {
+                    "name": op_app_name,
+                    "prompt": operator_agent.sop(),
+                    "tools": [t.name for t in operator_tools.tools()],
+                },
+                {"model": op_model},
+                provider_id,
+                candidate=False,
+            )
+        else:
+            op_app_id = str(op_app["id"])
 
     from aiops_diagnostics.consumer.consumer_publication import flags_of
 

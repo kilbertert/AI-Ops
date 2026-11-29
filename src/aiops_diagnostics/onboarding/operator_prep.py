@@ -2,14 +2,17 @@
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4, uuid5
 
 from aiops_diagnostics.dify import (
     ConsoleApiError,
     ConsoleApiSettings,
     DifyConsoleAdmin,
+    SelfServiceStore,
     SetupRefused,
 )
 from aiops_diagnostics.dify import (
@@ -20,6 +23,70 @@ from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
 from aiops_diagnostics.onboarding.knowledge_connection import binding as connection_binding
 from aiops_diagnostics.operator import operator_agent, operator_tools
 from aiops_diagnostics.operator.ops_provider import ensure_node_provider
+
+
+def native_operator_app_id(environment: str, tenant_id: str) -> str:
+    """生成零 Dify 原生管家确定性标识 ``native-operator-<env>-<tenant>``（ADR-0377）。"""
+    raw = f"{environment}-{tenant_id}".lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "-", raw).strip("-_") or "default"
+    if len(slug) > 64:
+        digest = hashlib.sha256(f"{environment}:{tenant_id}".encode()).hexdigest()[:12]
+        slug = f"{slug[:51].rstrip('-_')}-{digest}"
+    return f"native-operator-{slug}"
+
+
+def prepare_native_operator(
+    database_file: Path,
+    *,
+    environment: str,
+    tenant_id: str,
+    profile_id: str,
+    actor: str,
+    workspace_id: str = "",
+) -> dict[str, Any]:
+    """零 Dify 依赖初始化新租户管家默认受管登记（幂等，不覆盖已有 UUID/原生绑定）。"""
+    store = SelfServiceStore(database_file)
+    existing = next(
+        (
+            r
+            for r in store.apps(entry="operator")
+            if r["tenant_id"] == tenant_id and str(r.get("environment") or "") == environment
+        ),
+        None,
+    )
+    if existing is not None:
+        return {
+            "app_id": existing["app_id"],
+            "agent_name": existing["agent_name"],
+            "profile_id": existing["profile_id"],
+            "workspace_id": existing.get("workspace_id") or "",
+            "prompt": operator_agent.sop(),
+            "tools": [t.name for t in operator_tools.tools()],
+            "native_managed": str(existing["app_id"]).startswith("native-"),
+            "created": False,
+        }
+    app_id = native_operator_app_id(environment, tenant_id)
+    agent_name = "operator-" + app_id
+    store.register(
+        app_id=app_id,
+        tenant_id=tenant_id,
+        workspace_id=workspace_id,
+        agent_name=agent_name,
+        profile_id=profile_id,
+        actor=actor,
+        entry="operator",
+        environment=environment,
+    )
+    return {
+        "app_id": app_id,
+        "agent_name": agent_name,
+        "profile_id": profile_id,
+        "workspace_id": workspace_id,
+        "prompt": operator_agent.sop(),
+        "tools": [t.name for t in operator_tools.tools()],
+        "native_managed": True,
+        "created": True,
+    }
 
 
 def model(settings):

@@ -605,7 +605,7 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 _ENV_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?$")
-_APP_ID_RE = re.compile(r"^[a-f0-9-]{36}$")
+_APP_ID_RE = re.compile(r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$")
 _SCENARIO_BY_ENTRY = {
     "operator": "operator_order_diagnosis",
     "consumer": "consumer_service",

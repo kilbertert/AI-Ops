@@ -17,7 +17,7 @@ from execution.test_app_runtime_dify_entry import ORDER_A, WORKFLOW_ID, _DifyStu
 APP = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 FORMAL = "22222222-2222-3333-4444-555555555555"
 DSL = "app:\n  mode: workflow\nworkflow:\n  graph:\n    nodes: []\n    edges: []\n"
-TRIAL_HEADERS = {"Authorization": "Bearer synthetic-trial-key"}
+TRIAL_HEADERS = {"Authorization": "Bearer synthetic-trial-key", "X-AIOps-Console-Session": "company-session"}
 PUBLISH_HEADERS = {"Authorization": "Bearer synthetic-publish-key"}
 
 
@@ -48,6 +48,25 @@ def live_trial(tmp_path, monkeypatch):
                 workflow_key_ref=str(f["key_file"]),
             )
             runtime.dify_app_registry.put(DifyAppBinding("TENANT-A", "consumer", APP, "synthetic"))
+            f["app"].state.gateway.self_service.store.register(
+                app_id=APP,
+                tenant_id="TENANT-A",
+                workspace_id="workspace",
+                agent_name="synthetic",
+                profile_id="",
+                actor="manager",
+                entry="consumer",
+                environment="env-a",
+            )
+            from aiops_diagnostics.gateway import gateway_api as api
+            from aiops_diagnostics.onboarding import self_service_identity as auth
+
+            monkeypatch.setattr(
+                auth,
+                "identity",
+                lambda *a: auth.ManagerIdentity("manager", "TENANT-A", False, "tok"),
+            )
+            monkeypatch.setattr(api, "authenticated_operator_console", lambda *a: (scope, "tok"))
             stub.gateway_base = f["gateway_base"]
             monkeypatch.setattr(runtime, "trial_run_context", lambda: scope)
             admin = SimpleNamespace(
@@ -67,12 +86,19 @@ def live_trial(tmp_path, monkeypatch):
                 "aiops_diagnostics.execution.dify_workflow_trial.DifyDslClient", lambda _: console
             )
             trial = WorkflowTrial(DSL, DifyDslSource(base, APP, "synthetic", "workspace"), route)
-            row = runtime.start_trial("operator", ORDER_A, trial, "zh")
+            row = runtime.start_trial("operator", ORDER_A, trial, "zh", run_context=scope)
             trial_id = row["diagnosis_id"]
-            url = "/v1/dify/trial/" + trial_id
+            with runtime.store._connection(write=True) as conn:
+                conn.execute(
+                    "UPDATE async_jobs SET trial_source_app_id=? WHERE diagnosis_id=?",
+                    (APP, trial_id),
+                )
+            url = "/v1/dify/management/trial/result"
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
-                response = f["client"].get(url, headers=TRIAL_HEADERS)
+                response = f["client"].post(
+                    url, headers=TRIAL_HEADERS, json={"app_id": APP, "trial_id": trial_id}
+                )
                 if response.json().get("status") in {"completed", "failed"}:
                     break
                 time.sleep(0.02)
@@ -150,7 +176,9 @@ def test_successful_trial_readback_rechecks_release(live_trial, monkeypatch, cha
                 )
             else:
                 connection.execute("DELETE FROM chat_dify_runs WHERE run_id=?", (run.run_id,))
-    result = f["client"].get(f["url"], headers=TRIAL_HEADERS)
+    result = f["client"].post(
+        f["url"], headers=TRIAL_HEADERS, json={"app_id": APP, "trial_id": f["trial_id"]}
+    )
     assert result.status_code in {403, 404, 410, 503}, result.text
     assert "result" not in result.json()
     assert f["upstream"]["calls"] == 1

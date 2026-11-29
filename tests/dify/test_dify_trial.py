@@ -136,7 +136,7 @@ def _post(client: TestClient, **body: Any) -> Any:
 
 
 def test_the_trial_pair_must_be_configured_together(tmp_path: Path) -> None:
-    """只给钥匙不给调试租户 ⇒ 启动错误 —— 否则它会退化成"按请求给的租户跑"。"""
+    """只给钥匙不给调试租户 ⇒ 启动错误 —— 保留旧 `.env` 配置项的向后兼容校验（ADR-0377）。"""
     settings = GatewayServerSettings(
         data_home=tmp_path,
         database_file=tmp_path / "gateway.db",
@@ -147,40 +147,69 @@ def test_the_trial_pair_must_be_configured_together(tmp_path: Path) -> None:
         settings.validate()
 
 
-def test_an_unknown_trial_id_is_not_found(tmp_path: Path) -> None:
+def test_legacy_dify_trial_routes_are_retired_even_when_configured(tmp_path: Path) -> None:
+    """ADR-0377：旧 `/v1/dify/trial*` 路由全部退役返回 404，保留配置宽容度不阻塞旧部署启动。"""
     client, _ = _client(tmp_path)
+    headers = {"Authorization": f"Bearer {TRIAL_KEY}"}
+    app_id = "11111111-2222-3333-4444-555555555555"
     assert (
-        client.get("/v1/dify/trial/tr_nope", headers={"Authorization": f"Bearer {TRIAL_KEY}"}).status_code
+        client.post("/v1/dify/trial", json={"order_no": ORDER, "app_id": app_id}, headers=headers).status_code
+        == 404
+    )
+    assert client.get("/v1/dify/trial/tr_nope", headers=headers).status_code == 404
+    assert (
+        client.post("/v1/dify/trial/qa_nope/cancel", json={"app_id": app_id}, headers=headers).status_code
         == 404
     )
 
 
-def test_a_failed_trial_reads_back_with_a_human_reason(tmp_path: Path) -> None:
-    """失败的作业读回来时带**一句给人看的原因**，与诊断面同一张多语言表。
-
-    只给 ``error_code`` 不够：控制台面板背后是运营，``TRIAL_FAILED`` 不告诉他该做什么。
-    反证：去掉那一行映射，``error_message`` 会落到 ``generic``（"稍后重试"）—— 欠费这种
-    需要人去充值的失败会被说成"过一会儿再试"，而它与代码缺陷长得一模一样。
-    """
+def test_a_failed_trial_reads_back_with_a_human_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """受管客户端失败试运行回读带可行动中文原因，与诊断面共用同一多语言表。"""
     from aiops_diagnostics.common.i18n import diagnosis_error_message
+    from aiops_diagnostics.gateway import gateway_api as api
+    from aiops_diagnostics.onboarding import self_service_identity as auth
 
-    client, runtime = _client(tmp_path)
-    # 直接建一条**失败**的作业行：真 worker 的失败路径由 `gateway_runtime` 覆盖，
-    # 这里只验"读回面把原因给出来"这一件事。不经提交路径是因为终态行不可改写
-    # （completed → failed 会落进 claim-guard 的拒绝分支，那正是它该做的）。
-    context = runtime.trial_run_context()
+    app_id = "11111111-2222-3333-4444-555555555555"
+    client, runtime = _client(tmp_path, execution_environment="41")
+    context = client.app.state.gateway
+    context.self_service.store.register(
+        app_id=app_id,
+        tenant_id=DEBUG_TENANT,
+        workspace_id="ws-debug",
+        agent_name="consumer-debug",
+        profile_id="",
+        actor="manager",
+        entry="consumer",
+        environment="41",
+    )
+    caller = runtime.trial_run_context()
+    monkeypatch.setattr(
+        auth, "identity", lambda *_: auth.ManagerIdentity("aiops-admin", DEBUG_TENANT, False, "tok", "41")
+    )
+    monkeypatch.setattr(api, "authenticated_operator_console", lambda *_: (caller, "tok"))
+
     row = runtime.store.create_trial_job(
-        context.scope_fingerprint, order_no=ORDER, draft_fingerprint="d", initiator="t"
+        caller.scope_fingerprint, order_no=ORDER, draft_fingerprint="d", initiator="t"
     )
     trial_id = str(row["diagnosis_id"])
     runtime.store.update_standard_diagnosis(
         trial_id, status="failed", error_code="TRIAL_FAILED", error_message="ProviderOutage: quota"
     )
-    read = client.get(f"/v1/dify/trial/{trial_id}", headers={"Authorization": f"Bearer {TRIAL_KEY}"})
-    assert read.status_code == 200
+    with runtime.store._connection(write=True) as conn:
+        conn.execute(
+            "UPDATE async_jobs SET trial_source_app_id=? WHERE diagnosis_id=?",
+            (app_id, trial_id),
+        )
+    read = client.post(
+        "/v1/dify/management/trial/result",
+        json={"app_id": app_id, "trial_id": trial_id},
+        headers={"Authorization": f"Bearer {TRIAL_KEY}", "X-AIOps-Console-Session": "sess"},
+    )
+    assert read.status_code == 200, read.text
     body = read.json()
     assert body["status"] == "failed"
     assert body["error_code"] == "TRIAL_FAILED"
     assert body["error_message"] == diagnosis_error_message("zh", "TRIAL_FAILED")
-    # 这句必须**不是**兜底那句：兜底是"稍后重试"，对欠费是误导。
     assert body["error_message"] != diagnosis_error_message("zh", "SOMETHING_UNMAPPED")

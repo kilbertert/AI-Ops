@@ -1803,12 +1803,13 @@ def test_logged_out_multi_session_cannot_use_legacy_trial_fallback(environments)
     headers["Referer"] = "https://console.example/app/12345678-1234-1234-1234-123456789012/workflow"
     for gateway in s["gateways"].values():
         gateway.calls.clear()
-    # 旧 /__aiops/trial 已按 ADR-0375 退役（直接 404）；现役 /__aiops/operator-preview 同样在登出后 401 拒绝。
+    # 旧 /__aiops/trial（ADR-0375）与 /__aiops/operator-preview（ADR-0377）均已退役（直接 404）；
+    # 现役 /__aiops/manage 原生管家预览动作在登出后 401 拒绝。
     retired_status, _, _ = _call(
         s["bridge_url"], "/__aiops/trial", {"order_no": "HACK-LOCAL-001"}, headers=headers
     )
     assert retired_status == 404
-    status, _, _ = _call(
+    retired_preview, _, _ = _call(
         s["bridge_url"],
         "/__aiops/operator-preview",
         {
@@ -1816,6 +1817,19 @@ def test_logged_out_multi_session_cannot_use_legacy_trial_fallback(environments)
             "query": "检查订单",
             "pre_prompt": "sop",
             "tools": [],
+        },
+        headers=headers,
+    )
+    assert retired_preview == 404
+    status, _, _ = _call(
+        s["bridge_url"],
+        "/__aiops/manage",
+        {
+            "action": "operator-preview",
+            "app_id": "12345678-1234-1234-1234-123456789012",
+            "prompt": "sop",
+            "tools": [],
+            "question": "检查订单",
         },
         headers=headers,
     )
@@ -1986,6 +2000,21 @@ def test_directory_manager_survives_disabled_env_without_business_access(environ
                 "query": "检查订单",
                 "pre_prompt": "sop",
                 "tools": [],
+            },
+            headers=app_headers,
+        )[0]
+        == 404
+    )
+    assert (
+        _call(
+            s["bridge_url"],
+            "/__aiops/manage",
+            {
+                "action": "operator-preview",
+                "app_id": "12345678-1234-1234-1234-123456789012",
+                "prompt": "sop",
+                "tools": [],
+                "question": "检查订单",
             },
             headers=app_headers,
         )[0]

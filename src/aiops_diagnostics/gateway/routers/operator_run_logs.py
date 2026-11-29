@@ -5,19 +5,20 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from aiops_diagnostics.execution.operator_run_logs import read_runs
+from aiops_diagnostics.gateway.schemas import MANAGED_APP_ID_PATTERN
 from aiops_diagnostics.onboarding import self_service_identity as auth
 
 
 class LogPage(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    app_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
     page: int = Field(default=1, ge=1, le=1000)
     limit: int = Field(default=20, ge=1, le=50)
 
 
 class LogDetail(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    app_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
     run_id: str = Field(pattern=r"^run_[A-Za-z0-9_-]{43}$")
 
 

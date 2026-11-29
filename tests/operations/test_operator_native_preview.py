@@ -1,415 +1,378 @@
-"""原生预览经真实 HTTP 桥走任务授权；上游使用隔离响应。"""
+"""原生管家工作台同源桥契约、旧假 SSE 路由退役与 Dify 故障域隔离测试（ADR-0377）。"""
+
+from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import pytest
 from dify.test_dify_console_publish import (
     APP_ID,
+    CSRF,
     ORIGIN,
+    PUBLISH_KEY,
     SESSION,
     TENANT_ID,
     TRIAL_KEY,
     _browser_headers,
-    _serve,
-    _Upstream,
 )
-from dify_console_bridge import bridge as preview
 from dify_console_bridge.bridge import BridgeSettings, make_server
 
-
-def test_browser_disconnect_requests_cancellation(bridge, upstream, monkeypatch):
-    from dify_console_bridge.bridge import ConsolePublishBridgeHandler
-
-    calls = []
-    original = preview._native_gateway
-
-    def gateway(handler, session, path, **kwargs):
-        calls.append(path)
-        if path.endswith("/cancel"):
-            return 200, {"status": "cancelled"}
-        return original(handler, session, path, **kwargs)
-
-    def disconnected(self, event):
-        raise BrokenPipeError("browser disconnected")
-
-    monkeypatch.setattr(preview, "_native_gateway", gateway)
-    monkeypatch.setattr(ConsolePublishBridgeHandler, "_sse", disconnected)
-    status, _, body = send(bridge)
-    assert status == 200 and body == ""
-    assert calls == ["", "/qa_test1/cancel"]
+NATIVE_OP_APP_ID = "native-operator-41-t-1"
+CONVERSATION_ID = "conv_" + "a" * 32
+QA_ID = "qa_" + "b" * 32
 
 
-def test_stop_uses_same_company_session(bridge, monkeypatch):
-    calls = []
+class _MockService:
+    """隔离模拟 login-proxy / Gateway / Dify，按端口严格分离故障域。"""
 
-    def gateway(handler, session, path, **kwargs):
-        calls.append((session.access_token, path))
-        return 200, {"status": "cancelled"}
+    def __init__(self, handler_cls: type[BaseHTTPRequestHandler]) -> None:
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    monkeypatch.setattr(preview, "_native_gateway", gateway)
-    status, _, body = send(bridge, {"task_id": "aiops_qa_test1"}, path=preview.NATIVE_CANCEL_ROUTE)
-    assert status == 200 and json.loads(body) == {"result": "success"}
-    assert calls == [(SESSION, "/qa_test1/cancel")]
-
-
-@pytest.mark.parametrize("fault", ["disabled", "forbidden-app", "bad-query", "bad-prompt", "bad-tools"])
-def test_configuration_and_app_access_fail_closed(bridge, upstream, monkeypatch, fault):
-    body = {"app_id": APP_ID, "query": "订单 2115330675982561281", "pre_prompt": "prompt", "tools": []}
-    if fault == "disabled":
-        from dify_console_bridge.bridge import ConsolePublishBridgeHandler
-
-        monkeypatch.setattr(
-            ConsolePublishBridgeHandler,
-            "_check_browser_request",
-            lambda self: (_ for _ in ()).throw(preview._Rejected(404, "disabled")),
-        )
-    if fault == "forbidden-app":
-        upstream.app_status = 403
-    if fault == "bad-query":
-        body["query"] = 42
-    if fault == "bad-prompt":
-        body["pre_prompt"] = ""
-    if fault == "bad-tools":
-        body["tools"] = "tool"
-    code, _, raw = send(bridge, body)
-    assert code in {400, 403, 404} and json.loads(raw)["message"]
-    assert not any(x["path"].startswith("/v1/") for x in upstream.calls)
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
 
 
-@pytest.mark.parametrize("code", ["CPMS_SCOPE_MISMATCH", "CHAT_ROUTE_RETRACTED", "OPERATOR_PREVIEW_UNBOUND"])
-def test_upstream_refusal_has_no_success_event(bridge, upstream, code):
-    upstream.trial_status = 403
-    upstream.trial_body = {"error": {"code": code}}
-    status, _, body = send(bridge)
-    assert status == 403 and json.loads(body)["code"] == code
-    assert "message_end" not in body
-
-
-def test_running_then_failed_does_not_deliver_report(bridge, upstream, monkeypatch):
-    monkeypatch.setattr(preview, "NATIVE_POLL_SECONDS", 0)
-    original = preview._native_gateway
-    reads = []
-
-    def gateway(handler, session, path, **kwargs):
-        if not path:
-            return original(handler, session, path, **kwargs)
-        reads.append(path)
-        return 200, {"status": "running" if len(reads) == 1 else "failed", "error_code": "NODE_FAILED"}
-
-    monkeypatch.setattr(preview, "_native_gateway", gateway)
-    code, _, body = send(bridge)
-    assert code == 200 and ": waiting" in body and "NODE_FAILED" in body
-    assert "message_end" not in body and len(reads) == 2
-
-
-def test_waiting_progress_precedes_reviewed_answer(bridge, upstream, monkeypatch):
-    monkeypatch.setattr(preview, "NATIVE_POLL_SECONDS", 0)
-    original = preview._native_gateway
-    reads = []
-
-    def gateway(handler, session, path, **kwargs):
-        if path and not reads:
-            reads.append(path)
-            return 200, {"status": "running", "progress": {"phase": "review", "elapsed_ms": 15000}}
-        return original(handler, session, path, **kwargs)
-
-    monkeypatch.setattr(preview, "_native_gateway", gateway)
-    code, headers, body = send(bridge)
-    events = [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
-    progress = next(e for e in events if "执行进度" in e.get("thought", ""))
-    answer = next(e for e in events if "本次订单事实" in e.get("answer", ""))
-    assert code == 200 and headers["X-Accel-Buffering"] == "no"
-    assert "核对回答与证据" in progress["thought"] and "15 秒" in progress["thought"]
-    assert events.index(progress) < events.index(answer)
-    assert events[events.index(answer) - 1]["id"] != progress["id"]
-    assert "执行进度" not in answer["answer"]
-
-
-@pytest.mark.parametrize(
-    "query,expected",
-    [
-        ("诊断订单 123456789012", "123456789012"),
-        ("1234", "1234"),
-        ("order ID: A-12", "A-12"),
-        ("我上一个订单是什么情况", ""),
-        ("hello", ""),
-        ("帮我找一下广州天河附近的充电站", ""),
-        ("帮我查询充电站 TEST2026-10-29 03:00:09", ""),
-        # `.`/`:` 是合同承诺的形状（#606）：旧语法复查候选会判「不支持的
-        # 字符」，收口到订单标识权威后完整抽出、不再截断或拒收。
-        ("订单 123456789012.12", "123456789012.12"),
-        ("订单 123456789012:12", "123456789012:12"),
-        ("订单号: 1234.56，订单号: 9876", None),
-        # 「订单」二字不是门槛：只写了单号的句子同样在指一张订单（2026-11-02 截图）。
-        ("帮我分析这笔单的电费2116050516255272961", "2116050516255272961"),
-        ("帮我分析这单的电费2116050516255272961", "2116050516255272961"),
-        ("分析一下2116050516255272961这笔", "2116050516255272961"),
-        ("帮我看看这笔充电的电费 2116050516255272961", "2116050516255272961"),
-        # 门限与提取共用同一组候选：日期排在单号前面时，不能把日期当成订单。
-        # （2026-11-02 评审实测：旧写法先抓 `TEST2026-10-29`。）
-        ("帮我分析站点 TEST2026-10-29 这笔单2116050516255272961", "2116050516255272961"),
-        # 英文单号紧贴中文时不能被拆成两个候选（`ORDER` 与 `-1001`）。
-        ("帮我分析这笔单的电费ORDER-1001", "ORDER-1001"),
-        ("order no: 2096164064667852801", "2096164064667852801"),
-    ],
-)
-def test_explicit_order_syntax_never_truncates(query, expected):
-    if expected is None:
-        with pytest.raises(preview._Rejected):
-            preview._native_order(query)
-    else:
-        assert preview._native_order(query) == expected
+def _closed_port_url() -> str:
+    """分配一个随即关闭的本地端口，确保任何连接尝试立刻抛 ConnectionRefusedError。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return f"http://127.0.0.1:{port}"
 
 
 @pytest.fixture
-def upstream():
-    fixture = _Upstream()
-    # 正常预览以已绑定公司会话为前置；无映射由登录边界用例独立拒绝。
-    fixture.verdict_body = {"allowed": False, "company_user_id": "B-42", "company_tenant_id": "T-1"}
-    server = _serve(fixture)
-    yield fixture
-    server.shutdown()
-    server.server_close()
-
-
-@pytest.fixture
-def bridge(upstream):
-    upstream.trial_body = {"trial_id": "qa_test1", "status": "queued", "conversation_id": "conv_" + "a" * 32}
-    upstream.trial_result_body = {
-        "trial_id": "qa_test1",
-        "status": "completed",
-        "result": {"report": {"summary": "本次订单事实\ncpms.orderDetail"}},
+def isolated_stack(tmp_path):
+    """三服务物理分端口：login-proxy、Gateway、Dify（可注入 502 或断网），验证故障域彻底隔离。"""
+    state: dict[str, Any] = {
+        "login_calls": [],
+        "gateway_calls": [],
+        "dify_calls": [],
+        "verdict_status": 200,
+        "verdict_body": {
+            "allowed": True,
+            "reason": "",
+            "business_admitted": True,
+            "company_user_id": "B-42",
+            "company_username": "ops",
+            "dify_account_id": "acc-1",
+            "company_tenant_id": "T-1",
+            "company_user_type": "5",
+        },
+        "dify_status": 502,
+        "gateway_status": 200,
+        "gateway_body": {"ok": True},
     }
-    server = make_server(
+
+    def _make_handler(bucket: str):
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self, method: str) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                call = {
+                    "method": method,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": json.loads(raw) if raw else None,
+                }
+                state[f"{bucket}_calls"].append(call)
+                if bucket == "login":
+                    status, payload = state["verdict_status"], state["verdict_body"]
+                elif bucket == "dify":
+                    status, payload = state["dify_status"], {"error": "dify_down"}
+                else:
+                    status, payload = state["gateway_status"], state["gateway_body"]
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._handle("GET")
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._handle("POST")
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        return Handler
+
+    login_srv = _MockService(_make_handler("login"))
+    gw_srv = _MockService(_make_handler("gateway"))
+    dify_srv = _MockService(_make_handler("dify"))
+    dist = tmp_path / "console-dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!doctype html><html><body>studio</body></html>", encoding="utf-8")
+
+    bridge_srv = make_server(
         BridgeSettings(
-            "127.0.0.1",
-            0,
-            upstream.base,
-            upstream.base,
-            "publish-key",
-            ORIGIN,
-            TENANT_ID,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            dify_base_url=dify_srv.base,
+            gateway_base_url=gw_srv.base,
+            publish_key=PUBLISH_KEY,
             trial_key=TRIAL_KEY,
-            login_proxy_url=upstream.base,
+            console_origin=ORIGIN,
+            workspace_id=TENANT_ID,
+            login_proxy_url=login_srv.base,
+            console_dist_dir=str(dist),
         )
     )
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield server.server_address
-    server.shutdown()
-    server.server_close()
-
-
-def send(bridge, payload=None, headers=None, path=preview.NATIVE_PREVIEW_ROUTE):
-    payload = (
-        payload
-        if payload is not None
-        else {
-            "app_id": APP_ID,
-            "query": "检查订单 2115330675982561281",
-            "pre_prompt": "CURRENT_DRAFT",
-            "tools": [],
+    threading.Thread(target=bridge_srv.serve_forever, daemon=True).start()
+    try:
+        yield {
+            "address": bridge_srv.server_address[:2],
+            "state": state,
+            "login": login_srv,
+            "gateway": gw_srv,
+            "dify": dify_srv,
+            "dist": dist,
+            "bridge_server": bridge_srv,
         }
-    )
-    connection = http.client.HTTPConnection(*bridge, timeout=5)
-    connection.request("POST", path, json.dumps(payload), dict(headers or _browser_headers()))
-    response = connection.getresponse()
-    body = response.read().decode()
-    connection.close()
-    return response.status, dict(response.headers), body
+    finally:
+        bridge_srv.shutdown()
+        bridge_srv.server_close()
+        login_srv.close()
+        gw_srv.close()
+        dify_srv.close()
 
 
-def test_original_preview_delivers_sse_without_credentials(bridge, upstream):
-    status, headers, body = send(bridge)
-    assert status == 200 and headers["Content-Type"].startswith("text/event-stream")
-    events = [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
-    assert events[-1]["event"] == "message_end"
-    assert "本次订单事实" in events[-2]["answer"]
-    assert events[0]["task_id"] == "aiops_qa_test1"
-    assert events[1]["event"] == "agent_thought" and events[1]["thought"] == ""
-    assert SESSION not in body and TRIAL_KEY not in body
-    call = next(x for x in upstream.calls if x["path"] == "/v1/dify/trial")
-    assert call["body"]["operator_preview"]["pre_prompt"] == "CURRENT_DRAFT"
-    assert call["body"]["order_no"] == ""  # 由同一模型循环选择，桥不先做语义分类。
-    assert call["headers"]["x-aiops-console-session"] == SESSION
-
-
-def test_dify_use_chat_envelope_is_accepted_without_forwarding_context(bridge, upstream):
-    http_status, _, body = send(
-        bridge,
-        {
-            "app_id": APP_ID,
-            "query": "检查订单 2115330675982561281",
-            "pre_prompt": "CURRENT_DRAFT",
-            "tools": [],
-            "response_mode": "streaming",
-            "conversation_id": "",
-            "files": [],
-            "inputs": {},
-        },
-    )
-    assert http_status == 200 and "本次订单事实" in body
-    call = next(x for x in upstream.calls if x["path"] == "/v1/dify/trial")
-    assert not {"files", "inputs", "conversation_id", "response_mode"} & call["body"].keys()
+def _send(
+    address: tuple[str, int],
+    path: str,
+    payload: dict[str, Any] | None = None,
+    headers: list[tuple[str, str]] | None = None,
+    method: str = "POST",
+) -> tuple[int, dict[str, str], str]:
+    conn = http.client.HTTPConnection(*address, timeout=5)
+    req_headers = dict(headers if headers is not None else _browser_headers(Referer=f"{ORIGIN}/aiops/studio"))
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
+    conn.request(method, path, body if method == "POST" else None, req_headers)
+    resp = conn.getresponse()
+    raw = resp.read().decode("utf-8")
+    conn.close()
+    return resp.status, {k.lower(): v for k, v in resp.getheaders()}, raw
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    "retired_path",
+    ["/__aiops/operator-preview", "/__aiops/operator-preview/cancel"],
+)
+def test_legacy_operator_preview_sse_routes_are_retired_404(isolated_stack, retired_path):
+    """ADR-0377：旧 `/__aiops/operator-preview*` 假 SSE 桥已彻底退役返回 404，不触达任何上游。"""
+    status, _, _ = _send(
+        isolated_stack["address"],
+        retired_path,
+        {"app_id": APP_ID, "query": "检查订单", "pre_prompt": "sop", "tools": []},
+    )
+    assert status == 404
+    assert isolated_stack["state"]["gateway_calls"] == []
+    assert isolated_stack["state"]["dify_calls"] == []
+
+
+@pytest.mark.parametrize("dify_mode", ["http_502", "connection_refused"])
+@pytest.mark.parametrize(
+    "payload,expected_path",
     [
-        ("files", [{}]),
-        ("inputs", {"tenant_id": "OTHER"}),
-        ("conversation_id", "other-chat"),
-        ("response_mode", "blocking"),
+        ({"action": "environments"}, "/v1/dify/management/environments"),
+        ({"action": "studio-apps"}, "/v1/dify/management/studio/apps"),
+        (
+            {"action": "studio-apps", "environment": "41", "tenant_id": "T-1"},
+            "/v1/dify/management/studio/apps",
+        ),
+        (
+            {"action": "operator-studio", "app_id": NATIVE_OP_APP_ID},
+            "/v1/dify/management/operator/studio",
+        ),
+        (
+            {"action": "operator-studio", "environment": "41", "tenant_id": "T-1"},
+            "/v1/dify/management/operator/studio",
+        ),
+        (
+            {
+                "action": "operator-studio-publish",
+                "app_id": NATIVE_OP_APP_ID,
+                "revision": 2,
+                "prompt": "原生管家 SOP",
+                "tools": ["cpms_order_detail", "cpms_order_billing"],
+            },
+            "/v1/dify/management/operator/publish",
+        ),
+        (
+            {
+                "action": "operator-preview",
+                "app_id": NATIVE_OP_APP_ID,
+                "prompt": "原生预览 SOP",
+                "tools": ["cpms_order_detail"],
+                "question": "检查订单 ORD-2026.10:01",
+                "order_no": "ORD-2026.10:01",
+                "conversation_id": CONVERSATION_ID,
+            },
+            "/v1/dify/management/operator/preview",
+        ),
+        (
+            {
+                "action": "operator-preview-result",
+                "app_id": NATIVE_OP_APP_ID,
+                "trial_id": QA_ID,
+            },
+            "/v1/dify/management/operator/preview/result",
+        ),
+        (
+            {
+                "action": "operator-preview-cancel",
+                "app_id": NATIVE_OP_APP_ID,
+                "trial_id": QA_ID,
+            },
+            "/v1/dify/management/operator/preview/cancel",
+        ),
+        (
+            {"action": "versions", "app_id": NATIVE_OP_APP_ID},
+            "/v1/dify/management/versions",
+        ),
+        (
+            {"action": "run-logs", "app_id": NATIVE_OP_APP_ID, "page": 1, "limit": 20},
+            "/v1/dify/management/run-logs",
+        ),
     ],
 )
-def test_native_preview_rejects_nonempty_unimplemented_context(bridge, upstream, field, value):
-    http_status, _, _ = send(
-        bridge,
-        {
-            "app_id": APP_ID,
-            "query": "检查订单 2115330675982561281",
-            "pre_prompt": "CURRENT_DRAFT",
-            "tools": [],
-            field: value,
-        },
-    )
-    assert http_status == 400
-    assert not any(x["path"] == "/v1/dify/trial" for x in upstream.calls)
+def test_manage_survives_dify_outage_via_login_proxy(isolated_stack, dify_mode, payload, expected_path):
+    """ADR-0377 故障域隔离锁：Dify 返回 502 或端口断连时，`/__aiops/manage` 经 login-proxy 仍 200 成功。"""
+    from dataclasses import replace
+
+    state = isolated_stack["state"]
+    handler_cls = isolated_stack["bridge_server"].RequestHandlerClass
+    orig_settings = handler_cls.settings
+    if dify_mode == "connection_refused":
+        handler_cls.settings = replace(orig_settings, dify_base_url=_closed_port_url())
+    else:
+        state["dify_status"] = 502
+    try:
+        status, _, raw = _send(isolated_stack["address"], "/__aiops/manage", payload)
+        assert status == 200, raw
+        assert json.loads(raw) == {"ok": True}
+        assert state["dify_calls"] == [], "配置 login_proxy_url 后管理动作绝不得回源 Dify API"
+        assert len(state["login_calls"]) >= 1
+        assert state["gateway_calls"][-1]["path"] == expected_path
+        assert state["gateway_calls"][-1]["headers"]["authorization"] == f"Bearer {PUBLISH_KEY}"
+        assert state["gateway_calls"][-1]["headers"]["x-aiops-console-session"] == SESSION
+    finally:
+        handler_cls.settings = orig_settings
 
 
-@pytest.mark.parametrize("fault", ["csrf", "origin", "session", "app", "tenant"])
-def test_rejects_untrusted_input_before_gateway(bridge, upstream, fault):
-    headers = dict(_browser_headers())
-    body = {"app_id": APP_ID, "query": "订单 2115330675982561281", "pre_prompt": "p", "tools": []}
-    if fault == "csrf":
-        headers["X-CSRF-Token"] = "wrong"
-    if fault == "origin":
-        headers["Origin"] = "https://evil.example"
-    if fault == "session":
-        headers.pop("Cookie")
-    if fault == "app":
-        body["app_id"] = "another"
-    if fault == "multiple":
-        body["query"] += " 2115330675982561282"
-    if fault == "tenant":
-        body["tenant_id"] = "foreign"
-    status, _, response = send(bridge, body, list(headers.items()))
-    assert 400 <= status < 500 and json.loads(response)["message"]
-    assert not any(x["path"].startswith("/v1/") for x in upstream.calls)
-
-
-def test_non_order_preview_reaches_gateway_without_fake_order(bridge, upstream):
-    status, _, body = send(
-        bridge,
-        {
-            "app_id": APP_ID,
-            "query": "帮我找一下广州天河附近的充电站",
-            "pre_prompt": "CURRENT_DRAFT",
-            "tools": [],
-        },
-    )
-    assert status == 200 and "message_end" in body
-    call = next(x for x in upstream.calls if x["path"] == "/v1/dify/trial")
-    assert call["body"]["order_no"] == ""
-    assert call["body"]["question"] == "帮我找一下广州天河附近的充电站"
-
-
-def test_missing_company_session_is_clear_and_not_retried(bridge, upstream):
-    upstream.trial_status = 403
-    upstream.trial_body = {"error": {"code": "OPERATOR_TRIAL_LOGIN_REQUIRED"}}
-    status, _, body = send(bridge)
-    assert status == 403 and "重新登录" in json.loads(body)["message"]
-    assert sum(x["path"] == "/v1/dify/trial" for x in upstream.calls) == 1
-
-
-def test_timeout_requests_cancellation(bridge, upstream, monkeypatch):
-    monkeypatch.setattr(preview, "NATIVE_TIMEOUT_SECONDS", 0)
-    calls = []
-    original = preview._native_gateway
-
-    def gateway(handler, session, path, **kwargs):
-        calls.append(path)
-        return (
-            (200, {"status": "cancelled"})
-            if path.endswith("/cancel")
-            else original(handler, session, path, **kwargs)
-        )
-
-    monkeypatch.setattr(preview, "_native_gateway", gateway)
-    _, _, body = send(bridge)
-    assert "OPERATOR_PREVIEW_TIMEOUT" in body
-    assert calls == ["", "/qa_test1/cancel"]
-
-
-def test_read_failure_cancels_and_does_not_send_success(bridge, upstream, monkeypatch):
-    upstream.trial_result_status = 403
-    upstream.trial_result_body = {"error": {"code": "OPERATOR_TRIAL_LOGIN_REQUIRED"}}
-    calls = []
-    original = preview._native_gateway
-
-    def gateway(handler, session, path, **kwargs):
-        calls.append(path)
-        return (
-            (200, {"status": "cancelled"})
-            if path.endswith("/cancel")
-            else original(handler, session, path, **kwargs)
-        )
-
-    monkeypatch.setattr(preview, "_native_gateway", gateway)
-    _, _, body = send(bridge)
-    assert "重新登录" in body and "message_end" not in body
-    assert calls[-1] == "/qa_test1/cancel"
-
-
-def test_preview_conversation_reaches_gateway_and_returns_in_sse(bridge, monkeypatch):
-    calls = []
-    conversation = "conv_" + "a" * 32
-    original = preview._native_gateway
-
-    def gateway(handler, session, path, **kwargs):
-        calls.append((path, kwargs.get("body")))
-        if path == "":
-            return 200, {"trial_id": "qa_test1", "status": "queued", "conversation_id": conversation}
-        return original(handler, session, path, **kwargs)
-
-    monkeypatch.setattr(preview, "_native_gateway", gateway)
-    status, _, body = send(
-        bridge,
-        {
-            "app_id": APP_ID,
-            "query": "那这笔单的电压呢",
-            "pre_prompt": "p",
-            "tools": [],
-            "conversation_id": conversation,
-        },
-    )
-    assert status == 200
-    assert calls[0][1]["conversation_id"] == conversation
-    assert calls[0][1]["order_no"] == ""
-    events = [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
-    assert all(event["conversation_id"] == conversation for event in events if event.get("event") != "error")
-
-
-def test_missing_conversation_is_not_a_successful_preview(bridge, upstream):
-    upstream.trial_body = {"trial_id": "qa_test1", "status": "queued"}
-    status, _, body = send(bridge)
-    assert status == 502 and "OPERATOR_PREVIEW_VERSION_MISMATCH" in body
-    assert "data:" not in body
-    assert any(x["path"].endswith("/cancel") for x in upstream.calls)
-
-
-def test_native_preview_displays_quota_failure(bridge, upstream):
-    upstream.trial_result_body = {
-        "status": "failed",
-        "error_code": "OPERATOR_MODEL_QUOTA_EXHAUSTED",
-        "error_message": "模型服务额度不足，请联系管理员补充额度后重试。",
-        "result": None,
+def test_manage_rejects_unpermitted_login_proxy_account(isolated_stack):
+    state = isolated_stack["state"]
+    state["verdict_body"] = {
+        "allowed": False,
+        "reason": "MISSING_PUBLISH_PERMISSION",
+        "business_admitted": True,
+        "company_user_id": "B-99",
+        "company_tenant_id": "-1",
+        "company_user_type": "-1",
     }
-    status, _, body = send(bridge)
-    assert status == 200
-    events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
-    error = next(event for event in events if event.get("event") == "error")
-    assert "额度不足" in error["message"]
-    assert "补充额度" in error["message"]
-    assert "message_end" not in body
+    status, _, _ = _send(isolated_stack["address"], "/__aiops/manage", {"action": "studio-apps"})
+    assert status == 403
+    assert state["gateway_calls"] == []
+    assert state["dify_calls"] == []
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        {"action": "studio-apps", "enabled": True},
+        {"action": "studio-apps", "environment": "../escape"},
+        {"action": "operator-studio", "app_id": "not-an-app"},
+        {"action": "operator-studio", "prompt": "cross-action"},
+        {
+            "action": "operator-studio-publish",
+            "app_id": NATIVE_OP_APP_ID,
+            "revision": 0,
+            "prompt": "   ",
+            "tools": [],
+        },
+        {
+            "action": "operator-studio-publish",
+            "app_id": NATIVE_OP_APP_ID,
+            "revision": 0,
+            "prompt": "x" * 16001,
+            "tools": [],
+        },
+        {
+            "action": "operator-studio-publish",
+            "app_id": NATIVE_OP_APP_ID,
+            "revision": 0,
+            "prompt": "sop",
+            "tools": ["cpms_order_detail", "cpms_order_detail"],
+        },
+        {
+            "action": "operator-studio-publish",
+            "app_id": NATIVE_OP_APP_ID,
+            "revision": -1,
+            "prompt": "sop",
+            "tools": [],
+        },
+        {
+            "action": "operator-preview",
+            "app_id": NATIVE_OP_APP_ID,
+            "prompt": "sop",
+            "tools": [],
+            "question": "q",
+            "conversation_id": "bad-conv",
+        },
+        {
+            "action": "operator-preview",
+            "app_id": NATIVE_OP_APP_ID,
+            "prompt": "sop",
+            "tools": [],
+            "question": "q",
+            "order_no": "has space",
+        },
+        {
+            "action": "operator-preview-result",
+            "app_id": NATIVE_OP_APP_ID,
+            "trial_id": "tr_" + "a" * 32,
+        },
+        {
+            "action": "operator-preview-cancel",
+            "app_id": NATIVE_OP_APP_ID,
+            "trial_id": "bad",
+        },
+        {"action": "status", "app_id": APP_ID, "prompt": "injected"},
+        {"action": "status", "app_id": APP_ID, "conversation_id": CONVERSATION_ID},
+    ],
+)
+def test_bridge_rejects_invalid_studio_and_preview_payloads_before_gateway(isolated_stack, bad_payload):
+    status, _, _ = _send(isolated_stack["address"], "/__aiops/manage", bad_payload)
+    assert status == 400
+    assert isolated_stack["state"]["gateway_calls"] == []
+
+
+def test_aiops_studio_page_serves_spa_and_redirects_unauthenticated(isolated_stack):
+    st_anon, hdr_anon, _ = _send(
+        isolated_stack["address"], "/aiops/studio", payload=None, headers=[], method="GET"
+    )
+    assert st_anon == 307
+    assert hdr_anon["location"] == "/signin?redirect=%2Faiops%2Fstudio"
+
+    st_ok, hdr_ok, body_ok = _send(
+        isolated_stack["address"],
+        "/aiops/studio",
+        payload=None,
+        headers=[("Cookie", f"access_token={SESSION}; csrf_token={CSRF}")],
+        method="GET",
+    )
+    assert st_ok == 200
+    assert "studio" in body_ok
+    assert hdr_ok["x-frame-options"] == "DENY"
+    assert isolated_stack["state"]["dify_calls"] == []

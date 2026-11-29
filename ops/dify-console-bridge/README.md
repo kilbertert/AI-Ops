@@ -5,12 +5,12 @@
 受限Dify服务API入口、正式用途及合并制品安装与恢复见[操作手册](../../docs/agents/shared-dify-https-fallback.md)。
 它不提供控制台或内部管理服务；是否已部署以交付回执为准。
 
-**这是什么**：为 Dify 控制台提供同源 `/__aiops/*` HTTP 管理桥服务（`manage`/`operator-preview`/`knowledge-open`/`knowledge-sync`）及 `/aiops/*` 独立管理台静态托管（`services/aiops-console/`，ADR-0368）。旧 `/__aiops/{publish,retract,restore,versions,trial,trial/result}` 路由与网关旧 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 已按 **ADR-0375** 退役，统一收敛至 `/__aiops/manage` → `/v1/dify/management/*`。编排页内嵌扩展组件位于 [`deploy/dify-36/web-patches/`](../../deploy/dify-36/web-patches/README.md)，不再使用 Nginx `sub_filter` 运行时 JS 注入（ADR-0366）。
+**这是什么**：为控制台与独立工作台提供同源 `/__aiops/*` HTTP 管理桥服务（`manage`/`knowledge-open`/`knowledge-sync`）及 `/aiops/*` 独立管理台静态托管（`services/aiops-console/`，ADR-0368 / ADR-0377）。旧 `/__aiops/{publish,retract,restore,versions,trial,trial/result}` 路由与网关旧 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 已按 **ADR-0375** 退役；旧 `/__aiops/operator-preview*` 假 SSE 桥与 `/v1/dify/trial*` 已按 **ADR-0377** 退役，受控管理、原生管家发版与 JSON 轮询预览统一收敛至 `/__aiops/manage` → `/v1/dify/management/*`，且 `/__aiops/manage` 在标准 `login-proxy` 模式下不再依赖 Dify API 容器鉴权。编排页内嵌扩展组件位于 [`deploy/dify-36/web-patches/`](../../deploy/dify-36/web-patches/README.md)，不再使用 Nginx `sub_filter` 运行时 JS 注入（ADR-0366）。
 
-决定的论证在 **ADR-0021**、**ADR-0338**、**ADR-0366 ~ 0369** 与 **ADR-0375**；后端桥独立位于 `services/dify-console-bridge/dify_console_bridge/`。
+决定的论证在 **ADR-0021**、**ADR-0338**、**ADR-0366 ~ 0369**、**ADR-0375** 与 **ADR-0377**；后端桥独立位于 `services/dify-console-bridge/dify_console_bridge/`。
 本目录主要保留**边缘 Nginx 配置与服务 API 回退资产**。
 
-管家原生预览与受管发布条已直编进 `deploy/dify-36/web-patches/`（无需 Nginx 注入 JS）。更新后的 Python 桥及 `/__aiops/operator-preview` 路由需与前端镜像保持兼容；其 SSE 禁止代理缓冲，200秒代理超时覆盖180秒预览上限。详见[原生预览手册](../../docs/agents/operator-cpms/native-preview.md)。
+管家编排、工具配置、直连发版、原生预览与运行日志已按 **ADR-0377** 整体迁入 `/aiops/*` 独立工作台（`/aiops/studio`），通过 `/__aiops/manage` 完成全闭环。
 
 ## 现行部署与回滚（ACR OCI）
 
@@ -82,7 +82,7 @@ AIOPS_CONSOLE_BRIDGE_LOGIN_PROXY_URL=http://127.0.0.1:10119
 | **配了，代理查不通** | **拒**（fail-closed） | **拒**（共享HTTP入口不能确认环境，不回落默认Gateway） |
 
 共享HTTP入口依ADR0276统一拒绝代理不可达，避免无法确认环境时使用默认Gateway。
-旧 `/__aiops/{publish,retract,restore,versions,trial,trial/result}` 及网关 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 已于 ADR-0375 退役，所有受管发布、版本回滚、撤回与客户端预览均通过 `/__aiops/manage` 转发至 `/v1/dify/management/*`（管家预览 `/__aiops/operator-preview` 保留至 P2 迁移独立工作台）。
+旧 `/__aiops/{publish,retract,restore,versions,trial,trial/result}` 及网关 `/v1/dify/{publish,retract,restore,versions}`、`/v1/operator/publish` 已于 ADR-0375 退役；旧 `/__aiops/operator-preview*` 假 SSE 桥与 `/v1/dify/trial*` 已于 ADR-0377 退役，所有受管发布、版本回滚、撤回、客户端预览与原生管家工作台/预览均通过 `/__aiops/manage` 转发至 `/v1/dify/management/*`。
 
 ## 失败的方向
 

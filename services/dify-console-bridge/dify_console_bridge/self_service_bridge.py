@@ -11,10 +11,13 @@ from . import bridge
 _CAPABILITIES = frozenset({"consumer", "order", "offline"})
 _ALLOWED_ROLES = frozenset({"owner", "admin", "editor"})
 
-_APP_ID = re.compile(r"[a-f0-9-]{36}")
+_APP_ID = re.compile(r"(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})")
 _TASK_ID = re.compile(r"task_[0-9a-f]{32}")
 _PLAN_ID = re.compile(r"plan_[0-9a-f]{32}")
 _TRIAL_ID = re.compile(r"tr_[a-f0-9]{32}")
+_QA_ID = re.compile(r"qa_[A-Za-z0-9_-]{1,64}")
+_CONV_ID = re.compile(r"conv_[a-f0-9]{32}")
+_TOOL_NAME = re.compile(r"[a-z0-9_]{1,64}")
 _ENV_ID = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?")
 _ENV_PLAN_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}[a-z0-9]|[a-z0-9]")
 _TENANT_REF = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -93,6 +96,9 @@ _ALLOWED_PAYLOAD_KEYS = (
             "run_id",
             "wizard_action",
             "wizard_payload",
+            "prompt",
+            "tools",
+            "conversation_id",
         }
     )
     | _ENV_TASK_ONLY_KEYS
@@ -143,7 +149,26 @@ _ACTION_ROUTES: dict[str, tuple[str, str]] = {
     "knowledge-access": ("POST", "/knowledge/access"),
     "run-logs": ("POST", "/run-logs"),
     "run-log": ("POST", "/run-logs/detail"),
+    "studio-apps": ("POST", "/studio/apps"),
+    "operator-studio": ("POST", "/operator/studio"),
+    "operator-studio-publish": ("POST", "/operator/publish"),
+    "operator-preview": ("POST", "/operator/preview"),
+    "operator-preview-result": ("POST", "/operator/preview/result"),
+    "operator-preview-cancel": ("POST", "/operator/preview/cancel"),
 }
+
+_DIRECTORY_ACTIONS = frozenset(
+    {
+        "environments",
+        "environment-update",
+        "environment-drafts",
+        "environment-overview",
+        "environment-plan",
+        "environment-task",
+        "environment-wizard",
+        "environment-draft-save",
+    }
+)
 
 _APP_SCOPED_ACTIONS = frozenset(
     {
@@ -159,6 +184,10 @@ _APP_SCOPED_ACTIONS = frozenset(
         "knowledge-access",
         "run-logs",
         "run-log",
+        "operator-studio-publish",
+        "operator-preview",
+        "operator-preview-result",
+        "operator-preview-cancel",
     }
 )
 
@@ -174,7 +203,12 @@ def _pos_int(value: object) -> bool:
 
 
 def _verify_browser_session(handler):
-    """核验浏览器同源头、JSON 内容类型、Dify 控制台会话及管理角色。"""
+    """核验浏览器同源头、JSON 内容类型、会话与管理权限（ADR-0377）。
+
+    标准部署配置了 ``login_proxy_url`` 时，直接经 ``login-proxy /__aiops/publish/check``
+    核验会话与公司管理权，彻底解除对 Dify API 容器的鉴权强依赖；
+    仅未配置 ``login_proxy_url`` 的历史独立模式回退查 Dify ``workspaces/current/summary``。
+    """
     rejected = bridge._Rejected
     origin = bridge.normalize_origin(handler._single_header("Origin"))
     referer = handler._single_header("Referer") or ""
@@ -193,6 +227,27 @@ def _verify_browser_session(handler):
     content_type = handler._single_header("Content-Type") or ""
     if content_type.split(";", 1)[0].lower() != "application/json":
         raise rejected(415, "请求必须是application/json")
+    if handler.settings.login_proxy_url:
+        verdict = getattr(handler, "_verified_login_identity", None)
+        if not isinstance(verdict, dict):
+            http_status, verdict = bridge._request(
+                handler.settings.login_proxy_url + "/__aiops/publish/check",
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                body={"session": session.access_token},
+                timeout=handler.settings.timeout,
+            )
+            if http_status != 200 or not isinstance(verdict, dict) or not verdict.get("company_user_id"):
+                raise rejected(401, "环境登录已失效，请重新登录")
+            handler._verified_login_identity = verdict
+        allowed = verdict.get("allowed") is True
+        directory_recovery = (
+            verdict.get("business_admitted") is False
+            and str(verdict.get("company_user_type") or "") == bridge.PLATFORM_USER_TYPE
+        )
+        if not allowed and not directory_recovery:
+            raise rejected(403, "当前账号没有智能体管理权限")
+        return session
     http_status, summary = bridge._request(
         handler.settings.dify_base_url + "/console/api/workspaces/current/summary",
         headers=session.dify_headers(),
@@ -405,6 +460,86 @@ def _validate_trial(action: str, payload: dict, settings, rejected) -> None:
         raise rejected(400, "无效预览")
 
 
+def _validate_studio_apps(payload: dict, rejected) -> None:
+    if set(payload) - {"environment", "tenant_id"}:
+        raise rejected(400, "无效工作台目录参数")
+    env = payload.get("environment")
+    if env is not None and (not isinstance(env, str) or (env and not _matches(_ENV_ID, env))):
+        raise rejected(400, "无效环境标识")
+    tenant = payload.get("tenant_id")
+    if tenant is not None and (not isinstance(tenant, str) or (tenant and not _matches(_TENANT_REF, tenant))):
+        raise rejected(400, "无效租户标识")
+
+
+def _validate_operator_studio(payload: dict, rejected) -> None:
+    if set(payload) - {"app_id", "environment", "tenant_id"}:
+        raise rejected(400, "无效管家工作台参数")
+    app_id = payload.get("app_id")
+    if app_id is not None and (not isinstance(app_id, str) or (app_id and not _matches(_APP_ID, app_id))):
+        raise rejected(400, "无效应用")
+    env = payload.get("environment")
+    if env is not None and (not isinstance(env, str) or (env and not _matches(_ENV_ID, env))):
+        raise rejected(400, "无效环境标识")
+    tenant = payload.get("tenant_id")
+    if tenant is not None and (not isinstance(tenant, str) or (tenant and not _matches(_TENANT_REF, tenant))):
+        raise rejected(400, "无效租户标识")
+
+
+def _is_valid_tool_list(tools: object) -> bool:
+    return (
+        isinstance(tools, list)
+        and len(tools) <= 64
+        and all(_matches(_TOOL_NAME, item) for item in tools)
+        and len(set(tools)) == len(tools)
+    )
+
+
+def _validate_operator_studio_publish(payload: dict, rejected) -> None:
+    if set(payload) != {"app_id", "revision", "prompt", "tools"}:
+        raise rejected(400, "无效管家发布参数")
+    if not _matches(_APP_ID, payload.get("app_id")):
+        raise rejected(400, "无效应用")
+    revision = payload.get("revision")
+    if type(revision) is not int or revision < 0:
+        raise rejected(400, "无效路由版本")
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000:
+        raise rejected(400, "请填写有效系统提示词（不超过16000字）")
+    if not _is_valid_tool_list(payload.get("tools")):
+        raise rejected(400, "无效工具白名单")
+
+
+def _validate_operator_preview(action: str, payload: dict, rejected) -> None:
+    if action == "operator-preview":
+        required = {"app_id", "prompt", "tools", "question"}
+        allowed = required | {"order_no", "conversation_id"}
+        if not required <= set(payload) or set(payload) - allowed:
+            raise rejected(400, "无效管家预览参数")
+        if not _matches(_APP_ID, payload.get("app_id")):
+            raise rejected(400, "无效应用")
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000:
+            raise rejected(400, "请填写有效系统提示词（不超过16000字）")
+        if not _is_valid_tool_list(payload.get("tools")):
+            raise rejected(400, "无效工具白名单")
+        question = payload.get("question")
+        if not isinstance(question, str) or not question.strip() or len(question) > 4000:
+            raise rejected(400, "请填写预览问题")
+        raw_order = payload.get("order_no", "")
+        if not isinstance(raw_order, str) or (raw_order and not is_order_identifier(raw_order)):
+            raise rejected(400, "无效订单号")
+        conv = payload.get("conversation_id")
+        if conv is not None and conv != "" and not _matches(_CONV_ID, conv):
+            raise rejected(400, "无效会话编号")
+        return
+    if set(payload) != {"app_id", "trial_id"}:
+        raise rejected(400, "无效管家预览参数")
+    if not _matches(_APP_ID, payload.get("app_id")):
+        raise rejected(400, "无效应用")
+    if not _matches(_QA_ID, payload.get("trial_id")):
+        raise rejected(400, "无效预览编号")
+
+
 def _validate_payload(action: str, payload: dict, settings, rejected) -> None:
     """按固定动作契约逐字段校验形状，并拦截不属于本动作的跨动作字段。"""
     if action == "environment-task":
@@ -430,9 +565,26 @@ def _validate_payload(action: str, payload: dict, settings, rejected) -> None:
     elif "registry_revision" in payload:
         raise rejected(400, "无效参数")
 
+    if action == "studio-apps":
+        _validate_studio_apps(payload, rejected)
+    elif action == "operator-studio":
+        _validate_operator_studio(payload, rejected)
+    elif action == "operator-studio-publish":
+        _validate_operator_studio_publish(payload, rejected)
+    elif action.startswith("operator-preview"):
+        _validate_operator_preview(action, payload, rejected)
+
+    if action not in {"operator-studio-publish", "operator-preview"} and set(payload) & {"prompt", "tools"}:
+        raise rejected(400, "无效参数")
+    if action != "operator-preview" and "conversation_id" in payload:
+        raise rejected(400, "无效参数")
+
     if action == "environment-update":
         _validate_environment_update(payload, rejected)
-    elif action not in {"environment-plan", "environment-task"} and set(payload) & {"environment", "enabled"}:
+    elif (
+        action not in {"environment-plan", "environment-task", "studio-apps", "operator-studio"}
+        and set(payload) & {"environment", "enabled"}
+    ) or (action in {"studio-apps", "operator-studio"} and "enabled" in payload):
         raise rejected(400, "无效参数")
 
     if action in {"run-logs", "run-log"}:
@@ -449,17 +601,22 @@ def _validate_payload(action: str, payload: dict, settings, rejected) -> None:
             or not _matches(_KB_ID, payload["knowledge_base_id"])
         ):
             raise rejected(400, "无效知识授权参数")
+    elif action.startswith("operator-preview"):
+        if set(payload) & {"knowledge_base_id", "allowed"}:
+            raise rejected(400, "无效参数")
     elif set(payload) & {"question", "order_no", "trial_id", "knowledge_base_id", "allowed"}:
         raise rejected(400, "无效参数")
 
 
 def _verify_app_access(handler, session, app_id: object) -> None:
-    """确认当前 Dify 工作区能读取目标 app（防止跨工作区越权管理）。"""
+    """校验应用标识形状；独立模式无 ``login_proxy_url`` 且非 ``native-*`` 时核对 Dify 工作区应用访问权。"""
     rejected = bridge._Rejected
     if not _matches(_APP_ID, app_id):
         raise rejected(400, "无效应用")
+    if handler.settings.login_proxy_url or str(app_id).startswith("native-"):
+        return
     code, app = bridge._request(
-        handler.settings.dify_base_url + "/console/api/apps/" + app_id,
+        handler.settings.dify_base_url + "/console/api/apps/" + str(app_id),
         headers=session.dify_headers(),
         timeout=15,
     )
@@ -526,8 +683,19 @@ def handle(handler):
     method, path = _resolve_action_route(action, payload, bridge._Rejected)
     _validate_payload(action, payload, handler.settings, bridge._Rejected)
 
+    verdict = getattr(handler, "_verified_login_identity", None)
+    if (
+        handler.settings.login_proxy_url
+        and isinstance(verdict, dict)
+        and verdict.get("business_admitted") is False
+        and action not in _DIRECTORY_ACTIONS
+    ):
+        raise bridge._Rejected(403, "当前环境未开通或已停用，仅允许环境目录管理")
+
     if action in _APP_SCOPED_ACTIONS:
         _verify_app_access(handler, session, payload.get("app_id", ""))
+    elif action == "operator-studio" and payload.get("app_id"):
+        _verify_app_access(handler, session, payload["app_id"])
 
     key = handler.settings.trial_key if action.startswith("trial") else handler.settings.publish_key
     req_timeout = 180 if path == "/environment-wizard" else 30

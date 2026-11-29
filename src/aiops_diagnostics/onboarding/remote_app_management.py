@@ -21,6 +21,7 @@ from typing import Any
 
 import yaml
 
+from aiops_diagnostics.common.private_files import write_private_text
 from aiops_diagnostics.consumer import consumer_documents, consumer_publication
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants, audience, require_owned
 from aiops_diagnostics.dify import (
@@ -133,6 +134,167 @@ def _remote_owned_libraries(
 ) -> list[dict[str, Any]]:
     rows = _list_remote_kb_rows(context, tenant_id, environment)
     return audience(rows, granted_ids)
+
+
+def remote_app_summary(service: Any, row: dict[str, Any]) -> dict[str, Any]:
+    """为双端工作台目录读取远端节点受管应用摘要；远端暂不可达时平稳降级而非阻断全表。"""
+    env = str(row["environment"])
+    tenant_id = str(row["tenant_id"])
+    app_id = str(row["app_id"])
+    entry = str(row["entry"])
+    env_name, tenant_name = auth.environment_display(service.context, env, tenant_id)
+    published = False
+    version_no: int | None = None
+    route_revision = 0
+    model = ""
+    channel = "pending"
+    channel_note = ""
+    try:
+        state = _check_remote_outcome(
+            run_remote_app_command(
+                service.context,
+                env,
+                "app-state",
+                {"environment": env, "tenant_id": tenant_id, "app_id": app_id, "entry": entry},
+            )
+        )
+        route = state.get("route") or {}
+        published = bool(route and route.get("state") == "active" and route.get("app_id") == app_id)
+        version_no = int(route["agent_version_no"]) if route and route.get("app_id") == app_id else None
+        route_revision = int(route["revision"]) if route else 0
+        channel = "connected" if state.get("channel_observed") else "pending"
+        if entry == "operator":
+            template = state.get("operator_manifest_template") or {}
+            if isinstance(template, dict):
+                model = str((template.get("model") or {}).get("model_key") or "")
+        elif not state.get("channel_observed") and published:
+            channel_note = "已发布 · 尚未观察到线上流量（可随时对话验证）"
+    except (auth.SetupRefused, SetupConflict):
+        channel = "pending"
+        channel_note = "远端节点状态暂时不可达"
+    return {
+        "app_id": app_id,
+        "environment": env,
+        "environment_name": env_name,
+        "tenant_id": tenant_id,
+        "tenant_name": tenant_name,
+        "entry": entry,
+        "agent_name": str(row.get("agent_name") or ""),
+        "published": published,
+        "version_no": version_no,
+        "route_revision": route_revision,
+        "remote_managed": True,
+        "model": model,
+        "workspace_id": str(row.get("workspace_id") or ""),
+        "native_managed": app_id.startswith("native-"),
+        "channel": channel,
+        "channel_note": channel_note,
+    }
+
+
+def remote_publish_operator_studio(
+    service: Any,
+    caller: Any,
+    row: dict[str, Any],
+    revision: int,
+    prompt: str,
+    tools: list[str],
+) -> dict[str, Any]:
+    """零 Dify 远端原生管家直连发版：在控制面编译冻结 ``node_manifest`` 后原子写入客户机（ADR-0377）。"""
+    env = str(row["environment"])
+    tenant_id = str(row["tenant_id"])
+    app_id = str(row["app_id"])
+    workspace_id = str(row.get("workspace_id") or "")
+
+    state = _check_remote_outcome(
+        run_remote_app_command(
+            service.context,
+            env,
+            "app-state",
+            {"environment": env, "tenant_id": tenant_id, "app_id": app_id, "entry": "operator"},
+        )
+    )
+    route = state.get("route") or {}
+    current_rev = int(route["revision"]) if route else 0
+    if current_rev != revision:
+        raise SetupConflict("SETUP_ROUTE_CHANGED")
+
+    template = state.get("operator_manifest_template")
+    if not isinstance(template, dict) or not template:
+        raise auth.SetupRefused("SETUP_EXECUTOR_UNAVAILABLE")
+
+    with tempfile.TemporaryDirectory(prefix="aiops-remote-manifest-") as tmp:
+        tpl_file = write_private_text(
+            Path(tmp) / "operator-manifest.json",
+            json.dumps(template, ensure_ascii=False),
+        )
+        target = node_publication.NodeTarget(
+            app_id=app_id,
+            tenant_id=tenant_id,
+            environment=env,
+            entry="operator",
+            config_file=f"/etc/aiops-access-{env}/runtime/agent-runs.json",
+            manifest_file=str(tpl_file),
+        )
+        try:
+            manifest_text = node_publication.compile_native_operator_manifest(target, prompt, tools)
+        except ValueError as exc:
+            raise auth.SetupRefused(str(exc)) from exc
+
+    model_key = str((template.get("model") or {}).get("model_key") or "deepseek-v4-1-flash-261017")
+    agent_config = {
+        "agent_type": "operations",
+        "prompt": prompt.strip()[:8000],
+        "knowledge_base_ids": [],
+        "model": model_key,
+        "output_contract": "diagnosis-v1",
+        "opening_questions": [],
+        "quick_commands": [],
+        "opening_statement": "",
+        "suggested_questions": [],
+        "allowed_tools": [],
+    }
+    outcome = _check_remote_outcome(
+        run_remote_app_command(
+            service.context,
+            env,
+            "app-publish",
+            {
+                "environment": env,
+                "tenant_id": tenant_id,
+                "app_id": app_id,
+                "workspace_id": workspace_id,
+                "entry": "operator",
+                "agent_name": row.get("agent_name") or f"operator-{env}",
+                "expected_revision": revision,
+                "actor": caller.user_id,
+                "snapshot": {"node_manifest": manifest_text},
+                "workflow_id": "",
+                "agent_config": agent_config,
+                "targets_json": "{}",
+            },
+        )
+    )
+    service.context.store.record_publish_audit(
+        app_id=app_id,
+        action="published",
+        reason_code="",
+        tenant_id=tenant_id,
+        business_entry="operator",
+        agent_name=row.get("agent_name") or f"operator-{env}",
+        company_user_id=caller.user_id,
+        company_username="",
+        dify_account_id="",
+        version_no=int(outcome["version_no"]),
+    )
+    return {
+        "app_id": app_id,
+        "version_no": int(outcome["version_no"]),
+        "route_revision": int(outcome["revision"]),
+        "published": True,
+        "published_prompt": prompt,
+        "published_tools": list(tools),
+    }
 
 
 def remote_status(service: Any, caller: Any, row: dict[str, Any]) -> dict[str, Any]:

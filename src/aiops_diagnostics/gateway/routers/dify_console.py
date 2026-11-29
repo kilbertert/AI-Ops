@@ -1,36 +1,33 @@
-"""Dify 外部知识检索、工作区解析与草稿试运行路由。"""
+"""Dify 外部知识检索、工作区解析与受管客户端草稿试运行路由（ADR-0375 / ADR-0377）。
+
+旧 ``/v1/dify/trial``、``/v1/dify/trial/{trial_id}``、``/v1/dify/trial/{trial_id}/cancel``
+已按 ADR-0377 退役；管家预览迁入 ``/v1/dify/management/operator/preview*``，
+客户端客服预览继续使用 ``/v1/dify/management/trial*``。
+"""
 
 from __future__ import annotations
 
 import contextlib
-from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import Depends, FastAPI, Header, Request, status
+from fastapi import Depends, FastAPI, Request, status
 
 from aiops_diagnostics.consumer import consumer_intent, consumer_trial
 from aiops_diagnostics.dify import (
     DIFY_KNOWLEDGE_LIST_PATH,
     DIFY_RETRIEVAL_PATH,
     DIFY_WORKSPACE_UNRESOLVED,
-    DifyDslSource,
     DifyIdentity,
     DifyRequestError,
     DifyWorkspaceError,
-    SelfServiceStore,
-    TrialInitiator,
-    TrialRefused,
     dify_records,
     parse_dify_retrieval_request,
 )
-from aiops_diagnostics.execution import chat_execution, node_publication
 from aiops_diagnostics.gateway.dependencies import GatewayDeps, request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.schemas import (
-    DifyTrialRequest,
     ManagedTrialRequest,
     ManagedTrialResultRequest,
-    OperatorTrialCancelRequest,
 )
 from aiops_diagnostics.identity.scope_context import ScopeContext
 from aiops_diagnostics.knowledge import knowledge_delegation
@@ -38,102 +35,7 @@ from aiops_diagnostics.knowledge.knowledge_retrieval import (
     KnowledgeSearchUnavailable,
     normalize_search_response,
 )
-from aiops_diagnostics.onboarding import candidate_knowledge, self_service_config, self_service_identity
-from aiops_diagnostics.operator import operator_cpms
-
-
-def _start_operator_preview_trial(
-    context: Any,
-    api: Any,
-    payload: DifyTrialRequest,
-    request: Request,
-    target: Any,
-    language: str,
-) -> dict[str, Any]:
-    """启动受管管家草稿试运行（由 Dify 控制台原生预览发起）。"""
-    session = request.headers.get("X-AIOps-Console-Session", "")
-
-    def console_operator_identity():
-        return api.authenticated_operator_console(context, session)
-
-    caller, bearer = console_operator_identity()
-    managed = (
-        SelfServiceStore(context.settings.database_file).app(payload.app_id)
-        if context.settings.operator_profiles_file
-        else None
-    )
-    if managed:
-        if not api._tenant_in_scope(managed["tenant_id"], caller.effective_tenant_id):
-            raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
-        binding = chat_execution.trial_binding(context.settings, payload.app_id)
-    else:
-        binding = chat_execution.select_binding(
-            context.settings, caller, scenario=operator_cpms.SCENARIO, entry="operator"
-        )
-    if binding is None or binding.app_id != payload.app_id:
-        raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
-    workspace = api._workspace_for_tenant(context, caller.effective_tenant_id)
-    source = DifyDslSource(
-        context.settings.dify_console_base_url,
-        payload.app_id,
-        context.settings.dify_console_api_key,
-        workspace,
-    )
-    try:
-        manifest = node_publication.candidate(
-            source,
-            target,
-            **(
-                {"operator_preview": payload.operator_preview.model_dump()}
-                if payload.operator_preview is not None
-                else {}
-            ),
-        )
-    except ValueError as exc:
-        raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
-
-    def current_console_scope():
-        current, token = console_operator_identity()
-        if token != bearer:
-            raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_LOGIN_CHANGED")
-        return current
-
-    previous = (
-        api._resolve_conversation(
-            context, caller, SimpleNamespace(platform="operator"), payload.conversation_id
-        )
-        if payload.conversation_id
-        else None
-    )
-    conversation = api._operator_conversation(context, caller, binding, previous, trial=True)
-    turn_no = api._begin_conversation_turn(context, caller, conversation, "qa", payload.question)
-    try:
-        qa = context.runtime.start_operator_cpms(
-            context.operator_cpms,
-            caller,
-            binding,
-            payload.order_no,
-            payload.question,
-            bearer=bearer,
-            authorize=current_console_scope,
-            base=target.cpms_base_url,
-            proxy=target.proxy_base_url,
-            conversation_turn=(
-                conversation["conversation_id"],
-                caller.scope_fingerprint,
-                turn_no,
-            ),
-            language=language,
-            trial_manifest=manifest,
-        )
-    except Exception:
-        api._release_conversation_turn(context, conversation, turn_no)
-        raise
-    return {
-        "trial_id": qa["qa_id"],
-        "status": qa["status"],
-        "conversation_id": conversation["conversation_id"],
-    }
+from aiops_diagnostics.onboarding import candidate_knowledge, self_service_identity
 
 
 def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
@@ -419,138 +321,3 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         caller, _trial = managed_trial_result(payload, request)
         result = context.runtime.cancel_trial(caller, payload.trial_id)
         return {"trial_id": payload.trial_id, "status": result["status"]}
-
-    @app.post("/v1/dify/trial", status_code=status.HTTP_202_ACCEPTED)
-    def dify_trial(
-        payload: DifyTrialRequest,
-        request: Request,
-        _: None = Depends(deps.dify_trial_credential),  # noqa: B008
-        initiator: Annotated[str | None, Header(alias="X-AIOps-Initiator")] = None,
-        initiator_tenant: Annotated[str | None, Header(alias="X-AIOps-Initiator-Tenant")] = None,
-        initiator_type: Annotated[str | None, Header(alias="X-AIOps-Initiator-Type")] = None,
-        initiator_name: Annotated[str | None, Header(alias="X-AIOps-Initiator-Name")] = None,
-        language: str = Depends(request_language),  # noqa: B008
-    ) -> dict[str, Any]:
-        """在受控范围内试运行草稿，不产生正式版本、不修改生产路由。"""
-        if payload.app_id:
-            bound = self_service_config.app_binding(context.settings, payload.app_id)
-            target = node_publication.target_for(context.settings, bound) if bound is not None else None
-            if target is not None and target.entry == "operator":
-                return _start_operator_preview_trial(context, api, payload, request, target, language)
-        if payload.operator_preview is not None or payload.conversation_id is not None:
-            raise StandardAPIError(403, "OPERATOR_PREVIEW_UNBOUND", "operator preview target not registered")
-        if not payload.order_no:
-            raise StandardAPIError(400, "TRIAL_ORDER_REQUIRED", "this trial requires an order")
-        trial_initiator = TrialInitiator.from_headers(
-            initiator, initiator_tenant, initiator_type, initiator_name
-        )
-        run_context = api._trial_run_context(context, trial_initiator)
-        api._require_visible_order(context, run_context, payload.order_no)
-        try:
-            draft = api._workflow_trial_draft(
-                context, payload.app_id, run_context, payload.question, payload.order_no
-            )
-        except TrialRefused as exc:
-            raise StandardAPIError(400, "TRIAL_DRAFT_REJECTED", str(exc)) from exc
-        try:
-            trial = context.runtime.start_trial(
-                (initiator or "").strip() or "unknown",
-                payload.order_no,
-                draft,
-                language,
-                trial_initiator=trial_initiator,
-            )
-        except (ValueError, RuntimeError) as exc:
-            raise api._runtime_unavailable("TRIAL_UNAVAILABLE", "trial unavailable", exc) from exc
-        if trial is None:
-            raise StandardAPIError(
-                status.HTTP_429_TOO_MANY_REQUESTS,
-                "TRIAL_BUSY",
-                "another trial is already running",
-                retryable=True,
-            )
-        return {"trial_id": trial["diagnosis_id"], "status": trial["status"]}
-
-    @app.post("/v1/dify/trial/{trial_id}/cancel")
-    def cancel_operator_trial(
-        trial_id: str,
-        payload: OperatorTrialCancelRequest,
-        request: Request,
-        _: None = Depends(deps.dify_trial_credential),  # noqa: B008
-    ) -> dict[str, Any]:
-        caller, _bearer = api.authenticated_operator_console(
-            context, request.headers.get("X-AIOps-Console-Session", "")
-        )
-        run = context.agent_run_store.by_qa(trial_id)
-        task = context.operator_cpms.tasks.get(run.run_id) if run else None
-        binding = (
-            task.binding
-            if task
-            else (chat_execution.binding_for_key(context.settings, run.chat_binding) if run else None)
-        )
-        if (
-            run is None
-            or run.scope_fingerprint != caller.scope_fingerprint
-            or binding is None
-            or binding.app_id != payload.app_id
-            or not ((task and task.trial) or (run.snapshot or {}).get("trial"))
-        ):
-            raise StandardAPIError(404, "TRIAL_NOT_FOUND", "trial not found")
-        qa = context.runtime.cancel_assistant_qa(caller, trial_id)
-        context.operator_cpms.progress(caller, trial_id, qa)
-        return {"trial_id": trial_id, "status": qa["status"]}
-
-    @app.get("/v1/dify/trial/{trial_id}")
-    def get_dify_trial(
-        trial_id: str,
-        request: Request,
-        _: None = Depends(deps.dify_trial_credential),  # noqa: B008
-        initiator: Annotated[str | None, Header(alias="X-AIOps-Initiator")] = None,
-        initiator_tenant: Annotated[str | None, Header(alias="X-AIOps-Initiator-Tenant")] = None,
-        initiator_type: Annotated[str | None, Header(alias="X-AIOps-Initiator-Type")] = None,
-        initiator_name: Annotated[str | None, Header(alias="X-AIOps-Initiator-Name")] = None,
-        language: str = Depends(request_language),  # noqa: B008
-    ) -> dict[str, Any]:
-        """读取试运行状态与结果（支持管家 qa_ 试运行与工作流 tr_ 试运行）。"""
-        if trial_id.startswith("qa_"):
-            caller, bearer = api.authenticated_operator_console(
-                context, request.headers.get("X-AIOps-Console-Session", "")
-            )
-            qa = context.store.get_assistant_question(trial_id, caller.scope_fingerprint)
-            if qa is None or not str(qa.get("internal_run_id", "")).startswith(operator_cpms.PREFIX):
-                raise StandardAPIError(404, "TRIAL_NOT_FOUND", "trial not found")
-            progress = context.operator_cpms.progress(caller, trial_id, qa)
-            result = None
-            if qa["status"] == "completed":
-                rendered = context.operator_cpms.authorize_readback(caller, trial_id, bearer)
-                result = {"report": {"summary": rendered["blocks"][0]["text"]}}
-            return {
-                "trial_id": trial_id,
-                "status": qa["status"],
-                "result": result,
-                "error_code": qa.get("error_code"),
-                "progress": progress,
-                "error_message": api._qa_user_message(language, qa.get("error_code"))
-                if qa.get("error_code")
-                else None,
-            }
-        trial_initiator = TrialInitiator.from_headers(
-            initiator, initiator_tenant, initiator_type, initiator_name
-        )
-        caller = api._trial_run_context(context, trial_initiator)
-        trial = context.runtime.get_trial(caller, trial_id)
-        if trial is None:
-            raise StandardAPIError(status.HTTP_404_NOT_FOUND, "TRIAL_NOT_FOUND", "trial not found")
-        body: dict[str, Any] = {
-            "trial_id": trial["diagnosis_id"],
-            "status": trial["status"],
-            "order_no": trial.get("order_no", ""),
-        }
-        result = trial.get("result")
-        if isinstance(result, dict):
-            api._require_workflow_trial_result(context, caller, trial)
-            body["result"] = result
-        if trial.get("error_code"):
-            body["error_code"] = trial["error_code"]
-            body["error_message"] = consumer_intent.trial_message(trial["error_code"], language)
-        return body

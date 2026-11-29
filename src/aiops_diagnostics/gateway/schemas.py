@@ -143,56 +143,113 @@ class OperationsAnalysisRequest(BaseModel):
     window_end: datetime
 
 
-class OperatorPreviewTool(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+MANAGED_APP_ID_PATTERN = r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$"
+_STUDIO_ENV_PATTERN = r"^[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?$"
+_STUDIO_TENANT_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 
-    provider_id: str = Field(min_length=1, max_length=64)
-    provider_type: Literal["api"]
-    tool_name: str = Field(min_length=1, max_length=64)
-    enabled: bool = Field(default=True, strict=True)
 
-    @field_validator("tool_name")
-    @classmethod
-    def _declared_tool(cls, value: str) -> str:
-        if value not in operator_tools.names():
+def _blank_to_none(value: object) -> object:
+    return None if value == "" else value
+
+
+def _validate_operator_tools(values: list[str]) -> list[str]:
+    declared = operator_tools.names()
+    if len(set(values)) != len(values):
+        raise ValueError("duplicate operator tool")
+    for name in values:
+        if name not in declared:
             raise ValueError("undeclared operator tool")
+    return values
+
+
+class StudioAppsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    environment: str | None = Field(default=None, pattern=_STUDIO_ENV_PATTERN)
+    tenant_id: str | None = Field(default=None, pattern=_STUDIO_TENANT_PATTERN)
+
+    @field_validator("environment", "tenant_id", mode="before")
+    @classmethod
+    def _empty_optional(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+
+class OperatorStudioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    app_id: str | None = Field(default=None, pattern=MANAGED_APP_ID_PATTERN)
+    environment: str | None = Field(default=None, pattern=_STUDIO_ENV_PATTERN)
+    tenant_id: str | None = Field(default=None, pattern=_STUDIO_TENANT_PATTERN)
+
+    @field_validator("app_id", "environment", "tenant_id", mode="before")
+    @classmethod
+    def _empty_optional(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+
+class OperatorStudioPublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
+    revision: int = Field(ge=0)
+    prompt: str = Field(min_length=1, max_length=16000)
+    tools: list[str] = Field(max_length=64)
+
+    @field_validator("prompt")
+    @classmethod
+    def _nonblank_prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("prompt must not be blank")
         return value
 
-
-class OperatorPreviewDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    pre_prompt: str = Field(min_length=1, max_length=8000)
-    tools: list[OperatorPreviewTool] = Field(max_length=len(operator_tools.names()))
+    @field_validator("tools")
+    @classmethod
+    def _declared_tools(cls, value: list[str]) -> list[str]:
+        return _validate_operator_tools(value)
 
 
-class OperatorTrialCancelRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    app_id: str = Field(min_length=1, max_length=64)
-
-
-class DifyTrialRequest(BaseModel):
-    """试用已登记应用的草稿，执行路线由服务端绑定决定。"""
+class OperatorPreviewRequest(BaseModel):
+    """原生管家试运行请求体：直接以草稿提示词与受控工具白名单启动（ADR-0377）。"""
 
     model_config = ConfigDict(extra="forbid")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
+    prompt: str = Field(min_length=1, max_length=16000)
+    tools: list[str] = Field(max_length=64)
+    question: str = Field(min_length=1, max_length=4000)
     order_no: str = Field(default="", max_length=128, pattern=rf"^({ORDER_ID_ATOM})?$")
-    app_id: str = Field(min_length=1, max_length=64, pattern=r"^[0-9a-fA-F-]{8,64}$")
-    question: str = Field(default="check order status", min_length=1, max_length=4000)
-    operator_preview: OperatorPreviewDraft | None = None
     conversation_id: str | None = Field(default=None, pattern=r"^conv_[a-f0-9]{32}$")
+
+    @field_validator("conversation_id", mode="before")
+    @classmethod
+    def _empty_conversation(cls, value: object) -> object:
+        return _blank_to_none(value)
+
+    @field_validator("prompt", "question")
+    @classmethod
+    def _nonblank_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text must not be blank")
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def _declared_tools(cls, value: list[str]) -> list[str]:
+        return _validate_operator_tools(value)
+
+
+class OperatorPreviewResultRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
+    trial_id: str = Field(pattern=r"^qa_[a-z0-9_-]{1,64}$")
 
 
 class ManagedTrialRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    app_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
     order_no: str = Field(default="", max_length=128, pattern=rf"^({ORDER_ID_ATOM})?$")
     question: str = Field(min_length=1, max_length=4000)
 
 
 class ManagedTrialResultRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    app_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
     trial_id: str = Field(pattern=r"^tr_[a-f0-9]{32}$")
 
 
