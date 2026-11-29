@@ -31,9 +31,11 @@ status: active
 
 ### 2. 按 Tab 边界模块化拆解独立管理台 `aiops-environments.tsx`
 
-- 在 `services/aiops-console/src/components/` 下拆出三个高内聚、零循环依赖的子模块：
+- 在 `services/aiops-console/src/components/` 下按 Tab 与职责边界拆出五个高内聚、零循环依赖的子模块：
   - `aiops-environments-types.ts`：共享 TypeScript 类型接口、常量映射、纯状态格式化与只读辅助函数；
-  - `aiops-environments-config-tab.tsx`：「连接配置」Tab 表单与保存/重置交互子组件；
+  - `aiops-environments-shared.tsx`：共享轻量展示与确认原语（`StatusPill`、`CopyableChip`、`CompactProgressSteps`、`PublishConfirmButton`）；
+  - `aiops-environments-onboard-tab.tsx`：「开通与租户」Tab 子组件；
+  - `aiops-environments-config-tab.tsx`：「连接配置」Tab 表单与保存/还原交互子组件；
   - `aiops-environments-ops-tab.tsx`：「运行与排查」Tab 及任务历史明细子组件。
 - `aiops-environments.tsx` 收口为清晰的顶层状态与 Tab 编排壳，严格保持全部既有可见中文文案、`id`/`role="tab"`/`aria-*` 无障碍属性、键盘左右导航、按钮点击行为与外部 props 100% 不变，绝不引入任何 `@langgenius/dify-ui` 依赖。
 
@@ -71,7 +73,7 @@ status: active
 
 - **收益**：
   - 控制面、同源桥与独立管理台彻底清除离线 wheelhouse 制品池（`artifact_pool.py`、`artifact_pool_status`、`pool_python_minors`）与 4 个零引用孤立脚本（`build.sh`、`install-worker.sh`、`aiops-site-preflight.service`、`aiops-site-preflight.timer`），受控动作白名单更紧凑，实现与 ADR-0363 OCI 单轨分发一致。
-  - `aiops-environments.tsx` 按职责拆分为顶层编排壳、`aiops-environments-types.ts`、`aiops-environments-config-tab.tsx` 与 `aiops-environments-ops-tab.tsx`，无循环依赖且保持既有中文文案、无障碍属性与零 `@langgenius/dify-ui` 约束不变，显著改善后续发版收敛阶段的可维护性。
+  - `aiops-environments.tsx` 按职责拆分为顶层编排壳与五个零循环依赖子模块（`aiops-environments-types.ts`、`aiops-environments-shared.tsx`、`aiops-environments-onboard-tab.tsx`、`aiops-environments-config-tab.tsx`、`aiops-environments-ops-tab.tsx`），保持既有中文文案、无障碍属性与零 `@langgenius/dify-ui` 约束不变，显著改善后续发版收敛阶段的可维护性。
   - `GLOSSARY.md` 固化四类“发布/发版”的清晰语义边界，`deploy/README.md`、`ops/README.md`、`ops/environments/gateway/README.md` 与 `docs/agents/environment-pipeline-map.md` 与现役 ACR OCI + V2.1 架构事实对齐，消除过时 tarball/systemd/`build.sh` 误导。
 - **代价与限制**：
   - 提交 `wizard_action: "artifact_pool_status"` 的旧客户端或手工脚本将被管理面与同源桥明确拒绝；上线时需按「先更 `aiops-dify-edge`、再更 `41` Gateway」顺序滚动以消除窗口期拒绝提示。
