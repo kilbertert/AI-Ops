@@ -812,7 +812,7 @@ def test_force_drain_and_rollback_skip_in_flight_drain_guard(
     reason="dev-host 替身缺失（tests/fixtures/dev-host-stub）",
 )
 def test_in_flight_drain_guard_executes_against_real_gateway_schema(tmp_path: Path) -> None:
-    """用 `gateway_schema.ensure()` 真表执行渲染后的排空块，校验放行、排空、超时拒绝、无法读库拒绝与可读空库放行。"""
+    """用真实 Gateway 表验证排空、拒绝和可读空库放行。"""
     import sqlite3
     import threading
     import time
@@ -1006,6 +1006,34 @@ def test_in_flight_drain_guard_executes_against_real_gateway_schema(tmp_path: Pa
     assert res_conv.returncode == 0, res_conv.stdout + res_conv.stderr
     assert "in-flight-drain=passed" in res_conv.stdout
     assert marker_conv.exists()
+
+    # 锁须跨过 SQLite 首次 3 秒等待，才能覆盖重试，而不只是在首次连接内等到解锁。
+    db_lock = tmp_path / "locked.db"
+    gateway_schema.ensure(db_lock)
+    env_lock = tmp_path / "locked.env"
+    env_lock.write_text(f"AIOPS_GATEWAY_DATABASE_FILE={db_lock}\n", encoding="utf-8")
+    marker_lock = tmp_path / "locked-mutated"
+    lock_ready = threading.Event()
+
+    def _unlock_soon() -> None:
+        with closing(sqlite3.connect(db_lock)) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute("BEGIN EXCLUSIVE")
+            lock_ready.set()
+            time.sleep(4)
+            conn.rollback()
+
+    drain_for_lock = _extract_drain_block(9)
+    lock_worker = threading.Thread(target=_unlock_soon, daemon=True)
+    lock_worker.start()
+    assert lock_ready.wait(timeout=5)
+    res_lock = _run_drain(
+        drain_for_lock, env_file=env_lock, cleanup_target=tmp_path / "sync-lock", marker=marker_lock
+    )
+    lock_worker.join(timeout=5)
+    assert res_lock.returncode == 0, res_lock.stdout + res_lock.stderr
+    assert "in-flight-drain=passed" in res_lock.stdout
+    assert marker_lock.exists()
 
     # 5) 缺失或损坏的库不能证明已排空；只有可读但缺表的空库可放行。
     env_missing = tmp_path / "missing.env"

@@ -38,6 +38,11 @@ from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, Su
 #: 授权记录的有效期（契约 §4：固定 180 秒，不续期；到期须从已认证入口重新授权）。
 RUN_TTL_SECONDS = 180
 OPERATION_CHARGING_STATUS = "charging_status"
+OPERATION_CONSUMER_NATIVE = "consumer_agent"
+
+#: 中心原生运行器（ADR-0385）零 DDL 复用 ``agent_runs`` 时的固定进程内节点标识。
+NATIVE_NODE_ID = "native-inproc"
+NATIVE_NODE_BUILD = "native"
 
 ISSUED = "issued"
 RUNNING = "running"
@@ -442,6 +447,75 @@ class AgentRunStore:
         assert run is not None
         return run
 
+    def issue_native(
+        self,
+        *,
+        scope: ScopeContext,
+        order_no: str,
+        environment: str,
+        app_id: str,
+        agent_id: str,
+        gateway_version: str,
+        expected_agent_version: str,
+        chat_binding: str | None = None,
+        execution_manifest: str | None = None,
+        route_revision: int = 0,
+        publication_app_id: str = "",
+        operation: str = "operator_agent",
+        language: str | None = None,
+        ttl_seconds: int = RUN_TTL_SECONDS,
+    ) -> AgentRun:
+        """为中心受控原生运行器签发运行记录（ADR-0385，零 DDL 复用 ``agent_runs``）。
+
+        固定写入 ``expected_node_id="native-inproc"``、``actual_node_id="native-inproc"``、
+        ``node_build="native"``、``exec_config_state="matched"``，并直接进入 ``running`` 态，
+        无缝复用全部轨迹、工具摘要、终局提交与 ``/v1/dify/management/run-logs`` 回读。
+        """
+        run_id = "run_" + secrets.token_urlsafe(32)
+        now = now_utc()
+        now_text = format_stored_time(now)
+        with self._connection(write=True) as connection:
+            connection.execute(
+                """
+                INSERT INTO agent_runs (
+                    run_id, scope_fingerprint, scope_json, order_no, operation,
+                    environment, app_id, agent_id, expected_node_id, actual_node_id,
+                    node_build, state, gateway_version, created_at, expires_at, claimed_at,
+                    expected_agent_version, observed_agent_version, exec_config_state,
+                    chat_binding, execution_manifest, route_revision, publication_app_id, language
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    scope.scope_fingerprint,
+                    scope_to_json(scope),
+                    order_no,
+                    operation,
+                    environment,
+                    app_id,
+                    agent_id,
+                    NATIVE_NODE_ID,
+                    NATIVE_NODE_ID,
+                    NATIVE_NODE_BUILD,
+                    RUNNING,
+                    gateway_version,
+                    now_text,
+                    format_stored_time(now + timedelta(seconds=ttl_seconds)),
+                    now_text,
+                    expected_agent_version,
+                    expected_agent_version,
+                    EXEC_CONFIG_MATCHED,
+                    chat_binding,
+                    execution_manifest,
+                    route_revision,
+                    publication_app_id or app_id,
+                    language,
+                ),
+            )
+        run = self.get(run_id)
+        assert run is not None
+        return run
+
     def bind_qa(self, run_id: str, qa_id: str) -> bool:
         """把一条 run 钉到承载它的 QA 上。
 
@@ -553,7 +627,7 @@ class AgentRunStore:
     def has_succeeded_for_tenant(self, tenant_id: str) -> bool:
         """该租户的管家端有没有一条真实成功运行——渠道"已接入"的观测证据。
 
-        管家端诊断走节点执行器：``app_id`` 是节点身份，租户归属在
+        管家端诊断走节点执行器或中心原生运行器：``app_id`` 是节点/应用身份，租户归属在
         ``scope_json.caller.tenant_id``（公司账号的 organ）。控制台试运行不记在此表。
         """
         with self._connection() as connection:
@@ -561,6 +635,17 @@ class AgentRunStore:
                 "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE state = ?"
                 " AND json_extract(scope_json, '$.caller.tenant_id') = ?)",
                 (SUCCEEDED, tenant_id),
+            ).fetchone()
+        return bool(row and row[0])
+
+    def has_succeeded_for_consumer_tenant(self, tenant_id: str) -> bool:
+        """该租户的 C 端原生运行有没有一条真实成功记录（ADR-0385 渠道观测补充）。"""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE state = ?"
+                " AND operation = ?"
+                " AND json_extract(scope_json, '$.effective_tenant_id') = ?)",
+                (SUCCEEDED, OPERATION_CONSUMER_NATIVE, tenant_id),
             ).fetchone()
         return bool(row and row[0])
 

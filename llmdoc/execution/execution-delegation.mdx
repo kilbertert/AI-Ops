@@ -19,11 +19,15 @@ code:
     - src/aiops_diagnostics/execution/operator_profiles.py
     - src/aiops_diagnostics/execution/run_deliverability.py
     - src/aiops_diagnostics/execution/operator_run_logs.py
+    - src/aiops_diagnostics/execution/scoped_agent_runner.py
+    - src/aiops_diagnostics/execution/tool_catalog.py
     - src/aiops_diagnostics/execution/turn_guard.py
     - src/aiops_diagnostics/gateway/gateway_api.py
+    - src/aiops_diagnostics/gateway/native_agent_runtime.py
     - src/aiops_diagnostics/gateway/routers/internal_callbacks.py
     - src/aiops_diagnostics/gateway/gateway_schema.py
     - tests/execution/test_domain_layer_isolation.py
+    - tests/execution/test_scoped_agent_runner.py
     - tests/execution/test_turn_guard.py
 ---
 
@@ -74,6 +78,7 @@ ADR-0344 起 `/v1/internal/*` 回调面集中在 `gateway/routers/internal_callb
 - 所有按 `run_id` 寻址的内部回调同时挂接 `/v1/internal/runs/{run_id}/*` 正名路由（含 `claims`、`execution-config`、`tools/{tool}/authorization`、`tools/{tool}/evidence`、`consumer-tools/{path}`、`cpms/{path}`、`stream-chunks`、`completions`、`loop-completions`）并完整保留既有 `/v1/internal/charging-status/*`、`/v1/internal/operator-runs/*` 与 `/v1/internal/consumer-tools/*` 路径实现混合版本零破坏，`NO_STORE_PATH_PREFIXES` 同步纳入 `"/v1/internal/runs/"`；
 - `ckx_` 目录凭据与 `ect_` 候选回调改为注册式 `CatalogueTokenDispatcher` / `ConsumerCallbackDispatcher`（由 `onboarding/trial.py:register` 装配注入），`internal_callbacks.py` 零 `onboarding` 导入；
 - `execution/turn_guard.py` 收口 `TurnGuard` 三点守卫协议（`LiveTurnGuard` / `StudioTrialTurnGuard`），`execution/operator_profiles.py` 承接只读 profile 配置加载，10 个核心包零 `onboarding`/`admin`/控制面反向依赖由 `tests/execution/test_domain_layer_isolation.py` 永久锁死。
+- 按 ADR-0385，`execution/tool_catalog.py` 将 C 端 5 工具与管家 13 工具（复用 `operator_tools.json` 零重复声明）统一封装并按 `entry` 隔离；`AgentRunStore.issue_native(...)` 零 DDL 复用 `agent_runs`（`expected_node_id=actual_node_id="native-inproc"`, `node_build="native"`, `exec_config_state="matched"`）；`execution/scoped_agent_runner.py` 经 `TurnGuard` + `ScopedToolExecutor`/`RemoteToolExecutor` 驱动双端受控原生循环（预算 8 / 12），`gateway/native_agent_runtime.py` 装配本地直调与远端签名代理，`chat_job_runner.py:settle_retracted_runs` 同步收敛 `engine in {"node", "native"}` 在飞运行。
 
 capabilities 上报、delegated/claim charging-status（同一授权+同一读取）、release_candidate/deny_release、node_execution_config（发 manifest 前重验节点+env+可见性+授权后重读+身份匹配）、`operator_tool_authorization`（按 run 自己的 `operation` 分流 operator/consumer 授权，ADR-0185——节点分不清在取谁的数据）、`consumer_tool_proxy`/`operator_cpms_proxy`（节点拿网关签发的 grant 回调，公司令牌永不出网关，白名单=所授请求目标）、`consumer_knowledge_context`、`dify_chat_read`（回放缓存前先查 binding 仍有效——回放也是交数据）、`stream-chunks`（ADR-0337：节点推送的增量**展示流**，不是交付——最终交付仍只走 completions；对端任何错误都静默降级，绝不影响主流程与终局上报）。`NO_STORE_PATH_PREFIXES`：按人授权的结果不可缓存，错误响应也一样（否则 403 体会被按订单号 URL 缓存）。`dify_workspace_credential` 走内部令牌闸，未配 secret 整路由 404，跨环境请求 400。
 

@@ -276,8 +276,10 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         caller = managed_trial_caller(request, payload.app_id)
         if payload.order_no:
             api._require_visible_order(context, caller, payload.order_no)
+        from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
+
         draft = api._workflow_trial_draft(context, payload.app_id, caller, payload.question, payload.order_no)
-        if not isinstance(draft, consumer_trial.ConsumerTrial):
+        if not isinstance(draft, (consumer_trial.ConsumerTrial, NativeAgentTrial)):
             raise StandardAPIError(409, "TRIAL_TARGET_INVALID", "当前应用不是客户端客服编排")
 
         def authorize():

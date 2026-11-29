@@ -27,10 +27,12 @@ def digest(path: str) -> str:
 
 
 def identity(binding) -> str:
-    """绑定的指纹：字段 + 文案文件内容。"""
+    """绑定的指纹：字段 + 文案文件内容（非原生引擎保持既有字段形状，避免升级后旧 Dify 摘要漂移）。"""
     from dataclasses import asdict
 
     fields = asdict(binding)
+    if getattr(binding, "engine", None) != chat_execution.ENGINE_NATIVE:
+        fields.pop("agent_spec", None)
     return hashlib.sha256(
         (json.dumps(fields, sort_keys=True) + digest(binding.content_file)).encode()
     ).hexdigest()

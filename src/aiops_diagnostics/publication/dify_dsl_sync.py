@@ -7,7 +7,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import hashlib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -41,6 +42,17 @@ from aiops_diagnostics.publication.agent_lifecycle import (
     config_from_snapshot,
 )
 from aiops_diagnostics.publication.agent_manifest import DEFAULT_OUTPUT_CONTRACTS, admin_context
+from aiops_diagnostics.publication.agent_spec import (
+    ENTRY_CONSUMER,
+    ENTRY_OPERATOR,
+    MAX_CONSUMER_STEPS,
+    MAX_OPERATOR_STEPS,
+    AgentSpec,
+    AgentSpecError,
+    compile_consumer_workflow_to_spec,
+    compile_operator_to_spec,
+    default_consumer_tools,
+)
 
 _declared_dataset_ids = declared_dataset_ids
 _declared_tools = declared_tools
@@ -114,6 +126,182 @@ def map_dsl_to_config(
         suggested_questions=optional_dsl_suggested_questions(model_config),
         allowed_tools=(),
     )
+
+
+def compile_dsl_to_agent_spec(
+    dsl_text: str,
+    *,
+    entry: str,
+    consumer_settings: Mapping[str, Any] | None = None,
+    knowledge_base_ids: Sequence[str] | None = None,
+    allowed_tools: Sequence[str] | None = None,
+    model_override: str = "",
+    max_steps: int | None = None,
+    dataset_resolver: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None,
+    operator_system_instructions: str | None = None,
+) -> AgentSpec:
+    """将 Dify 应用导出的 DSL 直接编译为双端统一的声明式 ``AgentSpec``（ADR-0385）。
+
+    - ``entry == "consumer"``：支持现役 v6 Chatflow Agent 编排图（``workflow.graph.nodes``）
+      及 Chat/Agent-Chat 形态 DSL；保留开场白、预设问题、模型、知识库与实时能力开关。
+    - ``entry == "operator"``：支持 Dify Chat/Agent-Chat/Completion 编排 DSL，从 ``pre_prompt``
+      与 ``agent_mode.tools``（或显式 ``allowed_tools``）编译管家只读工具白名单，零重复声明。
+    """
+    if entry not in {ENTRY_CONSUMER, ENTRY_OPERATOR}:
+        raise DifyDslMalformed(f"unsupported AgentSpec entry: {entry!r}")
+
+    document = parse_dsl_document(dsl_text)
+    require_supported_dsl_version(document.get("version"))
+    kind = document.get("kind")
+    if kind not in {None, "app"}:
+        raise DifyDslMalformed(f"DSL kind must be 'app', got {kind!r}")
+
+    source_digest = hashlib.sha256(dsl_text.encode("utf-8")).hexdigest()
+
+    if entry == ENTRY_CONSUMER:
+        if isinstance(document.get("workflow"), dict):
+            workflow = workflow_content(dsl_text)
+            model_config = (
+                document.get("model_config") if isinstance(document.get("model_config"), dict) else {}
+            )
+            opening = optional_dsl_opening_statement(model_config) if model_config else ""
+            suggested = optional_dsl_suggested_questions(model_config) if model_config else ()
+            effective_settings: dict[str, Any] | None = (
+                dict(consumer_settings) if consumer_settings is not None else None
+            )
+            if knowledge_base_ids is not None:
+                if effective_settings is None:
+                    effective_settings = {
+                        "knowledge_base_ids": list(knowledge_base_ids),
+                        "live_order_status": False,
+                        "live_billing_record": False,
+                    }
+                else:
+                    effective_settings["knowledge_base_ids"] = list(knowledge_base_ids)
+            try:
+                return compile_consumer_workflow_to_spec(
+                    workflow,
+                    consumer_settings=effective_settings,
+                    opening_statement=opening,
+                    suggested_questions=suggested,
+                    model_override=model_override,
+                    allowed_tools=allowed_tools,
+                    max_steps=max_steps,
+                    source_digest=source_digest,
+                )
+            except AgentSpecError as exc:
+                raise DifyDslMalformed(str(exc)) from exc
+
+        model_config = document.get("model_config")
+        if not isinstance(model_config, dict):
+            raise DifyDslMalformed("consumer DSL must contain either workflow or model_config")
+        declared = declared_dataset_ids(model_config)
+        if knowledge_base_ids is not None:
+            resolved_kbs = tuple(knowledge_base_ids)
+        elif consumer_settings is not None and "knowledge_base_ids" in consumer_settings:
+            resolved_kbs = tuple(str(k) for k in consumer_settings["knowledge_base_ids"])
+        elif declared and dataset_resolver is not None:
+            resolved_kbs = dataset_resolver(declared)
+        elif declared:
+            raise DifyDslMalformed("consumer DSL declares Dify datasets without knowledge_base_ids resolver")
+        else:
+            resolved_kbs = ()
+        live_status = bool((consumer_settings or {}).get("live_order_status", False))
+        live_billing = bool((consumer_settings or {}).get("live_billing_record", False))
+        resolved_tools = (
+            tuple(allowed_tools)
+            if allowed_tools is not None
+            else default_consumer_tools(live_order_status=live_status, live_billing_record=live_billing)
+        )
+        try:
+            return AgentSpec(
+                entry=ENTRY_CONSUMER,
+                system_prompt=required_dsl_prompt(model_config),
+                model=(model_override or required_dsl_model(model_config)).strip(),
+                allowed_tools=resolved_tools,
+                knowledge_base_ids=resolved_kbs,
+                opening_statement=optional_dsl_opening_statement(model_config),
+                suggested_questions=optional_dsl_suggested_questions(model_config),
+                max_steps=max_steps if max_steps is not None else MAX_CONSUMER_STEPS,
+                live_order_status=live_status,
+                live_billing_record=live_billing,
+                output_contract="blocks-v1",
+                content_snapshot=(
+                    dict(consumer_settings["content"])
+                    if isinstance((consumer_settings or {}).get("content"), dict)
+                    else None
+                ),
+                source_digest=source_digest,
+            )
+        except AgentSpecError as exc:
+            raise DifyDslMalformed(str(exc)) from exc
+
+    # entry == ENTRY_OPERATOR
+    app_section = document.get("app")
+    mode = app_section.get("mode") if isinstance(app_section, dict) else None
+    if mode not in {None, "chat", "agent-chat", "completion"}:
+        raise DifyDslMalformed("operator DSL requires a chat/agent-chat/completion app")
+    model_config = document.get("model_config")
+    if not isinstance(model_config, dict):
+        raise DifyDslMalformed("operator DSL has no model_config object")
+    if declared_dataset_ids(model_config):
+        raise DifyDslMalformed("operator DSL does not support Dify dataset bindings")
+
+    prompt = required_dsl_prompt(model_config)
+    model = (model_override or required_dsl_model(model_config)).strip()
+    if allowed_tools is None:
+        from aiops_diagnostics.operator import operator_tools
+
+        valid_operator_tools = frozenset(operator_tools.names())
+        enabled_tools: list[str] = []
+        for entry_tool in declared_tools(model_config):
+            if not entry_tool.enabled:
+                continue
+            if entry_tool.tool_name not in valid_operator_tools:
+                raise DifyDslMalformed(
+                    f"operator DSL declares an unimplemented tool: {entry_tool.tool_name!r}"
+                )
+            if entry_tool.tool_name not in enabled_tools:
+                enabled_tools.append(entry_tool.tool_name)
+        resolved_operator_tools: Sequence[str] = enabled_tools
+    else:
+        resolved_operator_tools = allowed_tools
+
+    if operator_system_instructions is None:
+        from aiops_diagnostics.operator.operator_agent import INSTRUCTIONS
+
+        system_instructions = INSTRUCTIONS
+    else:
+        system_instructions = operator_system_instructions
+
+    completion_params = (
+        (model_config.get("model") or {}).get("completion_params")
+        if isinstance(model_config.get("model"), dict)
+        else None
+    )
+    model_options = completion_params if isinstance(completion_params, dict) else {}
+    agent_mode = model_config.get("agent_mode") if isinstance(model_config.get("agent_mode"), dict) else {}
+    dsl_max_iter = agent_mode.get("max_iteration")
+    resolved_max_steps = max_steps
+    if resolved_max_steps is None:
+        if type(dsl_max_iter) is int and 1 <= dsl_max_iter <= MAX_OPERATOR_STEPS:
+            resolved_max_steps = dsl_max_iter
+        else:
+            resolved_max_steps = MAX_OPERATOR_STEPS
+    try:
+        return compile_operator_to_spec(
+            prompt,
+            resolved_operator_tools,
+            model=model,
+            system_instructions=system_instructions,
+            model_options=model_options,
+            opening_statement=optional_dsl_opening_statement(model_config),
+            suggested_questions=optional_dsl_suggested_questions(model_config),
+            max_steps=resolved_max_steps,
+            source_digest=source_digest,
+        )
+    except AgentSpecError as exc:
+        raise DifyDslMalformed(str(exc)) from exc
 
 
 def resolve_pulled_config(
@@ -296,8 +484,24 @@ def sync_workflow_from_dify(
     same_app = (
         previous.get("app_id") == binding.app_id and previous.get("workspace_id") == source.workspace_id
     )
+    needs_native_spec_backfill = False
+    if consumer_settings is not None and not isinstance(previous.get("agent_spec"), dict):
+        try:
+            model_hint = str(previous.get("model") or "")
+            if not model_hint and bootstrap is not None:
+                model_hint = str(bootstrap({"workflow": candidate}).get("model") or "")
+            compile_consumer_workflow_to_spec(
+                candidate,
+                consumer_settings=consumer_settings,
+                model_override=model_hint,
+                source_digest=hashlib.sha256(dsl_text.encode("utf-8")).hexdigest(),
+            )
+            needs_native_spec_backfill = True
+        except AgentSpecError:
+            needs_native_spec_backfill = False
     if (
         same_app
+        and not needs_native_spec_backfill
         and previous.get("consumer_service") == consumer_settings
         and previous.get("workflow") == candidate
         and previous_workflow
@@ -333,6 +537,16 @@ def sync_workflow_from_dify(
         if bootstrap is not None:
             current = bootstrap({"workflow": frozen})
             snapshot_body.update(prompt=current["prompt"], model=current["model"])
+        try:
+            compiled_spec = compile_consumer_workflow_to_spec(
+                frozen,
+                consumer_settings=consumer_settings,
+                model_override=str(snapshot_body.get("model") or ""),
+                source_digest=hashlib.sha256(dsl_text.encode("utf-8")).hexdigest(),
+            )
+            snapshot_body["agent_spec"] = compiled_spec.to_dict()
+        except AgentSpecError:
+            pass
     return commit_workflow_snapshot(
         manager,
         context,
@@ -491,6 +705,7 @@ __all__ = [
     "DifyDslVersionUnsupported",
     "SyncOutcome",
     "commit_workflow_snapshot",
+    "compile_dsl_to_agent_spec",
     "converge_agent_draft",
     "map_dsl_to_config",
     "pull_agent_draft",

@@ -330,6 +330,18 @@ class QAEventStore:
             ).fetchone()
         return row is not None
 
+    def purge_streamed_deltas(self, qa_id: str) -> int:
+        """运行失败或取消时清除未通过终局复核的流式正文片段，防止断线重放泄漏已撤权事实。"""
+        with self._connection(write=True) as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM assistant_qa_events
+                WHERE qa_id = ? AND event_type IN ('message_delta', 'message_replace', 'citations')
+                """,
+                (qa_id,),
+            )
+            return cursor.rowcount
+
     def expire_now(self, *, at: datetime | None = None) -> int:
         cutoff = self._retention_cutoff(at)
         with self._connection(write=True) as conn:

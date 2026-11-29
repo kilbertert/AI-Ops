@@ -1235,6 +1235,10 @@ info "备份=$BACKUP"
 
 if [ "$REMOTE_RC" -ne 0 ]; then
   if printf '%s\n' "$REMOTE_OUT" | grep -c '^in-flight-drain=refused$' >/dev/null; then
+    if printf '%s\n' "$REMOTE_OUT" | grep -q '^in-flight-drain=error '; then
+      printf '部署前无法读取在飞任务状态：请核对 Gateway 数据库路径、访问权限与可读性；未进入切换或重启。\n' >&2
+      exit 1
+    fi
     cat >&2 <<EOF
 部署前在飞任务排空超时被拒（in-flight-drain=refused）：仍有活跃诊断/任务未结束，未替换生产源码或容器配置、未重启服务。
 请等待在飞任务结束后重试，或确认业务窗口后显式传入 --force-drain 跳过排空等待。

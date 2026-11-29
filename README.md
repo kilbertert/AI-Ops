@@ -50,17 +50,17 @@ flowchart LR
 
 | 职责 | 源码入口 | 核心说明 |
 |---|---|---|
-| 网关装配、配置、存储与运行 | [gateway](src/aiops_diagnostics/gateway/) | `gateway_api.py` 装配 + `routers/` 分域路由（含 `dify_management.py`、`operator_run_logs.py`）+ 分组 `GatewayServerSettings` + `gateway_schema.py` / `gateway_store.py` |
+| 网关装配、配置、存储与运行 | [gateway](src/aiops_diagnostics/gateway/) | `gateway_api.py` 装配 + `routers/` 分域路由（含 `dify_management.py`、`operator_run_logs.py`）+ `native_agent_runtime.py` 原生运行器装配 + 分组 `GatewayServerSettings` + `gateway_schema.py` / `gateway_store.py` |
 | 环境接入、受管应用与正式发布 | [onboarding](src/aiops_diagnostics/onboarding/) | 目录登记、草稿计划、任务状态机、`*_ssh_runner.py`、受管应用生命周期与跨环境远端发布（`managed_apps.py`、`remote_app_management.py`）、候选试跑与发布协调（详见 [流水线索引](docs/agents/environment-pipeline-map.md)） |
 | 运维命令行子命令分组 | [admin](src/aiops_diagnostics/admin/) | `aiops-admin` 按域拆分为 `onboarding`、`dify`、`knowledge`、`maintenance` 与共享 `common` |
 | 身份、授权和数据范围 | [identity](src/aiops_diagnostics/identity/) | 公司主体解析、能力来源档、订单可见性与数据范围 |
 | 客服编排与事实交付 | [consumer](src/aiops_diagnostics/consumer/) | C 端 v6 唯一现役主路径（`presentation` / `billing` / `knowledge_access` / `agent_contract`，`MIN_SERVICEABLE_CALLBACK_VERSION=6`，历史 v1–5 已按 ADR-0383 退役） |
-| 节点合同、委派和运行账本 | [execution](src/aiops_diagnostics/execution/) | 路由绑定、节点委派、执行清单、数据授权、统一轮次守卫 `turn_guard.py`（ADR-0384）、`operator_profiles.py`、工作流试运行 `dify_workflow_trial.py` 与运行日志 |
+| 节点合同、委派、原生运行器与账本 | [execution](src/aiops_diagnostics/execution/) | 路由绑定（`node`/`dify`/`native`）、节点委派、执行清单、数据授权、统一轮次守卫 `turn_guard.py`（ADR-0384）、统一工具目录 `tool_catalog.py` 与中心原生 `scoped_agent_runner.py`（ADR-0385）、`operator_profiles.py`、工作流试运行 `dify_workflow_trial.py` 与运行日志 |
 | 管家编排与受控工具 | [operator](src/aiops_diagnostics/operator/) | `operator_cpms.py`（拆为 `cpms_task_store` / `cpms_proxy` / `cpms_evidence`）与 `ops_analysis_runner.py` |
-| 发布、恢复与内容生命周期 | [publication](src/aiops_diagnostics/publication/) | Agent/快捷动作生命周期、`route_advancement.py` 指针推进、Dify DSL 领域收敛 `dify_dsl_sync.py` 与发布校验 |
+| 发布、恢复与内容生命周期 | [publication](src/aiops_diagnostics/publication/) | Agent/快捷动作生命周期、双端统一声明式 `agent_spec.py`（ADR-0385）、`route_advancement.py` 指针推进、Dify DSL 领域收敛与 `AgentSpec` 编译 `dify_dsl_sync.py` 与发布校验 |
 | 知识与会话 | [knowledge](src/aiops_diagnostics/knowledge/)、[conversation](src/aiops_diagnostics/conversation/) | 知识检索、租户命名空间开户、签名媒体服务 `media_service.py`、多轮会话与 FAQ |
 | 健康与只读取数 | [health](src/aiops_diagnostics/health/)、[data](src/aiops_diagnostics/data/) | 健康报告执行器 `health_job_runner.py` 与共享只读数据源 |
-| 通用原语与 Dify 适配器 | [common](src/aiops_diagnostics/common/)、[dify](src/aiops_diagnostics/dify/) | 标准库级 HTTP/鉴权/常量/错误/配置/只读环境登记（`environment_registry.py`、`business_environments.py`）原语；Gateway 侧单向 Dify 外部协议适配器，统一经 `ports.py` 三大深模块门面（`DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort`）对外暴露 |
+| 通用原语与 Dify 适配器 | [common](src/aiops_diagnostics/common/)、[dify](src/aiops_diagnostics/dify/) | 标准库级 HTTP/鉴权/常量/错误/配置/模型工具循环 `model_request.py`/只读环境登记（`environment_registry.py`、`business_environments.py`）原语；Gateway 侧单向 Dify 外部协议适配器，统一经 `ports.py` 三大深模块门面（`DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort`）对外暴露 |
 
 ## 四、仓库目录
 

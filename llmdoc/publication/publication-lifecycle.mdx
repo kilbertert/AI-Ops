@@ -17,6 +17,8 @@ code:
     - src/aiops_diagnostics/publication/agent_debug.py
     - src/aiops_diagnostics/publication/agent_manifest.py
     - src/aiops_diagnostics/publication/agent_content.py
+    - src/aiops_diagnostics/publication/agent_spec.py
+    - src/aiops_diagnostics/publication/dify_dsl_sync.py
     - src/aiops_diagnostics/publication/route_advancement.py
     - src/aiops_diagnostics/publication/shortcut_migration.py
     - src/aiops_diagnostics/execution/chat_route_bindings.py
@@ -27,6 +29,7 @@ code:
     - tools/content/migrate_shortcut_i18n.py
     - tests/gateway/test_banner_api.py
     - tests/gateway/test_banner_row.py
+    - tests/publication/test_agent_spec.py
     - tests/publication/test_migrate_shortcut_i18n_tool.py
     - tests/publication/test_shortcut_api.py
 ---
@@ -42,7 +45,8 @@ code:
 
 ## 路由绑定（CAS）
 
-- `chat_route_bindings` PK `(environment, tenant_id, entry, scenario)`，`engine ∈ {node,dify}`，发布/撤回都在 `revision` 上 CAS 原地改状态——UPDATE 一次重写整行指针（engine/agent_id/version_no/app_id/workflow_id/workflow_key_ref/node_config_file/state）且 `AND revision=?` 谓词 + rowcount 检查，写不中即 `ROUTE_BINDING_CONFLICT`；`expected_revision` 可缺省（新绑定用 0 表达"我认为是空的"）。**撤回留行**：幂等且 retracted 拒绝是 `CHAT_ROUTE_RETRACTED` 410，与从未配置的 404 可区分（见 [execution-delegation](../execution/execution-delegation.mdx)——删行会静默落回直读）。
+- `chat_route_bindings` PK `(environment, tenant_id, entry, scenario)`，`engine ∈ {node,dify,native}`（ADR-0385 扩入 `native`，零 DDL），发布/撤回都在 `revision` 上 CAS 原地改状态——UPDATE 一次重写整行指针（engine/agent_id/version_no/app_id/workflow_id/workflow_key_ref/node_config_file/state）且 `AND revision=?` 谓词 + rowcount 检查，写不中即 `ROUTE_BINDING_CONFLICT`；`expected_revision` 可缺省（新绑定用 0 表达"我认为是空的"）。**撤回留行**：幂等且 retracted 拒绝是 `CHAT_ROUTE_RETRACTED` 410，与从未配置的 404 可区分（见 [execution-delegation](../execution/execution-delegation.mdx)——删行会静默落回直读）。
+- `publication/agent_spec.py`（ADR-0385）：定义双端统一声明式契约 `AgentSpec`（`schema="aiops-agent-spec/1"`），支持确定性 SHA-256 指纹与 Dify DSL 编译（`dify_dsl_sync.compile_dsl_to_agent_spec`），并存写入 `agent_versions.snapshot_json["agent_spec"]`（同时完整保留旧 `workflow`/`consumer_service`/`node_manifest` 字段以支持 `native` ↔ `dify`/`node` 秒级回滚）。
 - `by_key = "scenario:env:tenant"` 供 issue 时查寻。
 - **恢复 = 对路由绑定调 `publish()` 指向旧 version_no**——绝不回写版本行；恢复正式版与还原草稿是两步。
 
