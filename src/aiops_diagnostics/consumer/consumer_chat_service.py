@@ -1,6 +1,6 @@
 """WF01 原聊天作业接线：复用会话锁、Dify记录与最终放行，默认无登记不启用。
 
-按 ADR-0378 仅支持 ``callback_version == 6`` 官方 Agent 编排；旧版 v1–5 历史回调已退役。
+按 ADR-0383 仅支持 ``callback_version == 6`` 官方 Agent 编排；旧版 v1–5 历史回调已退役。
 """
 
 from __future__ import annotations

@@ -63,7 +63,7 @@ def source_document(ids=("kb-source",)):
         plugin_id
     )
     flow = json.loads(json.dumps(flow).replace("__MODEL__", "aiops-api"))
-    # ADR-0378 仅允许 callback_version == 6 官方 Agent 编排发布。
+    # ADR-0383 仅允许 callback_version == 6 官方 Agent 编排发布。
     upgraded = _upgrade().agent_conversation({"workflow": flow}, plugin_id)
     return {
         "app": {"mode": "advanced-chat", "name": "现役客服"},

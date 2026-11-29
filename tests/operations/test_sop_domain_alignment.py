@@ -1,4 +1,4 @@
-"""锁死 ``operator_sop.md`` 与订单状态/计费/清分领域代码的一致性（ADR-0378）。
+"""锁死 ``operator_sop.md`` 与订单状态/计费/清分领域代码的一致性（ADR-0383）。
 
 防止三份 SOP（根层人工排障 ``SOP.md``、现役 AI 智能体契约 ``operator/operator_sop.md``、
 领域规则代码 ``data/order_status.py`` / ``operator/order_billing.py`` /

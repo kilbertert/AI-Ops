@@ -54,7 +54,7 @@ flowchart LR
 | 环境接入、受管应用与正式发布 | [onboarding](src/aiops_diagnostics/onboarding/) | 目录登记、草稿计划、任务状态机、`*_ssh_runner.py`、受管应用生命周期与跨环境远端发布（`managed_apps.py`、`remote_app_management.py`）、候选试跑与发布协调（详见 [流水线索引](docs/agents/environment-pipeline-map.md)） |
 | 运维命令行子命令分组 | [admin](src/aiops_diagnostics/admin/) | `aiops-admin` 按域拆分为 `onboarding`、`dify`、`knowledge`、`maintenance` 与共享 `common` |
 | 身份、授权和数据范围 | [identity](src/aiops_diagnostics/identity/) | 公司主体解析、能力来源档、订单可见性与数据范围 |
-| 客服编排与事实交付 | [consumer](src/aiops_diagnostics/consumer/) | C 端 v6 唯一现役主路径（`presentation` / `billing` / `knowledge_access` / `agent_contract`，`MIN_SERVICEABLE_CALLBACK_VERSION=6`，历史 v1–5 已按 ADR-0378 退役） |
+| 客服编排与事实交付 | [consumer](src/aiops_diagnostics/consumer/) | C 端 v6 唯一现役主路径（`presentation` / `billing` / `knowledge_access` / `agent_contract`，`MIN_SERVICEABLE_CALLBACK_VERSION=6`，历史 v1–5 已按 ADR-0383 退役） |
 | 节点合同、委派和运行账本 | [execution](src/aiops_diagnostics/execution/) | 路由绑定、节点委派、执行清单、数据授权、工作流试运行 `dify_workflow_trial.py` 与运行日志 |
 | 管家编排与受控工具 | [operator](src/aiops_diagnostics/operator/) | `operator_cpms.py`（拆为 `cpms_task_store` / `cpms_proxy` / `cpms_evidence`）与 `ops_analysis_runner.py` |
 | 发布、恢复与内容生命周期 | [publication](src/aiops_diagnostics/publication/) | Agent/快捷动作生命周期、`route_advancement.py` 指针推进、Dify DSL 领域收敛 `dify_dsl_sync.py` 与发布校验 |

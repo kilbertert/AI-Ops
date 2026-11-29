@@ -205,6 +205,100 @@ def render_container_systemd_unit(env: str) -> str:
     )
 
 
+def render_control_plane_passwd(run_uid: int, run_gid: int, env: str = "41") -> str:
+    """生成控制面 OCI 容器最小只读 `/etc/passwd` 映射（仅含 root/nobody/服务账号，满足 OpenSSH getpwuid）。"""
+    env_clean = env.strip().lower()
+    if not _ENV_ID_RE.fullmatch(env_clean):
+        raise ContainerRegistryRefused("ENVIRONMENT_WIZARD_INVALID")
+    if isinstance(run_uid, bool) or isinstance(run_gid, bool) or run_uid < 1 or run_gid < 1:
+        raise ContainerRegistryRefused("ENVIRONMENT_WIZARD_INVALID")
+    user = f"aiops{env_clean}"
+    var_dir = f"/var/lib/aiops-{env_clean}"
+    return "\n".join(
+        [
+            "root:x:0:0:root:/root:/usr/sbin/nologin",
+            "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin",
+            f"{user}:x:{run_uid}:{run_gid}:AI-Ops Control Plane:{var_dir}:/usr/sbin/nologin",
+            "",
+        ]
+    )
+
+
+def render_control_plane_systemd_unit(env: str = "41") -> str:
+    """生成控制面 Gateway（默认 41）同构平铺 OCI 容器 systemd unit（ADR-0382）。
+
+    双平面运行边界：
+    - 容器内进程（`host_enrollment` / `wizard_runtime` / `remote_app_management`）所需的
+      `ssh` / `scp` / `ssh-keygen` / `ssh-keyscan` 由 `ops/environments/gateway/Dockerfile`
+      内置 `openssh-client` 提供，并通过只读挂载 `/etc/aiops-<env>/container.passwd:/etc/passwd:ro`
+      为 `--user ${RUN_UID}:${RUN_GID}` 提供最小 UID 映射（避免 OpenSSH 报 `No user exists for uid`），
+      上述依赖均由 `deploy/deploy-41.sh --oci-image` 在切换前实跑验证；客户机主机登记与私钥目录随
+      `/var/lib/aiops-<env>:rw` 挂载进容器。
+    - 异步 `wizard_jobs` 执行器（`wizard_worker.py` / `dev-host`）运行在开发宿主
+      `aiops-admin environment-task-worker`，不进入服务宿主 `41` 容器。
+    """
+    env_clean = env.strip().lower()
+    if not _ENV_ID_RE.fullmatch(env_clean):
+        raise ContainerRegistryRefused("ENVIRONMENT_WIZARD_INVALID")
+    ctr = f"aiops-gateway-{env_clean}"
+    etc_dir = f"/etc/aiops-{env_clean}"
+    var_dir = f"/var/lib/aiops-{env_clean}"
+    opt_dir = f"/opt/aiops-{env_clean}"
+    docker_cmd = " ".join(
+        [
+            "/usr/bin/docker run --rm",
+            f"--name {ctr}",
+            "--network host",
+            "--user ${RUN_UID}:${RUN_GID}",
+            "--read-only",
+            "--tmpfs /tmp:rw,noexec,nosuid,size=64m",
+            "--security-opt no-new-privileges:true",
+            "--cap-drop ALL",
+            "--memory 768m --cpus 1.0 --pids-limit 128",
+            f"--env-file {etc_dir}/gateway.env",
+            f"-v {etc_dir}:{etc_dir}:ro",
+            f"-v {etc_dir}/container.passwd:/etc/passwd:ro",
+            f"-v {var_dir}:{var_dir}:rw",
+            "-e LANG=C.UTF-8",
+            "-e PYTHONNOUSERSITE=1",
+            f"-e AIOPS_HOME={var_dir}",
+            f"-e AIOPS_DATA_HOME={var_dir}",
+            f"-e AIOPS_CONFIG_HOME={var_dir}/config",
+            f"-e AIOPS_CODEX_KEY_DIR={var_dir}/keys",
+            f"-e AIOPS_AGENT_RUN_ROOT={var_dir}/runs",
+            f"-e AIOPS_GATEWAY_DATABASE_FILE={var_dir}/gateway/gateway.db",
+            f"-e AIOPS_GATEWAY_CHAT_ROUTE_BINDINGS_FILE={var_dir}/gateway/gateway.db",
+            f"-e AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR={var_dir}/keys",
+            f"-e AIOPS_GATEWAY_SERVER_CONFIG_FILE={etc_dir}/production.env",
+            f"-e AIOPS_GATEWAY_ENVIRONMENT={env_clean}",
+            "${IMAGE_REF}",
+            "serve",
+        ]
+    )
+    return "\n".join(
+        [
+            "[Unit]",
+            f"Description=AI-Ops control-plane gateway {env_clean} (OCI container)",
+            "After=network-online.target docker.service",
+            "Wants=network-online.target",
+            "Requires=docker.service",
+            "",
+            "[Service]",
+            f"EnvironmentFile={opt_dir}/container.env",
+            f"ExecStartPre=-/usr/bin/docker rm -f {ctr}",
+            f"ExecStart={docker_cmd}",
+            f"ExecStop=/usr/bin/docker stop -t 15 {ctr}",
+            "Restart=on-failure",
+            "RestartSec=3",
+            "TimeoutStopSec=25",
+            "",
+            "[Install]",
+            "WantedBy=multi-user.target",
+            "",
+        ]
+    )
+
+
 def sanitize_image_descriptor(raw: Any) -> dict[str, Any] | None:
     """校验并提取单条版本 OCI 镜像描述符，只保留非敏感字段。"""
     if not isinstance(raw, dict):

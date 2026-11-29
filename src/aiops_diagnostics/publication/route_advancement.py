@@ -133,6 +133,13 @@ def advance_route_binding(
                 f"consumer callback_version < {MIN_SERVICEABLE_CALLBACK_VERSION} is retired; "
                 "upgrade and publish a v6 workflow instead",
             )
+        if callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+            raise StandardAPIError(
+                status.HTTP_409_CONFLICT,
+                "CONSUMER_VERSION_UNSUPPORTED",
+                f"consumer callback_version == {callback_version} is unsupported; "
+                f"only v{MIN_SERVICEABLE_CALLBACK_VERSION} is supported",
+            )
         content = frozen.get("content") if isinstance(frozen, dict) else None
         if isinstance(content, dict) and content.get("environment") not in (None, environment):
             raise StandardAPIError(

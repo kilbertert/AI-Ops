@@ -9,18 +9,25 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import importlib.util
 import json
+import os
+import re
 import shlex
+import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from aiops_diagnostics.gateway import gateway_schema
 from aiops_diagnostics.onboarding import (
     container_registry,
     host_enrollment,
@@ -655,3 +662,1158 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
     assert out["runtime_mode"] == "docker"
     assert out["image_digest"] == digest
     assert subcmds == ["probe", "cold-install"]
+
+
+def test_host_release_agent_remains_readonly_sqlite_and_no_app_commands() -> None:
+    """确认 host_release_agent.py 仅允许 ?mode=ro 只读排空查询、零写库、零 cmd_app_*。"""
+    agent_path = REPO_ROOT / "src/aiops_diagnostics/onboarding/host_release_agent.py"
+    source = agent_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    assert "cmd_app_" not in source
+    assert "_open_gateway_db" not in source
+    assert "_drop_to_owner" not in source
+    assert ".commit(" not in source
+    write_sql_re = re.compile(
+        r"\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|BEGIN\s+IMMEDIATE|"
+        r"REPLACE\s+INTO|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE)\b",
+        re.IGNORECASE,
+    )
+    assert not write_sql_re.search(source)
+    connect_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "sqlite3"
+        and node.func.attr == "connect"
+    ]
+    assert len(connect_calls) == 1
+    uri_kw = next((kw for kw in connect_calls[0].keywords if kw.arg == "uri"), None)
+    assert uri_kw is not None
+    assert isinstance(uri_kw.value, ast.Constant) and uri_kw.value.value is True
+    assert "?mode=ro" in source
+    agent = _load_host_agent()
+    assert set(agent._COMMANDS) == {
+        "probe",
+        "pull-verify",
+        "sync-nginx",
+        "switch",
+        "rollback",
+        "cold-install",
+    }
+
+
+def test_host_release_agent_tool_ingress_sync_rollback_and_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 cmd_probe/cmd_sync_nginx/cmd_switch/cmd_rollback 对 aiops-tool-ingress.conf 的原子同步与回滚。"""
+    agent = _load_host_agent()
+    opt_base = tmp_path / "opt"
+    etc_base = tmp_path / "etc"
+    systemd_dir = tmp_path / "systemd"
+    nginx_ext = tmp_path / "nginx_ext"
+    monkeypatch.setattr(agent, "OPT_BASE", opt_base)
+    monkeypatch.setattr(agent, "ETC_BASE", etc_base)
+    monkeypatch.setattr(agent, "VAR_BASE", tmp_path / "var/lib")
+    monkeypatch.setattr(agent, "SYSTEMD_DIR", systemd_dir)
+    monkeypatch.setattr(agent, "NGINX_VHOST_EXT_BASE", nginx_ext)
+
+    env = "jiejia"
+    api_domain = "api.juxichongdian.cn"
+    opt_root = opt_base / f"aiops-access-{env}"
+    etc_root = etc_base / f"aiops-access-{env}"
+    ext_dir = nginx_ext / api_domain
+    for d in (opt_root, etc_root / "registry", systemd_dir, ext_dir):
+        d.mkdir(parents=True)
+
+    user_conf_v1 = "location = /v1/faq/catalog { return 200; }\n"
+    proxy_inc_v1 = "proxy_pass http://127.0.0.1:8788;\n"
+    tool_conf_v1 = '# v1\nif ($realip_remote_addr !~ "^(47[.]110[.]1[.]1)$") { return 403; }\n'
+    tool_conf_v2 = '# v2\nif ($realip_remote_addr !~ "^(47[.]110[.]1[.]1)$") { return 403; }\n'
+    tool_conf_bad = "# broken\nnot_a_directive;\n"
+
+    (ext_dir / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (etc_root / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (ext_dir / "aiops-tool-ingress.conf").write_text(tool_conf_v1, encoding="utf-8")
+
+    # 1. cmd_probe 返回 tool_conf（无 api_domain 或文件不存在时返回空串，兼容既有字段）
+    monkeypatch.setattr(agent.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=0))
+    probed = agent.cmd_probe({"env": env, "api_domain": api_domain})
+    assert probed["tool_conf"] == tool_conf_v1
+    assert probed["user_conf"] == user_conf_v1
+    assert probed["proxy_inc"] == proxy_inc_v1
+    assert agent.cmd_probe({"env": env, "api_domain": ""})["tool_conf"] == ""
+    assert agent.cmd_probe({"env": env, "api_domain": "absent.example"})["tool_conf"] == ""
+
+    # 2. cmd_sync_nginx：三文件均未变更时返回 False/False
+    stage_same = tmp_path / "stage_same"
+    stage_same.mkdir()
+    (stage_same / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (stage_same / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (stage_same / "aiops-tool-ingress.conf").write_text(tool_conf_v1, encoding="utf-8")
+    same_res = agent.cmd_sync_nginx(
+        {
+            "env": env,
+            "api_domain": api_domain,
+            "stage_dir": str(stage_same),
+            "bak_dir": str(tmp_path / "bak_same"),
+        }
+    )
+    assert same_res == {"nginx_changed": False, "tool_nginx_changed": False}
+
+    # 3. cmd_sync_nginx：仅 tool_conf 变更但 nginx -t 失败时自动原子恢复原文件
+    stage_bad = tmp_path / "stage_bad"
+    stage_bad.mkdir()
+    (stage_bad / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (stage_bad / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (stage_bad / "aiops-tool-ingress.conf").write_text(tool_conf_bad, encoding="utf-8")
+    bak_bad = tmp_path / "bak_bad"
+
+    def _fail_nginx_test(cmd, *_a, **_k):
+        if len(cmd) >= 2 and cmd[1] == "-t":
+            return SimpleNamespace(returncode=1, stdout="", stderr="invalid directive")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(agent.subprocess, "run", _fail_nginx_test)
+    with pytest.raises(RuntimeError, match="NGINX_TEST_FAILED"):
+        agent.cmd_sync_nginx(
+            {
+                "env": env,
+                "api_domain": api_domain,
+                "stage_dir": str(stage_bad),
+                "bak_dir": str(bak_bad),
+            }
+        )
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v1
+    assert (os.stat(bak_bad).st_mode & 0o777) == 0o700
+
+    # 4. cmd_sync_nginx：仅 tool_conf 变更且 nginx -t 成功 -> 0644 原子写入并备份原文件
+    nginx_cmds: list[list[str]] = []
+
+    def _ok_subproc(cmd, *_a, **_k):
+        nginx_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(agent.subprocess, "run", _ok_subproc)
+    stage_v2 = tmp_path / "stage_v2"
+    stage_v2.mkdir()
+    (stage_v2 / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (stage_v2 / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (stage_v2 / "aiops-tool-ingress.conf").write_text(tool_conf_v2, encoding="utf-8")
+    (stage_v2 / f"aiops-access-{env}.service").write_text(
+        container_registry.render_container_systemd_unit(env), encoding="utf-8"
+    )
+    bak_v2 = tmp_path / "bak_v2"
+    sync_res = agent.cmd_sync_nginx(
+        {
+            "env": env,
+            "api_domain": api_domain,
+            "stage_dir": str(stage_v2),
+            "bak_dir": str(bak_v2),
+        }
+    )
+    assert sync_res == {"nginx_changed": True, "tool_nginx_changed": True}
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v2
+    assert (os.stat(ext_dir / "aiops-tool-ingress.conf").st_mode & 0o777) == 0o644
+    assert (bak_v2 / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v1
+
+    # 5. cmd_switch 异常时自动回滚并恢复 aiops-tool-ingress.conf
+    old_digest = "sha256:" + "11" * 32
+    old_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{old_digest}"
+    new_digest = "sha256:" + "22" * 32
+    new_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{new_digest}"
+    (opt_root / "container.env").write_text(
+        agent._render_container_env(env, old_ref, 8788, 996, 986), encoding="utf-8"
+    )
+    (systemd_dir / f"aiops-access-{env}.service").write_text("[Unit]\nDescription=old\n", encoding="utf-8")
+    (opt_root / "installed.json").write_text(
+        json.dumps(
+            {
+                "runtime_mode": "docker",
+                "version": "1.43.22+aaaaaaaaaaaa",
+                "revision": "a" * 40,
+                "image_ref": old_ref,
+                "image_digest": old_digest,
+                "port": 8788,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        agent, "_poll_health", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("HEALTH_VERIFY_FAILED"))
+    )
+    with pytest.raises(SystemExit, match="AUTO_ROLLED_BACK:HEALTH_VERIFY_FAILED"):
+        agent.cmd_switch(
+            {
+                "env": env,
+                "port": 8788,
+                "stage_dir": str(stage_v2),
+                "bak_dir": str(bak_v2),
+                "api_domain": api_domain,
+                "target_ver": "1.43.23+bbbbbbbbbbbb",
+                "target_rev": "b" * 40,
+                "target_tag": "v1.43.23",
+                "image_ref": new_ref,
+                "image_digest": new_digest,
+                "old_image_ref": old_ref,
+                "run_uid": 996,
+                "run_gid": 986,
+                "nginx_changed": True,
+                "pre_hashes": {},
+            }
+        )
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v1
+    assert old_ref in (opt_root / "container.env").read_text(encoding="utf-8")
+
+    # 6. 再次同步并切换成功，再执行手动 cmd_rollback -> 同样恢复 aiops-tool-ingress.conf
+    stage_v2_ok = tmp_path / "stage_v2_ok"
+    stage_v2_ok.mkdir()
+    (stage_v2_ok / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    (stage_v2_ok / "environment-user-ingress-proxy.inc").write_text(proxy_inc_v1, encoding="utf-8")
+    (stage_v2_ok / "aiops-tool-ingress.conf").write_text(tool_conf_v2, encoding="utf-8")
+    (stage_v2_ok / f"aiops-access-{env}.service").write_text(
+        container_registry.render_container_systemd_unit(env), encoding="utf-8"
+    )
+    bak_v2_ok = tmp_path / "bak_v2_ok"
+    assert agent.cmd_sync_nginx(
+        {
+            "env": env,
+            "api_domain": api_domain,
+            "stage_dir": str(stage_v2_ok),
+            "bak_dir": str(bak_v2_ok),
+        }
+    ) == {"nginx_changed": True, "tool_nginx_changed": True}
+    monkeypatch.setattr(
+        agent, "_poll_health", lambda *_a, **_k: {"ok": True, "version": "1.43.23+bbbbbbbbbbbb"}
+    )
+    sw_ok = agent.cmd_switch(
+        {
+            "env": env,
+            "port": 8788,
+            "stage_dir": str(stage_v2_ok),
+            "bak_dir": str(bak_v2_ok),
+            "api_domain": api_domain,
+            "target_ver": "1.43.23+bbbbbbbbbbbb",
+            "target_rev": "b" * 40,
+            "target_tag": "v1.43.23",
+            "image_ref": new_ref,
+            "image_digest": new_digest,
+            "old_image_ref": old_ref,
+            "run_uid": 996,
+            "run_gid": 986,
+            "nginx_changed": True,
+            "pre_hashes": {},
+        }
+    )
+    assert sw_ok["ok"] is True
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v2
+    assert any(cmd[-2:] == ["-s", "reload"] for cmd in nginx_cmds)
+
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda _u: SimpleNamespace(pw_uid=996, pw_gid=986))
+    monkeypatch.setattr(
+        agent, "_poll_health", lambda *_a, **_k: {"ok": True, "version": "1.43.22+aaaaaaaaaaaa"}
+    )
+    rb_res = agent.cmd_rollback({"env": env, "port": 8788, "api_domain": api_domain, "protected_paths": []})
+    assert rb_res["ok"] is True
+    assert rb_res["nginx_restored"] is True
+    assert (ext_dir / "aiops-tool-ingress.conf").read_text(encoding="utf-8") == tool_conf_v1
+
+
+def test_oci_upgrade_auto_syncs_tool_ingress_when_present_and_skips_when_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """升级时客户机存在 aiops-tool-ingress.conf 则按目标修订精准同步，不存在则不强行新增暴露面。"""
+    reg_path, assets_dir = _setup_registry(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    for rel in (
+        "ops/nginx",
+        "deploy/node-runtime",
+        "src/aiops_diagnostics/operator",
+    ):
+        (repo / rel).mkdir(parents=True)
+    (repo / "ops/nginx/environment-user-ingress.conf").write_text(
+        "# （环境 __ENV__）\nlocation = /v1/faq/catalog {\n"
+        "  include /etc/aiops-access-__ENV__/environment-user-ingress-proxy.inc;\n}\n",
+        encoding="utf-8",
+    )
+    (repo / "ops/nginx/environment-user-ingress-proxy.inc").write_text(
+        "proxy_pass http://127.0.0.1:8788;\n", encoding="utf-8"
+    )
+    (repo / "ops/nginx/environment-user-ingress-routes.txt").write_text(
+        "GET /v1/faq/catalog\n", encoding="utf-8"
+    )
+    (repo / "deploy/node-runtime/gateway-callback-locations.conf.template").write_text(
+        (REPO_ROOT / "deploy/node-runtime/gateway-callback-locations.conf.template").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    (repo / "ops/nginx/dify-consumer-callback.conf").write_text(
+        (REPO_ROOT / "ops/nginx/dify-consumer-callback.conf").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    tools_v22 = {
+        "schema": "aiops-operator-tools/1",
+        "tools": [
+            {
+                "name": "cpms_order_detail",
+                "request": {"method": "GET", "path_template": "/chOrderInfo/getOrderInfoDetail/{order_no}"},
+            }
+        ],
+    }
+    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(
+        json.dumps(tools_v22), encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v22"], cwd=repo, check=True)
+    rev22 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.43.22", "-m", "v1.43.22", rev22], cwd=repo, check=True)
+
+    tools_v23 = {
+        "schema": "aiops-operator-tools/1",
+        "tools": [
+            *tools_v22["tools"],
+            {
+                "name": "cpms_order_settlement",
+                "request": {"method": "GET", "path_template": "/chOrderInfo/settlement/{order_no}"},
+            },
+        ],
+    }
+    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(
+        json.dumps(tools_v23), encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v23"], cwd=repo, check=True)
+    rev23 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.43.23", "-m", "v1.43.23", rev23], cwd=repo, check=True)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", rev23], cwd=repo, check=True)
+
+    digest22 = "sha256:" + "e2" * 32
+    ref22 = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest22}"
+    digest23 = "sha256:" + "e3" * 32
+    ref23 = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest23}"
+    catalog = release_governance.collect_git_annotated_releases(
+        repo,
+        image_entries={
+            rev23: {
+                "schema": "aiops-gateway-image/1",
+                "tag": "v1.43.23",
+                "revision": rev23,
+                "image_ref": ref23,
+                "image_digest": digest23,
+                "image_tag": "v1.43.23",
+            }
+        },
+    )
+    release_governance.save_release_catalog(assets_dir, catalog)
+    monkeypatch.setattr(
+        release_worker.container_registry, "discover_release_images_from_github", lambda *_a, **_kw: {}
+    )
+    monkeypatch.setattr(release_worker, "_read_registry_config_from_central", lambda *_a, **_kw: None)
+
+    v22_tool_conf = release_worker._render_revision_tool_ingress(
+        repo, rev22, 8790, ["47.110.1.1", "120.26.2.2"]
+    )["tool_conf"]
+    v23_expected_sha = next(e["tool_ingress_sha256"] for e in catalog if e["revision"] == rev23)
+    assert v23_expected_sha
+
+    def _run_case(initial_tool_conf: str) -> tuple[dict, dict[str, str], dict]:
+        copied: dict[str, str] = {}
+        state_store: dict[str, dict] = {}
+        runtime = {
+            "ver": f"1.43.22+{rev22[:12]}",
+            "rev": rev22,
+            "img_ref": ref22,
+            "digest": digest22,
+            "tool_conf": initial_tool_conf,
+        }
+
+        def _req(payload: dict) -> dict:
+            op = payload.get("wizard_job")
+            if op == "save_release_catalog":
+                return {"ok": True}
+            if op == "save_release_state":
+                state_store[payload["environment"]] = payload["state"]
+                return {"ok": True}
+            if op == "progress":
+                return wizard_jobs.update_job_progress(
+                    reg_path,
+                    payload["job_id"],
+                    step=payload["step"],
+                    step_state=payload["step_state"],
+                    steps_payload=payload["steps"],
+                )
+            if op == "complete":
+                return wizard_jobs.complete_job(
+                    reg_path,
+                    payload["job_id"],
+                    passed=payload["passed"],
+                    result=payload.get("result") or {},
+                    error_code=payload.get("error_code") or "",
+                    failed_step=payload.get("failed_step") or "",
+                    steps_payload=payload.get("steps"),
+                )
+            return {}
+
+        class _Host:
+            def copy_file(self, local: Path, remote: str) -> None:
+                copied[remote] = local.read_text(encoding="utf-8")
+
+            def run_cmd(
+                self, cmd: str, *, input_data: bytes | str | None = None, timeout_sec: int = 120
+            ) -> subprocess.CompletedProcess[str]:
+                if cmd.startswith("python3 - "):
+                    subcmd = shlex.split(cmd)[2]
+                    if subcmd == "probe":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "port": 8790,
+                                    "runtime_mode": "docker",
+                                    "docker_available": True,
+                                    "current_image_ref": runtime["img_ref"],
+                                    "current_image_digest": runtime["digest"],
+                                    "current_release_name": runtime["digest"][:19],
+                                    "installed_version": runtime["ver"],
+                                    "installed_revision": runtime["rev"],
+                                    "python_minor": "3.12",
+                                    "health": {
+                                        "ok": True,
+                                        "version": runtime["ver"],
+                                        "business_mutations": "disabled",
+                                    },
+                                    "user_conf": "",
+                                    "tool_conf": runtime["tool_conf"],
+                                    "proxy_inc": "",
+                                    "previous_release": None,
+                                }
+                            ),
+                            stderr="",
+                        )
+                    if subcmd == "pull-verify":
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "pre_hashes": {},
+                                    "old_image_ref": runtime["img_ref"],
+                                    "run_uid": 996,
+                                    "run_gid": 986,
+                                }
+                            ),
+                            stderr="",
+                        )
+                    if subcmd == "sync-nginx":
+                        tool_staged = next(
+                            (v for k, v in copied.items() if k.endswith("/aiops-tool-ingress.conf")),
+                            None,
+                        )
+                        tool_changed = tool_staged is not None and tool_staged != runtime["tool_conf"]
+                        if tool_changed and tool_staged is not None:
+                            runtime["tool_conf"] = tool_staged
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps(
+                                {"nginx_changed": tool_changed, "tool_nginx_changed": tool_changed}
+                            ),
+                            stderr="",
+                        )
+                    if subcmd == "switch":
+                        runtime["ver"] = f"1.43.23+{rev23[:12]}"
+                        runtime["rev"] = rev23
+                        runtime["img_ref"] = ref23
+                        runtime["digest"] = digest23
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps({"ok": True, "untouched_config_verified": True}),
+                            stderr="",
+                        )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        job = wizard_jobs.enqueue_job(
+            reg_path,
+            environment="jiejia",
+            action="environment_upgrade",
+            request={
+                "environment": "jiejia",
+                "target_tag": "v1.43.23",
+                "target_revision": rev23,
+                "target_version": "1.43.23",
+                "target_full_version": f"1.43.23+{rev23[:12]}",
+                "target_image_ref": ref23,
+                "gateway_url": "https://api.juxichongdian.cn",
+                "api_domain": "api.juxichongdian.cn",
+                "tenant_id": "1990990768688599040",
+            },
+        )
+        done = wizard_worker.execute_environment_upgrade_job(
+            repo,
+            "41",
+            job,
+            request=_req,
+            pinned_factory=lambda *_a, **_kw: _Host(),
+            public_smoke_fn=lambda *_a: {"passed": True, "checks": []},
+        )
+        return done, copied, state_store["jiejia"]
+
+    # Case A: 客户机已有 aiops-tool-ingress.conf -> 自动渲染目标修订并投递
+    done_present, copied_present, state_present = _run_case(v22_tool_conf)
+    assert done_present["passed"] is True
+    assert done_present["nginx_changed"] is True
+    assert done_present["result"]["tool_nginx_changed"] is True
+    staged_key = "/var/backups/aiops-upgrade-stage-jiejia/aiops-tool-ingress.conf"
+    assert staged_key in copied_present
+    staged_conf = copied_present[staged_key]
+    assert "cpms_order_settlement" in staged_conf
+    assert "chOrderInfo/settlement/[A-Za-z0-9_-]{1,80}" in staged_conf
+    assert 'if ($realip_remote_addr !~ "^(47[.]110[.]1[.]1|120[.]26[.]2[.]2)$")' in staged_conf
+    assert "http://127.0.0.1:8790" in staged_conf
+    assert state_present["tool_ingress_present"] is True
+    assert state_present["current_tool_ingress_sha256"] == v23_expected_sha
+
+    # Case B: 客户机原本无 aiops-tool-ingress.conf -> 跳过投递，不新增暴露面
+    done_absent, copied_absent, state_absent = _run_case("")
+    assert done_absent["passed"] is True
+    assert done_absent["result"]["tool_nginx_changed"] is False
+    assert not any(k.endswith("aiops-tool-ingress.conf") for k in copied_absent)
+    assert state_absent["tool_ingress_present"] is False
+    assert state_absent["current_tool_ingress_sha256"] == ""
+
+
+def test_render_control_plane_systemd_unit_contract() -> None:
+    """控制面 41 容器 systemd 单元必须与客户机同构、锁死只读/安全边界且严禁 :latest（ADR-0382）。"""
+    unit = container_registry.render_control_plane_systemd_unit()
+    assert "Description=AI-Ops control-plane gateway 41 (OCI container)" in unit
+    assert "EnvironmentFile=/opt/aiops-41/container.env" in unit
+    assert "ExecStartPre=-/usr/bin/docker rm -f aiops-gateway-41" in unit
+    assert "ExecStart=/usr/bin/docker run --rm --name aiops-gateway-41" in unit
+    assert "--network host" in unit
+    assert "--user ${RUN_UID}:${RUN_GID}" in unit
+    assert "--read-only" in unit
+    assert "--tmpfs /tmp:rw,noexec,nosuid,size=64m" in unit
+    assert "--security-opt no-new-privileges:true" in unit
+    assert "--cap-drop ALL" in unit
+    assert "--env-file /etc/aiops-41/gateway.env" in unit
+    assert "-v /etc/aiops-41:/etc/aiops-41:ro" in unit
+    assert "-v /etc/aiops-41/container.passwd:/etc/passwd:ro" in unit
+    assert "-v /var/lib/aiops-41:/var/lib/aiops-41:rw" in unit
+    assert "-e AIOPS_GATEWAY_DATABASE_FILE=/var/lib/aiops-41/gateway/gateway.db" in unit
+    assert "-e AIOPS_GATEWAY_SERVER_CONFIG_FILE=/etc/aiops-41/production.env" in unit
+    assert "-e AIOPS_GATEWAY_ENVIRONMENT=41" in unit
+    assert "${IMAGE_REF} serve" in unit
+    assert ":latest" not in unit
+    assert "run-container.sh" not in unit
+
+    passwd_txt = container_registry.render_control_plane_passwd(998, 996)
+    assert "aiops41:x:998:996:AI-Ops Control Plane:/var/lib/aiops-41:/usr/sbin/nologin\n" in passwd_txt
+    assert "root:x:0:0:" in passwd_txt
+    assert "nobody:x:65534:65534:" in passwd_txt
+    with pytest.raises(container_registry.ContainerRegistryRefused):
+        container_registry.render_control_plane_passwd(0, 996)
+    with pytest.raises(container_registry.ContainerRegistryRefused):
+        container_registry.render_control_plane_passwd(True, 996)
+
+    for bad_env in ("", "../41", "41;rm -rf /", "UPPER_BAD"):
+        with pytest.raises(container_registry.ContainerRegistryRefused):
+            container_registry.render_control_plane_systemd_unit(bad_env)
+
+
+def _insert_agent_run(conn: sqlite3.Connection, run_id: str, state: str) -> None:
+    conn.execute(
+        "INSERT INTO agent_runs ("
+        "run_id, scope_fingerprint, scope_json, order_no, operation, environment, "
+        "app_id, agent_id, expected_node_id, state, gateway_version, created_at, expires_at"
+        ") VALUES (?, 'fp', '{}', 'ORD1', 'diagnose', 'jiejia', 'app1', 'agt1', 'node1', ?, '1.43.22', "
+        "'2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')",
+        (run_id, state),
+    )
+
+
+def _insert_async_job(conn: sqlite3.Connection, diagnosis_id: str, status: str) -> None:
+    conn.execute(
+        "INSERT INTO async_jobs ("
+        "diagnosis_id, scope_fingerprint, order_no, question, status, created_at, updated_at, deadline_at"
+        ") VALUES (?, 'fp', 'ORD1', 'test', ?, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', "
+        "'2026-11-29T01:00:00Z')",
+        (diagnosis_id, status),
+    )
+
+
+def test_host_release_agent_in_flight_drain_guard_and_force_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """在飞排空守卫：真实 gateway_schema 建库验证 0 活跃放行、短时排空、超时保旧容器与 force_drain。"""
+    agent = _load_host_agent()
+    opt_base = tmp_path / "opt"
+    etc_base = tmp_path / "etc"
+    var_base = tmp_path / "var/lib"
+    systemd_dir = tmp_path / "systemd"
+    nginx_ext = tmp_path / "nginx_ext"
+    monkeypatch.setattr(agent, "OPT_BASE", opt_base)
+    monkeypatch.setattr(agent, "ETC_BASE", etc_base)
+    monkeypatch.setattr(agent, "VAR_BASE", var_base)
+    monkeypatch.setattr(agent, "SYSTEMD_DIR", systemd_dir)
+    monkeypatch.setattr(agent, "NGINX_VHOST_EXT_BASE", nginx_ext)
+
+    env = "jiejia"
+    api_domain = "api.juxichongdian.cn"
+    opt_root = opt_base / f"aiops-access-{env}"
+    etc_root = etc_base / f"aiops-access-{env}"
+    gw_dir = var_base / f"aiops-access-{env}" / "gateway"
+    ext_dir = nginx_ext / api_domain
+    for d in (opt_root, etc_root, gw_dir, systemd_dir, ext_dir):
+        d.mkdir(parents=True)
+
+    db_path = gw_dir / "gateway.db"
+
+    # 1. 库文件不存在与空库缺表时安全返回 0 且绝不创建库/WAL/SHM
+    zero_counts = {
+        "agent_runs": 0,
+        "async_jobs": 0,
+        "assistant_questions": 0,
+        "health_report_jobs": 0,
+        "total": 0,
+    }
+    assert agent._count_in_flight_jobs(db_path) == zero_counts
+    assert not db_path.exists()
+
+    empty_db = tmp_path / "empty.db"
+    sqlite3.connect(empty_db).close()
+    assert agent._count_in_flight_jobs(empty_db) == zero_counts
+
+    # 2. 按真实 gateway_schema.ensure() 建库：agent_runs 用 state 列，其余 3 表用 status 列
+    gateway_schema.ensure(db_path)
+    init_conn = sqlite3.connect(db_path)
+    try:
+        _insert_agent_run(init_conn, "run_done", "completed")
+        _insert_async_job(init_conn, "diag_done", "completed")
+        init_conn.commit()
+    finally:
+        init_conn.close()
+    # 空闲已 checkpoint 时只读探测必须返回 0 且不产生 WAL/SHM 侧文件
+    assert sorted(p.name for p in gw_dir.iterdir()) == ["gateway.db"]
+    assert agent._count_in_flight_jobs(db_path) == zero_counts
+    assert sorted(p.name for p in gw_dir.iterdir()) == ["gateway.db"]
+
+    # 3. 写入真实在飞记录（含活跃写连接未 checkpoint WAL）：核对全部 4 张重启敏感表
+    live_writer = sqlite3.connect(db_path)
+    try:
+        _insert_agent_run(live_writer, "run_issued", "issued")
+        _insert_agent_run(live_writer, "run_active", "running")
+        _insert_async_job(live_writer, "diag_queued", "queued")
+        _insert_async_job(live_writer, "diag_active", "running")
+        live_writer.commit()
+        assert agent._count_in_flight_jobs(db_path) == {
+            "agent_runs": 2,
+            "async_jobs": 2,
+            "assistant_questions": 0,
+            "health_report_jobs": 0,
+            "total": 4,
+        }
+    finally:
+        live_writer.close()
+
+    # 准备客户机宿主机状态夹具
+    old_digest = "sha256:" + "11" * 32
+    old_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{old_digest}"
+    new_digest = "sha256:" + "22" * 32
+    new_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{new_digest}"
+    old_unit = "[Unit]\nDescription=old-unit\n"
+    old_ctr_env = agent._render_container_env(env, old_ref, 8788, 996, 986)
+    old_inst = {
+        "runtime_mode": "docker",
+        "version": "1.43.22+aaaaaaaaaaaa",
+        "revision": "a" * 40,
+        "image_ref": old_ref,
+        "image_digest": old_digest,
+        "port": 8788,
+    }
+    (opt_root / "container.env").write_text(old_ctr_env, encoding="utf-8")
+    (systemd_dir / f"aiops-access-{env}.service").write_text(old_unit, encoding="utf-8")
+    (opt_root / "installed.json").write_text(json.dumps(old_inst), encoding="utf-8")
+
+    # 模拟 cmd_sync_nginx 已更新 Nginx 文件并留存备份
+    user_conf_v1 = "location = /v1/faq/catalog { return 200; }\n"
+    user_conf_v2 = "location = /v1/faq/catalog { return 200; }\nlocation = /v1/new { return 200; }\n"
+    (ext_dir / "aiops-user-ingress.conf").write_text(user_conf_v2, encoding="utf-8")
+    bak_timeout = tmp_path / "bak_timeout"
+    bak_timeout.mkdir()
+    (bak_timeout / "aiops-user-ingress.conf").write_text(user_conf_v1, encoding="utf-8")
+    stage_timeout = tmp_path / "stage_timeout"
+    stage_timeout.mkdir()
+    (stage_timeout / f"aiops-access-{env}.service").write_text(
+        container_registry.render_container_systemd_unit(env), encoding="utf-8"
+    )
+
+    recorded_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        agent.subprocess,
+        "run",
+        lambda cmd, *_a, **_k: recorded_cmds.append(list(cmd)) or SimpleNamespace(returncode=0),
+    )
+    monkeypatch.setattr(
+        agent, "_poll_health", lambda *_a, **_k: {"ok": True, "version": "1.43.23+bbbbbbbbbbbb"}
+    )
+
+    # 4. 超时仍有活跃任务 -> 抛 IN_FLIGHT_JOBS_ACTIVE，不重启旧容器，恢复并 reload Nginx 备份且清理 stage
+    with pytest.raises(
+        RuntimeError,
+        match=r"^IN_FLIGHT_JOBS_ACTIVE:agent_runs=2,async_jobs=2,assistant_questions=0,health_report_jobs=0$",
+    ):
+        agent.cmd_switch(
+            {
+                "env": env,
+                "port": 8788,
+                "stage_dir": str(stage_timeout),
+                "bak_dir": str(bak_timeout),
+                "api_domain": api_domain,
+                "target_ver": "1.43.23+bbbbbbbbbbbb",
+                "target_rev": "b" * 40,
+                "target_tag": "v1.43.23",
+                "image_ref": new_ref,
+                "image_digest": new_digest,
+                "old_image_ref": old_ref,
+                "run_uid": 996,
+                "run_gid": 986,
+                "nginx_changed": True,
+                "pre_hashes": {},
+                "drain_timeout_sec": 0.03,
+                "drain_poll_interval": 0.01,
+            }
+        )
+    assert not any(cmd[0] == "systemctl" for cmd in recorded_cmds)
+    assert any(cmd[-2:] == ["-s", "reload"] for cmd in recorded_cmds)
+    assert (opt_root / "container.env").read_text(encoding="utf-8") == old_ctr_env
+    assert (systemd_dir / f"aiops-access-{env}.service").read_text(encoding="utf-8") == old_unit
+    assert json.loads((opt_root / "installed.json").read_text(encoding="utf-8"))["image_ref"] == old_ref
+    assert (ext_dir / "aiops-user-ingress.conf").read_text(encoding="utf-8") == user_conf_v1
+    assert not stage_timeout.exists()
+
+    # 5. 短时排空后放行：后台线程在 ~40ms 后将活跃任务标记为 completed
+    def _finish_jobs_soon() -> None:
+        time.sleep(0.04)
+        c = sqlite3.connect(db_path)
+        try:
+            c.execute("UPDATE agent_runs SET state = 'completed' WHERE state IN ('issued', 'running')")
+            c.execute("UPDATE async_jobs SET status = 'completed' WHERE status IN ('queued', 'running')")
+            c.commit()
+        finally:
+            c.close()
+
+    finisher = threading.Thread(target=_finish_jobs_soon, daemon=True)
+    finisher.start()
+    drained = agent._wait_for_drain(db_path, timeout_sec=2.0, poll_interval=0.01)
+    finisher.join(timeout=2.0)
+    assert drained == zero_counts
+
+    # 6. 0 活跃时正常放行切换
+    stage_ok = tmp_path / "stage_ok"
+    stage_ok.mkdir()
+    (stage_ok / f"aiops-access-{env}.service").write_text(
+        container_registry.render_container_systemd_unit(env), encoding="utf-8"
+    )
+    ok_res = agent.cmd_switch(
+        {
+            "env": env,
+            "port": 8788,
+            "stage_dir": str(stage_ok),
+            "bak_dir": str(tmp_path / "bak_ok"),
+            "api_domain": "",
+            "target_ver": "1.43.23+bbbbbbbbbbbb",
+            "target_rev": "b" * 40,
+            "target_tag": "v1.43.23",
+            "image_ref": new_ref,
+            "image_digest": new_digest,
+            "old_image_ref": old_ref,
+            "run_uid": 996,
+            "run_gid": 986,
+            "nginx_changed": False,
+            "pre_hashes": {},
+            "drain_timeout_sec": 1.0,
+            "drain_poll_interval": 0.01,
+        }
+    )
+    assert ok_res["ok"] is True
+    assert any(cmd == ["systemctl", "restart", f"aiops-access-{env}.service"] for cmd in recorded_cmds)
+    assert new_ref in (opt_root / "container.env").read_text(encoding="utf-8")
+
+    # 7. 存在活跃任务但 force_drain=True -> 直接跳过排空并放行切换
+    force_conn = sqlite3.connect(db_path)
+    try:
+        _insert_agent_run(force_conn, "run_force_active", "running")
+        force_conn.commit()
+    finally:
+        force_conn.close()
+    assert agent._count_in_flight_jobs(db_path)["total"] == 1
+
+    recorded_cmds.clear()
+    stage_force = tmp_path / "stage_force"
+    stage_force.mkdir()
+    (stage_force / f"aiops-access-{env}.service").write_text(
+        container_registry.render_container_systemd_unit(env), encoding="utf-8"
+    )
+    force_digest = "sha256:" + "33" * 32
+    force_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{force_digest}"
+    monkeypatch.setattr(
+        agent, "_poll_health", lambda *_a, **_k: {"ok": True, "version": "1.43.24+cccccccccccc"}
+    )
+    force_res = agent.cmd_switch(
+        {
+            "env": env,
+            "port": 8788,
+            "stage_dir": str(stage_force),
+            "bak_dir": str(tmp_path / "bak_force"),
+            "api_domain": "",
+            "target_ver": "1.43.24+cccccccccccc",
+            "target_rev": "c" * 40,
+            "target_tag": "v1.43.24",
+            "image_ref": force_ref,
+            "image_digest": force_digest,
+            "old_image_ref": new_ref,
+            "run_uid": 996,
+            "run_gid": 986,
+            "nginx_changed": False,
+            "pre_hashes": {},
+            "force_drain": True,
+            "drain_timeout_sec": 0.01,
+            "drain_poll_interval": 0.01,
+        }
+    )
+    assert force_res["ok"] is True
+    assert any(cmd == ["systemctl", "restart", f"aiops-access-{env}.service"] for cmd in recorded_cmds)
+    assert force_ref in (opt_root / "container.env").read_text(encoding="utf-8")
+
+
+def test_execute_environment_upgrade_forwards_force_drain_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """release_worker 必须将 force_drain 与 drain_timeout_sec 准确透传给 host_release_agent switch。"""
+    reg_path, assets_dir = _setup_registry(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    (repo / "ops/nginx").mkdir(parents=True)
+    (repo / "ops/nginx/environment-user-ingress.conf").write_text("# （环境 __ENV__）\n", encoding="utf-8")
+    (repo / "ops/nginx/environment-user-ingress-proxy.inc").write_text(
+        "proxy_pass http://127.0.0.1:8788;\n", encoding="utf-8"
+    )
+    (repo / "ops/nginx/environment-user-ingress-routes.txt").write_text(
+        "GET /v1/faq/catalog\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v23"], cwd=repo, check=True)
+    rev23 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "tag", "-a", "v1.43.23", "-m", "v1.43.23", rev23], cwd=repo, check=True)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", rev23], cwd=repo, check=True)
+
+    digest23 = "sha256:" + "f3" * 32
+    ref23 = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest23}"
+    catalog = release_governance.collect_git_annotated_releases(
+        repo,
+        image_entries={
+            rev23: {
+                "schema": "aiops-gateway-image/1",
+                "tag": "v1.43.23",
+                "revision": rev23,
+                "image_ref": ref23,
+                "image_digest": digest23,
+                "image_tag": "v1.43.23",
+            }
+        },
+    )
+    release_governance.save_release_catalog(assets_dir, catalog)
+    monkeypatch.setattr(
+        release_worker.container_registry, "discover_release_images_from_github", lambda *_a, **_kw: {}
+    )
+    monkeypatch.setattr(release_worker, "_read_registry_config_from_central", lambda *_a, **_kw: None)
+
+    captured_switch_payloads: list[dict] = []
+
+    class _CapturingHost:
+        def copy_file(self, _local: Path, _remote: str) -> None:
+            return None
+
+        def run_cmd(
+            self, cmd: str, *, input_data: bytes | str | None = None, timeout_sec: int = 120
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd.startswith("python3 - "):
+                parts = shlex.split(cmd)
+                subcmd = parts[2]
+                payload = json.loads(parts[3])
+                if subcmd == "probe":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "port": 8788,
+                                "runtime_mode": "docker",
+                                "docker_available": True,
+                                "current_image_ref": ref23,
+                                "current_image_digest": digest23,
+                                "current_release_name": digest23[:19],
+                                "installed_version": f"1.43.23+{rev23[:12]}",
+                                "installed_revision": rev23,
+                                "python_minor": "3.12",
+                                "health": {
+                                    "ok": True,
+                                    "version": f"1.43.23+{rev23[:12]}",
+                                    "business_mutations": "disabled",
+                                },
+                                "user_conf": "",
+                                "tool_conf": "",
+                                "proxy_inc": "",
+                                "previous_release": None,
+                            }
+                        ),
+                        stderr="",
+                    )
+                if subcmd == "pull-verify":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {"pre_hashes": {}, "old_image_ref": ref23, "run_uid": 996, "run_gid": 986}
+                        ),
+                        stderr="",
+                    )
+                if subcmd == "sync-nginx":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"nginx_changed": False, "tool_nginx_changed": False}),
+                        stderr="",
+                    )
+                if subcmd == "switch":
+                    captured_switch_payloads.append({"payload": payload, "timeout_sec": timeout_sec})
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"ok": True, "untouched_config_verified": True}), stderr=""
+                    )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def _req(payload: dict) -> dict:
+        op = payload.get("wizard_job")
+        if op == "progress":
+            return wizard_jobs.update_job_progress(
+                reg_path,
+                payload["job_id"],
+                step=payload["step"],
+                step_state=payload["step_state"],
+                steps_payload=payload["steps"],
+            )
+        if op == "complete":
+            return wizard_jobs.complete_job(
+                reg_path,
+                payload["job_id"],
+                passed=payload["passed"],
+                result=payload.get("result") or {},
+                error_code=payload.get("error_code") or "",
+                failed_step=payload.get("failed_step") or "",
+                steps_payload=payload.get("steps"),
+            )
+        return {"ok": True}
+
+    job = wizard_jobs.enqueue_job(
+        reg_path,
+        environment="jiejia",
+        action="environment_upgrade",
+        request={
+            "environment": "jiejia",
+            "target_tag": "v1.43.23",
+            "target_revision": rev23,
+            "target_version": "1.43.23",
+            "target_full_version": f"1.43.23+{rev23[:12]}",
+            "target_image_ref": ref23,
+            "gateway_url": "https://api.juxichongdian.cn",
+            "api_domain": "api.juxichongdian.cn",
+            "tenant_id": "1990990768688599040",
+            "force_drain": True,
+            "drain_timeout_sec": 120,
+        },
+    )
+    done = release_worker.execute_environment_upgrade_job(
+        repo,
+        "41",
+        job,
+        request=_req,
+        pinned_factory=lambda *_a, **_kw: _CapturingHost(),
+        read_central_fn=lambda *_a, **_kw: b"",
+        public_smoke_fn=lambda *_a: {"passed": True, "checks": []},
+    )
+    assert done["passed"] is True
+    assert len(captured_switch_payloads) == 1
+    assert captured_switch_payloads[0]["payload"]["force_drain"] is True
+    assert captured_switch_payloads[0]["payload"]["drain_timeout_sec"] == 120
+
+
+def test_host_release_agent_drain_covers_assistant_questions_health_jobs_and_sqlite_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """排空覆盖 assistant_questions 与 health_report_jobs，且 SQLite 锁竞争必须重试/超时拒切。"""
+    import sqlite3
+
+    from aiops_diagnostics.gateway import gateway_schema
+    from aiops_diagnostics.onboarding import host_release_agent as agent
+
+    opt_base = tmp_path / "opt"
+    etc_base = tmp_path / "etc"
+    var_base = tmp_path / "var"
+    systemd_dir = tmp_path / "systemd"
+    nginx_ext = tmp_path / "nginx_ext"
+    monkeypatch.setattr(agent, "OPT_BASE", opt_base)
+    monkeypatch.setattr(agent, "ETC_BASE", etc_base)
+    monkeypatch.setattr(agent, "VAR_BASE", var_base)
+    monkeypatch.setattr(agent, "SYSTEMD_DIR", systemd_dir)
+    monkeypatch.setattr(agent, "NGINX_VHOST_EXT_BASE", nginx_ext)
+
+    env = "jiejia"
+    opt_root = opt_base / f"aiops-access-{env}"
+    gw_dir = var_base / f"aiops-access-{env}" / "gateway"
+    for d in (opt_root, etc_base / f"aiops-access-{env}", gw_dir, systemd_dir):
+        d.mkdir(parents=True)
+    db_path = gw_dir / "gateway.db"
+    gateway_schema.ensure(db_path)
+
+    # 1. 仅存在活跃 assistant_questions -> 必须阻断切换
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO assistant_questions (
+                qa_id, scope_fingerprint, question, status,
+                created_at, updated_at, deadline_at
+            ) VALUES ('qa-1', 'fp', 'q', 'running',
+                      '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')
+            """
+        )
+        conn.commit()
+    assert agent._count_in_flight_jobs(db_path) == {
+        "agent_runs": 0,
+        "async_jobs": 0,
+        "assistant_questions": 1,
+        "health_report_jobs": 0,
+        "total": 1,
+    }
+
+    # 2. 结清 assistant_questions 后仅存在活跃 health_report_jobs -> 同样阻断切换
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE assistant_questions SET status = 'completed'")
+        conn.execute(
+            """
+            INSERT INTO health_report_jobs (
+                job_id, scope_fingerprint, order_no, rule_version, status,
+                created_at, updated_at, deadline_at
+            ) VALUES ('hr-1', 'fp', 'ORD-1', 'v1', 'queued',
+                      '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', '2026-11-29T01:00:00Z')
+            """
+        )
+        conn.commit()
+    assert agent._count_in_flight_jobs(db_path) == {
+        "agent_runs": 0,
+        "async_jobs": 0,
+        "assistant_questions": 0,
+        "health_report_jobs": 1,
+        "total": 1,
+    }
+
+    recorded_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        agent.subprocess,
+        "run",
+        lambda cmd, *_a, **_k: recorded_cmds.append(list(cmd)) or SimpleNamespace(returncode=0),
+    )
+    stage_hr = tmp_path / "stage_hr"
+    stage_hr.mkdir()
+    new_digest = "sha256:" + "44" * 32
+    new_ref = f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{new_digest}"
+    with pytest.raises(
+        RuntimeError,
+        match=r"^IN_FLIGHT_JOBS_ACTIVE:agent_runs=0,async_jobs=0,assistant_questions=0,health_report_jobs=1$",
+    ):
+        agent.cmd_switch(
+            {
+                "env": env,
+                "port": 8788,
+                "stage_dir": str(stage_hr),
+                "bak_dir": str(tmp_path / "bak_hr"),
+                "api_domain": "",
+                "target_ver": "1.43.25+dddddddddddd",
+                "target_rev": "d" * 40,
+                "target_tag": "v1.43.25",
+                "image_ref": new_ref,
+                "image_digest": new_digest,
+                "run_uid": 996,
+                "run_gid": 986,
+                "nginx_changed": False,
+                "pre_hashes": {},
+                "drain_timeout_sec": 0.02,
+                "drain_poll_interval": 0.01,
+            }
+        )
+    assert recorded_cmds == []
+    assert not stage_hr.exists()
+
+    # 3. 结清所有作业，模拟 SQLite 瞬时锁后释放 -> 窗口内重试成功
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE health_report_jobs SET status = 'completed'")
+        conn.commit()
+    real_count = agent._count_in_flight_jobs
+    attempts = {"n": 0}
+
+    def _transient_lock(path: Path) -> dict[str, int]:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return real_count(path)
+
+    monkeypatch.setattr(agent, "_count_in_flight_jobs", _transient_lock)
+    res_retry = agent._wait_for_drain(db_path, timeout_sec=1.0, poll_interval=0.01)
+    assert res_retry["total"] == 0
+    assert attempts["n"] == 3
+
+    # 4. 持续锁超时 -> 绝不静默归零，抛 IN_FLIGHT_JOBS_ACTIVE:db_locked=1 且零 systemctl restart
+    monkeypatch.setattr(
+        agent,
+        "_count_in_flight_jobs",
+        lambda _p: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+    )
+    stage_lock = tmp_path / "stage_lock"
+    stage_lock.mkdir()
+    with pytest.raises(RuntimeError, match=r"^IN_FLIGHT_JOBS_ACTIVE:db_locked=1$"):
+        agent.cmd_switch(
+            {
+                "env": env,
+                "port": 8788,
+                "stage_dir": str(stage_lock),
+                "bak_dir": str(tmp_path / "bak_lock"),
+                "api_domain": "",
+                "target_ver": "1.43.25+dddddddddddd",
+                "target_rev": "d" * 40,
+                "target_tag": "v1.43.25",
+                "image_ref": new_ref,
+                "image_digest": new_digest,
+                "run_uid": 996,
+                "run_gid": 986,
+                "nginx_changed": False,
+                "pre_hashes": {},
+                "drain_timeout_sec": 0.03,
+                "drain_poll_interval": 0.01,
+            }
+        )
+    assert recorded_cmds == []
+    assert not stage_lock.exists()
+
+    # 5. Gateway OCI Dockerfile 必须内置 openssh-client 支撑 41 进程内 SSH 与客户机隧道
+    dockerfile_text = (REPO_ROOT / "ops/environments/gateway/Dockerfile").read_text(encoding="utf-8")
+    assert "openssh-client" in dockerfile_text

@@ -981,6 +981,8 @@ class SelfService:
                         or callback_version < MIN_SERVICEABLE_CALLBACK_VERSION
                     ):
                         raise SetupConflict("CONSUMER_VERSION_UPGRADE_REQUIRED")
+                    if callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
+                        raise SetupConflict("CONSUMER_VERSION_UNSUPPORTED")
                     content = frozen.get("content") if isinstance(frozen, dict) else None
                     if isinstance(content, dict) and content.get("environment") not in (
                         None,

@@ -1,12 +1,13 @@
-"""V2 自助开通向导全链路 FastAPI 路由契约与安全边界测试（ADR-0358）。
+"""V2 自助开通向导全链路 FastAPI 路由契约与安全边界测试（ADR-0358 / ADR-0379 / ADR-0381）。
 
 拦截的具体错误：
-1. `/v1/dify/management/environment-wizard` 13 项白名单动作任一项出现越权放行、多余键放行、
+1. `/v1/dify/management/environment-wizard` 18 项白名单动作任一项出现越权放行、多余键放行、
    未引导主机越步执行或凭据回显/落盘；
 2. `/v1/internal/environment-bootstrap/script/{token}` 与 `/callback` 出现明文令牌落盘、
    二次重放成功或指纹漂移未返 409；
 3. `db_remediate` 绕过二次确认框、摘要校验或静态白名单；
-4. `kb_upload` 接受超限/路径穿越/非法 base64，`artifact_pool_status` 泄露服务端绝对路径。
+4. `kb_upload` 接受超限/路径穿越/非法 base64，或已退役动作 `artifact_pool_status` 未被拒绝；
+5. `toolpack_preflight` 放行非法字段/未声明工具/未引导主机/越权环境，或在无只读钩子时尝试直连主机。
 """
 
 from __future__ import annotations
@@ -16,19 +17,30 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from dify_console_bridge import self_service_bridge
 from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from aiops_diagnostics.dify.self_service_store import SetupConflict
 from aiops_diagnostics.onboarding import (
-    artifact_pool,
+    data_preflight,
     discovery,
     management,
     registry,
+    release_governance,
     wizard_dispatch,
+    wizard_jobs,
 )
 from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.onboarding.infra_orchestrator import (
+    InfraProvisionRefused,
+    plan_egress_allowlist,
+    plan_execution_node,
+    provision_environment_infra,
+    render_customer_nginx_extensions,
+)
 
 
 def _fake_keygen(priv_path: Path, comment: str) -> tuple[str, str]:
@@ -375,28 +387,14 @@ def test_wizard_full_13_action_end_to_end_and_security_guards(tmp_path: Path, mo
     assert audit_file.exists()
     assert (audit_file.stat().st_mode & 0o777) == 0o600
 
-    # 5. artifact_pool_status（绝不泄露服务端绝对路径）
-    app_tar = tmp_path / "app.tar.gz"
-    inst_tar = tmp_path / "inst.tar.gz"
-    app_tar.write_bytes(b"app-archive-bytes")
-    inst_tar.write_bytes(b"inst-archive-bytes")
-    app_tar.chmod(0o600)
-    inst_tar.chmod(0o600)
-    artifact_pool.register_pool_entry(
-        reg_path.parent / "artifact-pool.json",
-        revision="a" * 40,
-        python_minor="3.12",
-        app_archive=app_tar,
-        installer_archive=inst_tar,
-    )
+    # 5. 已退役的 artifact_pool_status 必须被明确拒绝（ADR-0379）
     r_pool = client.post(
         "/v1/dify/management/environment-wizard",
         headers=_admin_headers(),
         json={"wizard_action": "artifact_pool_status", "wizard_payload": {"environment": "jiejia"}},
     )
-    assert r_pool.status_code == 200
-    assert r_pool.json()["count"] == 1
-    assert str(tmp_path) not in r_pool.text
+    assert r_pool.status_code == 400
+    assert r_pool.json()["error"]["code"] == "ENVIRONMENT_WIZARD_ACTION_UNSUPPORTED"
 
     # 6. infra_provision 与 infra_status
     r_infra = client.post(
@@ -638,26 +636,391 @@ def test_mode_b_bootstrap_http_routes_single_use_and_replay_410(tmp_path: Path, 
     assert r_bad_types.json()["error"]["code"] == "ENVIRONMENT_WIZARD_INVALID"
 
 
-def test_artifact_pool_status_prefers_onboarding_assets_sibling(tmp_path: Path, monkeypatch) -> None:
-    client, reg_path = _build_wizard_app(tmp_path, monkeypatch=monkeypatch)
-    pool_file = reg_path.parent.parent / "onboarding-assets" / "artifact-pool.json"
-    app_tar = tmp_path / "app.tar.gz"
-    inst_tar = tmp_path / "inst.tar.gz"
-    app_tar.write_bytes(b"app")
-    inst_tar.write_bytes(b"inst")
-    app_tar.chmod(0o600)
-    inst_tar.chmod(0o600)
-    artifact_pool.register_pool_entry(
-        pool_file,
-        revision="a" * 40,
-        python_minor="3.12",
-        app_archive=app_tar,
-        installer_archive=inst_tar,
-    )
+def test_retired_artifact_pool_status_is_rejected_by_dispatch_and_bridge(tmp_path: Path, monkeypatch) -> None:
+    """离线制品池退役后，派发层与控制台桥均必须拒绝 artifact_pool_status（ADR-0379）。"""
+    client, _ = _build_wizard_app(tmp_path, monkeypatch=monkeypatch)
     res = client.post(
         "/v1/dify/management/environment-wizard",
         headers=_admin_headers(),
         json={"wizard_action": "artifact_pool_status", "wizard_payload": {"environment": "jiejia"}},
     )
-    assert res.status_code == 200
-    assert res.json()["count"] == 1
+    assert res.status_code == 400
+    assert res.json()["error"]["code"] == "ENVIRONMENT_WIZARD_ACTION_UNSUPPORTED"
+
+    class _BridgeRejected(Exception):
+        def __init__(self, status: int, message: str) -> None:
+            super().__init__(message)
+            self.status = status
+
+    assert "artifact_pool_status" not in self_service_bridge._WIZARD_ACTIONS
+    with pytest.raises(_BridgeRejected) as exc_info:
+        self_service_bridge._validate_payload(
+            "environment-wizard",
+            {"wizard_action": "artifact_pool_status", "wizard_payload": {"environment": "jiejia"}},
+            SimpleNamespace(),
+            _BridgeRejected,
+        )
+    assert exc_info.value.status == 400
+
+
+def test_infra_orchestrator_enforces_validation_and_live_probe_contract() -> None:
+    with pytest.raises(InfraProvisionRefused, match="INVALID_IP"):
+        plan_egress_allowlist("jiejia", "not-an-ip")
+    with pytest.raises(InfraProvisionRefused, match="HTTPS_REQUIRED"):
+        plan_execution_node("jiejia", gateway_url="http://api.juxichongdian.cn")
+
+    nginx = render_customer_nginx_extensions(
+        "jiejia",
+        api_domain="api.juxichongdian.cn",
+        allow_sources=["47.110.1.1"],
+    )
+    assert "return 405;" in nginx["files"]["aiops-user-ingress.conf"]
+    assert "allow 47.110.1.1;" in nginx["files"]["aiops-tool-ingress.conf"]
+    assert nginx["auth_snippet_mode"] == "0600"
+
+    # 全绿路径
+    ok_res = provision_environment_infra(
+        "jiejia",
+        egress_ip="8.148.223.139",
+        api_domain="api.juxichongdian.cn",
+        gateway_url="https://api.juxichongdian.cn",
+        allow_sources=["47.110.1.1"],
+        allowlist_runner=lambda p: {"ok": True},
+        node_runner=lambda p: {"ok": True},
+        nginx_runner=lambda p: {"ok": True},
+        live_probe=lambda url: {"anon_assistant_status": 401, "upms_tenant_list_status": 200},
+    )
+    assert ok_res["passed"] is True
+    assert [s["step"] for s in ok_res["steps"]] == [
+        "allowlist",
+        "execution_node",
+        "customer_nginx",
+        "live_probe",
+    ]
+
+    # Nginx 失败立即阻断且不继续探活
+    probe_called = {"n": 0}
+    ng_fail = provision_environment_infra(
+        "jiejia",
+        egress_ip="8.148.223.139",
+        api_domain="api.juxichongdian.cn",
+        gateway_url="https://api.juxichongdian.cn",
+        allowlist_runner=lambda p: {"ok": True},
+        node_runner=lambda p: {"ok": True},
+        nginx_runner=lambda p: {"ok": False, "rolled_back": True, "reason": "NGINX_TEST_FAILED"},
+        live_probe=lambda url: probe_called.__setitem__("n", 1) or {},
+    )
+    assert ng_fail["passed"] is False
+    assert ng_fail["failed_step"] == "customer_nginx"
+    assert probe_called["n"] == 0
+
+    # 匿名非 401 探活失败阻断
+    probe_fail = provision_environment_infra(
+        "jiejia",
+        egress_ip="8.148.223.139",
+        api_domain="api.juxichongdian.cn",
+        gateway_url="https://api.juxichongdian.cn",
+        allowlist_runner=lambda p: {"ok": True},
+        node_runner=lambda p: {"ok": True},
+        nginx_runner=lambda p: {"ok": True},
+        live_probe=lambda url: {"anon_assistant_status": 200, "upms_tenant_list_status": 200},
+    )
+    assert probe_fail["passed"] is False
+    assert probe_fail["failed_step"] == "live_probe"
+
+
+def _full_toolpack_observed_tables() -> dict[str, dict[str, list[str]]]:
+    observed: dict[str, dict[str, set[str]]] = {}
+    for probes in data_preflight.TOOL_SCHEMA_PROBES.values():
+        for probe in probes:
+            observed.setdefault(str(probe["database"]), {}).setdefault(str(probe["table"]), set()).update(
+                probe["required_columns"]
+            )
+    return {db: {tbl: sorted(cols) for tbl, cols in tbls.items()} for db, tbls in observed.items()}
+
+
+def test_toolpack_preflight_wizard_action_guards_and_readiness_evaluation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """toolpack_preflight 动作：白名单、越权、未引导、无钩子降级、正常评估与零秘密净化（ADR-0381）。"""
+
+    class _BridgeRejected(Exception):
+        def __init__(self, status: int, message: str) -> None:
+            super().__init__(message)
+            self.status = status
+
+    # 控制台桥与派发层白名单严格一致，且桥接受 toolpack_preflight
+    assert self_service_bridge._WIZARD_ACTIONS == wizard_dispatch.SUPPORTED_WIZARD_ACTIONS
+    assert "toolpack_preflight" in self_service_bridge._WIZARD_ACTIONS
+    self_service_bridge._validate_payload(
+        "environment-wizard",
+        {"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+        SimpleNamespace(),
+        _BridgeRejected,
+    )
+
+    seen_requests: list[dict[str, object]] = []
+    probe_state: dict[str, object] = {"drop_deleted_at": False}
+
+    def _probe_runner(req: dict[str, object]) -> dict[str, object]:
+        seen_requests.append(req)
+        tables = _full_toolpack_observed_tables()
+        if probe_state["drop_deleted_at"]:
+            tables["qumall_mall"]["shop_level"] = [
+                col for col in tables["qumall_mall"]["shop_level"] if col != "deleted_at"
+            ]
+        return {
+            "observed_tables": tables,
+            "mysql_password": "NEVER_ECHO_THIS_PASSWORD",
+            "operator_token": "NEVER_ECHO_THIS_TOKEN",
+        }
+
+    hooks = wizard_dispatch.WizardRuntimeHooks(
+        host_bootstrap_runner=lambda **_kw: {
+            "host_fingerprint_sha256": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "hostname": "jiejia-gw",
+            "machine_id_sha256": "b" * 64,
+            "python_minor": "3.12",
+            "service_user_present": True,
+            "venv_ready": True,
+            "nginx_flavor": "standard",
+        },
+        host_keygen_runner=_fake_keygen,
+        toolpack_probe_runner=_probe_runner,
+    )
+    client, _ = _build_wizard_app(tmp_path, hooks=hooks, monkeypatch=monkeypatch)
+
+    # 1. 越权环境必须 403 拒绝（u-limited 仅被授权 staging）
+    r_denied = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_limited_headers(),
+        json={"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+    )
+    assert r_denied.status_code == 403
+    assert r_denied.json()["error"]["code"] == "ENVIRONMENT_ACCESS_DENIED"
+
+    # 2. 未引导主机必须 fail-closed（ENVIRONMENT_HOST_NOT_ENROLLED）
+    r_not_enrolled = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+    )
+    assert r_not_enrolled.status_code == 400
+    assert r_not_enrolled.json()["error"]["code"] == "ENVIRONMENT_HOST_NOT_ENROLLED"
+    assert seen_requests == []
+
+    # 3. 引导 jiejia 主机
+    r_enroll = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "host_enroll_password",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "address": "8.148.223.139",
+                "password": "EPHEMERAL_TOOLPACK_PW",
+            },
+        },
+    )
+    assert r_enroll.status_code == 200
+
+    # 4. 非法额外字段、非法 tools 类型与未声明工具名均必须 400 ENVIRONMENT_WIZARD_INVALID
+    for bad_payload in (
+        {"environment": "jiejia", "extra_key": "nope"},
+        {"environment": "jiejia", "tools": "cpms_order_detail"},
+        {"environment": "jiejia", "tools": []},
+        {"environment": "jiejia", "tools": [123]},
+        {"environment": "jiejia", "tools": ["cpms_undeclared_tool"]},
+    ):
+        r_bad = client.post(
+            "/v1/dify/management/environment-wizard",
+            headers=_admin_headers(),
+            json={"wizard_action": "toolpack_preflight", "wizard_payload": bad_payload},
+        )
+        assert r_bad.status_code == 400, bad_payload
+        assert r_bad.json()["error"]["code"] == "ENVIRONMENT_WIZARD_INVALID"
+
+    # 5. 全量正常探测返回 200 且绝不回显任何秘密
+    r_ok = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["schema"] == "aiops-toolpack-preflight/1"
+    assert body["environment"] == "jiejia"
+    assert body["total_tools"] == len(data_preflight.TOOL_SCHEMA_PROBES)
+    assert body["all_ready"] is True
+    assert body["blocked_tools"] == []
+    assert "NEVER_ECHO_THIS_PASSWORD" not in r_ok.text
+    assert "NEVER_ECHO_THIS_TOKEN" not in r_ok.text
+    assert len(seen_requests) == 1
+
+    # 6. 指定合法工具子集 + 缺 deleted_at 列时准确上报 blocked_tools
+    probe_state["drop_deleted_at"] = True
+    r_subset = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "toolpack_preflight",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "tools": ["cpms_order_settlement", "cpms_order_settlement_check"],
+            },
+        },
+    )
+    assert r_subset.status_code == 200
+    sub_body = r_subset.json()
+    assert sub_body["total_tools"] == 2
+    assert sub_body["all_ready"] is False
+    assert sub_body["ready_tools"] == []
+    assert [item["tool"] for item in sub_body["blocked_tools"]] == [
+        "cpms_order_settlement",
+        "cpms_order_settlement_check",
+    ]
+    assert sub_body["blocked_tools"][0]["missing"] == [
+        {
+            "database": "qumall_mall",
+            "table": "shop_level",
+            "missing_columns": ["deleted_at"],
+            "reason": "missing_columns",
+        }
+    ]
+
+    # 7. 未绑定 toolpack_probe_runner 钩子时返回干净不可用错误码（绝不直连真实主机）
+    hooks.toolpack_probe_runner = None
+    r_no_hook = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={"wizard_action": "toolpack_preflight", "wizard_payload": {"environment": "jiejia"}},
+    )
+    assert r_no_hook.status_code == 400
+    assert r_no_hook.json()["error"]["code"] == "ENVIRONMENT_TOOLPACK_PREFLIGHT_UNAVAILABLE"
+
+
+def test_environment_upgrade_force_drain_and_timeout_validation(tmp_path: Path, monkeypatch) -> None:
+    """environment_upgrade 放行布尔 force_drain 与有界 drain_timeout_sec，拒绝非布尔与越界值。"""
+    hooks = wizard_dispatch.WizardRuntimeHooks(
+        host_bootstrap_runner=lambda **_kw: {
+            "host_fingerprint_sha256": "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+            "hostname": "jiejia-gw",
+            "machine_id_sha256": "d" * 64,
+            "python_minor": "3.12",
+            "service_user_present": True,
+            "venv_ready": True,
+            "nginx_flavor": "standard",
+        },
+        host_keygen_runner=_fake_keygen,
+    )
+    client, reg_path = _build_wizard_app(tmp_path, hooks=hooks, monkeypatch=monkeypatch)
+
+    r_enroll = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "host_enroll_password",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "address": "8.148.223.139",
+                "password": "EPHEMERAL_DRAIN_TEST_PW",
+            },
+        },
+    )
+    assert r_enroll.status_code == 200
+
+    assets_dir = release_governance.assets_dir_for_registry(reg_path)
+    digest = "sha256:" + "ab" * 32
+    release_governance.save_release_catalog(
+        assets_dir,
+        [
+            {
+                "tag": "v1.43.24",
+                "version": "1.43.24",
+                "revision": "a" * 40,
+                "short_sha": "a" * 12,
+                "full_version": f"1.43.24+{'a' * 12}",
+                "released_at": "2026-11-29T00:00:00Z",
+                "summary": "graceful drain test",
+                "ingress_sha256": "",
+                "ingress_routes": [],
+                "image_ref": f"qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@{digest}",
+                "image_digest": digest,
+                "image_ready": True,
+            }
+        ],
+    )
+
+    # 1. 非布尔 force_drain、非法 drain_timeout_sec 与多余键必须全部 400 ENVIRONMENT_WIZARD_INVALID
+    for bad_payload in (
+        {"environment": "jiejia", "target_tag": "v1.43.24", "force_drain": "true"},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "force_drain": 1},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "force_drain": 0},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "force_drain": None},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": True},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": -1},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": 301},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": "45"},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "drain_timeout_sec": 45.5},
+        {"environment": "jiejia", "target_tag": "v1.43.24", "unknown_flag": True},
+    ):
+        r_bad = client.post(
+            "/v1/dify/management/environment-wizard",
+            headers=_admin_headers(),
+            json={"wizard_action": "environment_upgrade", "wizard_payload": bad_payload},
+        )
+        assert r_bad.status_code == 400, bad_payload
+        assert r_bad.json()["error"]["code"] == "ENVIRONMENT_WIZARD_INVALID"
+
+    # 2. 默认缺省 -> force_drain=False, drain_timeout_sec=45
+    r_default = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "environment_upgrade",
+            "wizard_payload": {"environment": "jiejia", "target_tag": "v1.43.24"},
+        },
+    )
+    assert r_default.status_code == 200
+    assert r_default.json()["request"]["force_drain"] is False
+    assert r_default.json()["request"]["drain_timeout_sec"] == 45
+    wizard_jobs.complete_job(reg_path, r_default.json()["job_id"], passed=True, result={})
+
+    # 3. 显式 force_drain=False 与边界 drain_timeout_sec=0 透传
+    r_false = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "environment_upgrade",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "target_tag": "v1.43.24",
+                "force_drain": False,
+                "drain_timeout_sec": 0,
+            },
+        },
+    )
+    assert r_false.status_code == 200
+    assert r_false.json()["request"]["force_drain"] is False
+    assert r_false.json()["request"]["drain_timeout_sec"] == 0
+    wizard_jobs.complete_job(
+        reg_path, r_false.json()["job_id"], passed=False, error_code="IN_FLIGHT_JOBS_ACTIVE", result={}
+    )
+
+    # 4. 显式 force_drain=True 与上限 drain_timeout_sec=300 透传（前序排空阻断失败后可立即强切）
+    r_true = client.post(
+        "/v1/dify/management/environment-wizard",
+        headers=_admin_headers(),
+        json={
+            "wizard_action": "environment_upgrade",
+            "wizard_payload": {
+                "environment": "jiejia",
+                "target_tag": "v1.43.24",
+                "force_drain": True,
+                "drain_timeout_sec": 300,
+            },
+        },
+    )
+    assert r_true.status_code == 200
+    assert r_true.json()["request"]["force_drain"] is True
+    assert r_true.json()["request"]["drain_timeout_sec"] == 300

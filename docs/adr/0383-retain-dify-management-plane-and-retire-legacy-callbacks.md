@@ -2,7 +2,7 @@
 status: active
 ---
 
-# 378. 确立「保留 Dify 受控管理面 + 分阶段运行时简化」总纲并退役 C 端 v1–5 历史回调与意图分类器
+# 383. 确立「保留 Dify 受控管理面 + 分阶段运行时简化」总纲并退役 C 端 v1–5 历史回调与意图分类器
 
 日期：2026-11-29
 状态：已采纳；承接 [ADR-0375](0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md)、[ADR-0376](0376-deepen-dify-package-into-unidirectional-adapter-ports.md) 与 [ADR-0377](0377-invert-console-host-and-move-operator-studio-to-aiops-console.md)，确立长期保留 Dify 作为受控管理/编排/知识库平台并分 P1–P4 简化后端运行时的总纲，并在阶段 P1 落地认知入口重构、三份 SOP 对齐与 C 端 `callback_version` 1–5 历史代码退役。
@@ -28,10 +28,10 @@ status: active
 - **与 ADR-0377 的衔接与明确边界**：完整沿用 ADR-0377 已落地的边缘会话鉴权故障域隔离、独立管理台 `/aiops/*` 原生管家工作台与现役 **31 条**暴露面契约（[`ops/dify-exposure-registry.md`](../../ops/dify-exposure-registry.md) 保持零改动），**明确不走退役 Dify 的路线**。Dify 长期承载多租户工作区隔离、外部知识库目录/检索接入、C 端客服工作流画布与受控 `/v1/dify/management/*` 治理协作；`services/dify-console-bridge/`、`services/dify-login-proxy/` 与 `src/aiops_diagnostics/dify/` 三大单向深模块门面（`DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort`，且顶层严禁引入 `yaml`/`dotenv`）保持长期稳定。
 - **SQLite Schema 守恒**：`src/aiops_diagnostics/gateway/gateway_schema.py` 全程维持 `VERSION = 4` 零改动，不删表、不改列、不破坏历史版本快照可读性。
 - **四阶段后端简化路线**：
-  - **阶段 P1（本 ADR-0378）**：认知入口重构、三份 SOP 对齐与回归锁、设立 `MIN_SERVICEABLE_CALLBACK_VERSION = 6` 并彻底退役 `legacy_callbacks.py` 与 `consumer_intent.py`。
-  - **阶段 P2（规划 ADR-0379）**：清理 10 个领域核心包对 `onboarding/` 的 15 条反向依赖至 0，以结构化 `TurnGuard` 与媒体前缀注册接缝替换散落的 `trial.candidate`/`ect_`/`ckx_` 特判。
-  - **阶段 P3（规划 ADR-0380）**：在保留 Dify 管理面与现有 Schema v4（复用 `agent_runs` + `qa_events`）前提下引入声明式 `AgentSpec` 与原生 `ScopedAgentRunner`。
-  - **阶段 P4（规划 ADR-0381）**：完成运行态统一收敛、可观测性收口与剩余历史适配退役。
+  - **阶段 P1（本 ADR-0383）**：认知入口重构、三份 SOP 对齐与回归锁、设立 `MIN_SERVICEABLE_CALLBACK_VERSION = 6` 并彻底退役 `legacy_callbacks.py` 与 `consumer_intent.py`。
+  - **阶段 P2（规划 ADR-0384）**：清理 10 个领域核心包对 `onboarding/` 的 15 条反向依赖至 0，以结构化 `TurnGuard` 与媒体前缀注册接缝替换散落的 `trial.candidate`/`ect_`/`ckx_` 特判。
+  - **阶段 P3（规划 ADR-0385）**：在保留 Dify 管理面与现有 Schema v4（复用 `agent_runs` + `qa_events`）前提下引入声明式 `AgentSpec` 与原生 `ScopedAgentRunner`。
+  - **阶段 P4（规划 ADR-0386）**：完成双角色配置 Profile 收敛、可观测性收口与四阶段收官。
 
 ### 2. 重构新工程师认知入口并建立三份 SOP 对齐回归锁
 
@@ -44,9 +44,9 @@ status: active
 
 - **最低可服务版本常量与编译闸**：在 `common/platform_constants.py` 声明并在 `src/aiops_diagnostics/consumer/agent_contract.py` 导出 `MIN_SERVICEABLE_CALLBACK_VERSION = 6`；`publication_settings()`（覆盖发布与试运行草稿编译）仅接受 `callback_version == 6` 的官方 Function Calling Agent 编排图，显式拒绝新发布或试运行 v1–5 旧图（抛出 `ConsumerFlowError`）。
 - **绑定与快照校验收敛**：在 `src/aiops_diagnostics/execution/chat_execution.py`（`_parse_binding`、`validate_consumer_snapshot`、`binding_for_version`）将消费者 `callback_version` 合法集合收敛为 `{6}`。
-- **历史只读可查、禁止恢复 `< 6` 路由**：在 `onboarding/managed_apps.py`（`change_version`）、`onboarding/remote_app_management.py` + `onboarding/host_release_agent.py`（`remote_change_version` / `cmd_app_change_version`）与 `publication/route_advancement.py`（`advance_route_binding`）中：
+- **历史只读可查、禁止恢复非 v6 路由**：在 `onboarding/managed_apps.py`（`change_version`）、`onboarding/remote_app_management.py` + `onboarding/app_bundle.py`（`remote_change_version` / `_handle_app_change_version`，承接 ADR-0380 容器内 Store 契约）与 `publication/route_advancement.py`（`advance_route_binding`）中：
   - `versions()` / `remote_versions()` 保持历史只读可查，不删除或改写历史 `agent_versions` 行；
-  - 尝试将 `callback_version < 6` 的历史消费者快照恢复或推进为正式 `active` 路由时，显式拒绝并返回 HTTP **`409`**（错误码 `CONSUMER_VERSION_UPGRADE_REQUIRED`）。
+  - 尝试将 `callback_version < 6`（或非整型）的历史消费者快照恢复或推进为正式 `active` 路由时，显式拒绝并返回 HTTP **`409`**（错误码 `CONSUMER_VERSION_UPGRADE_REQUIRED`）；尝试激活 `callback_version != 6`（即 `> 6`）的未支持版本时，显式拒绝并返回 HTTP **`409`**（错误码 `CONSUMER_VERSION_UNSUPPORTED`）。
 - **多语言提示文案迁移与旧执行路径清理**：
   - 将 v6 仍在使用的 `message(kind, language)`（`consumer_clarification_message`）、`trial_message(error_code, language)` 与 `TRIAL_MESSAGES` 迁入 `src/aiops_diagnostics/consumer/presentation.py`，同步更新 `gateway/routers/assistant.py`、`gateway/consumer_chat_dispatch.py`、`gateway/routers/dify_console.py`、`gateway/trial_job_runner.py`。
   - 移除 `GatewayRuntime.classify_consumer`、`gateway/routers/assistant.py` 的 `_resolve_legacy_consumer_chatflow`、`consumer/consumer_chat_service.py` / `consumer/consumer_trial.py` / `gateway/routers/internal_callbacks.py` 中全部 `legacy_callbacks` 分支（保留 `/v1/internal/consumer-data/agent` 与 `/v1/internal/consumer-knowledge/catalogue` 100% 现役行为；向旧 `/v1/internal/consumer-knowledge` 或 `/v1/internal/consumer-data/{knowledge,status,billing}` 提交有效凭据一律返回 `403 GRANT_CAPABILITY_MISMATCH`，无凭据或无效凭据仍返回 `401`）。
@@ -56,7 +56,7 @@ status: active
 
 - **对外契约与 Schema 守恒**：不增删任何公网/Dify 暴露路由，[`ops/dify-exposure-registry.md`](../../ops/dify-exposure-registry.md) 维持 **31 条**零改动，`src/aiops_diagnostics/gateway/gateway_schema.py` 维持 `VERSION = 4` 零改动，不修改 `services/dify-console-bridge/`、`services/dify-login-proxy/`、`services/aiops-console/` 或 `deploy/dify-36/` 边缘制品协议。
 - **受影响组件与混合版本上线前提**：
-  - 本阶段变更集中在 Gateway（Python 包）与运维/控制面 `host_release_agent.py`（随控制面 Gateway 经 SSH 标准输入下发至客户机）。
+  - 本阶段变更集中在 Gateway（Python 包）与容器内受管应用契约 `onboarding/app_bundle.py`（由控制面经已钉扎 SSH 在目标容器内执行）。
   - **上线前置核验**：任何待升级环境中当前处于 `active` 状态的 `consumer_service` 路由须已为 `callback_version == 6`（否则升级后 `select_binding` 将拒绝加载旧 `< 6` 绑定并在启动/请求期 fail-closed）。历史已封存的 v1–5 `agent_versions` 行留在数据库中只读可查，不影响现役 v6 路由启动。
   - **无混合版本破坏窗口**：边缘侧边车（`aiops-dify-edge`）、Dify Web 镜像（`aiops-dify-web`）、Java 执行节点（`services/execution-node`）与现役 v6 客服插件（`trendpower/consumer_knowledge:0.0.2`）均无需联动修改即可与新版 Gateway 协同运行。
 - **回滚与恢复条件**：因 SQLite Schema 维持 `VERSION = 4` 且未删除任何历史 `agent_versions` 或 `chat_route_bindings` 记录，若某未完全迁至 v6 的环境意外提前升级，直接将 Gateway 回退至上一版本制品镜像（`3b6762f3` 基线）即可完整恢复旧运行行为，无需数据迁移；随后使用 `tools/content/upgrade_consumer_flow.py --agent-conversation` 将该租户草稿升级至 v6 并发布后再重新升级 Gateway。

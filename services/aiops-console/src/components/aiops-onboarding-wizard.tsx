@@ -238,7 +238,7 @@ export type OnboardingWizardProps = {
 const STEP_LABELS: Array<{ id: WizardStep; title: string; subtitle: string }> = [
   { id: 1, title: '1. 接入主机', subtitle: '5 行输入 · 双模式引导' },
   { id: 2, title: '2. 体检与修复', subtitle: '自动发现 · 二次确认修库' },
-  { id: 3, title: '3. 基建与部署', subtitle: '制品池 · 白名单 · Nginx' },
+  { id: 3, title: '3. 基建与部署', subtitle: '容器镜像 · 白名单 · Nginx' },
   { id: 4, title: '4. 知识与自验', subtitle: '传文档 · 免 JSON 三验证' },
   { id: 5, title: '5. 发布与终验', subtitle: '公网冒烟 · 交付回执' },
 ]
@@ -295,8 +295,7 @@ export default function OnboardingWizard({
   const [confirmDbFix, setConfirmDbFix] = useState(false)
   const [dbFixed, setDbFixed] = useState(false)
 
-  // Step 3: 制品池与基建编排
-  const [poolCount, setPoolCount] = useState<number | null>(null)
+  // Step 3: 基建编排（ACR OCI 容器镜像冷装）
   const [infraResult, setInfraResult] = useState<InfraResult | null>(null)
 
   // Step 4: 内置知识库上传与免 JSON 自验
@@ -732,8 +731,6 @@ export default function OnboardingWizard({
       setError('请确认环境代号、服务器 IP 与 HTTPS API 域名已填写')
       return
     }
-    const pool = await callWizard('artifact_pool_status', { environment: cleanEnv })
-    if (typeof pool?.count === 'number') setPoolCount(pool.count)
     setError('')
     setNotice('')
     setBusy(true)
@@ -1521,7 +1518,7 @@ export default function OnboardingWizard({
         <div className="space-y-4">
           <div className="space-y-3 rounded-xl border border-divider-subtle bg-background-section-burn/40 p-4">
             <p className="system-xs-regular text-text-secondary">
-              自动从控制面离线制品池匹配对应 Python 小版本制品，并顺序完成：36/41 白名单放行 → 41
+              自动拉取阿里云 ACR 对应 OCI 容器镜像完成客户机冷装，并顺序完成：36/41 白名单放行 → 41
               专属执行节点 → 客户机双 Nginx 扩展（含 nginx -t 回滚门）→ 公网即刻探活。
             </p>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1538,11 +1535,6 @@ export default function OnboardingWizard({
                 <Button type="button" variant="secondary" onClick={onOpenLegacyOnboard}>
                   查看 11 阶段冷装/一键开通任务明细
                 </Button>
-              )}
-              {poolCount !== null && (
-                <span className="rounded-full bg-components-panel-bg px-3 py-1 system-xs-regular text-text-tertiary">
-                  控制面离线制品池已就绪条目数：{poolCount}
-                </span>
               )}
             </div>
           </div>

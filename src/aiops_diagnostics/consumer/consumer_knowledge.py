@@ -1,6 +1,6 @@
 """WF01 知识只从本轮召回且已授权的文档块交付；模型选择条目，不改业务事实。
 
-历史 ``callback_version`` 1–5 回调与旧 FAQ 映射已按 ADR-0378 退役。
+历史 ``callback_version`` 1–5 回调与旧 FAQ 映射已按 ADR-0383 退役。
 """
 
 from __future__ import annotations
@@ -327,7 +327,7 @@ def workspace_libraries(runtime, tenant, workspace):
 
 
 def select_context(runtime, caller, binding, query, language, qa_id):
-    """检索现役动态文档块上下文（v6 Agent 专用；旧 v1–3 FAQ 检索已按 ADR-0378 退役）。"""
+    """检索现役动态文档块上下文（v6 Agent 专用；旧 v1–3 FAQ 检索已按 ADR-0383 退役）。"""
     from aiops_diagnostics.consumer.consumer_documents import context_from_chunks
     from aiops_diagnostics.knowledge.delegated_knowledge_client import for_application
     from aiops_diagnostics.knowledge.knowledge_retrieval import (

@@ -1,7 +1,7 @@
-"""现役 v6 客服 Function Calling Agent 编排的可发布契约（ADR-0378）。
+"""现役 v6 客服 Function Calling Agent 编排的可发布契约（ADR-0383）。
 
 仅接受 ``callback_version == MIN_SERVICEABLE_CALLBACK_VERSION``（6）官方 Agent 编排图；
-历史 WF01 v1–5 分支编排校验与旧回调已随 ADR-0378 退役。
+历史 WF01 v1–5 分支编排校验与旧回调已随 ADR-0383 退役。
 """
 
 from __future__ import annotations

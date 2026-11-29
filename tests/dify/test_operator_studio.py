@@ -14,6 +14,7 @@ from operations.test_operator_cpms import operator as operator  # noqa: F401
 from aiops_diagnostics.dify import DifyAppBinding, SelfServiceStore, SetupConflict
 from aiops_diagnostics.execution import chat_execution, node_publication
 from aiops_diagnostics.onboarding import (
+    app_bundle,
     operator_prep,
     remote_app_management,
     wizard_provision,
@@ -21,7 +22,7 @@ from aiops_diagnostics.onboarding import (
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding.managed_apps import SelfService
 from aiops_diagnostics.operator import operator_agent, operator_tools
-from dify.test_remote_app_management import _load_host_agent, _seed_remote_host_dirs
+from dify.test_remote_app_management import _seed_remote_host_dirs
 from dify.test_self_service import managed as managed  # noqa: F401
 
 
@@ -281,11 +282,8 @@ def test_native_operator_studio_publish_rollback_and_audit_zero_dify(managed, mo
 
 
 def test_remote_native_operator_studio_publish_and_rollback_zero_dify(tmp_path: Path, monkeypatch):
-    """远端独立客户节点通过 host_release_agent 支持零 Dify 原生管家发版、查版本与回滚（ADR-0377）。"""
-    agent = _load_host_agent()
+    """远端独立客户节点经容器 app_bundle 支持零 Dify 原生管家发版、查版本与回滚（ADR-0377/0380）。"""
     seeded = _seed_remote_host_dirs(tmp_path, env="jiejia")
-    monkeypatch.setattr(agent, "_etc_root", lambda env: seeded["etc_root"] / f"aiops-access-{env}")
-    monkeypatch.setattr(agent, "_var_root", lambda env: seeded["var_root"] / f"aiops-access-{env}")
 
     # 补充权威工具声明到远端 operator-manifest.json 模板
     from aiops_diagnostics.execution import execution_manifest
@@ -324,7 +322,11 @@ def test_remote_native_operator_studio_publish_and_rollback_zero_dify(tmp_path: 
     audits: list[dict] = []
 
     def _runner(_env: str, subcmd: str, payload: dict) -> dict:
-        return agent._COMMANDS[subcmd](payload)
+        return app_bundle.execute_app_bundle(
+            {"schema": app_bundle.APP_BUNDLE_SCHEMA, "subcmd": subcmd, "payload": payload},
+            etc_root=seeded["etc_root"],
+            var_root=seeded["var_root"],
+        )
 
     settings = SimpleNamespace(
         database_file=ctrl_db,

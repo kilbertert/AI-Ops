@@ -320,12 +320,10 @@ observed仅本地观察通过，blocked保留失败项；受管身份/网络/业
 引用中的模板、主机和凭据必须已有授权，不能用空模板或其他环境秘密制造通过。
 回退只恢复本次配置和停止本任务timer，保留新任务/回执，业务数据库不被旧副本覆盖。
 
-在干净、已合并的规范checkout执行固定用户单位安装入口：
+在干净、已合并的规范checkout执行单次任务轮询入口 `aiops-admin environment-task-worker`（说明：原仓库内的用户单位安装包装脚本与 `aiops-site-preflight` unit/timer 模板已按 [ADR-0379](../adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md) 退役移除，仅作为历史部署记录保留，不再作为现役安装命令）：
 
 ```bash
-bash ops/environments/gateway/install-worker.sh install
-systemctl --user status aiops-site-preflight.timer
-bash ops/environments/gateway/install-worker.sh stop
+uv run aiops-admin environment-task-worker --central-target 41 --once
 ```
 
 timer每轮结束20秒后只处理一个任务；同一service不会叠加运行，不启动通用任务引擎。
@@ -534,7 +532,7 @@ id匹配已有部署目标引用，node_file沿D30专属节点引用格式；秘
 
 环境页在有效冻结计划下点“主机身份验收”，提交`{verify_task:'managed-host-identity', plan_id}`。
 同一计划重复或换会话提交返回同一任务编号；任务沿原子任务的租约/取消/漂移/失联合同，
-由开发宿主既有`aiops-site-preflight` timer 领取，`host-verify`动作经 dev-host 指纹断言
+由开发宿主侧 `aiops-admin environment-task-worker`（历史由用户 timer 定期拉起；原模板已按 ADR-0379 退役）领取，`host-verify`动作经 dev-host 指纹断言
 实际访问目标，只读采集`hostname`、`/etc/machine-id`的SHA256与目标服务身份存在性。
 原始machine-id不出目标，回执只含声明名、解析目标名、远端hostname、标识摘要与身份布尔。
 

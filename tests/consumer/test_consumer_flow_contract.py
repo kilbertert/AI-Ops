@@ -1,4 +1,4 @@
-"""发布契约仅接受 v6 Agent 编排并拒绝 v1–5 旧图（ADR-0378）。"""
+"""发布契约仅接受 v6 Agent 编排并拒绝 v1–5 旧图（ADR-0383）。"""
 
 import copy
 from pathlib import Path

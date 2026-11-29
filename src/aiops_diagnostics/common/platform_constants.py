@@ -21,7 +21,7 @@ DIFY_IMPORT_NAMESPACE = "6e5a60f0-9495-4c43-a714-d954c2609aeb"
 AUTO_KNOWLEDGE_PREFIX = "tenant-"
 AUTO_KNOWLEDGE_SEPARATOR = ":"
 
-#: C 端客服回调协议最低可服务版本（ADR-0378）：仅支持 v6 官方 Function Calling Agent，
+#: C 端客服回调协议最低可服务版本（ADR-0383）：仅支持 v6 官方 Function Calling Agent，
 #: 历史 v1–5 已退役且拒绝新发布或恢复激活。
 MIN_SERVICEABLE_CALLBACK_VERSION = 6
 

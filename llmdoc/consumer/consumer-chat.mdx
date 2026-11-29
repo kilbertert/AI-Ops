@@ -1,5 +1,5 @@
 ---
-description: "消费者客服链（MIN_SERVICEABLE_CALLBACK_VERSION=6 硬闸，ADR-0378）：Dify 官方 Agent 提议工具调用与正文、五类资源+原子预算 8、grant 六元组复核+取数前后重验、SSE 身份四元组与最终回答抽取规则、自然正文+程序附加来源/媒体与 URL 闸（ADR-0250）、发布顺序先撤 grant 后 completed、conversation_id 续会话、试用范围限制、历史 v1–5 只读可查但禁止恢复激活（409 CONSUMER_VERSION_UPGRADE_REQUIRED）、登记准入 TENANT_ENVIRONMENT_NOT_ENABLED/CONSUMER_TARGET_CHANGED"
+description: "消费者客服链（MIN_SERVICEABLE_CALLBACK_VERSION=6 硬闸，ADR-0383）：Dify 官方 Agent 提议工具调用与正文、五类资源+原子预算 8、grant 六元组复核+取数前后重验、SSE 身份四元组与最终回答抽取规则、自然正文+程序附加来源/媒体与 URL 闸（ADR-0250）、发布顺序先撤 grant 后 completed、conversation_id 续会话、试用范围限制、历史 v1–5 只读可查但禁止恢复激活（409 CONSUMER_VERSION_UPGRADE_REQUIRED）、登记准入 TENANT_ENVIRONMENT_NOT_ENABLED/CONSUMER_TARGET_CHANGED"
 kind: architecture
 relations:
   requires:
@@ -42,7 +42,7 @@ code:
 
 ## 协议硬闸与历史
 
-- `MIN_SERVICEABLE_CALLBACK_VERSION = 6` 是全链路硬闸（ADR-0378）：`agent_contract.py` 发布与试运行仅接受 v6 Agent 编排图，`chat_execution.py` 绑定/快照合法集合收敛为 `{6}`；旧 `legacy_callbacks.py`、`consumer_intent.py` 与 `GatewayRuntime.classify_consumer` 已物理退役，历史 v1–5 版本仅通过 `versions()` 只读可查，尝试恢复为正式 active 路由显式返回 `409 CONSUMER_VERSION_UPGRADE_REQUIRED`。多语言提示文案 `consumer_clarification_message` / `trial_message` 已收拢至 `presentation.py`。
+- `MIN_SERVICEABLE_CALLBACK_VERSION = 6` 是全链路硬闸（ADR-0383）：`agent_contract.py` 发布与试运行仅接受 v6 Agent 编排图，`chat_execution.py` 绑定/快照合法集合收敛为 `{6}`；旧 `legacy_callbacks.py`、`consumer_intent.py` 与 `GatewayRuntime.classify_consumer` 已物理退役，历史 v1–5 版本仅通过 `versions()` 只读可查，尝试恢复为正式 active 路由显式返回 `409 CONSUMER_VERSION_UPGRADE_REQUIRED`。多语言提示文案 `consumer_clarification_message` / `trial_message` 已收拢至 `presentation.py`。
 - 历史两轮有界：`completed_context(before, limit=6)` 最多 6 个已完成回合且**每回合再授权**（见 [conversation/conversation-store](../conversation/conversation-store.mdx)）；序列化为 `question[:2000]`/`answer[:4000]` 装进 32,000 字符 `conversation_context`，标 `historical_results_are_not_current:true`。
 
 ## 工具面与预算

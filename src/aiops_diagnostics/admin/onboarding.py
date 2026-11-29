@@ -547,6 +547,40 @@ def environment_data_preflight_command(
         raise typer.Exit(1)
 
 
+def environment_app_bundle_command(
+    etc_root: Annotated[
+        Path, typer.Option("--etc-root", help="配置根目录（默认 /etc，供单测隔离覆写）")
+    ] = Path("/etc"),
+    var_root: Annotated[
+        Path, typer.Option("--var-root", help="运行数据根目录（默认 /var/lib，供单测隔离覆写）")
+    ] = Path("/var/lib"),
+) -> None:
+    """容器内标准 Store 跨环境受管应用执行入口：从 stdin 读取有界 JSON bundle 并输出结构化结果。"""
+    import sys
+
+    from aiops_diagnostics.onboarding import app_bundle
+
+    try:
+        max_bytes = app_bundle.MAX_BUNDLE_BYTES
+        stdin_buffer = getattr(sys.stdin, "buffer", None)
+        if stdin_buffer is not None:
+            raw_bytes = stdin_buffer.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                raise app_bundle.AppBundleError("BUNDLE_TOO_LARGE")
+            raw_text = raw_bytes.decode("utf-8")
+        else:
+            raw_text = sys.stdin.read(max_bytes + 1)
+            if len(raw_text.encode("utf-8")) > max_bytes:
+                raise app_bundle.AppBundleError("BUNDLE_TOO_LARGE")
+        bundle = json.loads(raw_text)
+        result = app_bundle.execute_app_bundle(bundle, etc_root=etc_root, var_root=var_root)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        code = str(exc) if isinstance(exc, app_bundle.AppBundleError) else "ENVIRONMENT_APP_BUNDLE_REFUSED"
+        typer.echo(json.dumps({"ok": False, "error": code}, ensure_ascii=False), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
 def register(app: typer.Typer) -> None:
     app.command("environment-registry")(environment_registry_command)
     app.command("environment-adopt-execution")(environment_adopt_execution_command)
@@ -560,3 +594,4 @@ def register(app: typer.Typer) -> None:
     app.command("environment-trial-dispatch")(environment_trial_dispatch)
     app.command("environment-release")(environment_release_command)
     app.command("environment-data-preflight")(environment_data_preflight_command)
+    app.command("environment-app-bundle")(environment_app_bundle_command)

@@ -207,7 +207,7 @@ def _try_consumer_chatflow_route(
     language: str,
     request: Request,
 ) -> JSONResponse | None:
-    """C 端 WF01（仅接受现役 callback_version == 6 官方 Agent；旧版 v1–5 已按 ADR-0378 退役）。"""
+    """C 端 WF01（仅接受现役 callback_version == 6 官方 Agent；旧版 v1–5 已按 ADR-0383 退役）。"""
     try:
         service_binding = chat_execution.select_binding(
             context.settings, caller, scenario=chat_execution.SCENARIO_CONSUMER_SERVICE

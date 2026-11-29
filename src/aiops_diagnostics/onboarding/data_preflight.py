@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,6 +72,260 @@ ALLOWED_REMEDIATION_KINDS = frozenset({"mysql_grant", "mysql_index", "tsdata_url
 
 #: 常见本机回环时序服务候选（应对客户网关 ``/tsdata/**`` 路由指向失效端口的场景）。
 DEFAULT_TSDATA_LOOPBACK_CANDIDATES: tuple[str, ...] = ("http://127.0.0.1:30888",)
+
+#: 工具包数据面表/列准入预检返回契约版本（ADR-0381）。
+TOOLPACK_PREFLIGHT_SCHEMA = "aiops-toolpack-preflight/1"
+
+#: 物理库名与 data_preflight 逻辑库键之间的只读别名映射。
+_TOOL_PROBE_DB_ALIASES: dict[str, tuple[str, ...]] = {
+    "cloud_charging_pile": ("cloud_charging_pile", "charging"),
+    "qumall_mall": ("qumall_mall", "mall"),
+    "qumall_upms": ("qumall_upms", "upms"),
+    "tsdata": ("tsdata",),
+}
+
+_CHECK_ID_TO_CANONICAL_DB: dict[str, str] = {
+    "mysql-grants-charging": "cloud_charging_pile",
+    "mysql-grants-mall": "qumall_mall",
+    "mysql-grants-upms": "qumall_upms",
+}
+
+#: 商城结算取证（MySQLSource.operator_settlement_records）与结算核验共用的真实库表与列探针。
+#: 列清单严格对齐 src/aiops_diagnostics/data/sources.py 实际 SELECT / WHERE SQL。
+_SETTLEMENT_SCHEMA_PROBES: tuple[dict[str, Any], ...] = (
+    {
+        "database": "cloud_charging_pile",
+        "table": "ch_order_info",
+        "required_columns": (
+            "id",
+            "order_no",
+            "tenant_id",
+            "site_id",
+            "status",
+            "type",
+            "launch_type",
+            "electricity",
+            "electricity_fee",
+            "service_fee",
+            "ds_electric_fee",
+            "ds_service_fee",
+            "launch_fee",
+            "park_fee",
+            "occupy_fee",
+            "insurance_amount",
+            "vat",
+            "vat_fee",
+            "total_amount",
+            "market_amount",
+            "pay_amount",
+            "refund_amount",
+            "refund_status",
+            "reduce_balance",
+            "is_pay",
+            "pay_type",
+            "sync_mall_order",
+            "settlement_type",
+        ),
+        "note": "充电订单主表：锚定租户/站点范围并读取支付状态与结算模式字段",
+    },
+    {
+        "database": "cloud_charging_pile",
+        "table": "ch_site",
+        "required_columns": ("id", "tenant_id", "settlement_type"),
+        "note": "充电场站表：读取场站默认结算模式（settlement_type）",
+    },
+    {
+        "database": "qumall_mall",
+        "table": "order_info",
+        "required_columns": (
+            "id",
+            "tenant_id",
+            "shop_id",
+            "parent_id",
+            "order_no",
+            "order_type",
+            "order_tag",
+            "is_pay",
+            "status",
+            "settlement_status",
+            "payment_type",
+            "total_amount",
+            "sales_price",
+            "payment_price",
+            "paid_amount",
+            "refund_amount",
+            "platform_discount_amount",
+            "platform_balance_reduce",
+            "payment_coupon_price",
+            "market_price",
+            "shop_balance_reduce",
+            "sliver_deduct_amount",
+            "service_fee",
+            "rate_of_payment",
+            "fee_of_pay_channel",
+            "commission_base_amount",
+            "actual_commission",
+            "settlement_amount",
+            "goods_cost_amount",
+            "payment_time",
+            "create_time",
+            "del_flag",
+        ),
+        "note": "商城新能源结算单（order_type='11'）：读取清分汇总、通道费、服务费与分佣基数",
+    },
+    {
+        "database": "qumall_mall",
+        "table": "order_item",
+        "required_columns": (
+            "id",
+            "tenant_id",
+            "order_id",
+            "sku_code",
+            "spu_name",
+            "quantity",
+            "status",
+            "commission_flag",
+            "tax_rate",
+            "sales_price",
+            "payment_price",
+            "refund_amount",
+            "payment_coupon_price",
+            "platform_discount_amount",
+            "platform_balance_reduce",
+            "shop_balance_reduce",
+            "market_price",
+            "service_fee",
+            "rate_of_payment",
+            "commission_base_amount",
+            "settlement_amount",
+            "goods_cost_price",
+            "del_flag",
+        ),
+        "note": "商城结算单明细表：读取分科目金额、commission_flag 与 goods_cost_price",
+    },
+    {
+        "database": "qumall_mall",
+        "table": "shop_info",
+        "required_columns": ("id", "tenant_id", "level_id", "configs", "del_flag"),
+        "note": "商城商户表：关联店铺等级（level_id）与电损比例配置（configs）",
+    },
+    {
+        "database": "qumall_mall",
+        "table": "shop_level",
+        "required_columns": (
+            "id",
+            "tenant_id",
+            "level_name",
+            "settle_fee",
+            "rate_of_settle_fee_for_elect",
+            "settle_fee_of_elect",
+            "config",
+            "deleted_at",
+        ),
+        "note": "商城店铺等级费率表：核验等级抽成费率列及 BIGINT 软删列 deleted_at（IS NULL OR = 0）",
+    },
+)
+
+#: 全量管家只读工具的数据面表/列准入探针清单（ADR-0381）。
+#: 键集合由 tests/operations/test_operator_tools.py 静态锁死必须与 operator_tools.names() 完全一致；
+#: 仅经 CPMS HTTP API 或纯内存基于前置证据计算的工具显式声明为 ()。
+TOOL_SCHEMA_PROBES: dict[str, tuple[dict[str, Any], ...]] = {
+    "cpms_order_detail": (),
+    "cpms_charging_samples": (),
+    "cpms_site_search": (),
+    "cpms_order_tariff": (),
+    "cpms_station_plan": (),
+    "cpms_order_billing": (),
+    "cpms_order_amount_check": (),
+    "cpms_order_process_stats": (),
+    "cpms_charging_timeline": (
+        {
+            "database": "tsdata",
+            "table": "charging-gun_property",
+            "required_columns": (
+                "_ts",
+                "device",
+                "status",
+                "outputVoltage",
+                "outputCurrent",
+                "power",
+                "chargingTime",
+                "chargingElectricityQuantity",
+                "soc",
+                "temperature",
+            ),
+            "note": "时序库充电枪遥测超表：核心电压/电流/功率/SOC/温度列（可选扩展列按方言自动降级）",
+        },
+    ),
+    "cpms_device_offline": (
+        {
+            "database": "cloud_charging_pile",
+            "table": "iot_charging_device",
+            "required_columns": ("id", "tenant_id", "site_id", "device_code", "online_status"),
+            "note": "充电设备台账表：校验设备当前归属与平台在线状态",
+        },
+        {
+            "database": "cloud_charging_pile",
+            "table": "iot_device_offline_monitor",
+            "required_columns": ("id", "tenant_id", "device_id", "site_id", "offline_time", "recover_time"),
+            "note": "设备离线监测表：读取离线/恢复时段与未闭环离线记录",
+        },
+        {
+            "database": "cloud_charging_pile",
+            "table": "ch_site",
+            "required_columns": ("id", "tenant_id", "name"),
+            "note": "充电场站表：关联展示场站名称",
+        },
+        {
+            "database": "cloud_charging_pile",
+            "table": "ch_order_info",
+            "required_columns": (
+                "order_no",
+                "tenant_id",
+                "device_id",
+                "site_id",
+                "created_time",
+                "stop_time",
+                "status",
+            ),
+            "note": "充电订单表：核算离线窗口内的异常重叠订单",
+        },
+    ),
+    "cpms_order_communications": (
+        {
+            "database": "tsdata",
+            "table": "charging-pile_comm",
+            "required_columns": ("_ts", "device"),
+            "note": "时序库桩级通讯记录表：按设备与时间窗检索通讯元数据",
+        },
+        {
+            "database": "tsdata",
+            "table": "charging-pile_event",
+            "required_columns": ("_ts", "device", "event"),
+            "note": "时序库桩级事件表：按设备与时间窗检索事件名",
+        },
+        {
+            "database": "tsdata",
+            "table": "charging-gun_event",
+            "required_columns": ("_ts", "device", "event"),
+            "note": "时序库枪级事件表：按枪编码与时间窗检索事件名",
+        },
+        {
+            "database": "tsdata",
+            "table": "charging-pile_fi",
+            "required_columns": ("_ts", "device", "functionId"),
+            "note": "时序库桩级指令表：按设备与时间窗检索功能标识",
+        },
+        {
+            "database": "tsdata",
+            "table": "charging-gun_fi",
+            "required_columns": ("_ts", "device", "functionId"),
+            "note": "时序库枪级指令表：按枪编码与时间窗检索功能标识",
+        },
+    ),
+    "cpms_order_settlement": _SETTLEMENT_SCHEMA_PROBES,
+    "cpms_order_settlement_check": _SETTLEMENT_SCHEMA_PROBES,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -725,3 +979,172 @@ def run_data_preflight_from_file(
         tsdata_fallback_urls=tsdata_fallback_urls,
         discover_samples=discover_samples,
     )
+
+
+def _extract_preflight_db_aliases(preflight_report: Mapping[str, Any] | None) -> dict[str, tuple[str, ...]]:
+    """从既有 data_preflight 体检单提取客户自定义物理库名与规范库名的只读映射。"""
+    if not isinstance(preflight_report, Mapping):
+        return {}
+    raw_checks = preflight_report.get("checks")
+    if not isinstance(raw_checks, list):
+        return {}
+    aliases: dict[str, list[str]] = {}
+    for check in raw_checks:
+        if not isinstance(check, Mapping):
+            continue
+        canonical = _CHECK_ID_TO_CANONICAL_DB.get(str(check.get("id") or ""))
+        if not canonical:
+            continue
+        detail = check.get("detail")
+        if not isinstance(detail, Mapping):
+            continue
+        db_name = detail.get("database")
+        if isinstance(db_name, str) and db_name.strip():
+            bucket = aliases.setdefault(canonical, [])
+            if db_name.strip() not in bucket:
+                bucket.append(db_name.strip())
+    return {k: tuple(v) for k, v in aliases.items()}
+
+
+def _resolve_observed_tables(
+    observed_tables: Mapping[str, Mapping[str, Iterable[str]]] | None,
+    preflight_report: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    if isinstance(observed_tables, Mapping):
+        return observed_tables
+    if isinstance(preflight_report, Mapping):
+        direct = preflight_report.get("observed_tables")
+        if isinstance(direct, Mapping):
+            return direct
+        discovered = preflight_report.get("discovered")
+        if isinstance(discovered, Mapping):
+            nested = discovered.get("observed_tables")
+            if isinstance(nested, Mapping):
+                return nested
+    return {}
+
+
+def _lookup_observed_db_tables(
+    effective_observed: Mapping[str, Any],
+    database: str,
+    extra_aliases: Mapping[str, tuple[str, ...]],
+) -> dict[str, Any] | None:
+    candidates = (*_TOOL_PROBE_DB_ALIASES.get(database, (database,)), *extra_aliases.get(database, ()))
+    candidate_lowers = {name.lower() for name in candidates}
+    matched_any = False
+    merged: dict[str, Any] = {}
+    for key, tables in effective_observed.items():
+        if not isinstance(key, str) or not isinstance(tables, Mapping):
+            continue
+        if key in candidates or key.lower() in candidate_lowers:
+            matched_any = True
+            for tbl_name, cols in tables.items():
+                if isinstance(tbl_name, str):
+                    merged[tbl_name] = cols
+    return merged if matched_any else None
+
+
+def _lookup_table_columns(db_tables: Mapping[str, Any], database: str, table: str) -> Any:
+    if table in db_tables:
+        return db_tables[table]
+    if database != "tsdata":
+        target = table.lower()
+        for key, cols in db_tables.items():
+            if key.lower() == target:
+                return cols
+    return None
+
+
+def evaluate_toolpack_readiness(
+    observed_tables: Mapping[str, Mapping[str, Iterable[str]]] | None = None,
+    *,
+    preflight_report: Mapping[str, Any] | None = None,
+    tools: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """纯只读、零秘密地评估全量（或指定子集）管家工具的数据面表/列就绪度（ADR-0381）。
+
+    输出中的所有字符串严格取自静态 ``TOOL_SCHEMA_PROBES`` 声明与固定原因码，
+    绝不回显任何来自 ``observed_tables`` 或 ``preflight_report`` 的未知键、主机地址、
+    凭据或业务行数据。
+    """
+    if tools is None:
+        selected_tools = tuple(sorted(TOOL_SCHEMA_PROBES))
+    else:
+        chosen: set[str] = set()
+        for name in tools:
+            if not isinstance(name, str) or name not in TOOL_SCHEMA_PROBES:
+                raise ValueError(f"unknown operator tool: {name!r}")
+            chosen.add(name)
+        selected_tools = tuple(sorted(chosen))
+
+    effective_observed = _resolve_observed_tables(observed_tables, preflight_report)
+    extra_aliases = _extract_preflight_db_aliases(preflight_report)
+
+    ready_tools: list[str] = []
+    blocked_tools: list[dict[str, Any]] = []
+
+    for tool_name in selected_tools:
+        probes = TOOL_SCHEMA_PROBES[tool_name]
+        if not probes:
+            ready_tools.append(tool_name)
+            continue
+
+        missing_entries: list[dict[str, Any]] = []
+        for probe in probes:
+            db = str(probe["database"])
+            table = str(probe["table"])
+            required_columns: tuple[str, ...] = tuple(probe["required_columns"])
+
+            db_tables = _lookup_observed_db_tables(effective_observed, db, extra_aliases)
+            if db_tables is None:
+                missing_entries.append(
+                    {
+                        "database": db,
+                        "table": table,
+                        "missing_columns": list(required_columns),
+                        "reason": "missing_database",
+                    }
+                )
+                continue
+
+            raw_cols = _lookup_table_columns(db_tables, db, table)
+            if raw_cols is None or isinstance(raw_cols, (str, bytes)) or not isinstance(raw_cols, Iterable):
+                missing_entries.append(
+                    {
+                        "database": db,
+                        "table": table,
+                        "missing_columns": list(required_columns),
+                        "reason": "missing_table",
+                    }
+                )
+                continue
+
+            if db == "tsdata":
+                present = {col for col in raw_cols if isinstance(col, str)}
+                missing_cols = [col for col in required_columns if col not in present]
+            else:
+                present = {col.lower() for col in raw_cols if isinstance(col, str)}
+                missing_cols = [col for col in required_columns if col.lower() not in present]
+
+            if missing_cols:
+                missing_entries.append(
+                    {
+                        "database": db,
+                        "table": table,
+                        "missing_columns": missing_cols,
+                        "reason": "missing_columns",
+                    }
+                )
+
+        if missing_entries:
+            blocked_tools.append({"tool": tool_name, "missing": missing_entries})
+        else:
+            ready_tools.append(tool_name)
+
+    return {
+        "schema": TOOLPACK_PREFLIGHT_SCHEMA,
+        "total_tools": len(selected_tools),
+        "ready_tools": ready_tools,
+        "blocked_tools": blocked_tools,
+        "all_ready": not blocked_tools,
+    }

@@ -45,7 +45,7 @@ RETIRED_MODULES = frozenset(
     ]
 )
 
-#: ADR-0378 退役的 C 端 v1–5 历史回调与外置意图分类器子模块。
+#: ADR-0383 退役的 C 端 v1–5 历史回调与外置意图分类器子模块。
 RETIRED_SUBMODULES = frozenset(
     [
         "consumer.legacy_callbacks",
@@ -266,3 +266,24 @@ def test_opening_old_database_preserves_retired_data(tmp_path):
     with sqlite3.connect(fresh) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert not tables.intersection({"runs", "devices", "enrollment_codes", "events"})
+
+
+def test_offline_artifact_pool_and_orphan_gateway_scripts_are_retired() -> None:
+    """离线制品池模块、artifact_pool_status 动作与 4 个孤立旧脚本已按 ADR-0379 彻底退役。"""
+    from dify_console_bridge.self_service_bridge import _WIZARD_ACTIONS as BRIDGE_WIZARD_ACTIONS
+
+    from aiops_diagnostics.onboarding import wizard_dispatch
+
+    assert importlib.util.find_spec("aiops_diagnostics.onboarding.artifact_pool") is None
+    assert "artifact_pool_status" not in wizard_dispatch.SUPPORTED_WIZARD_ACTIONS
+    assert "artifact_pool_status" not in BRIDGE_WIZARD_ACTIONS
+
+    root = Path(__file__).resolve().parents[1]
+    retired_scripts = (
+        root / "ops/environments/gateway/build.sh",
+        root / "ops/environments/gateway/install-worker.sh",
+        root / "ops/environments/gateway/aiops-site-preflight.service",
+        root / "ops/environments/gateway/aiops-site-preflight.timer",
+    )
+    for path in retired_scripts:
+        assert not path.exists(), f"孤立旧脚本应已退役删除: {path.relative_to(root)}"

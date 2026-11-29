@@ -1,4 +1,4 @@
-"""历史 v1–5 独立回调已按 ADR-0378 退役，现役统一走 /v1/internal/consumer-data/agent。"""
+"""历史 v1–5 独立回调已按 ADR-0383 退役，现役统一走 /v1/internal/consumer-data/agent。"""
 
 import uuid
 

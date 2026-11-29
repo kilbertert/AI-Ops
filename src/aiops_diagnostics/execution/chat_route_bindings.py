@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -116,11 +116,22 @@ class ChatRouteBindingStore:
         with gateway_db.connection(self.path, write=write) as connection:
             yield connection
 
+    def _scope(self, connection: sqlite3.Connection | None, *, write: bool):
+        return nullcontext(connection) if connection is not None else self._connection(write=write)
+
     # ------------------------------------------------------------------ 读
 
-    def get(self, environment: str, tenant_id: str, entry: str, scenario: str) -> RouteBinding | None:
-        with self._connection(write=False) as connection:
-            row = connection.execute(
+    def get(
+        self,
+        environment: str,
+        tenant_id: str,
+        entry: str,
+        scenario: str,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> RouteBinding | None:
+        with self._scope(connection, write=False) as conn:
+            row = conn.execute(
                 """
                 SELECT * FROM chat_route_bindings
                  WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?
@@ -162,6 +173,7 @@ class ChatRouteBindingStore:
         expected_revision: int | None = None,
         updated_by: str = "",
         source_agent_name: str = "",
+        connection: sqlite3.Connection | None = None,
     ) -> RouteBinding:
         """把正式指针推进到这一版。
 
@@ -172,8 +184,8 @@ class ChatRouteBindingStore:
         if engine not in (ENGINE_NODE, ENGINE_DIFY):
             raise RouteBindingError("ROUTE_ENGINE_UNKNOWN", "unknown engine")
         now = format_stored_time(now_utc())
-        with self._connection(write=True) as connection:
-            current = connection.execute(
+        with self._scope(connection, write=True) as conn:
+            current = conn.execute(
                 """
                 SELECT revision FROM chat_route_bindings
                  WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?
@@ -186,7 +198,7 @@ class ChatRouteBindingStore:
                 raise RouteBindingError("ROUTE_BINDING_CONFLICT", "route binding moved")
             next_revision = actual + 1
             if current is None:
-                cursor = connection.execute(
+                cursor = conn.execute(
                     """
                     INSERT INTO chat_route_bindings
                         (environment, tenant_id, entry, scenario, engine, agent_id,
@@ -214,7 +226,7 @@ class ChatRouteBindingStore:
                     ),
                 )
             else:
-                cursor = connection.execute(
+                cursor = conn.execute(
                     """
                     UPDATE chat_route_bindings
                        SET engine = ?, agent_id = ?, agent_version_no = ?, app_id = ?,
@@ -246,13 +258,13 @@ class ChatRouteBindingStore:
             if cursor.rowcount != 1:
                 raise RouteBindingError("ROUTE_BINDING_CONFLICT", "route binding moved")
             if source_agent_name:
-                connection.execute(
+                conn.execute(
                     "INSERT INTO dify_app_registry(tenant_id,business_entry,app_id,agent_name,updated_at) "
                     "VALUES(?,?,?,?,?) ON CONFLICT(tenant_id,business_entry) DO UPDATE SET "
                     "app_id=excluded.app_id,agent_name=excluded.agent_name,updated_at=excluded.updated_at",
                     (tenant_id, entry, app_id, source_agent_name, now),
                 )
-        record = self.get(environment, tenant_id, entry, scenario)
+            record = self.get(environment, tenant_id, entry, scenario, connection=conn)
         if record is None:  # pragma: no cover - 刚写完就读不到只可能是文件被换掉
             raise RouteBindingError("ROUTE_BINDING_MISSING", "route binding vanished")
         return record
@@ -266,6 +278,7 @@ class ChatRouteBindingStore:
         scenario: str,
         expected_revision: int | None = None,
         updated_by: str = "",
+        connection: sqlite3.Connection | None = None,
     ) -> RouteBinding:
         """撤回：把这一行改成 `retracted`，**不删行**。
 
@@ -274,8 +287,8 @@ class ChatRouteBindingStore:
         （请求会掉回直读）。
         """
         now = format_stored_time(now_utc())
-        with self._connection(write=True) as connection:
-            current = connection.execute(
+        with self._scope(connection, write=True) as conn:
+            current = conn.execute(
                 """
                 SELECT revision FROM chat_route_bindings
                  WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?
@@ -288,7 +301,7 @@ class ChatRouteBindingStore:
                 raise RouteBindingError("ROUTE_BINDING_CONFLICT", "route binding moved")
             # 与 `publish` 同一个理由：CAS 落在写语句里。否则一个过期的撤回者
             # 可以把别人刚发布的新版撤掉 —— 它读到的是旧 revision，写的却是新行。
-            cursor = connection.execute(
+            cursor = conn.execute(
                 """
                 UPDATE chat_route_bindings
                    SET state = ?, revision = revision + 1, updated_by = ?, updated_at = ?
@@ -308,7 +321,7 @@ class ChatRouteBindingStore:
             )
             if cursor.rowcount != 1:
                 raise RouteBindingError("ROUTE_BINDING_CONFLICT", "route binding moved")
-        record = self.get(environment, tenant_id, entry, scenario)
+            record = self.get(environment, tenant_id, entry, scenario, connection=conn)
         if record is None:  # pragma: no cover
             raise RouteBindingError("ROUTE_BINDING_MISSING", "route binding vanished")
         return record

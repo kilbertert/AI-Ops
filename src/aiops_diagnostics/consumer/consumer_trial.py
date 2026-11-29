@@ -1,6 +1,6 @@
 """在临时 Chatflow 执行草稿，沿用源路由与试用身份，不推进正式版本。
 
-按 ADR-0378 仅支持 ``callback_version == 6`` 官方 Agent 试运行；旧版 v1–5 试运行路径已退役。
+按 ADR-0383 仅支持 ``callback_version == 6`` 官方 Agent 试运行；旧版 v1–5 试运行路径已退役。
 """
 
 from __future__ import annotations

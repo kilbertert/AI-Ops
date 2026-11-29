@@ -1,6 +1,9 @@
 """客户机 Gateway OCI 容器宿主机执行器（纯 Python 标准库，无三方依赖）。
 
-设计目标（ADR-0363 收口版）：
+设计目标（ADR-0363 / ADR-0380 / ADR-0382 收口版）：
+- 仅负责宿主机侧容器镜像拉取、Nginx 入口同步、systemd 切换/回滚与原生冷装，严禁对业务
+  SQLite 数据库执行任何写操作（远端应用发布已收敛至容器内 `aiops-admin environment-app-bundle`，
+  本模块仅允许在切换前以 `?mode=ro` 纯只读方式探测在飞诊断排空计数）；
 - 取代控制面里用字符串拼接远程 Python/Bash 的写法：本地 IDE、Ruff 与单元测试均可直接检查本文件；
 - 由控制面经受钉扎 SSH 的 stdin 投递到目标机 `/usr/bin/python3 - <subcmd> <json>` 执行，
   客户机无需预装 AI-Ops 包；
@@ -9,20 +12,16 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
 import pwd
-import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 import urllib.request
-import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -126,11 +125,13 @@ def _restore_nginx_backup(bak_dir: Path | None, env: str, api_domain: str) -> bo
     restored = False
     for src_name, dst in (
         ("aiops-user-ingress.conf", ext_dir / "aiops-user-ingress.conf"),
+        ("aiops-tool-ingress.conf", ext_dir / "aiops-tool-ingress.conf"),
         ("environment-user-ingress-proxy.inc", _etc_root(env) / "environment-user-ingress-proxy.inc"),
     ):
         src = bak_dir / src_name
         if src.is_file():
-            shutil.copy2(src, dst)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _write_atomic(dst, src.read_bytes(), (src.stat().st_mode & 0o777) or 0o644)
             restored = True
     return restored
 
@@ -142,6 +143,119 @@ def _parse_container_env_image(ctr_env_path: Path) -> str:
         if line.startswith("IMAGE_REF="):
             return line.split("=", 1)[1].strip()
     return ""
+
+
+def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+    return any(len(row) > 1 and row[1] == column for row in rows)
+
+
+_IN_FLIGHT_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("agent_runs", "state", "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued', 'running')"),
+    ("async_jobs", "status", "SELECT COUNT(*) FROM async_jobs WHERE status IN ('queued', 'running')"),
+    (
+        "assistant_questions",
+        "status",
+        "SELECT COUNT(*) FROM assistant_questions WHERE status IN ('queued', 'running')",
+    ),
+    (
+        "health_report_jobs",
+        "status",
+        "SELECT COUNT(*) FROM health_report_jobs WHERE status IN ('queued', 'running')",
+    ),
+)
+
+
+def _zero_in_flight_counts() -> dict[str, int]:
+    return {
+        "agent_runs": 0,
+        "async_jobs": 0,
+        "assistant_questions": 0,
+        "health_report_jobs": 0,
+        "total": 0,
+    }
+
+
+def _count_in_flight_jobs(db_path: Path) -> dict[str, int]:
+    """以只读 URI（?mode=ro）统计全部重启受影响在飞任务数；库或表缺失返回 0，锁冲突向上抛出。"""
+    if not db_path.is_file():
+        return _zero_in_flight_counts()
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    # 当 -wal 与 -shm 均不存在（库已干净 checkpoint 且空闲）时附带 immutable=1，
+    # 避免 root 侧 ?mode=ro 打开 WAL 模式库时在可写目录遗留 root 属主的 -wal/-shm 文件。
+    uri = (
+        f"file:{db_path}?mode=ro"
+        if (wal_path.exists() or shm_path.exists())
+        else f"file:{db_path}?mode=ro&immutable=1"
+    )
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        counts = _zero_in_flight_counts()
+        for table, column, sql in _IN_FLIGHT_SPECS:
+            if table in tables and _table_has_column(conn, table, column):
+                try:
+                    row = conn.execute(sql).fetchone()
+                    counts[table] = int(row[0]) if row else 0
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc).lower():
+                        counts[table] = 0
+                    else:
+                        raise
+        counts["total"] = (
+            counts["agent_runs"]
+            + counts["async_jobs"]
+            + counts["assistant_questions"]
+            + counts["health_report_jobs"]
+        )
+        return counts
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _is_sqlite_busy_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg:
+        return True
+    code = getattr(exc, "sqlite_errorcode", 0)
+    return isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _wait_for_drain(
+    db_path: Path,
+    *,
+    timeout_sec: float = 45.0,
+    poll_interval: float = 1.0,
+) -> dict[str, int]:
+    """在有界窗口内只读轮询等待在飞任务归零；遇 SQLite 锁竞争在窗口内重试，超时 fail-closed。"""
+    timeout = max(0.0, float(timeout_sec))
+    interval = max(0.001, float(poll_interval))
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            counts = _count_in_flight_jobs(db_path)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "unable to open" in msg and not db_path.is_file():
+                return _zero_in_flight_counts()
+            if _is_sqlite_busy_error(exc):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("IN_FLIGHT_JOBS_ACTIVE:db_locked=1") from exc
+                time.sleep(min(interval, remaining))
+                continue
+            raise RuntimeError(f"IN_FLIGHT_DRAIN_FAILED:{exc}") from exc
+        if counts["total"] == 0:
+            return counts
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return counts
+        time.sleep(min(interval, remaining))
 
 
 def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
@@ -174,6 +288,7 @@ def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
         health = {}
 
     uconf_p = (NGINX_VHOST_EXT_BASE / api_domain / "aiops-user-ingress.conf") if api_domain else None
+    tconf_p = (NGINX_VHOST_EXT_BASE / api_domain / "aiops-tool-ingress.conf") if api_domain else None
     pinc_p = etc / "environment-user-ingress-proxy.inc"
 
     prev = inst.get("previous_release")
@@ -194,6 +309,7 @@ def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
         "python_minor": str(inst.get("python") or "3.12") or "3.12",
         "health": health,
         "user_conf": uconf_p.read_text(encoding="utf-8") if uconf_p and uconf_p.is_file() else "",
+        "tool_conf": tconf_p.read_text(encoding="utf-8") if tconf_p and tconf_p.is_file() else "",
         "proxy_inc": pinc_p.read_text(encoding="utf-8") if pinc_p.is_file() else "",
         "previous_release": prev_out,
     }
@@ -248,7 +364,7 @@ def cmd_pull_verify(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def cmd_sync_nginx(payload: dict[str, Any]) -> dict[str, Any]:
-    """按需更新受控 Nginx 用户入口文件并执行 `nginx -t` 守卫（失败自动回退备份）。"""
+    """按需更新受控 Nginx 用户入口与工具入口文件并执行 `nginx -t` 守卫（失败自动回退备份）。"""
     env = str(payload["env"])
     api_domain = str(payload.get("api_domain") or "")
     stage = Path(str(payload["stage_dir"]))
@@ -256,40 +372,63 @@ def cmd_sync_nginx(payload: dict[str, Any]) -> dict[str, Any]:
     nginx_bin = _nginx_bin()
 
     if not api_domain:
-        return {"nginx_changed": False}
+        return {"nginx_changed": False, "tool_nginx_changed": False}
 
     ext_dir = NGINX_VHOST_EXT_BASE / api_domain
     uconf_dst = ext_dir / "aiops-user-ingress.conf"
+    tconf_dst = ext_dir / "aiops-tool-ingress.conf"
     pinc_dst = _etc_root(env) / "environment-user-ingress-proxy.inc"
     uconf_new = (stage / "aiops-user-ingress.conf").read_bytes()
     pinc_new = (stage / "environment-user-ingress-proxy.inc").read_bytes()
-    uconf_cur = uconf_dst.read_bytes() if uconf_dst.is_file() else b""
-    pinc_cur = pinc_dst.read_bytes() if pinc_dst.is_file() else b""
+    tconf_stage = stage / "aiops-tool-ingress.conf"
+    has_tconf_stage = tconf_stage.is_file()
+    tconf_new = tconf_stage.read_bytes() if has_tconf_stage else b""
 
-    changed = (uconf_new != uconf_cur) or (pinc_new != pinc_cur)
+    uconf_existed = uconf_dst.is_file()
+    pinc_existed = pinc_dst.is_file()
+    tconf_existed = tconf_dst.is_file()
+    uconf_cur = uconf_dst.read_bytes() if uconf_existed else b""
+    pinc_cur = pinc_dst.read_bytes() if pinc_existed else b""
+    tconf_cur = tconf_dst.read_bytes() if tconf_existed else b""
+
+    user_changed = (uconf_new != uconf_cur) or (pinc_new != pinc_cur)
+    tool_changed = has_tconf_stage and (tconf_new != tconf_cur)
+    changed = user_changed or tool_changed
     if not changed:
         subprocess.run([nginx_bin, "-t"], check=True, capture_output=True, text=True)
-        return {"nginx_changed": False}
+        return {"nginx_changed": False, "tool_nginx_changed": False}
 
     ext_dir.mkdir(parents=True, exist_ok=True)
+    pinc_dst.parent.mkdir(parents=True, exist_ok=True)
     bak.mkdir(parents=True, exist_ok=True)
     os.chmod(bak, 0o700)
-    if uconf_dst.is_file():
+    if uconf_existed:
         shutil.copy2(uconf_dst, bak / "aiops-user-ingress.conf")
-    if pinc_dst.is_file():
+    if pinc_existed:
         shutil.copy2(pinc_dst, bak / "environment-user-ingress-proxy.inc")
+    if has_tconf_stage and tconf_existed:
+        shutil.copy2(tconf_dst, bak / "aiops-tool-ingress.conf")
 
-    _write_atomic(uconf_dst, uconf_new, 0o644)
-    _write_atomic(pinc_dst, pinc_new, 0o644)
+    if user_changed:
+        _write_atomic(uconf_dst, uconf_new, 0o644)
+        _write_atomic(pinc_dst, pinc_new, 0o644)
+    if tool_changed:
+        _write_atomic(tconf_dst, tconf_new, 0o644)
     chk = subprocess.run([nginx_bin, "-t"], capture_output=True, text=True)
     if chk.returncode != 0:
         _restore_nginx_backup(bak, env, api_domain)
+        if user_changed and not uconf_existed:
+            uconf_dst.unlink(missing_ok=True)
+        if user_changed and not pinc_existed:
+            pinc_dst.unlink(missing_ok=True)
+        if tool_changed and not tconf_existed:
+            tconf_dst.unlink(missing_ok=True)
         raise RuntimeError("NGINX_TEST_FAILED")
-    return {"nginx_changed": True}
+    return {"nginx_changed": True, "tool_nginx_changed": tool_changed}
 
 
 def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
-    """原子切换 `container.env` 与直跑 systemd unit、重启核验 /health，失败自动回退。"""
+    """在飞排空守卫后原子切换 `container.env` 与直跑 systemd unit、重启核验 /health，失败自动回退。"""
     env = str(payload["env"])
     port = int(payload["port"])
     bak_dir = Path(str(payload["bak_dir"]))
@@ -304,6 +443,36 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
     gid = int(payload["run_gid"])
     nginx_changed = bool(payload.get("nginx_changed"))
     pre_hashes = dict(payload.get("pre_hashes") or {})
+    force_drain = bool(payload.get("force_drain", False))
+    drain_timeout_sec = float(payload.get("drain_timeout_sec", 45))
+    drain_poll_interval = float(payload.get("drain_poll_interval", 1.0))
+
+    def _abort_before_switch() -> None:
+        if nginx_changed and _restore_nginx_backup(bak_dir, env, api_domain):
+            nb = _nginx_bin()
+            subprocess.run([nb, "-t"], check=False)
+            subprocess.run([nb, "-s", "reload"], check=False)
+        shutil.rmtree(stage, ignore_errors=True)
+
+    if not force_drain:
+        try:
+            in_flight = _wait_for_drain(
+                _var_root(env) / "gateway" / "gateway.db",
+                timeout_sec=drain_timeout_sec,
+                poll_interval=drain_poll_interval,
+            )
+        except RuntimeError:
+            _abort_before_switch()
+            raise
+        if in_flight["total"] > 0:
+            _abort_before_switch()
+            detail = (
+                f"IN_FLIGHT_JOBS_ACTIVE:agent_runs={in_flight['agent_runs']},"
+                + f"async_jobs={in_flight['async_jobs']},"
+                + f"assistant_questions={in_flight['assistant_questions']},"
+                + f"health_report_jobs={in_flight['health_report_jobs']}"
+            )
+            raise RuntimeError(detail)
 
     root = _opt_root(env)
     svc = f"aiops-access-{env}.service"
@@ -323,6 +492,7 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
         shutil.copy2(ctr_env_p, ctr_bak)
 
     nginx_bin = _nginx_bin()
+    container_mutated = False
 
     def _auto_rollback() -> None:
         if ctr_bak.is_file():
@@ -335,7 +505,8 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
         if nginx_changed and _restore_nginx_backup(bak_dir, env, api_domain):
             subprocess.run([nginx_bin, "-t"], check=False)
             subprocess.run([nginx_bin, "-s", "reload"], check=False)
-        subprocess.run(["systemctl", "restart", svc], check=False)
+        if container_mutated:
+            subprocess.run(["systemctl", "restart", svc], check=False)
 
     try:
         ctr_env_txt = _render_container_env(env, image_ref, port, uid, gid)
@@ -371,6 +542,7 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
             }
 
         _write_atomic(inst_f, json.dumps(new_inst, ensure_ascii=False, indent=2) + "\n", 0o600)
+        container_mutated = True
         subprocess.run(["systemctl", "restart", svc], check=True)
         health = _poll_health(port, target_ver=target_ver)
         if nginx_changed:
@@ -604,476 +776,6 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "version": ver, "health": health}
 
 
-_ENV_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?$")
-_APP_ID_RE = re.compile(r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$")
-_SCENARIO_BY_ENTRY = {
-    "operator": "operator_order_diagnosis",
-    "consumer": "consumer_service",
-}
-
-
-def _now_iso() -> str:
-    return datetime.now(UTC).isoformat()
-
-
-def _validate_env_name(env: str) -> str:
-    if not isinstance(env, str) or not _ENV_RE.fullmatch(env):
-        raise RuntimeError("INVALID_ENVIRONMENT")
-    return env
-
-
-def _drop_to_owner(target_path: Path) -> tuple[int, int]:
-    """写客户机 gateway.db 前降权到库文件真实属主 UID/GID，防止 root 遗留 WAL/SHM 破坏容器写权限。"""
-    probe = target_path if target_path.exists() else target_path.parent
-    st = probe.stat()
-    if os.geteuid() == 0 and st.st_uid != 0:
-        os.setgid(st.st_gid)
-        os.setuid(st.st_uid)
-    return st.st_uid, st.st_gid
-
-
-def _open_gateway_db(env: str) -> sqlite3.Connection:
-    db_path = _var_root(env) / "gateway" / "gateway.db"
-    if not db_path.is_file():
-        raise RuntimeError("GATEWAY_DB_MISSING")
-    _drop_to_owner(db_path)
-    conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 15000")
-    return conn
-
-
-def cmd_app_state(payload: dict[str, Any]) -> dict[str, Any]:
-    env = _validate_env_name(str(payload["environment"]))
-    tenant_id = str(payload["tenant_id"])
-    app_id = str(payload["app_id"])
-    entry = str(payload["entry"])
-    if entry not in _SCENARIO_BY_ENTRY or not _APP_ID_RE.fullmatch(app_id):
-        raise RuntimeError("INVALID_APP_QUERY")
-    scenario = _SCENARIO_BY_ENTRY[entry]
-    runtime_dir = _etc_root(env) / "runtime"
-    op_manifest = _read_json(runtime_dir / "operator-manifest.json") if entry == "operator" else {}
-    consumer_targets = _read_json(runtime_dir / "consumer-targets.json") if entry == "consumer" else {}
-
-    conn = _open_gateway_db(env)
-    try:
-        app_row = conn.execute("SELECT * FROM operator_apps WHERE app_id = ?", (app_id,)).fetchone()
-        route_row = conn.execute(
-            "SELECT * FROM chat_route_bindings "
-            "WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?",
-            (env, tenant_id, entry, scenario),
-        ).fetchone()
-        snapshot: dict[str, Any] | None = None
-        if route_row is not None:
-            ver_row = conn.execute(
-                "SELECT snapshot_json FROM agent_versions "
-                "WHERE agent_id = ? AND tenant_id = ? AND version_no = ?",
-                (route_row["agent_id"], tenant_id, route_row["agent_version_no"]),
-            ).fetchone()
-            if ver_row is not None and ver_row["snapshot_json"]:
-                snapshot = json.loads(ver_row["snapshot_json"])
-        grant_rows = conn.execute(
-            "SELECT knowledge_base_id FROM consumer_knowledge_grants "
-            "WHERE tenant_id = ? AND environment = ? AND revoked_at IS NULL",
-            (tenant_id, env),
-        ).fetchall()
-        observed = False
-        try:
-            if entry == "operator":
-                hit = conn.execute(
-                    "SELECT 1 FROM agent_runs WHERE status = 'succeeded' AND scope_json LIKE ? LIMIT 1",
-                    (f'%"{tenant_id}"%',),
-                ).fetchone()
-            else:
-                hit = conn.execute(
-                    "SELECT 1 FROM chat_dify_runs WHERE tenant_id = ? AND status = 'succeeded' LIMIT 1",
-                    (tenant_id,),
-                ).fetchone()
-            observed = hit is not None
-        except sqlite3.OperationalError:
-            observed = False
-    finally:
-        conn.close()
-
-    return {
-        "ok": True,
-        "environment": env,
-        "app": dict(app_row) if app_row is not None else None,
-        "route": dict(route_row) if route_row is not None else None,
-        "snapshot": snapshot,
-        "granted_knowledge_base_ids": sorted(str(r["knowledge_base_id"]) for r in grant_rows),
-        "operator_manifest_template": op_manifest,
-        "consumer_targets": consumer_targets,
-        "channel_observed": observed,
-    }
-
-
-def cmd_app_publish(payload: dict[str, Any]) -> dict[str, Any]:
-    env = _validate_env_name(str(payload["environment"]))
-    tenant_id = str(payload["tenant_id"])
-    app_id = str(payload["app_id"])
-    workspace_id = str(payload["workspace_id"])
-    entry = str(payload["entry"])
-    agent_name = str(payload["agent_name"])
-    expected_revision = int(payload["expected_revision"])
-    actor = str(payload.get("actor") or "control-plane")
-    snapshot = payload["snapshot"]
-    workflow_id = str(payload.get("workflow_id") or "")
-    agent_config = payload.get("agent_config") or {}
-    key_content = str(payload.get("key_content") or "")
-    targets_json = str(payload.get("targets_json") or "{}")
-    if entry not in _SCENARIO_BY_ENTRY or not _APP_ID_RE.fullmatch(app_id) or not isinstance(snapshot, dict):
-        raise RuntimeError("INVALID_APP_PUBLISH")
-    scenario = _SCENARIO_BY_ENTRY[entry]
-    engine = "node" if entry == "operator" else "dify"
-    node_config_file = f"/etc/aiops-access-{env}/runtime/agent-runs.json" if entry == "operator" else ""
-    key_path = _var_root(env) / "keys" / f"{app_id}.key"
-    workflow_key_ref = str(key_path) if entry == "consumer" else ""
-
-    conn = _open_gateway_db(env)
-    try:
-        if key_content and entry == "consumer":
-            key_path.parent.mkdir(parents=True, exist_ok=True)
-            _write_atomic(key_path, key_content.strip() + "\n", 0o600)
-
-        now = _now_iso()
-        conn.execute("BEGIN IMMEDIATE")
-        route_row = conn.execute(
-            "SELECT * FROM chat_route_bindings "
-            "WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?",
-            (env, tenant_id, entry, scenario),
-        ).fetchone()
-        current_rev = int(route_row["revision"]) if route_row is not None else 0
-        if current_rev != expected_revision:
-            conn.execute("ROLLBACK")
-            return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": current_rev}
-
-        agent_id = ""
-        if route_row is not None and route_row["app_id"] == app_id:
-            agent_id = str(route_row["agent_id"])
-        if not agent_id:
-            found_agent = conn.execute(
-                "SELECT agent_id FROM agents WHERE tenant_id = ? AND name = ? LIMIT 1",
-                (tenant_id, agent_name),
-            ).fetchone()
-            if found_agent is not None:
-                agent_id = str(found_agent["agent_id"])
-        if not agent_id:
-            agent_id = f"agt_{uuid.uuid4().hex}"
-            conn.execute(
-                "INSERT INTO agents "
-                "(agent_id, tenant_id, name, description, status, revision, config_json, "
-                "published_version, created_by, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'published', 1, ?, 0, ?, ?, ?)",
-                (
-                    agent_id,
-                    tenant_id,
-                    agent_name,
-                    f"Remote published {entry} agent",
-                    json.dumps(agent_config, ensure_ascii=False, sort_keys=True),
-                    actor,
-                    now,
-                    now,
-                ),
-            )
-
-        max_row = conn.execute(
-            "SELECT COALESCE(MAX(version_no), 0) AS max_v FROM agent_versions "
-            "WHERE agent_id = ? AND tenant_id = ?",
-            (agent_id, tenant_id),
-        ).fetchone()
-        next_ver = int(max_row["max_v"]) + 1
-        snap_payload = {
-            **snapshot,
-            "app_id": app_id,
-            "workspace_id": workspace_id,
-            "workflow_id": workflow_id,
-        }
-        conn.execute(
-            "INSERT INTO agent_versions "
-            "(agent_id, tenant_id, version_no, snapshot_json, published_by, published_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                agent_id,
-                tenant_id,
-                next_ver,
-                json.dumps(snap_payload, ensure_ascii=False, sort_keys=True),
-                actor,
-                now,
-            ),
-        )
-        conn.execute(
-            "UPDATE agents SET status = 'published', published_version = ?, revision = revision + 1, "
-            "config_json = ?, updated_at = ? WHERE agent_id = ? AND tenant_id = ?",
-            (
-                next_ver,
-                json.dumps(agent_config, ensure_ascii=False, sort_keys=True),
-                now,
-                agent_id,
-                tenant_id,
-            ),
-        )
-        new_rev = expected_revision + 1
-        if route_row is None:
-            conn.execute(
-                "INSERT INTO chat_route_bindings "
-                "(environment, tenant_id, entry, scenario, engine, agent_id, agent_version_no, "
-                "app_id, workflow_id, workflow_key_ref, state, revision, updated_by, updated_at, "
-                "node_config_file) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
-                (
-                    env,
-                    tenant_id,
-                    entry,
-                    scenario,
-                    engine,
-                    agent_id,
-                    next_ver,
-                    app_id,
-                    workflow_id,
-                    workflow_key_ref,
-                    new_rev,
-                    actor,
-                    now,
-                    node_config_file,
-                ),
-            )
-        else:
-            conn.execute(
-                "UPDATE chat_route_bindings "
-                "SET engine = ?, agent_id = ?, agent_version_no = ?, app_id = ?, workflow_id = ?, "
-                "workflow_key_ref = ?, state = 'active', revision = ?, updated_by = ?, updated_at = ?, "
-                "node_config_file = ? "
-                "WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?",
-                (
-                    engine,
-                    agent_id,
-                    next_ver,
-                    app_id,
-                    workflow_id,
-                    workflow_key_ref,
-                    new_rev,
-                    actor,
-                    now,
-                    node_config_file,
-                    env,
-                    tenant_id,
-                    entry,
-                    scenario,
-                ),
-            )
-        conn.execute(
-            "INSERT INTO operator_apps "
-            "(app_id, tenant_id, workspace_id, agent_name, profile_id, created_by, revision, "
-            "entry, scenario, environment, targets_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) "
-            "ON CONFLICT(app_id) DO UPDATE SET "
-            "workspace_id = excluded.workspace_id, agent_name = excluded.agent_name, "
-            "targets_json = excluded.targets_json, revision = operator_apps.revision + 1",
-            (
-                app_id,
-                tenant_id,
-                workspace_id,
-                agent_name,
-                f"operator-{env}" if entry == "operator" else "",
-                actor,
-                entry,
-                scenario,
-                env,
-                targets_json,
-            ),
-        )
-        conn.execute("COMMIT")
-        return {
-            "ok": True,
-            "version_no": next_ver,
-            "revision": new_rev,
-            "action": "published",
-            "app_id": app_id,
-            "agent_id": agent_id,
-        }
-    except Exception:
-        with contextlib.suppress(Exception):
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
-
-
-def cmd_app_versions(payload: dict[str, Any]) -> dict[str, Any]:
-    env = _validate_env_name(str(payload["environment"]))
-    tenant_id = str(payload["tenant_id"])
-    app_id = str(payload["app_id"])
-    entry = str(payload["entry"])
-    agent_name = str(payload.get("agent_name") or "")
-    if entry not in _SCENARIO_BY_ENTRY or not _APP_ID_RE.fullmatch(app_id):
-        raise RuntimeError("INVALID_APP_VERSIONS")
-    scenario = _SCENARIO_BY_ENTRY[entry]
-    conn = _open_gateway_db(env)
-    try:
-        route_row = conn.execute(
-            "SELECT agent_id FROM chat_route_bindings "
-            "WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ? AND app_id = ?",
-            (env, tenant_id, entry, scenario, app_id),
-        ).fetchone()
-        agent_id = str(route_row["agent_id"]) if route_row is not None else ""
-        if not agent_id and agent_name:
-            found = conn.execute(
-                "SELECT agent_id FROM agents WHERE tenant_id = ? AND name = ? LIMIT 1",
-                (tenant_id, agent_name),
-            ).fetchone()
-            if found is not None:
-                agent_id = str(found["agent_id"])
-        if not agent_id:
-            return {"ok": True, "versions": []}
-        rows = conn.execute(
-            "SELECT version_no, snapshot_json FROM agent_versions "
-            "WHERE agent_id = ? AND tenant_id = ? ORDER BY version_no DESC",
-            (agent_id, tenant_id),
-        ).fetchall()
-        versions = [
-            int(r["version_no"])
-            for r in rows
-            if r["snapshot_json"] and json.loads(r["snapshot_json"]).get("app_id") == app_id
-        ]
-        return {"ok": True, "versions": versions}
-    finally:
-        conn.close()
-
-
-def cmd_app_change_version(payload: dict[str, Any]) -> dict[str, Any]:
-    env = _validate_env_name(str(payload["environment"]))
-    tenant_id = str(payload["tenant_id"])
-    app_id = str(payload["app_id"])
-    workspace_id = str(payload["workspace_id"])
-    entry = str(payload["entry"])
-    expected_revision = int(payload["expected_revision"])
-    version_no = payload.get("version_no")
-    actor = str(payload.get("actor") or "control-plane")
-    if entry not in _SCENARIO_BY_ENTRY or not _APP_ID_RE.fullmatch(app_id):
-        raise RuntimeError("INVALID_APP_VERSION_CHANGE")
-    scenario = _SCENARIO_BY_ENTRY[entry]
-
-    conn = _open_gateway_db(env)
-    try:
-        now = _now_iso()
-        conn.execute("BEGIN IMMEDIATE")
-        route_row = conn.execute(
-            "SELECT * FROM chat_route_bindings "
-            "WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?",
-            (env, tenant_id, entry, scenario),
-        ).fetchone()
-        if (
-            route_row is None
-            or str(route_row["app_id"]) != app_id
-            or int(route_row["revision"]) != expected_revision
-        ):
-            conn.execute("ROLLBACK")
-            return {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
-
-        new_rev = expected_revision + 1
-        if version_no is None:
-            conn.execute(
-                "UPDATE chat_route_bindings "
-                "SET state = 'retracted', revision = ?, updated_by = ?, updated_at = ? "
-                "WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?",
-                (new_rev, actor, now, env, tenant_id, entry, scenario),
-            )
-            conn.execute("COMMIT")
-            return {
-                "ok": True,
-                "app_id": app_id,
-                "entry": entry,
-                "revision": new_rev,
-                "state": "retracted",
-                "action": "retracted",
-                "version_no": int(route_row["agent_version_no"]),
-            }
-
-        target_ver = int(version_no)
-        ver_row = conn.execute(
-            "SELECT snapshot_json FROM agent_versions "
-            "WHERE agent_id = ? AND tenant_id = ? AND version_no = ?",
-            (route_row["agent_id"], tenant_id, target_ver),
-        ).fetchone()
-        if ver_row is None or not ver_row["snapshot_json"]:
-            conn.execute("ROLLBACK")
-            return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
-        snap = json.loads(ver_row["snapshot_json"])
-        if snap.get("app_id") != app_id or (
-            snap.get("workspace_id") and snap.get("workspace_id") != workspace_id
-        ):
-            conn.execute("ROLLBACK")
-            return {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
-        if entry == "consumer":
-            min_cb = int(payload.get("min_callback_version") or 6)
-            frozen = snap.get("consumer_service")
-            cb_ver = frozen.get("callback_version", 1) if isinstance(frozen, dict) else 1
-            if type(cb_ver) is not int or cb_ver < min_cb:
-                conn.execute("ROLLBACK")
-                return {"ok": False, "conflict": "CONSUMER_VERSION_UPGRADE_REQUIRED"}
-        workflow_id = str(snap.get("workflow_id") or route_row["workflow_id"] or "")
-        conn.execute(
-            "UPDATE chat_route_bindings "
-            "SET state = 'active', agent_version_no = ?, workflow_id = ?, revision = ?, "
-            "updated_by = ?, updated_at = ? "
-            "WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?",
-            (target_ver, workflow_id, new_rev, actor, now, env, tenant_id, entry, scenario),
-        )
-        conn.execute("COMMIT")
-        return {
-            "ok": True,
-            "app_id": app_id,
-            "entry": entry,
-            "revision": new_rev,
-            "state": "active",
-            "action": "restored",
-            "version_no": target_ver,
-        }
-    except Exception:
-        with contextlib.suppress(Exception):
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
-
-
-def cmd_app_knowledge_grant(payload: dict[str, Any]) -> dict[str, Any]:
-    env = _validate_env_name(str(payload["environment"]))
-    tenant_id = str(payload["tenant_id"])
-    kb_id = str(payload["knowledge_base_id"])
-    allowed = bool(payload["allowed"])
-    actor = str(payload.get("actor") or "control-plane")
-    conn = _open_gateway_db(env)
-    try:
-        now = time.time()
-        conn.execute("BEGIN IMMEDIATE")
-        if allowed:
-            conn.execute(
-                "INSERT INTO consumer_knowledge_grants "
-                "(tenant_id, environment, knowledge_base_id, granted_by, granted_at, revoked_at) "
-                "VALUES (?, ?, ?, ?, ?, NULL) "
-                "ON CONFLICT(tenant_id, environment, knowledge_base_id) "
-                "DO UPDATE SET granted_by = excluded.granted_by, "
-                "granted_at = excluded.granted_at, revoked_at = NULL",
-                (tenant_id, env, kb_id, actor, now),
-            )
-        else:
-            conn.execute(
-                "UPDATE consumer_knowledge_grants SET revoked_at = ? "
-                "WHERE tenant_id = ? AND environment = ? AND knowledge_base_id = ?",
-                (now, tenant_id, env, kb_id),
-            )
-        conn.execute("COMMIT")
-        return {"ok": True, "id": kb_id, "allowed": allowed}
-    except Exception:
-        with contextlib.suppress(Exception):
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
-
-
 _COMMANDS = {
     "probe": cmd_probe,
     "pull-verify": cmd_pull_verify,
@@ -1081,11 +783,6 @@ _COMMANDS = {
     "switch": cmd_switch,
     "rollback": cmd_rollback,
     "cold-install": cmd_cold_install,
-    "app-state": cmd_app_state,
-    "app-publish": cmd_app_publish,
-    "app-versions": cmd_app_versions,
-    "app-change-version": cmd_app_change_version,
-    "app-knowledge-grant": cmd_app_knowledge_grant,
 }
 
 

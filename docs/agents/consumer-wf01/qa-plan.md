@@ -46,11 +46,12 @@ POST photos→questions photo_id→GET，核对识图线索实际进入KB。组�
 真实baoyun只验证无个人信息的错误截图，不替代原App完整业务验收；Dify保留策略单列未完成。
 
 SEMANTIC（对应semantic-routing.feature）：一次性Gateway/真Dify/合成分类器、CPMS和知识服务。
-运行`uv run python tools/verification/verify_consumer_chatflow.py --out <仓库外新报告>`：口语最新单应读取CPMS，
+运行`uv run python tools/verification/verify_consumer_chatflow.py --out <仓库外新报告>`执行 Dify 直连三轮会话与已退役 v1 启动拒接验证；
+网关端完整 v6 验收加 `--agent-conversation --knowledge-plugin <签名包> --plugin-public-key <公钥>`：口语最新单应读取CPMS，
 随后令前轮过期并在原conversation_id问明确新问题，应再次取数、旧GET410；退出自动清理本次栈。
 组件反例覆盖分类故障、非法结构、他人订单、多单、分类/提交期间过期，必须无业务或FAQ回落。
 
-SEMANTIC-MODEL：旧互斥意图分类器及独立语义分类验证入口已按 ADR-0378 退役，
+SEMANTIC-MODEL：旧互斥意图分类器及独立语义分类验证入口已按 ADR-0383 退役，
 现役 `callback_version=6` 客服流程由 Agent 工具选择与 `tools/verification/verify_consumer_chatflow.py` 承载。
 在经授权、具有现用 provider 配置的受控环境中执行对话验证时，不得用合成模型的接线结果代替真实模型验证；
 报告不包含密钥，原件保留在私有目录。

@@ -499,7 +499,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                     list_orders=own_orders,
                 )
             # 历史 callback_version 1–5 回调（/v1/internal/consumer-knowledge 与
-            # /v1/internal/consumer-data/{knowledge,status,billing}）已按 ADR-0378 退役：
+            # /v1/internal/consumer-data/{knowledge,status,billing}）已按 ADR-0383 退役：
             # 先核验一次性凭据（无效或目录凭据返回 401），再显式拒返 403 提示改用 v6 agent 回调。
             chat_data_grant.usable(
                 chat_data_grant.DataGrantStore(context.store.path).by_token(authorization[7:])

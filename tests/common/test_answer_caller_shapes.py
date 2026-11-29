@@ -295,7 +295,7 @@ def test_the_enumeration_covers_every_finalisation_point() -> None:
     quietly shrinking the coverage it claims.
 
     ``consumer_knowledge`` carries the consumer notice exit point
-    (``notice`` in ``consumer_knowledge.py``) after ADR-0378 retired
+    (``notice`` in ``consumer_knowledge.py``) after ADR-0383 retired
     ``legacy_callbacks.py``; ``ops_analysis.py`` carries the operator prose
     card exit point, so the exact count is two.
 

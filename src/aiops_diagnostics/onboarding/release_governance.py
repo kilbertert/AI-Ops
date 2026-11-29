@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import subprocess
@@ -22,7 +23,6 @@ from aiops_diagnostics.common.private_files import (
     write_private_text,
 )
 from aiops_diagnostics.onboarding import (
-    artifact_pool,
     container_registry,
     host_enrollment,
     registry,
@@ -35,6 +35,11 @@ ENV_RELEASE_STATE_SCHEMA = "aiops-environment-releases/1"
 _RELEASE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _ENV_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_NODE_PLACEHOLDER_RE = re.compile(r"\$\{(AIOPS_[A-Z0-9_]+)\}")
+_TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
+_TOOL_INGRESS_REALIP_RE = re.compile(
+    r'if\s*\(\s*\$realip_remote_addr\s*!~\s*(?P<q>["\'])\^\((?P<alts>[^"\'\r\n]+)\)\$(?P=q)\s*\)'
+)
 
 
 class ReleaseGovernanceRefused(ValueError):
@@ -55,9 +60,7 @@ def assets_dir_for_registry(registry_path: str | Path) -> Path:
     prod_assets = Path("/var/lib/aiops-41/onboarding-assets")
     if resolved == Path("/etc/aiops-41/registry/registry.json") and prod_assets.is_dir():
         return prod_assets
-    if (resolved.parent / "release-catalog.json").is_file() or (
-        resolved.parent / "artifact-pool.json"
-    ).is_file():
+    if (resolved.parent / "release-catalog.json").is_file():
         return resolved.parent
     return onboarding_assets if onboarding_assets.parent.name == "aiops-41" else resolved.parent
 
@@ -68,13 +71,6 @@ def _catalog_path(assets_dir: Path) -> Path:
 
 def _env_states_path(assets_dir: Path) -> Path:
     return assets_dir / "environment-releases.json"
-
-
-def _pool_path(registry_path: str | Path, assets_dir: Path) -> Path:
-    candidate = assets_dir / "artifact-pool.json"
-    if candidate.is_file():
-        return candidate
-    return Path(registry_path).resolve().parent / "artifact-pool.json"
 
 
 def load_release_catalog(assets_dir: Path) -> dict[str, Any]:
@@ -112,13 +108,7 @@ def save_release_catalog(assets_dir: Path, entries: list[dict[str, Any]]) -> dic
         routes = [str(r).strip() for r in (clean.get("ingress_routes") or []) if str(r).strip()]
         clean["ingress_routes"] = routes
         clean["ingress_sha256"] = str(clean.get("ingress_sha256") or "")
-        clean["pool_python_minors"] = sorted(
-            {
-                str(m).strip()
-                for m in (clean.get("pool_python_minors") or [])
-                if str(m).strip() in artifact_pool.SUPPORTED_PYTHON_MINORS
-            }
-        )
+        clean["tool_ingress_sha256"] = str(clean.get("tool_ingress_sha256") or "")
         raw_img_ref = str(clean.get("image_ref") or "").strip()
         if raw_img_ref and container_registry.is_valid_image_ref(raw_img_ref):
             reg_host, reg_repo, img_digest = container_registry.validate_image_ref(raw_img_ref)
@@ -206,6 +196,180 @@ def render_ingress_sha256(user_conf: str, proxy_inc: str) -> str:
     return hashlib.sha256(combined.encode("utf-8")).hexdigest()
 
 
+def _parse_escaped_ipv4_atom(atom: str) -> str | None:
+    """只接受 `[.]` 或 `\\.` 转义点分隔的规范 IPv4 字面量，拒绝未转义点号、网段或通配符。"""
+    parts = re.split(r"(?:\[\.\]|\\\.)", atom)
+    if len(parts) != 4:
+        return None
+    candidate = ".".join(parts)
+    try:
+        if str(ipaddress.IPv4Address(candidate)) != candidate:
+            return None
+    except ValueError:
+        return None
+    return candidate
+
+
+def extract_allowed_tool_sources(tool_conf: str) -> list[str]:
+    """从现役 `aiops-tool-ingress.conf` 解析 `if ($realip_remote_addr !~ "^(...)$")` 规范 IPv4 列表。
+
+    规则：
+    - 还原 `[.]` / `\\.` 为 `.` 并严格校验为规范 IPv4；
+    - 去重并保持首次出现顺序；
+    - 若存在非法项或多处守卫允许集合不一致，则 fail-closed 返回空列表。
+    """
+    if not isinstance(tool_conf, str) or not tool_conf.strip():
+        return []
+    active_text = "\n".join(line for line in tool_conf.splitlines() if not line.lstrip().startswith("#"))
+    matches = list(_TOOL_INGRESS_REALIP_RE.finditer(active_text))
+    if not matches:
+        return []
+
+    expected: list[str] | None = None
+    for match in matches:
+        parsed: list[str] = []
+        seen: set[str] = set()
+        for atom in match.group("alts").split("|"):
+            ip = _parse_escaped_ipv4_atom(atom)
+            if ip is None:
+                return []
+            if ip not in seen:
+                seen.add(ip)
+                parsed.append(ip)
+        if not parsed:
+            return []
+        if expected is None:
+            expected = parsed
+        elif set(parsed) != set(expected):
+            return []
+    return expected or []
+
+
+def _extract_tool_names_and_paths(tools_json_text: str) -> tuple[str, str]:
+    """按 `render_node_callback.py` 完全一致的逐工具精确正则规则推导工具名与路径白名单。"""
+    try:
+        body = json.loads(tools_json_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("OPERATOR_TOOLS_DECLARATION_INVALID") from exc
+    if not isinstance(body, dict) or not isinstance(body.get("tools"), list) or not body["tools"]:
+        raise ValueError("OPERATOR_TOOLS_DECLARATION_INVALID")
+    names: list[str] = []
+    paths: list[str] = []
+    seen: set[str] = set()
+    for item in body["tools"]:
+        if not isinstance(item, dict):
+            raise ValueError("OPERATOR_TOOLS_DECLARATION_INVALID")
+        name = str(item.get("name") or "").strip()
+        if not _TOOL_NAME_RE.fullmatch(name) or name in seen:
+            raise ValueError(f"OPERATOR_TOOL_NAME_INVALID:{name}")
+        seen.add(name)
+        req = item.get("request")
+        if not isinstance(req, dict):
+            raise ValueError(f"OPERATOR_TOOL_REQUEST_INVALID:{name}")
+        method = str(req.get("method") or "GET").strip()
+        if method != "GET":
+            raise ValueError(f"OPERATOR_TOOL_METHOD_INVALID:{name}")
+        path_template = str(req.get("path_template") or "")
+        if not path_template.startswith("/") or ".." in path_template or "?" in path_template:
+            raise ValueError(f"OPERATOR_TOOL_PATH_INVALID:{name}")
+        names.append(name)
+        escaped = re.escape(path_template.lstrip("/"))
+        paths.append(re.sub(r"\\\{[a-z_]{1,32}\\\}", "[A-Za-z0-9_-]{1,80}", escaped))
+    return "|".join(names), "|".join(paths)
+
+
+def render_tool_ingress_conf(
+    tools_json_text: str,
+    locations_tpl: str,
+    consumer_tpl: str,
+    *,
+    local_port: int,
+    sources: list[str],
+) -> str:
+    """用与 `tools/content/render_node_callback.py::render_ingress` 完全一致的规则渲染工具入口片段。"""
+    if isinstance(local_port, bool) or not isinstance(local_port, int) or not 1 <= local_port <= 65535:
+        raise ValueError("上游端口无效")
+    gateway = f"http://127.0.0.1:{local_port}"
+    if not 1 <= len(sources) <= 8 or len(set(sources)) != len(sources):
+        raise ValueError("需要1至8个不重复的来源IP")
+    for source in sources:
+        if not isinstance(source, str) or str(ipaddress.IPv4Address(source)) != source:
+            raise ValueError("来源必须为规范IPv4地址，不接受网段或转发头")
+
+    tool_names_pattern, tool_paths_pattern = _extract_tool_names_and_paths(tools_json_text)
+    allowed = "|".join(source.replace(".", "[.]") for source in sources)
+    values = {
+        "AIOPS_PRODUCTION_GATEWAY": gateway,
+        "AIOPS_NODE_TOOL_NAMES": tool_names_pattern,
+        "AIOPS_NODE_TOOL_PATHS": tool_paths_pattern,
+    }
+    missing = {m.group(1) for m in _NODE_PLACEHOLDER_RE.finditer(locations_tpl)} - set(values)
+    if missing:
+        raise ValueError(f"TOOL_INGRESS_PLACEHOLDER_MISSING:{','.join(sorted(missing))}")
+
+    node = _NODE_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], locations_tpl)
+    node = re.sub(
+        r"limit_except (GET|POST) \{ deny all; \}",
+        lambda m: f"if ($request_method != {m[1]}) {{ return 405; }}",
+        node,
+    )
+    consumer = consumer_tpl.replace("http://172.18.0.1:8788", gateway).replace(
+        "proxy_set_header Authorization $http_authorization;",
+        "proxy_set_header Authorization $http_authorization;\n"
+        "    proxy_set_header Content-Type $http_content_type;",
+    )
+    legacy_marker = "location = /v1/internal/consumer-data/agent {"
+    if legacy_marker in consumer:
+        legacy = consumer[consumer.index(legacy_marker) :]
+        consumer += legacy.replace(
+            "/v1/internal/consumer-data/agent", "/v1/internal/charging-status/dify-read"
+        )
+    guard = (
+        '    if ($https != "on") { return 403; }\n'
+        f'    if ($realip_remote_addr !~ "^({allowed})$") {{ return 403; }}\n'
+    )
+    routes = re.sub(r"(^\s*location [^\n]+\{\n)", lambda m: m[1] + guard, node + consumer, flags=re.M)
+    header = "\n".join(
+        [
+            "# AI-Ops工具入口；只安装于已批准的TLS虚拟主机，不修改公司应用。",
+            "location ^~ /v1/internal/ {",
+            "    access_log off;",
+            "    error_log /dev/null;",
+            "    client_max_body_size 256k;",
+            "    proxy_pass_request_headers off;",
+            "    proxy_next_upstream off;",
+            "    proxy_cache off;",
+            "    proxy_buffering off;",
+            "    proxy_connect_timeout 5s;",
+            "    proxy_send_timeout 60s;",
+            "    proxy_read_timeout 60s;",
+            "",
+        ]
+    )
+    return header + routes + "\n    location ~ ^/v1/internal/ { return 404; }\n}\n"
+
+
+def normalize_tool_ingress_conf(tool_conf: str, *, local_port: int | None = None) -> str:
+    """将宿主特定的端口与来源 IP 归一化为固定占位，便于跨宿主对比版本工具入口摘要。"""
+    text = tool_conf
+    if local_port is not None:
+        text = text.replace(f"http://127.0.0.1:{local_port}", "http://127.0.0.1:8788")
+    else:
+        text = re.sub(r"http://127\.0\.0\.1:[0-9]{1,5}", "http://127.0.0.1:8788", text)
+    text = _TOOL_INGRESS_REALIP_RE.sub(
+        'if ($realip_remote_addr !~ "^(__AIOPS_ALLOWED_SOURCES__)$")',
+        text,
+    )
+    return text.rstrip() + "\n"
+
+
+def render_tool_ingress_sha256(tool_conf: str, *, local_port: int | None = None) -> str:
+    if not isinstance(tool_conf, str) or not tool_conf.strip():
+        return ""
+    norm = normalize_tool_ingress_conf(tool_conf, local_port=local_port)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
 def compute_ingress_diff(
     current_routes: list[str] | None,
     target_routes: list[str] | None,
@@ -242,7 +406,6 @@ def _git_output(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]
 def collect_git_annotated_releases(
     repo_root: Path,
     *,
-    pool_entries: list[dict[str, Any]] | None = None,
     image_entries: dict[str, dict[str, Any]] | None = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
@@ -250,15 +413,6 @@ def collect_git_annotated_releases(
     tag_proc = _git_output(repo_root, "tag", "-l", "v*", "--sort=-v:refname")
     if tag_proc.returncode != 0:
         return []
-
-    pool_by_rev: dict[str, set[str]] = {}
-    for entry in pool_entries or []:
-        if not isinstance(entry, dict):
-            continue
-        rev_key = str(entry.get("revision") or "").strip().lower()
-        minor = str(entry.get("python_minor") or "").strip()
-        if rev_key and minor in artifact_pool.SUPPORTED_PYTHON_MINORS:
-            pool_by_rev.setdefault(rev_key, set()).add(minor)
 
     releases: list[dict[str, Any]] = []
     for raw_tag in tag_proc.stdout.splitlines():
@@ -297,6 +451,26 @@ def collect_git_annotated_releases(
             if conf_proc.returncode == 0 and inc_proc.returncode == 0
             else ""
         )
+        tools_proc = _git_output(
+            repo_root, "show", f"{revision}:src/aiops_diagnostics/operator/operator_tools.json"
+        )
+        locs_proc = _git_output(
+            repo_root, "show", f"{revision}:deploy/node-runtime/gateway-callback-locations.conf.template"
+        )
+        consumer_proc = _git_output(repo_root, "show", f"{revision}:ops/nginx/dify-consumer-callback.conf")
+        tool_ingress_sha256 = ""
+        if tools_proc.returncode == 0 and locs_proc.returncode == 0 and consumer_proc.returncode == 0:
+            try:
+                canonical_tool_conf = render_tool_ingress_conf(
+                    tools_proc.stdout,
+                    locs_proc.stdout,
+                    consumer_proc.stdout,
+                    local_port=8788,
+                    sources=["127.0.0.1"],
+                )
+                tool_ingress_sha256 = render_tool_ingress_sha256(canonical_tool_conf, local_port=8788)
+            except ValueError:
+                tool_ingress_sha256 = ""
 
         version = tag[1:]
         img_meta = (image_entries or {}).get(revision) if isinstance(image_entries, dict) else None
@@ -312,7 +486,7 @@ def collect_git_annotated_releases(
                 "summary": summary,
                 "ingress_routes": ingress_routes,
                 "ingress_sha256": ingress_sha256,
-                "pool_python_minors": sorted(pool_by_rev.get(revision, set())),
+                "tool_ingress_sha256": tool_ingress_sha256,
                 "image_ref": clean_img["image_ref"] if clean_img else "",
                 "image_digest": clean_img["image_digest"] if clean_img else "",
                 "image_repo": clean_img["image_repo"] if clean_img else "",
@@ -355,8 +529,6 @@ def build_release_overview(
     states_doc = load_environment_release_states(resolved_assets)
     env_state = dict(states_doc.get("environments", {}).get(env) or {})
 
-    pool_by_rev: dict[str, set[str]] = {}
-
     enrolled = False
     if identity is not None:
         host_status = host_enrollment.get_host_status(registry_path, identity, env)
@@ -378,16 +550,21 @@ def build_release_overview(
         current_revision = current_version.split("+", 1)[1].strip()
     current_routes = list(env_state.get("current_ingress_routes") or [])
     current_ingress_sha = str(env_state.get("current_ingress_sha256") or "")
+    current_tool_ingress_sha = str(env_state.get("current_tool_ingress_sha256") or "")
+    tool_ingress_present = bool(env_state.get("tool_ingress_present") or current_tool_ingress_sha)
 
     catalog_entries: list[dict[str, Any]] = []
     for entry in catalog_doc.get("entries") or []:
         rev = str(entry.get("revision") or "")
-        minors = sorted(set(entry.get("pool_python_minors") or []) | pool_by_rev.get(rev, set()))
         diff = compute_ingress_diff(
             current_routes,
             entry.get("ingress_routes") or [],
             current_sha=current_ingress_sha,
             target_sha=str(entry.get("ingress_sha256") or ""),
+        )
+        target_tool_sha = str(entry.get("tool_ingress_sha256") or "")
+        tool_ingress_changed = bool(
+            current_tool_ingress_sha and target_tool_sha and current_tool_ingress_sha != target_tool_sha
         )
         # 若当前主机记录的网关版本与目标完整版本相同但缺 ingress sha（老手工升级），仍允许对比路由列表。
         img_ref = str(entry.get("image_ref") or "").strip()
@@ -403,7 +580,8 @@ def build_release_overview(
                 "summary": entry.get("summary") or "",
                 "ingress_routes": list(entry.get("ingress_routes") or []),
                 "ingress_diff": diff,
-                "pool_python_minors": minors,
+                "tool_ingress_sha256": target_tool_sha,
+                "tool_ingress_changed": tool_ingress_changed,
                 "image_ref": img_ref if img_ready else "",
                 "image_digest": str(entry.get("image_digest") or "") if img_ready else "",
                 "image_repo": str(entry.get("image_repo") or "") if img_ready else "",
@@ -444,6 +622,8 @@ def build_release_overview(
         "health_ok": env_state.get("health_ok"),
         "last_probed_at": env_state.get("last_probed_at"),
         "current_ingress_routes": current_routes,
+        "tool_ingress_present": tool_ingress_present,
+        "current_tool_ingress_sha256": current_tool_ingress_sha,
         "rollback_target": env_state.get("rollback_target"),
         "catalog_updated_at": catalog_doc.get("updated_at"),
         "available_releases": catalog_entries,

@@ -1,6 +1,6 @@
 # 372. 单控制面跨环境 Dify 工作区与提示词受管发布，并彻底退役旧客户开通顶栏
 
-状态：已采纳；打通 `41` 控制面对远端独立客户机（如 `jiejia`）的 Dify 工作区进入、知识库直达与双端提示词受管发布/回滚闭环，并彻底退役 Dify 首页旧「复制并开通客户 AI 服务」横幅与后端任务接口。
+状态：已采纳；打通 `41` 控制面对远端独立客户机（如 `jiejia`）的 Dify 工作区进入、知识库直达与双端提示词受管发布/回滚闭环，并彻底退役 Dify 首页旧「复制并开通客户 AI 服务」横幅与后端任务接口。（补充事实：本决策中“客户机 `gateway.db` 唯一真相源 + Dify 私钥不出 `41`”核心原则持续生效；远端 `gateway.db` 写入载体已按 [ADR-0380](0380-unify-remote-app-publication-via-container-store-bundle.md) 由 `host_release_agent.py` 裸 SQLite 演进为容器内 `aiops-admin environment-app-bundle` 标准 Store 契约。）
 
 ## 上下文
 
@@ -17,8 +17,8 @@
    - `/v1/dify/management/workspace`、`/workspace/member` 与 `/v1/internal/knowledge/open` 支持跨环境工作区入组、切换与 RAGFlow 知识库直达。
    - 在独立工作台 [aiops-environments.tsx](../../services/aiops-console/src/components/aiops-environments.tsx) 每个租户行直接提供「进入工作区」与「进入知识库」按钮。
 2. **远端客户机受管发布/回滚以客户机 `gateway.db` 为唯一真相源**：
-   - 新增 [remote_app_management.py](../../src/aiops_diagnostics/onboarding/remote_app_management.py)（初建于 `dify/`，后按 [ADR-0376](0376-deepen-dify-package-into-unidirectional-adapter-ports.md) 迁至 `onboarding/`）并在 [host_release_agent.py](../../ops/environments/gateway/host_release_agent.py) 增加 5 个纯标准库 SQLite 子命令（`app-state`、`app-publish`、`app-versions`、`app-change-version`、`app-knowledge-grant`）。
-   - 所有 Dify DSL 导出校验、模型/工具白名单编译与工作流发布留在 `41` 控制面，绝不向客户机扩散 Dify 私钥；客户机子命令打开 `gateway.db` 前降权至文件属主 UID/GID（避免 `root` 遗留 WAL/SHM 破坏容器写权限），以 `chat_route_bindings.revision` 乐观锁原子提交，客户机 Gateway 热读生效无需重启。
+   - 新增 [remote_app_management.py](../../src/aiops_diagnostics/onboarding/remote_app_management.py)（初建于 `dify/`，后按 [ADR-0376](0376-deepen-dify-package-into-unidirectional-adapter-ports.md) 迁至 `onboarding/`）；初期在 `host_release_agent.py` 实现 5 个纯标准库 SQLite 子命令（`app-state`、`app-publish`、`app-versions`、`app-change-version`、`app-knowledge-grant`），现已按 [ADR-0380](0380-unify-remote-app-publication-via-container-store-bundle.md) 演进为经钉扎 SSH 调用客户机容器内 `aiops-admin environment-app-bundle`（`aiops-app-bundle/1`）标准 Store 契约，`host_release_agent.py` 回归纯宿主机容器/Nginx 执行器。
+   - 所有 Dify DSL 导出校验、模型/工具白名单编译与工作流发布留在 `41` 控制面，绝不向客户机扩散 Dify 私钥；远端写入以容器自身非 root 运行身份执行（替代早期宿主机降权 hack，避免 `root` 遗留 WAL/SHM 破坏容器写权限），以 `chat_route_bindings.revision` 乐观锁原子提交，客户机 Gateway 热读生效无需重启。
    - [wizard_provision.py](../../src/aiops_diagnostics/onboarding/wizard_provision.py) 同步将远端环境的管家端与客户端应用均登记至 `41` `operator_apps` 索引表。
    - Dify 发布条（`ManagedPublish` 与 `WorkflowManagedStrip`）显式展示 `[环境名 · 租户名]` 防呆徽标，远端发布/回滚触发二次确认，避免跨环境误发串台。
 3. **彻底退役旧「复制并开通客户 AI 服务」并收敛登录页单环境展示**：

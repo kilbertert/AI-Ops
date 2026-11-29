@@ -4,6 +4,8 @@
 [ADR0272](../../../docs/adr/0272-managed-gateway-install.md)定义边界。只安装Gateway，不安装共享平台。
 `installed`只代表基础进程与版本就绪；网络、权限、索引及三功能未通过时不得激活租户。
 
+> **历史 V1 保留边界（ADR-0363 / ADR-0379）**：现役客户机冷装与 Day-2 升级已统一收口至阿里云 ACR 不可变 `@sha256` OCI 容器镜像（见 [README.md](README.md) 与 [ADR-0363](../../../docs/adr/0363-customer-gateway-oci-container-distribution.md)）。本文仅保留用于维护历史 V1 安装器与候选审计回归契约（[ADR-0379](../../../docs/adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md)），原离线 wheelhouse 打包脚本已按 ADR-0379 正式退役，不得作为现役客户发版入口。
+
 ## 前置与制品
 
 目标须在私有主机清单登记并通过`dev-host`断言；已有项目非登录账号，Linux x86_64及系统Python3.11–3.13。
@@ -16,8 +18,9 @@
 首版要求代码、配置、状态与备份父目录同文件系统，写入前核设备号；独立挂载布局明确拒绝，
 不在恢复途中发现EXDEV后留下半移动状态。安装器包与应用包必须同一合并修订。
 
+> 注：历史离线应用 wheelhouse 打包脚本已按 [ADR-0379](../../../docs/adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md) 退役并移除，现役生产分发统一采用 `publish-release-image.sh` 推送不可变 OCI 容器镜像（见 [README.md](README.md)）。以下仅保留历史 V1 候选审计所需的同修订安装器打包命令：
+
 ```bash
-bash ops/environments/gateway/build.sh <已合并SHA> 3.12 /private/gateway.tar.gz
 bash ops/environments/gateway/build-installer.sh <同一SHA> /private/installer.tar.gz
 ```
 

@@ -1,8 +1,9 @@
-"""V2 自助开通向导 13 项动作统一派发层（ADR-0358）。
+"""V2 自助开通向导与 Day-2 版本治理 18 项动作统一派发层（ADR-0358 / ADR-0361 / ADR-0379 / ADR-0381）。
 
-将 ``/v1/dify/management/environment-wizard`` 的全部 13 个受控 ``wizard_action``
-与底层 P0/P1 模块（主机双模式引导、自动发现、二次确认白名单修库、离线制品池、
-基建编排、内置知识库上传、免 JSON 三能力自验、发布后公网 HTTPS 4 项冒烟）
+将 ``/v1/dify/management/environment-wizard`` 的全部 18 个受控 ``wizard_action``
+与底层 P0/P1 及版本治理模块（主机双模式引导、自动发现、二次确认白名单修库、
+基建编排、内置知识库上传、免 JSON 三能力自验、发布后公网 HTTPS 4 项冒烟、
+基于 OCI 容器镜像的版本目录与无损升降级、以及全量工具数据面只读准入预检）
 统一收敛在一处无环薄派发层中，严格守卫：
 - 显式目录授权（含单环境/全局范围边界 ``allowed``）；
 - 每动作精确字段白名单（拒绝多余或未知键）；
@@ -17,7 +18,7 @@ import binascii
 import json
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,7 @@ from aiops_diagnostics.common.private_files import (
 )
 from aiops_diagnostics.dify import SetupConflict
 from aiops_diagnostics.onboarding import (
-    artifact_pool,
+    data_preflight,
     db_remediation,
     discovery,
     host_enrollment,
@@ -43,6 +44,7 @@ from aiops_diagnostics.onboarding import (
     wizard_validation,
 )
 from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.operator import operator_tools
 
 #: 必须与控制台桥 ``_WIZARD_ACTIONS`` 保持严格一致的 18 项动作白名单。
 SUPPORTED_WIZARD_ACTIONS = frozenset(
@@ -53,7 +55,6 @@ SUPPORTED_WIZARD_ACTIONS = frozenset(
         "host_revoke",
         "discover",
         "db_remediate",
-        "artifact_pool_status",
         "infra_provision",
         "infra_status",
         "kb_upload",
@@ -65,6 +66,7 @@ SUPPORTED_WIZARD_ACTIONS = frozenset(
         "release_probe",
         "environment_upgrade",
         "environment_rollback",
+        "toolpack_preflight",
     }
 )
 
@@ -92,6 +94,7 @@ class WizardRuntimeHooks:
     validator_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     publish_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     http_caller: Callable[[str, str, dict[str, str], dict[str, Any] | None], tuple[int, str]] | None = None
+    toolpack_probe_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 def _is_safe_env_id(value: Any) -> bool:
@@ -794,7 +797,18 @@ def _dispatch_release_action(
         )
 
     if action == "environment_upgrade":
-        if set(wp) != {"environment", "target_tag"} or not isinstance(wp.get("target_tag"), str):
+        allowed_keys = {"environment", "target_tag", "force_drain", "drain_timeout_sec"}
+        if (
+            not {"environment", "target_tag"}.issubset(wp)
+            or set(wp) - allowed_keys
+            or not isinstance(wp.get("target_tag"), str)
+        ):
+            raise release_governance.ReleaseGovernanceRefused("ENVIRONMENT_WIZARD_INVALID")
+        force_drain = wp.get("force_drain", False)
+        if type(force_drain) is not bool:
+            raise release_governance.ReleaseGovernanceRefused("ENVIRONMENT_WIZARD_INVALID")
+        drain_timeout_sec = wp.get("drain_timeout_sec", 45)
+        if type(drain_timeout_sec) is not int or not (0 <= drain_timeout_sec <= 300):
             raise release_governance.ReleaseGovernanceRefused("ENVIRONMENT_WIZARD_INVALID")
         env = wp["environment"]
         if env == "41":
@@ -827,6 +841,8 @@ def _dispatch_release_action(
                 "gateway_url": gateway_url,
                 "api_domain": api_domain,
                 "tenant_id": tenant_id,
+                "force_drain": force_drain,
+                "drain_timeout_sec": drain_timeout_sec,
                 "actor": identity[2],
             },
         )
@@ -864,6 +880,68 @@ def _dispatch_release_action(
     )
 
 
+def _dispatch_toolpack_preflight(
+    wp: dict[str, Any],
+    path: str | Path,
+    identity: tuple[str, str, str],
+    hooks: WizardRuntimeHooks,
+) -> dict[str, Any]:
+    """只读执行工具数据面表/列准入评估；未引导主机或未绑定只读探针钩子时 fail-closed。"""
+    allowed_keys = {"environment", "tools"}
+    if "environment" not in wp or set(wp) - allowed_keys:
+        raise auth.SetupRefused("ENVIRONMENT_WIZARD_INVALID")
+
+    declared_tools = operator_tools.names()
+    declared_set = set(declared_tools)
+    selected_tools: tuple[str, ...] | None = None
+    if "tools" in wp:
+        raw_tools = wp["tools"]
+        if (
+            not isinstance(raw_tools, list)
+            or not raw_tools
+            or not all(isinstance(item, str) and item in declared_set for item in raw_tools)
+        ):
+            raise auth.SetupRefused("ENVIRONMENT_WIZARD_INVALID")
+        selected_tools = tuple(dict.fromkeys(raw_tools))
+
+    env = wp["environment"]
+    enrolled_host = _require_enrolled_host(path, identity, env)
+    if hooks.toolpack_probe_runner is None:
+        raise auth.SetupRefused("ENVIRONMENT_TOOLPACK_PREFLIGHT_UNAVAILABLE")
+
+    probe_request: dict[str, Any] = {
+        "environment": env,
+        "host": dict(enrolled_host),
+        "tools": list(selected_tools) if selected_tools is not None else list(declared_tools),
+    }
+    raw_probe = hooks.toolpack_probe_runner(probe_request)
+    if not isinstance(raw_probe, Mapping):
+        raise auth.SetupRefused("ENVIRONMENT_TOOLPACK_PREFLIGHT_UNAVAILABLE")
+
+    observed: Mapping[str, Any] | None
+    preflight_report: Mapping[str, Any] | None
+    if "observed_tables" in raw_probe or "preflight_report" in raw_probe:
+        observed = raw_probe.get("observed_tables")
+        preflight_report = raw_probe.get("preflight_report")
+        if (observed is not None and not isinstance(observed, Mapping)) or (
+            preflight_report is not None and not isinstance(preflight_report, Mapping)
+        ):
+            raise auth.SetupRefused("ENVIRONMENT_TOOLPACK_PREFLIGHT_UNAVAILABLE")
+    elif raw_probe.get("schema") == "aiops-data-preflight/1":
+        observed = None
+        preflight_report = raw_probe
+    else:
+        observed = raw_probe
+        preflight_report = None
+
+    readiness = data_preflight.evaluate_toolpack_readiness(
+        observed,
+        preflight_report=preflight_report,
+        tools=selected_tools,
+    )
+    return wizard_jobs.sanitize_public_dict({"environment": env, **readiness})
+
+
 def dispatch_wizard(
     context: Any,
     session: Any,
@@ -873,7 +951,7 @@ def dispatch_wizard(
     path_fn: Callable[[Any], str],
     identity_fn: Callable[[Any, Any], tuple[str, str, str]],
 ) -> dict[str, Any]:
-    """V2 自助开通向导统一入口（ADR-0358）：覆盖全部 13 项白名单动作。"""
+    """V2 自助开通向导统一入口（ADR-0358 / ADR-0361 / ADR-0379 / ADR-0381）：覆盖全部 18 项白名单动作。"""
     caller, _, allowed = access_fn(context, session)
     if not isinstance(payload, dict) or set(payload) - {"wizard_action", "wizard_payload"}:
         raise auth.SetupRefused("ENVIRONMENT_WIZARD_INVALID")
@@ -901,12 +979,6 @@ def dispatch_wizard(
             return _dispatch_discover(wp, path, identity, hooks)
         if action == "db_remediate":
             return _dispatch_db_remediate(wp, path, identity, hooks)
-        if action == "artifact_pool_status":
-            if set(wp) != {"environment"}:
-                raise artifact_pool.ArtifactPoolRefused("ENVIRONMENT_WIZARD_INVALID")
-            assets_pool = Path(path).resolve().parent.parent / "onboarding-assets" / "artifact-pool.json"
-            pool_path = assets_pool if assets_pool.is_file() else (Path(path).parent / "artifact-pool.json")
-            return artifact_pool.list_pool_status(pool_path)
         if action in {"infra_provision", "infra_status"}:
             return _dispatch_infra(action, wp, path, identity, hooks)
         if action in {"kb_upload", "kb_install_starter_faq"}:
@@ -919,6 +991,8 @@ def dispatch_wizard(
             return _dispatch_post_publish_smoke(wp, hooks)
         if action in {"release_overview", "release_probe", "environment_upgrade", "environment_rollback"}:
             return _dispatch_release_action(action, wp, context, path, identity)
+        if action == "toolpack_preflight":
+            return _dispatch_toolpack_preflight(wp, path, identity, hooks)
     except host_enrollment.EnrollmentRefused as exc:
         if str(exc) == "ENVIRONMENT_HOST_FINGERPRINT_MISMATCH":
             raise SetupConflict(str(exc)) from exc
@@ -928,7 +1002,6 @@ def dispatch_wizard(
     except (
         discovery.DiscoveryRefused,
         db_remediation.RemediationRefused,
-        artifact_pool.ArtifactPoolRefused,
         infra_orchestrator.InfraProvisionRefused,
         release_governance.ReleaseGovernanceRefused,
         wizard_validation.WizardValidationRefused,

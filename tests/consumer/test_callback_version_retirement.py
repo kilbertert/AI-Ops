@@ -1,20 +1,19 @@
-"""ADR-0378 协议下限与历史回调退役契约测试。
+"""ADR-0383 协议下限与历史回调退役契约测试。
 
 覆盖：
 1. ``MIN_SERVICEABLE_CALLBACK_VERSION == 6`` 跨模块一致；
 2. ``chat_execution`` 解析与校验仅接受 ``callback_version == 6``；
 3. ``managed_apps.versions()`` 保持历史 v1–5 版本只读可查，而 ``change_version()``、
-   ``remote_change_version()`` / ``host_release_agent.cmd_app_change_version()`` 与
+   ``remote_change_version()`` / ``app_bundle.execute_app_bundle("app-change-version")`` 与
    ``route_advancement.advance_route_binding()`` 恢复 ``callback_version < 6`` 时均
-   明确拒绝返回 ``409 CONSUMER_VERSION_UPGRADE_REQUIRED``；
+   明确拒绝返回 ``409 CONSUMER_VERSION_UPGRADE_REQUIRED``，恢复 ``callback_version > 6``
+   时均明确拒绝返回 ``409 CONSUMER_VERSION_UNSUPPORTED``；
 4. 多语言提示文案 ``consumer_clarification_message`` / ``trial_message`` 完整迁移至
    ``consumer/presentation.py`` 且 ``GatewayRuntime`` 不再暴露 ``classify_consumer``。
 """
 
 from __future__ import annotations
 
-import json
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,9 +36,9 @@ from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.gateway_runtime import GatewayRuntime
-from aiops_diagnostics.onboarding import host_release_agent, remote_app_management
+from aiops_diagnostics.onboarding import app_bundle, remote_app_management
 from aiops_diagnostics.onboarding.managed_apps import SetupConflict
-from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
+from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
 from aiops_diagnostics.publication.agent_manifest import admin_context
 from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome
 from aiops_diagnostics.publication.route_advancement import advance_route_binding
@@ -144,9 +143,19 @@ def test_chat_execution_accepts_v6_consumer_binding_and_snapshot(tmp_path: Path)
     assert frozen["callback_version"] == 6
 
 
-@pytest.mark.parametrize("legacy_version", [1, 2, 3, 4, 5])
-def test_managed_apps_and_route_advancement_keep_versions_readable_but_reject_restoring_legacy(
-    tmp_path: Path, monkeypatch, legacy_version: int
+@pytest.mark.parametrize(
+    ("target_version", "expected_code"),
+    [
+        (1, "CONSUMER_VERSION_UPGRADE_REQUIRED"),
+        (2, "CONSUMER_VERSION_UPGRADE_REQUIRED"),
+        (3, "CONSUMER_VERSION_UPGRADE_REQUIRED"),
+        (4, "CONSUMER_VERSION_UPGRADE_REQUIRED"),
+        (5, "CONSUMER_VERSION_UPGRADE_REQUIRED"),
+        (7, "CONSUMER_VERSION_UNSUPPORTED"),
+    ],
+)
+def test_managed_apps_and_route_advancement_keep_versions_readable_but_reject_restoring_non_v6(
+    tmp_path: Path, monkeypatch, target_version: int, expected_code: str
 ) -> None:
     from execution.test_app_runtime_dify_entry import dify_chat
 
@@ -182,16 +191,16 @@ def test_managed_apps_and_route_advancement_keep_versions_readable_but_reject_re
             "tenant_id": "TENANT-A",
             "environment": "env-a",
         }
-        v_legacy = context.agent_manager.store.publish(
+        v_other = context.agent_manager.store.publish(
             agent.agent_id,
             "TENANT-A",
             agent.revision,
             {
                 "app_id": app_id,
                 "workspace_id": "workspace-a",
-                "workflow_id": "wf-legacy",
+                "workflow_id": f"wf-v{target_version}",
                 "consumer_service": {
-                    "callback_version": legacy_version,
+                    "callback_version": target_version,
                     "live_order_status": True,
                     "live_billing_record": True,
                     "knowledge_base_ids": ["kb-own"],
@@ -244,35 +253,35 @@ def test_managed_apps_and_route_advancement_keep_versions_readable_but_reject_re
             environment="env-a",
         )
         caller = auth.ManagerIdentity("manager", "TENANT-A", False, "tok")
-        # 历史版本目录保持只读可查（包含旧版 v1–5 快照）。
+        # 历史版本目录保持只读可查（包含非 v6 快照）。
         listed = context.self_service.versions(caller, app_id)
-        assert v_legacy.version_no in listed and v_current.version_no in listed
+        assert v_other.version_no in listed and v_current.version_no in listed
 
-        # 尝试经由 managed_apps.change_version 恢复历史旧版必须显式冲突拒绝（409）。
-        with pytest.raises(SetupConflict, match="CONSUMER_VERSION_UPGRADE_REQUIRED"):
-            context.self_service.change_version(caller, app_id, route.revision, v_legacy.version_no)
+        # 尝试经由 managed_apps.change_version 恢复非 v6 版本必须显式冲突拒绝（409）。
+        with pytest.raises(SetupConflict, match=expected_code):
+            context.self_service.change_version(caller, app_id, route.revision, v_other.version_no)
 
-        # 经由 HTTP /v1/dify/management/version 必须返回 409 CONSUMER_VERSION_UPGRADE_REQUIRED。
+        # 经由 HTTP /v1/dify/management/version 必须返回对应 409 错误码。
         settings.operator_profiles_file = str(tmp_path / "profiles.json")
         settings.dify_publish_api_key = "pub-key"
         monkeypatch.setattr(auth, "identity", lambda *a: caller)
         resp = env["client"].post(
             "/v1/dify/management/version",
             headers={"Authorization": "Bearer pub-key", "X-AIOps-Console-Session": "sess"},
-            json={"app_id": app_id, "revision": route.revision, "version_no": v_legacy.version_no},
+            json={"app_id": app_id, "revision": route.revision, "version_no": v_other.version_no},
         )
         assert resp.status_code == 409, resp.text
-        assert resp.json()["error"]["code"] == "CONSUMER_VERSION_UPGRADE_REQUIRED"
+        assert resp.json()["error"]["code"] == expected_code
 
-        # 经由 route_advancement.advance_route_binding 直接切回旧版也必须返回 409。
+        # 经由 route_advancement.advance_route_binding 直接切回非 v6 版本也必须返回对应 409 错误码。
         outcome = SyncOutcome(
             "TENANT-A",
             "consumer",
             app_id,
             "WF01",
             "synced",
-            v_legacy.version_no,
-            workflow_id="wf-legacy",
+            v_other.version_no,
+            workflow_id=f"wf-v{target_version}",
             agent_id=agent.agent_id,
             route_scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
         )
@@ -285,106 +294,108 @@ def test_managed_apps_and_route_advancement_keep_versions_readable_but_reject_re
                 expected_revision=route.revision,
             )
         assert excinfo.value.status_code == 409
-        assert excinfo.value.code == "CONSUMER_VERSION_UPGRADE_REQUIRED"
+        assert excinfo.value.code == expected_code
         # 线上活动路由未被篡改，仍指向 v6。
         after = routes.get("env-a", "TENANT-A", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
         assert after is not None and after.agent_version_no == v_current.version_no
 
 
-def test_remote_host_release_agent_rejects_restoring_legacy_consumer_version(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    ("target_version", "expected_code"),
+    [
+        (5, "CONSUMER_VERSION_UPGRADE_REQUIRED"),
+        (7, "CONSUMER_VERSION_UNSUPPORTED"),
+    ],
+)
+def test_remote_app_bundle_rejects_restoring_non_v6_consumer_version(
+    tmp_path: Path, monkeypatch, target_version: int, expected_code: str
 ) -> None:
     app_id = "11111111-2222-3333-4444-555555555555"
-    db_path = tmp_path / "gateway.db"
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "CREATE TABLE chat_route_bindings ("
-            "environment TEXT, tenant_id TEXT, entry TEXT, scenario TEXT, engine TEXT, "
-            "agent_id TEXT, agent_version_no INTEGER, app_id TEXT, workflow_id TEXT, "
-            "state TEXT, revision INTEGER, updated_by TEXT, updated_at TEXT)"
-        )
-        conn.execute(
-            "CREATE TABLE agent_versions ("
-            "agent_id TEXT, tenant_id TEXT, version_no INTEGER, snapshot_json TEXT)"
-        )
-        conn.execute(
-            "INSERT INTO chat_route_bindings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                "env-a",
-                "TENANT-A",
-                "consumer",
-                "consumer_service",
-                "dify",
-                "agt_12345678",
-                2,
-                app_id,
-                "wf-v6",
-                "active",
-                3,
-                "op",
-                "2026-11-01",
-            ),
-        )
-        conn.execute(
-            "INSERT INTO agent_versions VALUES (?, ?, ?, ?)",
-            (
-                "agt_12345678",
-                "TENANT-A",
-                1,
-                json.dumps(
-                    {
-                        "app_id": app_id,
-                        "workspace_id": "ws-a",
-                        "workflow_id": "wf-v5",
-                        "consumer_service": {"callback_version": 5},
-                    }
-                ),
-            ),
-        )
-        conn.execute(
-            "INSERT INTO agent_versions VALUES (?, ?, ?, ?)",
-            (
-                "agt_12345678",
-                "TENANT-A",
-                2,
-                json.dumps(
-                    {
-                        "app_id": app_id,
-                        "workspace_id": "ws-a",
-                        "workflow_id": "wf-v6",
-                        "consumer_service": {"callback_version": 6},
-                    }
-                ),
-            ),
-        )
-
-    def _open_test_db(env: str) -> sqlite3.Connection:
-        del env
-        c = sqlite3.connect(db_path)
-        c.row_factory = sqlite3.Row
-        return c
-
-    monkeypatch.setattr(host_release_agent, "_open_gateway_db", _open_test_db)
-    rejected = host_release_agent.cmd_app_change_version(
+    etc_root = tmp_path / "etc"
+    var_root = tmp_path / "var"
+    db_path = var_root / "aiops-access-env-a" / "gateway" / "gateway.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    agents = AgentStore(db_path)
+    routes = ChatRouteBindingStore(db_path)
+    agent = agents.create(
+        tenant_id="TENANT-A",
+        name="WF01",
+        description="consumer",
+        config=AgentConfig(
+            agent_type="customer",
+            prompt="base",
+            knowledge_base_ids=("kb-own",),
+            model="aiops-api",
+            output_contract="blocks-v1",
+        ),
+        created_by="fixture",
+    )
+    v_bad = agents.publish(
+        agent.agent_id,
+        "TENANT-A",
+        agent.revision,
         {
-            "environment": "env-a",
-            "tenant_id": "TENANT-A",
-            "entry": "consumer",
             "app_id": app_id,
             "workspace_id": "ws-a",
-            "expected_revision": 3,
-            "version_no": 1,
-            "actor": "manager",
-            "min_callback_version": 6,
-        }
+            "workflow_id": f"wf-v{target_version}",
+            "consumer_service": {"callback_version": target_version},
+        },
+        published_by="fixture",
     )
-    assert rejected == {"ok": False, "conflict": "CONSUMER_VERSION_UPGRADE_REQUIRED"}
+    cur = agents.get(agent.agent_id, "TENANT-A")
+    assert cur is not None
+    draft = agents.fork_draft(agent.agent_id, "TENANT-A", cur.revision)
+    v_good = agents.publish(
+        agent.agent_id,
+        "TENANT-A",
+        draft.revision,
+        {
+            "app_id": app_id,
+            "workspace_id": "ws-a",
+            "workflow_id": "wf-v6",
+            "consumer_service": {"callback_version": 6},
+        },
+        published_by="fixture",
+    )
+    route = routes.publish(
+        environment="env-a",
+        tenant_id="TENANT-A",
+        entry="consumer",
+        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
+        engine="dify",
+        agent_id=agent.agent_id,
+        agent_version_no=v_good.version_no,
+        app_id=app_id,
+        workflow_id="wf-v6",
+    )
+
+    payload = {
+        "environment": "env-a",
+        "tenant_id": "TENANT-A",
+        "entry": "consumer",
+        "app_id": app_id,
+        "workspace_id": "ws-a",
+        "expected_revision": route.revision,
+        "version_no": v_bad.version_no,
+        "actor": "manager",
+        "min_callback_version": 6,
+    }
+    rejected = app_bundle.execute_app_bundle(
+        {"schema": app_bundle.APP_BUNDLE_SCHEMA, "subcmd": "app-change-version", "payload": payload},
+        etc_root=etc_root,
+        var_root=var_root,
+    )
+    assert rejected == {"ok": False, "conflict": expected_code}
 
     # remote_app_management.remote_change_version 将 conflict 转为 SetupConflict（409）。
     monkeypatch.setattr(
         remote_app_management,
         "run_remote_app_command",
-        lambda context, env, action, payload: host_release_agent.cmd_app_change_version(payload),
+        lambda context, env, action, body: app_bundle.execute_app_bundle(
+            {"schema": app_bundle.APP_BUNDLE_SCHEMA, "subcmd": action, "payload": body},
+            etc_root=etc_root,
+            var_root=var_root,
+        ),
     )
     fake_service = SimpleNamespace(context=SimpleNamespace())
     caller = SimpleNamespace(user_id="manager")
@@ -396,8 +407,27 @@ def test_remote_host_release_agent_rejects_restoring_legacy_consumer_version(
         "workspace_id": "ws-a",
         "agent_name": "WF01",
     }
-    with pytest.raises(SetupConflict, match="CONSUMER_VERSION_UPGRADE_REQUIRED"):
-        remote_app_management.remote_change_version(fake_service, caller, row, 3, 1)
+    with pytest.raises(SetupConflict, match=expected_code):
+        remote_app_management.remote_change_version(
+            fake_service, caller, row, route.revision, v_bad.version_no
+        )
+
+    # 防御性双保险：即使旧远端返回 callback_version 字段，控制面也会拒绝非 v6。
+    monkeypatch.setattr(
+        remote_app_management,
+        "run_remote_app_command",
+        lambda context, env, action, body: {
+            "ok": True,
+            "revision": route.revision + 1,
+            "state": "active",
+            "version_no": v_bad.version_no,
+            "callback_version": target_version,
+        },
+    )
+    with pytest.raises(SetupConflict, match=expected_code):
+        remote_app_management.remote_change_version(
+            fake_service, caller, row, route.revision, v_bad.version_no
+        )
 
 
 def test_presentation_clarification_and_trial_messages_cover_all_languages_and_codes() -> None:
