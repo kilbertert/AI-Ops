@@ -113,6 +113,7 @@ def publish(env, app_id: str = APP):
     from pathlib import Path
 
     from aiops_diagnostics.consumer import consumer_documents, consumer_knowledge, consumer_publication
+    from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
     from aiops_diagnostics.dify import dify_dsl_pull as pull
     from aiops_diagnostics.publication.route_advancement import advance_route_binding
 
@@ -155,6 +156,8 @@ def publish(env, app_id: str = APP):
                 context.runtime, binding.tenant_id, binding.app_id
             ),
         )
+    except ConsumerFlowError as exc:
+        return _OpResult(409, {"error": {"code": "CONSUMER_FLOW_INVALID", "message": str(exc)}})
     except Exception as exc:  # noqa: BLE001
         return _OpResult(409, {"error": {"code": "DIFY_PUBLISH_REJECTED", "message": str(exc)}})
     advance_route_binding(
