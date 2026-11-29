@@ -123,6 +123,7 @@ _WIZARD_ACTIONS = frozenset(
         "release_probe",
         "environment_upgrade",
         "environment_rollback",
+        "toolpack_preflight",
     }
 )
 

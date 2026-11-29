@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from aiops_diagnostics.execution import chat_execution
+from aiops_diagnostics.onboarding import data_preflight
 from aiops_diagnostics.operator import operator_tools, ops_provider
 
 ROOT = Path(__file__).parents[2]
@@ -290,3 +291,42 @@ def test_intact_generated_projection_survives_later_input_schema_changes():
     console.current["paths"][path]["post"]["requestBody"]["required"] = False
     with pytest.raises(ValueError, match="managed projection"):
         ops_provider.ensure_node_provider(console, "ws", "https://gateway.example", reconcile=True)
+
+
+def test_every_declared_operator_tool_has_explicit_schema_probe_mapping():
+    """CI 覆盖门禁：新增任一管家工具漏登数据面探针即直接红灯（ADR-0381）。"""
+    declared = set(operator_tools.names())
+    assert set(data_preflight.TOOL_SCHEMA_PROBES) == declared
+
+    for tool_name, probes in data_preflight.TOOL_SCHEMA_PROBES.items():
+        assert isinstance(probes, tuple), f"{tool_name} probes must be a tuple"
+        for probe in probes:
+            assert isinstance(probe, dict), f"{tool_name} probe must be a dict"
+            assert isinstance(probe.get("database"), str) and probe["database"].strip()
+            assert isinstance(probe.get("table"), str) and probe["table"].strip()
+            req_cols = probe.get("required_columns")
+            assert isinstance(req_cols, tuple) and len(req_cols) > 0
+            assert all(isinstance(col, str) and col.strip() for col in req_cols)
+            assert len(set(req_cols)) == len(req_cols), f"{tool_name} duplicate required_columns"
+            assert isinstance(probe.get("note"), str) and probe["note"].strip()
+
+    # 结算取证与结算核验均必须显式声明依赖 qumall_mall.shop_level 与真实结算表/列
+    for settlement_tool in ("cpms_order_settlement", "cpms_order_settlement_check"):
+        probes = data_preflight.TOOL_SCHEMA_PROBES[settlement_tool]
+        by_target = {(p["database"], p["table"]): set(p["required_columns"]) for p in probes}
+        assert ("qumall_mall", "shop_level") in by_target
+        assert {
+            "id",
+            "tenant_id",
+            "settle_fee",
+            "rate_of_settle_fee_for_elect",
+            "settle_fee_of_elect",
+            "deleted_at",
+        }.issubset(by_target[("qumall_mall", "shop_level")])
+        assert {
+            ("cloud_charging_pile", "ch_order_info"),
+            ("cloud_charging_pile", "ch_site"),
+            ("qumall_mall", "order_info"),
+            ("qumall_mall", "order_item"),
+            ("qumall_mall", "shop_info"),
+        }.issubset(set(by_target))

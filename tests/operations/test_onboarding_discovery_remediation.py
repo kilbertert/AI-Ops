@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from aiops_diagnostics.onboarding import data_preflight
 from aiops_diagnostics.onboarding.db_remediation import (
     RemediationRefused,
     execute_confirmed_db_remediation,
@@ -204,3 +205,126 @@ def test_write_server_side_config_template_is_0600_and_never_echoes_secrets(tmp_
     assert res["written"] is True
     assert "SECRET_MYSQL_PW" not in json.dumps(res)
     assert (target.stat().st_mode & 0o777) == 0o600
+
+
+def _full_observed_toolpack_tables() -> dict[str, dict[str, list[str]]]:
+    observed: dict[str, dict[str, set[str]]] = {}
+    for probes in data_preflight.TOOL_SCHEMA_PROBES.values():
+        for probe in probes:
+            db_bucket = observed.setdefault(str(probe["database"]), {})
+            col_bucket = db_bucket.setdefault(str(probe["table"]), set())
+            col_bucket.update(probe["required_columns"])
+    return {db: {table: sorted(cols) for table, cols in tables.items()} for db, tables in observed.items()}
+
+
+def test_evaluate_toolpack_readiness_passes_when_all_tables_and_columns_present() -> None:
+    observed = _full_observed_toolpack_tables()
+    result = data_preflight.evaluate_toolpack_readiness(observed)
+
+    assert result["schema"] == "aiops-toolpack-preflight/1"
+    assert result["total_tools"] == len(data_preflight.TOOL_SCHEMA_PROBES)
+    assert result["ready_tools"] == sorted(data_preflight.TOOL_SCHEMA_PROBES)
+    assert result["blocked_tools"] == []
+    assert result["all_ready"] is True
+
+    # 逻辑库键别名（charging / mall）与 MySQL 列名大小写无关均应正常匹配
+    alias_observed = {
+        "charging": observed["cloud_charging_pile"],
+        "mall": {table: [col.upper() for col in cols] for table, cols in observed["qumall_mall"].items()},
+        "tsdata": observed["tsdata"],
+    }
+    alias_result = data_preflight.evaluate_toolpack_readiness(alias_observed)
+    assert alias_result["all_ready"] is True
+    assert alias_result["blocked_tools"] == []
+
+    # 仅传 preflight_report 时也能从 observed_tables 提取观测结果
+    from_report = data_preflight.evaluate_toolpack_readiness(
+        None,
+        preflight_report={"observed_tables": observed},
+    )
+    assert from_report["all_ready"] is True
+
+
+def test_evaluate_toolpack_readiness_blocks_missing_shop_level_table_and_deleted_at_column() -> None:
+    # 1. 缺 qumall_mall.shop_level 整表
+    missing_table_obs = _full_observed_toolpack_tables()
+    del missing_table_obs["qumall_mall"]["shop_level"]
+
+    res_table = data_preflight.evaluate_toolpack_readiness(missing_table_obs)
+    assert res_table["all_ready"] is False
+    blocked_by_tool = {entry["tool"]: entry["missing"] for entry in res_table["blocked_tools"]}
+    assert set(blocked_by_tool) == {"cpms_order_settlement", "cpms_order_settlement_check"}
+    for tool_name in ("cpms_order_settlement", "cpms_order_settlement_check"):
+        assert tool_name not in res_table["ready_tools"]
+        assert len(blocked_by_tool[tool_name]) == 1
+        item = blocked_by_tool[tool_name][0]
+        assert item["database"] == "qumall_mall"
+        assert item["table"] == "shop_level"
+        assert item["reason"] == "missing_table"
+        assert "deleted_at" in item["missing_columns"]
+        assert "settle_fee" in item["missing_columns"]
+
+    # 2. 表存在但缺 deleted_at 列
+    missing_col_obs = _full_observed_toolpack_tables()
+    missing_col_obs["qumall_mall"]["shop_level"] = [
+        col for col in missing_col_obs["qumall_mall"]["shop_level"] if col != "deleted_at"
+    ]
+
+    res_col = data_preflight.evaluate_toolpack_readiness(missing_col_obs)
+    assert res_col["all_ready"] is False
+    blocked_col = {entry["tool"]: entry["missing"] for entry in res_col["blocked_tools"]}
+    assert set(blocked_col) == {"cpms_order_settlement", "cpms_order_settlement_check"}
+    for tool_name in ("cpms_order_settlement", "cpms_order_settlement_check"):
+        item = blocked_col[tool_name][0]
+        assert item == {
+            "database": "qumall_mall",
+            "table": "shop_level",
+            "missing_columns": ["deleted_at"],
+            "reason": "missing_columns",
+        }
+
+    # 3. 未观测任何库表时，无专有表探针的工具仍为 ready，其余明确报 missing_database
+    res_empty = data_preflight.evaluate_toolpack_readiness(None)
+    assert res_empty["all_ready"] is False
+    assert "cpms_order_detail" in res_empty["ready_tools"]
+    assert "cpms_order_amount_check" in res_empty["ready_tools"]
+    empty_blocked = {entry["tool"]: entry["missing"] for entry in res_empty["blocked_tools"]}
+    assert "cpms_order_settlement" in empty_blocked
+    assert all(m["reason"] == "missing_database" for m in empty_blocked["cpms_order_settlement"])
+
+
+def test_evaluate_toolpack_readiness_never_leaks_secrets_hosts_or_row_values() -> None:
+    dirty_observed = _full_observed_toolpack_tables()
+    dirty_observed["qumall_mall"]["shop_level"] = ["id", "tenant_id"]
+    dirty_observed["mysql_password"] = {"secret_table": ["SUPER_SECRET_DB_PASS_777"]}  # type: ignore[assignment]
+
+    dirty_preflight = {
+        "schema": "aiops-data-preflight/1",
+        "mysql_password": "SUPER_SECRET_DB_PASS_777",
+        "operator_token": "SECRET_OP_TOKEN_888",
+        "host": "10.99.88.77",
+        "rows": [{"phone": "13800138000", "order_no": "ORD-PRIVATE-999"}],
+        "checks": [
+            {
+                "id": "mysql-grants-mall",
+                "detail": {"database": "qumall_mall", "password": "NESTED_SECRET_PASSWORD"},
+            }
+        ],
+    }
+
+    result = data_preflight.evaluate_toolpack_readiness(
+        dirty_observed,
+        preflight_report=dirty_preflight,
+    )
+    serialized = json.dumps(result, ensure_ascii=False)
+    for forbidden in (
+        "SUPER_SECRET_DB_PASS_777",
+        "SECRET_OP_TOKEN_888",
+        "NESTED_SECRET_PASSWORD",
+        "10.99.88.77",
+        "13800138000",
+        "ORD-PRIVATE-999",
+        "mysql_password",
+        "operator_token",
+    ):
+        assert forbidden not in serialized
