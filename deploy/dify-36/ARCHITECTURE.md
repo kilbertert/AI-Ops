@@ -11,9 +11,9 @@
 宿主 Nginx (TLS 443 -> 127.0.0.1:10008, 配置见 ops/dify-console-bridge/dify-console-10008.conf)
   ├─ /signin                         ──► 静态自包含登录页 /srv/aiops-console-assets/dify-login-page.html
   ├─ /__aiops/login*                 ──► 127.0.0.1:10119 容器 aiops-dify-login-proxy   [uid=aiopslogin]
-  ├─ /__aiops/manage|operator-preview*|knowledge-* ──► 127.0.0.1:10118 容器 aiops-dify-console-bridge [uid=aiopsbridge]
-  ├─ /aiops/* (环境与租户工作台)     ──► 127.0.0.1:10118 容器 aiops-dify-console-bridge [console-dist SPA]
-  └─ /console/* /api/* /apps /...    ──► 127.0.0.1:10018 Dify 上游容器组
+  ├─ /__aiops/manage|knowledge-*     ──► 127.0.0.1:10118 容器 aiops-dify-console-bridge [uid=aiopsbridge]
+  ├─ /aiops/* (环境与双端工作台 SPA) ──► 127.0.0.1:10118 容器 aiops-dify-console-bridge [console-dist SPA]
+  └─ /console/* /api/* /apps /...    ──► 127.0.0.1:10018 Dify 上游容器组（故障域已与 /aiops/* 及 /__aiops/manage 解耦）
                                            ├─ deploy-web-1  (ACR 镜像 aiops-dify-web@sha256)
                                            ├─ deploy-api-1  (5001 ◄── 127.0.0.1:15001 aiops-inner-api-forward.service)
                                            └─ worker / db_postgres / redis / plugin_daemon / ssrf_proxy / weaviate
@@ -23,8 +23,8 @@
 
 | 组件 | 交付物（阿里云 ACR / 宿主机） | 运行形态与 OS 身份 | 核心职责 | 只读/读写目录与密钥 |
 |---|---|---|---|---|
-| **Dify Web 前端** | `qushi-registry.../release/aiops-dify-web@sha256:...` | Docker (`deploy-web-1`) | Dify 控制台 UI、编排页受管发布条与 RAGFlow 入口卡（ADR-0365 / ADR-0366 / ADR-0368） | 无宿主机私有盘密钥 |
-| **控制台发布/管理桥（含独立工作台）** | `qushi-registry.../release/aiops-dify-edge@sha256:...` | Docker (`aiops-dify-console-bridge`, `aiopsbridge`, `--network host --read-only`) | 同源 `/__aiops/manage`、管家预览（`/__aiops/operator-preview*`）、知识库跳转/同步及 `/aiops/*` 独立管理工作台静态托管（`services/aiops-console/`；旧 `/__aiops/{publish,retract,restore,versions,trial*}` 已按 ADR-0375 退役） | Env: `/etc/aiops-console-bridge/bridge.env`；只读挂载 `/var/lib/aiops-console-bridge` |
+| **Dify Web 前端** | `qushi-registry.../release/aiops-dify-web@sha256:...` | Docker (`deploy-web-1`) | Dify 控制台 UI、C 端工作流受管发布条与 RAGFlow 入口卡（管家专属日志与单模型劫持已按 ADR-0377 迁出瘦身） | 无宿主机私有盘密钥 |
+| **控制台发布/管理桥（含独立工作台）** | `qushi-registry.../release/aiops-dify-edge@sha256:...` | Docker (`aiops-dify-console-bridge`, `aiopsbridge`, `--network host --read-only`) | 同源 `/__aiops/manage`（经 `login-proxy` 核验会话，与 Dify API 容器故障域隔离，见 ADR-0377）、知识库跳转/同步及 `/aiops/*` 双端统一独立管理工作台静态托管（`services/aiops-console/`；旧 `/__aiops/{publish,retract,restore,versions,trial*,operator-preview*}` 已分别按 ADR-0375 / ADR-0377 退役） | Env: `/etc/aiops-console-bridge/bridge.env`；只读挂载 `/var/lib/aiops-console-bridge` |
 | **公司账号登录代理** | **同上 `aiops-dify-edge@sha256:...`** | Docker (`aiops-dify-login-proxy`, `aiopslogin`, `--network host --read-only`) | 公司账号密码验证码换取 Dify 会话、`mappings.db`、`/__aiops/publish-check` | Env: `/etc/aiops-login-proxy/login-proxy.env`（独享 `DIFY_SECRET_KEY` / `COMPANY_AES_KEY`）；读写挂载 `/var/lib/aiops-login-proxy` |
 | **Inner API 转发器** | `/usr/local/bin/aiops-inner-api-forward` | systemd (`aiops-inner-api-forward.service`) | 通过宿主机 `docker inspect` 动态追踪 `deploy-api-1:5001` 并监听 `127.0.0.1:15001` | 需读取 `/var/run/docker.sock`，保留宿主机 systemd |
 
@@ -52,9 +52,9 @@
 
 | 想改的内容 | 代码位置 | 发布流与构建耗时 | 说明 |
 |---|---|---|---|
-| **独立管理台**（`/aiops/environments`、版本发版、向导 UI） | `services/aiops-console/` | 自动构建 `aiops-dify-edge`（约 30s） | 脱离 Dify Next.js 独立打包（ADR-0368 / ADR-0369） |
-| **边缘鉴权与同源桥**（`/__aiops/*`、`/__aiops/login*`） | `services/dify-console-bridge/`、`services/dify-login-proxy/` | 同上，仅重建 `aiops-dify-edge` | 旧 `build-bundle.sh` / systemd 已退役（ADR-0369） |
-| **Dify 内嵌前端扩展**（编排页发布条、RAGFlow 入口卡） | `deploy/dify-36/web-patches/1.17.1/` | 自动构建 `aiops-dify-web`（约 6m） | 16 个 `.patch` 强绑定上游 `1.17.1` |
+| **独立管理台**（`/aiops/*`：环境与租户 + 双端智能体工作台、原生管家编辑/发版/预览/运行日志） | `services/aiops-console/` | 自动构建 `aiops-dify-edge`（约 30s） | 脱离 Dify Next.js 与 Dify API 故障域独立打包（ADR-0368 / ADR-0369 / ADR-0377） |
+| **边缘鉴权与同源桥**（`/__aiops/manage`、`/__aiops/knowledge-*`、`/__aiops/login*`） | `services/dify-console-bridge/`、`services/dify-login-proxy/` | 同上，仅重建 `aiops-dify-edge` | 旧 `build-bundle.sh` / systemd 已退役（ADR-0369）；旧 `/__aiops/operator-preview*` 已退役（ADR-0377） |
+| **Dify 内嵌前端扩展**（C 端工作流发布条、RAGFlow 入口卡） | `deploy/dify-36/web-patches/1.17.1/` | 自动构建 `aiops-dify-web`（约 6m） | 14 个 `.patch` 强绑定上游 `1.17.1`（ADR-0377 已移除 2 个管家专属补丁及 `04-self-service.patch` 单模型劫持） |
 | **Dify 后端补丁**（idempotent import 等） | `deploy/dify-36/patches/1.17.1/` | 手工 `apply.sh` 只读挂载 `api`/`worker` | 仅升级 Dify 上游主版本时重做 |
 
 ## 5. 跨跳排障速查（`X-Request-Id`）

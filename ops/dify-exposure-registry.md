@@ -23,9 +23,6 @@
 |---|---|---|---|---|
 | 知识检索适配 | `/v1/dify/retrieval` | POST | 共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_KNOWLEDGE_API_KEY`） | Dify 的 External Knowledge API 目标。Dify 控制台里挂"外接知识库"时，运营填的 endpoint 加 `/retrieval` 就打到这里（#581）。租户与知识库集合由**我们的** `AIOPS_GATEWAY_DIFY_KNOWLEDGE_BINDINGS` 决定，请求体里两者都没有 |
 | **知识源清单（只读）** | `/v1/dify/knowledge` | GET | 共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_KNOWLEDGE_API_KEY`，与检索同一把） | 让 Dify 控制台的「连接外部知识库」对话框能把 `knowledge_id` 渲染成**下拉选择**而不是空白输入框（PRD「前端点击完成知识库配置」）。返回的正是**检索会接受的那组** `knowledge_id`：同一凭据、同一登记表，所以选项里出现的每一个都检索得到；不读取任何数据源、不执行检索、不写任何状态。调试身份只看到它自己的子集 —— 预览界面不得展示预览用不了的选项 |
-| **试运行（提交）** | `/v1/dify/trial` | POST | **独立**共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_TRIAL_API_KEY`） | 拿一份**草稿**（方法论提示词 + 工具白名单）在一张订单上跑一次真实 harness（#772 F / #781）。范围**不来自请求**：订单可见性由服务端配置的 `dify_trial_debug_tenant` 决定，判据是 `order_visibility` 的共享租户规则（与订单读取面同一条）。**不产生智能体版本、不写注册表、不改任何生产路由**；超出预算时结果标为未完成。它触发一次真实模型执行，所以钥匙必须与其余每一把都不同 |
-| **试运行（读结果）** | `/v1/dify/trial/{trial_id}` | GET | **独立**共享凭据（Bearer，`AIOPS_GATEWAY_DIFY_TRIAL_API_KEY`） | 读一次试运行的状态与结果：诊断报告、证据编号、被白名单挡掉的工具、数据源失败。只读；`trial_id` 不认识即 404 |
-| **管家试用（取消）** | `/v1/dify/trial/{trial_id}/cancel` | POST | 独立 trial 凭据 + 原公司登录会话 | 核对当前主体、范围、应用与 trial 标记后取消该任务；不可取消正式任务；不接受浏览器自报身份 |
 | **工作区查询（内部，非 Dify）** | `/v1/dify/workspace` | GET | **网关自己的内部令牌**（`X-Internal-Token` + `X-Request-Timestamp`，HMAC，`AIOPS_GATEWAY_INTERNAL_TOKEN_SECRET`） | 回答"这个租户在本环境里的 workspace 是哪一个"（#879 / ADR-0059）。**调用方是我们自己的另外两个进程**（登录代理、发布桥），不是 Dify —— 它登记在这里，是因为 CI 的判据按 `/v1/dify/` 前缀取集合，不登记等于在这条判据里开一个洞。Dify 拿不到这把令牌，所以它**不**扩大 Dify 的可达面；输出也只有一个 UUID，拿到它还得有 `ADMIN_API_KEY` |
 | 业务环境目录 | `/v1/dify/management/environments` | GET | 发布服务key＋正常公司会话＋显式环境授权 | 仅返回获授权环境与已登记租户，不返回连接/配置/授权主体 |
 | 环境连接草稿目录 | `/v1/dify/management/environment-drafts` | GET | 发布服务key＋活动公司会话＋显式目录授权 | 返回获授权连接草稿、生效摘要与只读运行总览，不返回配置路径/管理员/秘密正文 |
@@ -49,8 +46,14 @@
 | 撤回或恢复管家 | `/v1/dify/management/version` | POST | 同上，版本归属与revision | 显式变更当前正式指针，保留历史与审计 |
 | 管理工作区授权 | `/v1/dify/management/workspace` | POST | 发布服务key＋正常公司Dify会话 | 本租户或平台授权客户范围 |
 | 平台当前账号加入工作区 | `/v1/dify/management/workspace/member` | POST | 同上，另回查登录映射与平台目录 | 仅当前验证账号，原生editor成员关系 |
+| 双端受管智能体目录 | `/v1/dify/management/studio/apps` | POST | 发布服务key＋经 `login-proxy` 核验的活动公司会话＋环境/租户授权 | 返回当前登录环境获授权的管家与客服双端应用目录、正式版本与渠道状态，不返回凭据或底层配置路径（ADR-0377） |
+| 原生管家工作台回读 | `/v1/dify/management/operator/studio` | POST | 同上，核对 app/租户归属与本环境权限 | 读取或按 `(environment, tenant_id)` 初始化管家提示词、工具白名单、权威工具清单与当前版本，兼容既有 UUID 与 `native-operator-*` 零 Dify 应用（ADR-0377） |
+| 原生管家直连发版 | `/v1/dify/management/operator/publish` | POST | 同上，核对提示词/工具白名单与 `revision` 乐观锁 | 经 `node_publication` 直接编译冻结 `node_manifest` 落库 `agent_versions` 与 `chat_route_bindings`（含远端受管发布），零 Dify `export_dsl` 依赖（ADR-0377） |
+| 原生管家试运行（启动） | `/v1/dify/management/operator/preview` | POST | 同上，按当前公司本人权限与站点范围 | 复用 `start_operator_cpms` 以草稿提示词与工具白名单启动原生只读预览（零 Dify、零假 SSE），不改正式版本或路由（ADR-0377） |
+| 原生管家试运行（轮询回读） | `/v1/dify/management/operator/preview/result` | POST | 同上＋核对本人主体、范围与 `app_id` | 轮询读取本次原生管家试运行状态、诊断摘要、证据与拒绝提示，不读取正式业务结果（ADR-0377） |
+| 原生管家试运行（取消） | `/v1/dify/management/operator/preview/cancel` | POST | 同上＋核对本人主体、范围与 `app_id` | 撤销本次原生管家试运行取数授权并落取消终态，不可取消正式任务、不写业务数据（ADR-0377） |
 
-**以上为现役适配面和受控管理面（共 28 条）。** PRD #577 说集合"至少包含知识检索适配路由，以及智能体运行所需的只读工具
+**以上为现役适配面和受控管理面（共 31 条）。** PRD #577 说集合"至少包含知识检索适配路由，以及智能体运行所需的只读工具
 端点"。第二类**今天一个都还没有**：智能体的运行在我们侧（那是 PRD 的核心边界），Dify 侧
 只负责编排与调试预览；预览要打公司数据需要一条**专门的调试身份**（#586），而那条身份还不
 存在。所以给 Dify 的只有这几跳。
@@ -58,19 +61,17 @@
 
 ### 为什么受控管理面包含配置写入端点（显式例外，不放宽只读业务边界）
 
-本节原来写着「任何会改生产数据的端点都不得进这张表」。早期 [ADR-0018](../docs/adr/0018-operator-publish-route-shared-key.md) 曾以独立共享密钥开放 `/v1/dify/{publish,restore,versions,retract}`；随着受控管理面稳定运行，上述 4 条旧单密钥写端点（及 `/v1/operator/publish`）已由 **[ADR-0375](../docs/adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) 正式退役**（2026-11-29）。
+本节原来写着「任何会改生产数据的端点都不得进这张表」。早期 [ADR-0018](../docs/adr/0018-operator-publish-route-shared-key.md) 曾以独立共享密钥开放 `/v1/dify/{publish,restore,versions,retract}`，已由 **[ADR-0375](../docs/adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) 退役**；随后阶段 P0 暂留的 3 条旧试运行端点（`/v1/dify/trial`、`/v1/dify/trial/{trial_id}`、`/v1/dify/trial/{trial_id}/cancel`）亦已随管家端迁入独立工作台由 **[ADR-0377](../docs/adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md) 正式退役**（2026-11-29）。
 
-当前表中保留的 `/v1/dify/management/*` 发布/版本/知识授权/环境草稿写端点属于**有界显式例外**，不放宽「禁止改生产业务数据」的红线：
+当前表中保留的 `/v1/dify/management/*`（含 6 条独立工作台与原生管家端点）属于**有界显式例外**，不放宽「禁止改生产业务数据」的红线：
 
 - **它们改的不是生产业务数据，而是 AI-Ops 自身的智能体配置与运行目录。** 不碰充电库、不碰任何订单/
   用户/TDengine 数据，也不执行任何公司侧业务写操作。发布与回滚写的是受管环境 `gateway.db` 里的
-  `agent_versions` 与 `chat_route_bindings`（带 `revision` 乐观锁），走同一道发布门与审计账本。
-- **双重身份与最小作用域强校验。** 不再接受单把静态共享密钥裸调发布；全部 `/v1/dify/management/*`
-  均要求「独立发布/试用服务密钥（`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY` / `TRIAL_API_KEY`，启动期强制与知识库/调试/控制台凭据互不相同）＋ 服务端校验的活动公司会话 ＋ 租户/应用/环境显式授权」，按人记账（ADR-0024 / ADR-0028 / ADR-0373）。
-- **人工显式触发，不做定时覆盖。** Dify 编排应用没有独立草稿定稿信号，必须由运营显式点击发布并核对
-  草稿摘要与 `revision`；重复发布内容未变时收敛为 no-op，撤回仅标 `retracted` 永不删行（ADR-0127）。
-- **`/v1/dify/trial*` 过渡保留至阶段 P2。** 上表保留的 3 条试运行端点仅服务现役 `36` 侧边车管家预览
-  （`/__aiops/operator-preview`），不产生正式版本、不修改路由指针，待阶段 P2 将管家预览迁入独立工作台后同步退役（ADR-0375）。
+  `agent_versions` 与 `chat_route_bindings`（带 `revision` 乐观锁），走同一道发布门与审计账本；原生管家直连发布不经过 Dify `export_dsl`。
+- **双重身份与最小作用域强校验，且会话核验解耦 Dify 容器。** 全部 `/v1/dify/management/*`
+  均要求「独立发布/试用服务密钥（`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY` / `TRIAL_API_KEY`，启动期强制与知识库/调试/控制台凭据互不相同）＋ 服务端校验的活动公司会话（边缘桥改经 `login-proxy` 核验，与 Dify API 容器故障域隔离）＋ 租户/应用/环境显式授权」，按人记账（ADR-0024 / ADR-0028 / ADR-0373 / ADR-0377）。
+- **人工显式触发，不做定时覆盖。** 管家与客服草稿均须由运营显式触发发布并校验白名单/摘要与 `revision`；重复发布内容未变时收敛为 no-op，撤回仅标 `retracted` 永不删行（ADR-0127）。
+- **原生管家预览不写正式状态。** `/v1/dify/management/operator/preview*` 仅以 JSON 轮询方式复用 `start_operator_cpms` 运行只读诊断预览，不产生正式版本、不修改路由指针，并支持随时撤销本轮取数授权。
 
 
 ## 二、集合**之外**一律不可达

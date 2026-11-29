@@ -28,12 +28,12 @@ flowchart TD
   R --> Q[QA持久化与原接口轮询]
   Q --> C
   Q --> B
-  E[Dify 原编辑页面] --> P[草稿保存 / 预览 / 发布 / 撤回 / 历史恢复]
+  E[独立管理工作台 /aiops 与 Dify 客服画布] --> P[草稿保存 / 预览 / 发布 / 撤回 / 历史恢复]
   P --> V[不可变智能体版本与正式路由]
   V --> G
 ```
 
-两条执行链各有一个工具循环主控；Dify在管家链中是编辑和试用入口，业务模型循环在Java节点。
+两条执行链各有一个工具循环主控；按 [ADR 0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md)，管家链的 SOP/工具编排、原生 JSON 轮询预览、直连发布与运行日志已迁入独立管理工作台 `services/aiops-console/`（`/aiops/*`，会话鉴权经 `login-proxy` 与 Dify 容器故障域隔离），业务模型循环运行在 Java 节点；Dify 在本阶段仅承接 C 端客服（`consumer`）工作流编排与执行。
 Gateway不因模型失败自动换引擎，也不恢复旧Python执行器。固定FAQ、健康报告和运维聚合是独立产品面，
 不经过这两条聊天循环的每一个步骤。实现入口见[README模块索引](../README.md#三系统模块与依赖关系)。
 
@@ -132,15 +132,14 @@ Dify、RAGFlow和业务CPMS各有自己的持久化与生命周期，不是一�
 | 知识管理 | 公司登录、工作区准入、上传/解析/同步/检索及来源媒体授权 | 资料管理与用户查询分开授权，解析成功不等于回答正确 |
 
 这些接口复用身份、范围与作业存储，不能因聊天通过就视为都完成原页面验收。
-旧通用试用仍保留固定调试租户兼容分支；现役受管客服/管家预览走已验证公司身份，
-不能把兼容调试身份当作生产用户的授权来源。
+旧 `/v1/dify/trial*` 与 `/__aiops/operator-preview` 假 SSE 桥已按 [ADR 0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md) 退役；现役管家预览在 `/aiops/*` 经 `/v1/dify/management/operator/preview*` 以原生 JSON 轮询运行，客服草稿预览经 `/v1/dify/management/trial*` 运行，两者均严格校验已验证公司身份与本人/站点范围。
 
 ## 管理、部署与运行边界
 
-Dify草稿是可编辑内容；保存不切正式，试用冻结独立候选，发布才更新不可变版本和场景路由。
+管家端在 `/aiops/*` 原生编辑 SOP 与受控工具白名单，直连 `node_publication` 冻结不可变 `node_manifest` 版本与场景路由（零 Dify `export_dsl` 往返）；C 端客服草稿仍可按需打开 Dify 工作流画布编辑，保存不切正式，试用冻结独立候选，发布才更新不可变版本和场景路由。
 恢复是把选定历史版本重新绑定并递增revision，不倒写旧revision；恢复正式版与还原草稿是两步。
-开通还需环境登记、工作区、知识连接、模型/插件、Service key及节点能力，任务成功与用户问答通过分别判定。
-代码分层上，`src/aiops_diagnostics/dify/` 已按 [ADR 0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md) 收口为单向外部协议适配器，统一经 `DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort` 公开门面服务上层 `publication/`、`execution/`、`onboarding/` 与 `gateway/routers/`（旧单密钥发布路由已按 [ADR 0375](adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) 退役）。
+开通还需环境登记、工作区、知识连接、模型/插件、Service key及节点能力，任务成功与用户问答通过分别判定；新租户管家已支持零 Dify 依赖原生初始化（`native-operator-*`），并兼容现网存量 UUID `app_id`。
+代码分层上，`src/aiops_diagnostics/dify/` 已按 [ADR 0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md) 收口为单向外部协议适配器，统一经 `DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort` 公开门面服务上层 `publication/`、`execution/`、`onboarding/` 与 `gateway/routers/`（旧单密钥发布路由与旧试运行路由已分别按 [ADR 0375](adr/0375-retire-legacy-dify-publish-routes-and-converge-app-bindings.md) 与 [ADR 0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md) 退役）。
 
 | 制品/入口 | 交付责任 |
 |---|---|
