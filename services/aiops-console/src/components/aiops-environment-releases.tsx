@@ -152,6 +152,14 @@ function formatEpoch(sec: number | null | undefined): string {
   }
 }
 
+function hasUnconfirmedPostSwitchState(job: ReleaseJob | undefined): boolean {
+  return job?.state === 'failed'
+    && job.failed_step === 'public_smoke'
+    && job.steps?.some(step => step.step === 'switch_and_verify' && step.state === 'passed') === true
+}
+
+const POST_SWITCH_REFRESH_HINT = '公网冒烟验证或状态回写未完成，页面版本与回滚目标可能仍是旧记录。请先点击「刷新实时版本」核实，再决定下一步。'
+
 function shortSemver(versionText: string | null | undefined): string {
   const raw = String(versionText || '').trim()
   if (!raw) return ''
@@ -630,6 +638,8 @@ export default function EnvironmentReleasesPanel({
         setError(
           `升级已安全中止：目标机仍有在飞诊断任务未结束（${done.error_code}），旧容器零中断；请稍后重试或勾选「强制立即切换」`,
         )
+      } else if (hasUnconfirmedPostSwitchState(done)) {
+        setError(`目标机已完成版本切换，但升级尚未确认：${POST_SWITCH_REFRESH_HINT}`)
       } else {
         const rbTip = done?.rolled_back_automatically ? '；系统已自动切回原版本兜底' : ''
         setError(`升级阻断（${done?.failed_step || done?.error_code || '未知错误'}）${rbTip}`)
@@ -663,6 +673,8 @@ export default function EnvironmentReleasesPanel({
         setNotice(`已安全回滚至上一版本 ${done.to_version || ''} 并完成健康与公网冒烟校验`)
       } else if (done?.state === 'running' || done?.state === 'queued') {
         setNotice('回退任务仍在后台执行中，请稍候查看实时进度')
+      } else if (hasUnconfirmedPostSwitchState(done)) {
+        setError(`目标机已切换至回滚版本，但回滚尚未确认：${POST_SWITCH_REFRESH_HINT}`)
       } else {
         setError(`回滚失败：${done?.failed_step || done?.error_code || '请检查主机状态'}`)
       }
