@@ -78,7 +78,7 @@ status: active
   - 启用 `engine="native"` 需按单租户显式推进目标路由绑定（且中心控制面已配置 `AgentSettings` 模型 provider 与私有 API Key 槽位）；远端客户环境在部署单跳只读执行端点前不得切至 `native` 远端模式。
 - **秒级回滚策略**：
   - **租户级秒级回滚**：通过 `/v1/dify/management/version` 将该租户路由恢复至任一历史 `dify`/`node` 版本（或将 `chat_route_bindings.engine` 切回既有版本快照），路由指针按 `revision` CAS 即时生效，同时 `settle_retracted_runs` 自动收敛在飞 `native` 任务，全程无需重启或 DDL 回退；
-  - **制品级回滚**：因零 DDL 改动且旧版本快照字段完整保留，将 Gateway 制品直接回退至 P2 合并提交（`c9cfea82`）即可完全恢复。
+  - **制品级回滚**：零 DDL 不代表 P2 支持 `engine="native"`。尚未启用原生绑定时，可将 Gateway 制品回退至 P2 合并提交（`c9cfea82`）。若已启用，先在 P3 仍运行时，通过受控版本管理将所有受影响的生效 `native` 绑定恢复到各自兼容的 `dify` / `node` 版本；核验目标环境不再有生效的 `native` 绑定，再回退 Gateway 制品并验证路由与执行。不能完成绑定恢复时，不要直接回退到 P2。
 - **验收边界**：
   - 本阶段自动化门禁覆盖 Ruff、`compileall`、`conflict-surface`、`doc_impact`、`python3 -S` 边缘导入、全包零环锁、10 核心包隔离锁、31 条暴露面锁、`AgentSpec`/`ScopedAgentRunner` Bitter-Double 单测与集成测试、全量 pytest（`>= 4000` passed、`<= 10` skipped）、`verify-aiops-gateway` 临时数据根实跑与 `uv build`；
   - **诚实声明本地边界**：上述本地门禁可证明 API 契约、鉴权与 `TurnGuard` 边界、`ScopedAgentRunner` 工具循环与状态机、SSE 事件流与秒级回滚，**不能**替代真实远端大模型推理、真实生产 CPMS/RAGFlow 联调或真实故障诊断业务准确率验收。
