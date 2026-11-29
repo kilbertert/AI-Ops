@@ -1205,6 +1205,7 @@ def test_render_control_plane_systemd_unit_contract() -> None:
     assert "--cap-drop ALL" in unit
     assert "--env-file /etc/aiops-41/gateway.env" in unit
     assert "-v /etc/aiops-41:/etc/aiops-41:ro" in unit
+    assert "-v /etc/aiops-41/container.passwd:/etc/passwd:ro" in unit
     assert "-v /var/lib/aiops-41:/var/lib/aiops-41:rw" in unit
     assert "-e AIOPS_GATEWAY_DATABASE_FILE=/var/lib/aiops-41/gateway/gateway.db" in unit
     assert "-e AIOPS_GATEWAY_SERVER_CONFIG_FILE=/etc/aiops-41/production.env" in unit
@@ -1212,6 +1213,15 @@ def test_render_control_plane_systemd_unit_contract() -> None:
     assert "${IMAGE_REF} serve" in unit
     assert ":latest" not in unit
     assert "run-container.sh" not in unit
+
+    passwd_txt = container_registry.render_control_plane_passwd(998, 996)
+    assert "aiops41:x:998:996:AI-Ops Control Plane:/var/lib/aiops-41:/usr/sbin/nologin\n" in passwd_txt
+    assert "root:x:0:0:" in passwd_txt
+    assert "nobody:x:65534:65534:" in passwd_txt
+    with pytest.raises(container_registry.ContainerRegistryRefused):
+        container_registry.render_control_plane_passwd(0, 996)
+    with pytest.raises(container_registry.ContainerRegistryRefused):
+        container_registry.render_control_plane_passwd(True, 996)
 
     for bad_env in ("", "../41", "41;rm -rf /", "UPPER_BAD"):
         with pytest.raises(container_registry.ContainerRegistryRefused):

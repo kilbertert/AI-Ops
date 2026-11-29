@@ -658,7 +658,7 @@ describe('AI-Ops Standalone Console', () => {
     )) as HTMLInputElement
     expect(checkbox.checked).toBe(false)
 
-    // 1. 默认不勾选时发起升级 -> 透传 force_drain: false
+    // 1. 默认不勾选时发起升级 -> 省略可选 force_drain 字段，保持对旧版控制面混合版本兼容
     fireEvent.click(screen.getByRole('button', { name: '一键无损滚动升级' }))
     fireEvent.click(screen.getByRole('button', { name: '确认执行升级' }))
     await waitFor(() => {
@@ -667,7 +667,6 @@ describe('AI-Ops Standalone Console', () => {
     expect(upgradePayloads[0]).toEqual({
       environment: 'jiejia',
       target_tag: 'v1.43.24',
-      force_drain: false,
     })
 
     // 2. 勾选强制立即切换后发起升级 -> 透传 force_drain: true

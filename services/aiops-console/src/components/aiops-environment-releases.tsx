@@ -260,7 +260,7 @@ export default function EnvironmentReleasesPanel({
         wizard_payload: {
           environment,
           target_tag: selectedTag,
-          force_drain: forceDrain,
+          ...(forceDrain ? { force_drain: true } : {}),
         },
       })) as ReleaseJob
       const done = await pollReleaseJob('environment_upgrade', initial)

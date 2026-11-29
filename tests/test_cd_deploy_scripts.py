@@ -1108,6 +1108,10 @@ def test_oci_image_dry_run_renders_valid_remote_block_without_tarball() -> None:
     assert "oci-version-check=passed" in block
     assert "oci-runtime-deps=passed" in block
     assert "oci-runtime-deps=refused" in block
+    assert "CONTAINER_PASSWD=/etc/aiops-41/container.passwd" in block
+    assert "container.passwd.bak" in block
+    assert ":/etc/passwd:ro" in block
+    assert '"-G", "127.0.0.1"' in block
     for ssh_bin in ("ssh", "scp", "ssh-keygen", "ssh-keyscan"):
         assert f'"{ssh_bin}"' in block
     assert "PYDRAIN" in block

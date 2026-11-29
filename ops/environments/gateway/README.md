@@ -32,7 +32,7 @@
 
 - **切换与退役两步分离**：在独立受控运维窗口完成 `41` 宿主机 OCI 切换并稳定运行之前，日常发布**继续沿用默认 `deploy/deploy-41.sh --commit <sha>`（`src/` 同步模式）**，`.github/workflows/cd.yml` 作业拓扑保持零改动；待 OCI 模式验证稳定后再另立 PR 退役旧 `src/` 同步路径。
 - **网页控制台永远禁止 `41` 自升级/回滚**：`/aiops/environments` 与 `wizard_dispatch.py` 对 `environment == "41"` 永久返回 `ENVIRONMENT_CONTROL_PLANE_USE_CD` 硬拒，防止控制面重启自身触发自举死锁。`41` 的部署、OCI 切换与回滚一律只能经外部 `cd.yml` 或人工授权调用 `deploy/deploy-41.sh`（经 `dev-host` 产物身份门禁）执行。
-- **双平面执行依赖边界**：`ops/environments/gateway/Dockerfile` 已在基础层内置 `openssh-client`（`ssh` / `scp` / `ssh-keygen` / `ssh-keyscan`），供 `41` 进程内客户主机登记、发现与远程应用发布（`host_enrollment` / `remote_app_management`）及客户机 SSH 隧道使用，且 `deploy/deploy-41.sh --oci-image` 会在切换前于只读隔离容器内强制校验上述二进制存在；异步 `wizard_jobs` 执行器（`wizard_worker.py` / `dev-host`）运行在开发宿主 `aiops-admin environment-task-worker`，不部署于服务宿主 `41`。
+- **双平面执行依赖边界**：`ops/environments/gateway/Dockerfile` 已在基础层内置 `openssh-client`（`ssh` / `scp` / `ssh-keygen` / `ssh-keyscan`），并配合最小 3 行只读挂载 `/etc/aiops-41/container.passwd:/etc/passwd:ro`（仅映射 `root`/`nobody`/`aiops41` UID/GID，由 `render_control_plane_passwd()` 定义并由 `deploy/deploy-41.sh --oci-image` 自动生成、备份与回滚）满足 OpenSSH 的 `getpwuid` 校验，供 `41` 进程内客户主机登记、发现与远程应用发布（`host_enrollment` / `remote_app_management`）及客户机 SSH 隧道使用；`deploy/deploy-41.sh --oci-image` 切换前会在只读隔离容器内以实际 `aiops41` UID 离线实跑 `ssh -F /dev/null -G 127.0.0.1` 强制核验；异步 `wizard_jobs` 执行器（`wizard_worker.py` / `dev-host`）运行在开发宿主 `aiops-admin environment-task-worker`，不部署于服务宿主 `41`。
 
 ### 分步切换规程
 

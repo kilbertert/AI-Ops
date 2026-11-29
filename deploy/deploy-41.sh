@@ -990,8 +990,12 @@ mkdir -p "\$B/refs"
 chgrp aiops41 "\$B"
 chmod 0710 "\$B"
 CONTAINER_ENV=/opt/aiops-41/container.env
+CONTAINER_PASSWD=/etc/aiops-41/container.passwd
 if [ -f "\$CONTAINER_ENV" ]; then
   cp -a "\$CONTAINER_ENV" "\$B/container.env.bak"
+fi
+if [ -f "\$CONTAINER_PASSWD" ]; then
+  cp -a "\$CONTAINER_PASSWD" "\$B/container.passwd.bak"
 fi
 
 health_version() {
@@ -1021,17 +1025,26 @@ else
   exit 1
 fi
 
-# 2) 非 root 只读隔离容器验证镜像内 __version__ 与控制面 OpenSSH 运行依赖（ssh/scp/ssh-keygen/ssh-keyscan）
+# 2) 非 root 只读隔离容器验证镜像内 __version__、OpenSSH 二进制及实际 RUN_UID passwd 映射（ssh -G 离线实测）
 RUN_UID=\$(id -u aiops41)
 RUN_GID=\$(id -g aiops41)
+TMP_PASSWD="/tmp/aiops-41-passwd-\$\$"
+trap 'rm -f "\$TMP_PASSWD"' EXIT
+cat >"\$TMP_PASSWD" <<PASSWD_EOF
+root:x:0:0:root:/root:/usr/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+aiops41:x:\${RUN_UID}:\${RUN_GID}:AI-Ops Control Plane:/var/lib/aiops-41:/usr/sbin/nologin
+PASSWD_EOF
+chmod 0644 "\$TMP_PASSWD"
 if SMOKED_RAW=\$(docker run --rm --network none --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=32m \
   --user "\${RUN_UID}:\${RUN_GID}" \
   --security-opt no-new-privileges:true \
   --cap-drop ALL \
+  -v "\$TMP_PASSWD":/etc/passwd:ro \
   --entrypoint /opt/aiops/venv/bin/python \
   "\$OCI_IMAGE" \
-  -c 'import shutil, sys, aiops_diagnostics; missing = [b for b in ("ssh", "scp", "ssh-keygen", "ssh-keyscan") if not shutil.which(b)]; sys.exit("missing-bins:" + ",".join(missing)) if missing else print(aiops_diagnostics.__version__)'); then
+  -c 'import os, pwd, shutil, subprocess, sys, aiops_diagnostics; missing = [b for b in ("ssh", "scp", "ssh-keygen", "ssh-keyscan") if not shutil.which(b)]; sys.exit("missing-bins:" + ",".join(missing)) if missing else None; pw = pwd.getpwuid(os.getuid()); chk = subprocess.run(["ssh", "-F", "/dev/null", "-G", "127.0.0.1"], capture_output=True, text=True); sys.exit("ssh-uid-check-failed:" + (chk.stderr or chk.stdout).strip()) if (chk.returncode != 0 or not pw.pw_name) else print(aiops_diagnostics.__version__)'); then
   SMOKED_VERSION=\$(printf '%s\n' "\$SMOKED_RAW" | tail -1 | tr -d '[:space:]')
 else
   SMOKED_VERSION=""
@@ -1095,6 +1108,12 @@ tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 os.chmod(tmp_path, 0o644)
 os.replace(tmp_path, env_path)
 PYCTR
+  if [ "\$mutate_rc" = 0 ]; then
+    mkdir -p /etc/aiops-41 \
+      && cp -f "\$TMP_PASSWD" "\${CONTAINER_PASSWD}.next" \
+      && chmod 0644 "\${CONTAINER_PASSWD}.next" \
+      && mv -f "\${CONTAINER_PASSWD}.next" "\$CONTAINER_PASSWD" || step_failed "write-container-passwd"
+  fi
 fi
 
 if systemctl restart $SERVICE; then :; else echo "deploy-restart-rc=nonzero"; fi
@@ -1129,6 +1148,10 @@ else
   else
     echo "rollback-missing-backup=container.env.bak"
     restore_rc=1
+  fi
+  if [ -f "\$B/container.passwd.bak" ]; then
+    cp -a "\$B/container.passwd.bak" "\${CONTAINER_PASSWD}.restore" \
+      && mv -f "\${CONTAINER_PASSWD}.restore" "\$CONTAINER_PASSWD" || restore_rc=1
   fi
   [ "\$restore_rc" = "0" ] || echo "rollback-restore-rc=nonzero"
   if systemctl restart $SERVICE; then :; else echo "rollback-restart-rc=nonzero"; fi
