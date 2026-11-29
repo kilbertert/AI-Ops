@@ -15,6 +15,20 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.46.0] - 2026-11-29
+
+### Added
+- **客户边缘单跳签名只读工具服务端点与载荷级 HMAC 防篡改协议（ADR-0387，#1862）**：新增 `POST /v1/internal/remote-tools/execute`（`Cache-Control: no-store`，不扩大 Dify 31 条管理暴露面），在 `X-Internal-Token` 时间窗令牌之上叠加全载荷 HMAC-SHA256 签名（`X-AI-Ops-Payload-Signature`）与不可变 `ScopeContext` 信封（`X-AI-Ops-Scope-Envelope`）；执行控制面 `404` 硬拒、环境/租户执行前后双复核、双端互斥白名单、出口密值扫描阻断与 `512 KiB` 响应封顶，同时保留已核验客服 `tel:` 热线与允许列表外链视频。
+- **客户机工具入口 Nginx 白名单自动同步（ADR-0387 / ADR-0381，#1862）**：`deploy/node-runtime/gateway-callback-locations.conf.template` 新增精确匹配 `location = /v1/internal/remote-tools/execute`（`POST`-only、`64k` 请求体上限、仅透传 9 项签名/绑定头并剥离 `Authorization`/`Cookie`），已有受控工具入口的客户边缘机随 `v1.46.0` OCI 升级自动原子同步并经 `nginx -t` 守卫。
+
+### Changed
+- **受管双角色 `systemd` 单元显式固化与完整回滚恢复（ADR-0387 / ADR-0386，#1862）**：
+  - 客户边缘 OCI 单元（`render_container_systemd_unit`）与本机安装器（`ops/environments/gateway/install.py`）默认显式声明 `AIOPS_GATEWAY_ROLE=customer-edge` 并移除历史 `AIOPS_CODEX_KEY_DIR`，同时保留对历史无角色/旧单元的平滑升级与回滚还原能力；`host_release_agent.py` 在 `cmd_switch` 独立记录 `unit_backup_path`，使 `cmd_rollback` 即使在 Nginx 未变更时也能完整恢复升级前的旧单元并重载 `systemd`。
+  - 控制面 OCI 容器路径（`render_control_plane_container_env`、`render_control_plane_systemd_unit` 与 `deploy/deploy-41.sh --oci-image`）通过 `/opt/aiops-41/container.env` 提供默认 `AIOPS_GATEWAY_ROLE=control-plane`，并以 `--env-file container.env --env-file gateway.env` 顺序注入，使运维在 `gateway.env` 改写 `AIOPS_GATEWAY_ROLE=compat` 并重启即可秒级回退。
+
+### Notes
+- **分阶段上线顺序（ADR-0387 / ADR-0188）**：`v1.46.0` 先在客户边缘机随版本原子落地 `POST /v1/internal/remote-tools/execute` 与 `customer-edge` 显式角色；中心控制面 `41` 在 `v1.46.0` 仍保持进程内本机只读执行器直连 `41` 数据源，待目标客户边缘机全部升级核验后再于后续 PR 开启中心跨主机自动派发。客户机升级前 `production.env` 零修改，已接入工具入口的客户机自动同步 `aiops-tool-ingress.conf`；回滚至旧版时一键 `environment_rollback` 会同步恢复上一版镜像、旧 `systemd` 单元与 Nginx 备份。
+
 ## [1.45.0] - 2026-11-29
 
 ### Added
