@@ -15,6 +15,36 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.45.0] - 2026-11-29
+
+### Added
+- **双端统一声明式 `AgentSpec` 与原生受控执行器（P3 · ADR-0385，#1854；回滚说明 #1856）**：在零 DDL 改动与保留现役 31 条 Dify 受控管理/知识暴露面下，新增双端统一声明式版本契约 `AgentSpec`（`aiops-agent-spec/1`）与中心受控工具循环引擎 `ScopedAgentRunner`（`engine="native"`），支持按租户与版本显式启用，并与 `engine="dify"`、`engine="node"` 平行共存。
+- **Gateway 双角色配置 Profile（P4 · ADR-0386，#1857）**：新增 `AIOPS_GATEWAY_ROLE`（`compat` / `control-plane` / `customer-edge`）与启动期角色边界校验；默认值 `compat` 保持既有部署零破坏，显式指定中心控制面或客户边缘只读接入面时对越界密钥与管理配置实施 fail-closed 拦截。
+- **在飞任务优雅排空守卫、控制面 OCI 模式与版本准备工具（S4 · ADR-0382，#1851）**：上线升级前只读（`?mode=ro`）在飞排空检查、控制面 `41` 受控 OCI 部署路径，以及单命令原子同步 4 处版本号并核验发布说明与用户入口对齐的 `tools/content/prepare_release.py`。
+- **Day-2 工具入口自动同步与全量工具 Schema 准入探针（S3 · ADR-0381，#1850）**：隔离回调宿主私有 Lua，实现 Day-2 升级自动同步工具包与网关回调入口，并声明全量只读工具的数据面准入 Schema 探针。
+
+### Changed
+- **Dify 暴露面收敛与控制台主客关系反转（Dify P0–P2 · ADR-0375～0377，#1843、#1844、#1845、#1847）**：
+  - 退役旧版共享密钥发布/版本路由（`POST /v1/dify/{publish,retract,restore,versions}`、`POST /v1/operator/publish` 与 36 侧边车 6 条旧桥路由）及历史 `operator_setup_jobs` 死队列，受管应用与开场白真源统一收敛至 `chat_route_bindings`（#1843）。
+  - 将 `src/aiops_diagnostics/dify/` 收口为单向外部协议适配器，确立 `DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort` 三大深模块门面并以 AST 锁消除跨包反向依赖（#1844）。
+  - `/aiops/*` 独立控制台会话鉴权解耦 Dify 容器，管家工作台迁入独立管理台，同步下线 `/v1/dify/trial*` 与 `/__aiops/operator-preview*`，并明确混合版本回滚限制（#1845、#1847）。
+- **发版链简化与远端应用发布契约收敛（S1–S2 · ADR-0379～0380，#1848、#1849）**：
+  - 退役控制面离线制品池与孤立脚本，按职责模块化拆分环境发布控制台并校准运维文档（#1848）。
+  - 宿主机执行器 `host_release_agent.py` 彻底去除对客户机 `gateway.db` 的裸 SQLite 写操作，统一经容器内标准 Store 契约（`app_bundle`）执行远端应用包发布、状态核验与版本切换（#1849）。
+- **C 端历史回调退役、统一轮次守卫与核心领域隔离（P1–P2 · ADR-0383～0384，#1852、#1853）**：
+  - 确立「保留 Dify 31 条受控管理面 + 分阶段简化运行时」总纲，重构模块认知入口与业务 SOP，彻底退役 C 端 `callback_version` 1–5 历史回调及旧意图分类器并在版本切换入口校验最低回调版本（#1852）。
+  - 引入 `TurnGuard` 统一轮次能力守卫深模块，10 个核心业务/基础包彻底隔离对 `onboarding`/`admin`/网关路由层的反向依赖并加锁，完成 `GatewayStore` 与 `internal_callbacks` 内部语义正名（#1853）。
+- **交付记录与文档维护（#1841、#1842）**：补充管家端商城结算分析 `41` 公网实跑验收回执（ADR-0374）并更新 AFK 交付入口说明。
+
+### Fixed
+- **加固 `41` 部署排空探针失败即拒绝策略（ADR-0382，#1855）**：修复 `deploy-41.sh` 常规部署排空探针在数据库缺失、不可读或查询失败时误报 `skipped`/`passed` 继续切换的问题，改为 fail-closed 拒绝常规部署，同时保留可读空库、SQLite busy/locked 退避与显式强制/紧急回滚旁路。
+
+### Notes
+- **分步上线与回滚顺序（ADR-0377 / #1847）**：`cd.yml` 发布工作流仅部署 Gateway，不会自动更新 `aiops-dify-edge` 与 `aiops-dify-web`。推荐按「先发新版 Gateway → 紧邻窗口升级 `aiops-dify-edge` 并同步 36 Nginx 移除 `/__aiops/operator-preview*` → 最后滚动升级 `aiops-dify-web`」顺序发布；Gateway 先行期间，原 Dify 旧管家预览入口会因 `/v1/dify/trial*` 退役返回 `404`，待 Edge 升级后由独立工作台 `/aiops/*` 接管。如需恢复旧版管家预览，须协调回退 Gateway、Edge（含 36 Nginx 片段）与 Web 到匹配的旧版组合。
+- **C 端现役绑定前置核验（ADR-0383）**：升级 Gateway 前必须确认所有待升级环境中当前处于 `active` 状态的 `consumer_service` 绑定均已升级并正式发布为 `callback_version == 6`（仅升级草稿不会保持现役 `v1–5` 绑定可用）；未迁至 v6 的活跃绑定将在升级后的启动/请求期 fail-closed 被拒，历史 `v1–5` 快照仅保留只读可查且禁止恢复激活。
+- **原生引擎绑定回滚条件（ADR-0385 / #1856）**：若已将租户切换为 `engine="native"` 声明式 `AgentSpec` 绑定，回滚至不支持 `native` 引擎的旧制品前须先将对应绑定切回兼容版本。
+- **配置平滑过渡与排空门禁（ADR-0386 / ADR-0382 / #1855）**：`AIOPS_GATEWAY_ROLE` 默认保持 `compat`，现役 `41`/`jiejia`/`95` 无需立即改动 `.env` 即可升级，后续可按节点职责显式收紧为 `control-plane` 或 `customer-edge`；`41` 常规部署若遇排空数据库缺失或不可读将按 fail-closed 拒绝切换，紧急恢复场景请使用脚本显式强制或紧急回滚旁路。
+
 ## [1.44.1] - 2026-11-28
 
 ### Fixed
