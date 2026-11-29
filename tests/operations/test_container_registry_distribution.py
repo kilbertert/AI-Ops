@@ -174,6 +174,7 @@ def test_flat_systemd_unit_and_isolated_docker_auth_templates() -> None:
     assert "--security-opt no-new-privileges:true" in unit
     assert "-v /etc/aiops-access-jiejia:/etc/aiops-access-jiejia:ro" in unit
     assert "-v /var/lib/aiops-access-jiejia:/var/lib/aiops-access-jiejia:rw" in unit
+    assert "-e AIOPS_GATEWAY_ROLE=customer-edge" in unit
     assert "--user ${RUN_UID}:${RUN_GID}" in unit
     assert "${IMAGE_REF} serve --host 127.0.0.1 --port ${LOCAL_PORT}" in unit
     assert "run-container.sh" not in unit
@@ -1210,6 +1211,7 @@ def test_render_control_plane_systemd_unit_contract() -> None:
     assert "-e AIOPS_GATEWAY_DATABASE_FILE=/var/lib/aiops-41/gateway/gateway.db" in unit
     assert "-e AIOPS_GATEWAY_SERVER_CONFIG_FILE=/etc/aiops-41/production.env" in unit
     assert "-e AIOPS_GATEWAY_ENVIRONMENT=41" in unit
+    assert "-e AIOPS_GATEWAY_ROLE=control-plane" in unit
     assert "${IMAGE_REF} serve" in unit
     assert ":latest" not in unit
     assert "run-container.sh" not in unit

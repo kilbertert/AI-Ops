@@ -165,6 +165,26 @@ ssh aiops-41 'tr "\0" "\n" < /proc/$(systemctl show -p MainPID --value aiops-gat
 **两个值必须与登录代理的 `AIOPS_LOGIN_PROXY_ENVIRONMENT` 相同**，否则同一台机器上两个
 组件对"我在哪个环境"给出不同答案，而 `dify_workspaces` 恰好按这个值分区。
 
+### 1.4.2 显式角色切面：`AIOPS_GATEWAY_ROLE`（ADR-0386 / ADR-0387）
+
+`AIOPS_GATEWAY_ROLE` 合法取值为 `compat`（默认兼容档）、`control-plane`（中心控制面，41）与 `customer-edge`（客户边缘只读面，如 `jiejia`）。**41 放在 `/etc/aiops-41/gateway.env`**（systemd `EnvironmentFile`），客户边缘机由受管 OCI 单元 `render_container_systemd_unit()` 随版本成套注入 `-e AIOPS_GATEWAY_ROLE=customer-edge`，无需改动客户机 `production.env`。
+
+切换前先以服务账号干跑校验，确认不触发配置拒启；修改 `/etc/aiops-41/gateway.env`（保持 `0600 aiops41:aiops41`，用 `dev-host write 41 /etc/aiops-41/gateway.env --if-sha256 ... --artifact-sha256 ...`）并重启 `aiops-gateway-41.service` 后，必须核对进程真实环境与启动日志：
+
+```bash
+# 1) 切换前以 aiops41 干跑校验 control-plane 角色
+dev-host exec 41 --allow-service-exec -- sh -c \
+  'cd /opt/aiops-41 && runuser -u aiops41 -- env AIOPS_GATEWAY_ROLE=control-plane \
+   AIOPS_GATEWAY_ENVIRONMENT=41 AIOPS_GATEWAY_SERVER_CONFIG_FILE=/etc/aiops-41/production.env \
+   /opt/aiops-41/.venv/bin/python -c "from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings; s = GatewayServerSettings.from_env(); s.validate(); print(s.role, s.environment)"'
+
+# 2) 重启后确认变量已进入主进程（不能只看文件内容）
+dev-host exec 41 --allow-service-exec -- sh -c \
+  'pid=$(systemctl show -p MainPID --value aiops-gateway-41.service); tr "\0" "\n" < /proc/$pid/environ | grep -E "^AIOPS_GATEWAY_(ROLE|ENVIRONMENT)="'
+
+# 3) 秒级回滚：将 gateway.env 中 AIOPS_GATEWAY_ROLE 改为 compat 后重启 aiops-gateway-41.service
+```
+
 ## 1.5 判别 `AIOPS_UPMS_BASE_URL` 指向的是哪个服务（只读，2026-09-28 新增）
 
 **用途**：管家端授权链（`/user/inside/*`、`/shopuser/getShops`）依赖该地址指向

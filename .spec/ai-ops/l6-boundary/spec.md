@@ -11,6 +11,7 @@ related:
   - src/aiops_diagnostics/gateway/gateway_config.py
   - src/aiops_diagnostics/gateway/gateway_config_groups.py
   - src/aiops_diagnostics/gateway/gateway_logging.py
+  - src/aiops_diagnostics/gateway/remote_tool_endpoint.py
   - src/aiops_diagnostics/admin_cli.py
   - src/aiops_diagnostics/tdengine_proxy.py
   - src/aiops_diagnostics/execution/execution_manifest.py
@@ -75,3 +76,12 @@ related:
   `customer-edge` 强制显式 `AIOPS_GATEWAY_ENVIRONMENT` 并 fail-closed 断言零中心 Dify/RAGFlow
   管理凭据、零多环境管理目录与零外联模型推理 API Key（同时核查进程环境与可读私有 `production.env`，
   报错仅列违规键名不泄密），完整放行客户边缘合法鉴权与只读委派配置。
+- **客户边缘单跳签名只读工具端点（ADR-0387）**：`POST /v1/internal/remote-tools/execute` 串联执行
+  四道 fail-closed 门禁：① `internal_token_secret` 缺失返回 `404`；② `X-Internal-Token`
+  （`expire_seconds=120`）、`<= 64 KiB` 严格体（`extra="forbid"`）、5 项 `X-AI-Ops-*` 头体一致与
+  全载荷 HMAC-SHA256 `X-AI-Ops-Payload-Signature` 任一失败返回 `401`；③ 本机执行环境、活动运行态或
+  已签名 `X-AI-Ops-Scope-Envelope`、`scope_fingerprint`/`tenant_id`、C 端本人范围与已登记租户准入
+  任一失败返回 `403`/`404`；④ 双端互斥工具目录白名单拒绝越端或未声明工具返回 `403`。执行面仅使用
+  客户边缘本机只读数据源（不转发用户 CPMS Bearer，不外联模型），出口强制凭据脱敏、明文密值阻断、
+  `<= 512 KiB` 上限与 `Cache-Control: no-store`；Nginx 模板仅透传显式声明的 10 个头并受 HTTPS 与
+  源 IP 白名单锁定。

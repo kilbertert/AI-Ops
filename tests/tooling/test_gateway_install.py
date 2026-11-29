@@ -215,10 +215,15 @@ def test_cold_repeat_and_upgrade_keep_owned_state(host):
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_legacy_managed_unit_upgrade_and_rollback(host, monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("legacy_codex", "legacy_role"),
+    [(True, True), (False, False), (True, False)],
+)
+def test_legacy_managed_unit_upgrade_and_rollback(host, monkeypatch, failure, legacy_codex, legacy_role):
     apply(host)
     inst, *_, active = host
-    legacy = inst.unit_text(include_legacy_codex_key_dir=True)
+    assert "AIOPS_GATEWAY_ROLE=customer-edge" in inst.unit_text()
+    legacy = inst.unit_text(include_legacy_codex_key_dir=legacy_codex, include_role=legacy_role)
     inst.unit.write_text(legacy)
     old = (inst.root / "current").readlink()
     assert apply(host)["result"] == "unchanged"

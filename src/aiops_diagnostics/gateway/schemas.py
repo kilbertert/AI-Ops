@@ -36,6 +36,20 @@ class OperatorToolAuthorizationRequest(BaseModel):
     arguments: dict[str, str | list[str]] = Field(default_factory=dict, max_length=8)
 
 
+class RemoteToolExecuteRequest(BaseModel):
+    """跨主机单跳签名只读工具执行请求体（ADR-0387，extra='forbid'）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    arguments: dict[str, str | list[str]] = Field(default_factory=dict, max_length=16)
+    scope_fingerprint: str = Field(min_length=1, max_length=128)
+    tenant_id: str = Field(min_length=1, max_length=64)
+    environment: str = Field(min_length=1, max_length=32)
+    run_id: str = Field(min_length=1, max_length=128)
+    entry: str = Field(min_length=1, max_length=32)
+
+
 class NodeLoopCompletionRequest(BaseModel):
     """整轮终局通知的请求体。只有状态与一个短原因码，**没有业务数据、没有身份字段**。"""
 

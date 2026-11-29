@@ -176,6 +176,7 @@ def render_container_systemd_unit(env: str) -> str:
             f"-e AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR={var_dir}/keys",
             f"-e AIOPS_GATEWAY_SERVER_CONFIG_FILE={etc_dir}/production.env",
             f"-e AIOPS_GATEWAY_ENVIRONMENT={env_clean}",
+            "-e AIOPS_GATEWAY_ROLE=customer-edge",
             "${IMAGE_REF}",
             "serve --host 127.0.0.1 --port ${LOCAL_PORT}",
         ]
@@ -270,6 +271,7 @@ def render_control_plane_systemd_unit(env: str = "41") -> str:
             f"-e AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR={var_dir}/keys",
             f"-e AIOPS_GATEWAY_SERVER_CONFIG_FILE={etc_dir}/production.env",
             f"-e AIOPS_GATEWAY_ENVIRONMENT={env_clean}",
+            "-e AIOPS_GATEWAY_ROLE=control-plane",
             "${IMAGE_REF}",
             "serve",
         ]

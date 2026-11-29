@@ -22,7 +22,7 @@ code:
 | 客服链（consumer） | `POST /v1/assistant/questions` platform=consumer | Dify 官方 Agent（`engine="dify"`, `callback_version=6`）或中心 `ScopedAgentRunner`（`engine="native"`, ADR-0385） | `chat_dify_runs` / `agent_runs` | 8 次工具调用 |
 | 管家链（operator） | 同上 platform=operator → `operator-agent/1` / `aiops-agent-spec/1` | Java 执行节点（`engine="node"`）或中心 `ScopedAgentRunner`（`engine="native"`, ADR-0385） | `agent_runs` | 12 轮模型迭代 |
 
-双端共用同一套身份/范围/授权/`TurnGuard`/交付机制；按 ADR-0385，声明式 `AgentSpec` 冻结在既有 `agent_versions.snapshot_json["agent_spec"]`（Schema v4 零改动），`engine="native"` 与现役 `dify`/`node` 平行共存并支持经版本恢复秒级回滚；模型 API Key 永不离开中心控制面，远端客户机通过单一签名只读 `RemoteToolExecutor` 取证确保 DB 凭据永不上交。固定 FAQ、健康报告、运维聚合是独立产品面，不经过聊天循环的每一步（见 [analytics/bounded-read-surfaces](analytics/bounded-read-surfaces.mdx)）。Gateway 不因模型失败自动换引擎，也不恢复已退役的 Python Thin Harness 执行器。
+双端共用同一套身份/范围/授权/`TurnGuard`/交付机制；按 ADR-0385 与 ADR-0387，声明式 `AgentSpec` 冻结在既有 `agent_versions.snapshot_json["agent_spec"]`（Schema v4 零改动），`engine="native"` 与现役 `dify`/`node` 平行共存并支持经版本恢复秒级回滚；模型 API Key 永不离开中心控制面，远端客户机通过单一签名只读 `RemoteToolExecutor` → 客户边缘 `POST /v1/internal/remote-tools/execute`（四道门禁、全载荷 HMAC-SHA256、`ScopeContext` 信封、本机只读执行与出口防泄密守卫）取证，确保客户机 DB 凭据与用户 CPMS Bearer 永不跨界。固定 FAQ、健康报告、运维聚合是独立产品面，不经过聊天循环的每一步（见 [analytics/bounded-read-surfaces](analytics/bounded-read-surfaces.mdx)）。Gateway 不因模型失败自动换引擎，也不恢复已退役的 Python Thin Harness 执行器。
 
 ## 跨域不变量（每条都有单一权威实现）
 

@@ -93,6 +93,7 @@ def test_nginx_forwards_only_node_posts_with_original_credentials(tmp_path):
     context = ssl.create_default_context(cafile=str(certificate / "server.crt"))
     seen = []
     contracts = []
+    remote_headers = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
@@ -110,6 +111,22 @@ def test_nginx_forwards_only_node_posts_with_original_credentials(tmp_path):
                     self.rfile.read(int(self.headers["Content-Length"])),
                 )
             )
+            if self.path == "/v1/internal/remote-tools/execute":
+                remote_headers.append(
+                    {
+                        "Content-Type": self.headers.get("Content-Type"),
+                        "Authorization": self.headers.get("Authorization"),
+                        "X-Internal-Token": self.headers.get("X-Internal-Token"),
+                        "X-Request-Timestamp": self.headers.get("X-Request-Timestamp"),
+                        "X-AI-Ops-Payload-Signature": self.headers.get("X-AI-Ops-Payload-Signature"),
+                        "X-AI-Ops-Scope-Envelope": self.headers.get("X-AI-Ops-Scope-Envelope"),
+                        "X-AI-Ops-Scope-Fingerprint": self.headers.get("X-AI-Ops-Scope-Fingerprint"),
+                        "X-AI-Ops-Tenant-Id": self.headers.get("X-AI-Ops-Tenant-Id"),
+                        "X-AI-Ops-Environment": self.headers.get("X-AI-Ops-Environment"),
+                        "X-AI-Ops-Run-Id": self.headers.get("X-AI-Ops-Run-Id"),
+                        "X-AI-Ops-Entry": self.headers.get("X-AI-Ops-Entry"),
+                    }
+                )
             self.send_response(204)
             self.end_headers()
 
@@ -231,8 +248,47 @@ def test_nginx_forwards_only_node_posts_with_original_credentials(tmp_path):
             timeout=2,
         ) as res:
             assert res.status == 204
+        remote_path = "/v1/internal/remote-tools/execute"
+        with opener.open(
+            urllib.request.Request(
+                f"https://127.0.0.1:{port}{remote_path}",
+                data=b'{"tool_name":"support"}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer must-be-stripped",
+                    "X-Internal-Token": "tok-123",
+                    "X-Request-Timestamp": "1730000000",
+                    "X-AI-Ops-Payload-Signature": "sig-abc",
+                    "X-AI-Ops-Scope-Envelope": "env-xyz",
+                    "X-AI-Ops-Scope-Fingerprint": "fp-1",
+                    "X-AI-Ops-Tenant-Id": "T-1",
+                    "X-AI-Ops-Environment": "jiejia",
+                    "X-AI-Ops-Run-Id": "run_1",
+                    "X-AI-Ops-Entry": "consumer",
+                },
+            ),
+            timeout=2,
+        ) as res:
+            assert res.status == 204
+        assert remote_headers == [
+            {
+                "Content-Type": "application/json",
+                "Authorization": None,
+                "X-Internal-Token": "tok-123",
+                "X-Request-Timestamp": "1730000000",
+                "X-AI-Ops-Payload-Signature": "sig-abc",
+                "X-AI-Ops-Scope-Envelope": "env-xyz",
+                "X-AI-Ops-Scope-Fingerprint": "fp-1",
+                "X-AI-Ops-Tenant-Id": "T-1",
+                "X-AI-Ops-Environment": "jiejia",
+                "X-AI-Ops-Run-Id": "run_1",
+                "X-AI-Ops-Entry": "consumer",
+            }
+        ]
         before_refused = len(seen)
         for path, method in [
+            (remote_path, "GET"),
+            (remote_path + "/extra", "POST"),
             (root + "/tools/shell/authorization", "POST"),
             # 每条 path_template **各自**成立，不统一加可选尾段：站点分页没有尾段，
             # 订单详情必须有单号。这两种形状实测会被渲染器放行的，只有通过前缀兜底才会。

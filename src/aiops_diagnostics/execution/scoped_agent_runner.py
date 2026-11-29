@@ -21,10 +21,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
+import hashlib
+import hmac
 import json
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -52,6 +56,8 @@ from aiops_diagnostics.execution.agent_runs import (
     RUNNING,
     AgentRun,
     AgentRunStore,
+    scope_from_json,
+    scope_to_json,
 )
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.run_deliverability import expired
@@ -73,6 +79,14 @@ from aiops_diagnostics.publication.agent_spec import (
 
 #: 远端单跳签名只读工具端点最大响应体（512 KiB）。
 MAX_REMOTE_TOOL_RESPONSE_BYTES = 524_288
+#: 远端单跳签名只读工具请求 HMAC 时间窗（秒，ADR-0385 / ADR-0387）。
+REMOTE_TOOL_TOKEN_EXPIRE_SECONDS = 120
+#: 远端单跳签名只读工具载荷 HMAC-SHA256 请求头。
+PAYLOAD_SIGNATURE_HEADER = "X-AI-Ops-Payload-Signature"
+#: 远端单跳签名只读工具调用方 ``ScopeContext`` 序列化信封头（base64url，上限 4 KiB）。
+SCOPE_ENVELOPE_HEADER = "X-AI-Ops-Scope-Envelope"
+#: ``X-AI-Ops-Scope-Envelope`` 最大编码字节数（4 KiB）。
+MAX_SCOPE_ENVELOPE_BYTES = 4096
 #: 单次工具返回回喂给模型的最大文本字符数，防止上下文爆炸。
 MAX_TOOL_RESULT_CHARS = 32_000
 #: ADR-0176 禁止出现在非订单自由参数中的危险字符。
@@ -402,6 +416,125 @@ class HttpRemoteToolClient:
         return body
 
 
+def _coerce_hmac_secrets(secrets: str | Iterable[str] | None) -> tuple[str, ...]:
+    if secrets is None:
+        return ()
+    if isinstance(secrets, str):
+        candidates = (secrets,)
+    else:
+        try:
+            candidates = tuple(secrets)
+        except TypeError:
+            return ()
+    if not candidates or any(not isinstance(item, str) or not item.strip() for item in candidates):
+        return ()
+    return candidates
+
+
+def encode_scope_envelope(caller: ScopeContext) -> str:
+    """将 ``ScopeContext`` 序列化为受控 base64url 信封（上限 4 KiB，供跨主机只读端点验签后还原）。"""
+    raw = scope_to_json(caller).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii")
+    if len(encoded) > MAX_SCOPE_ENVELOPE_BYTES:
+        raise ValueError("remote tool scope envelope exceeds limit")
+    return encoded
+
+
+def decode_scope_envelope(encoded: str | None) -> ScopeContext:
+    """解析并还原 ``X-AI-Ops-Scope-Envelope``；任何畸形或超长信封均 fail-closed 抛 ``ValueError``。"""
+    if not isinstance(encoded, str):
+        raise ValueError("missing scope envelope")
+    text = encoded.strip()
+    if not text or len(text) > MAX_SCOPE_ENVELOPE_BYTES:
+        raise ValueError("invalid scope envelope size")
+    try:
+        raw_bytes = base64.urlsafe_b64decode(text.encode("ascii"))
+        return scope_from_json(raw_bytes.decode("utf-8"))
+    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, ValueError, TypeError) as exc:
+        raise ValueError("invalid scope envelope") from exc
+
+
+def build_remote_tool_payload_signature(
+    secret: str,
+    *,
+    timestamp: str | int,
+    expire_seconds: int = REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
+    environment: str,
+    tenant_id: str,
+    scope_fingerprint: str,
+    run_id: str,
+    entry: str,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    scope_envelope: str = "",
+) -> str:
+    """对跨主机单跳只读工具请求完整载荷（含时间窗、身份绑定与工具参数）计算 HMAC-SHA256。"""
+    canonical = json.dumps(
+        {
+            "v": 1,
+            "timestamp": str(int(timestamp)),
+            "expire_seconds": int(expire_seconds),
+            "environment": str(environment),
+            "tenant_id": str(tenant_id),
+            "scope_fingerprint": str(scope_fingerprint),
+            "run_id": str(run_id),
+            "entry": str(entry),
+            "tool_name": str(tool_name),
+            "arguments": dict(arguments),
+            "scope_envelope": str(scope_envelope),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+
+def verify_remote_tool_payload_signature(
+    signature: str | None,
+    secrets: str | Iterable[str] | None,
+    *,
+    timestamp: str | int | None,
+    expire_seconds: int = REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
+    environment: str,
+    tenant_id: str,
+    scope_fingerprint: str,
+    run_id: str,
+    entry: str,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    scope_envelope: str = "",
+) -> bool:
+    """常量时间验签跨主机单跳只读工具载荷 HMAC-SHA256，支持轮换多密钥列表。"""
+    candidates = _coerce_hmac_secrets(secrets)
+    if not isinstance(signature, str) or len(signature) != 64 or not candidates:
+        return False
+    try:
+        ts_int = int(timestamp) if timestamp is not None else None
+        expire_int = int(expire_seconds)
+    except (TypeError, ValueError):
+        return False
+    if ts_int is None or expire_int <= 0:
+        return False
+    for secret in candidates:
+        expected = build_remote_tool_payload_signature(
+            secret,
+            timestamp=ts_int,
+            expire_seconds=expire_int,
+            environment=environment,
+            tenant_id=tenant_id,
+            scope_fingerprint=scope_fingerprint,
+            run_id=run_id,
+            entry=entry,
+            tool_name=tool_name,
+            arguments=arguments,
+            scope_envelope=scope_envelope,
+        )
+        if hmac.compare_digest(signature, expected):
+            return True
+    return False
+
+
 class SignedRemoteToolExecutor:
     """将 ``RemoteToolClient`` 适配为 ``ScopedToolExecutor``，负责单跳 HMAC 签名与入口白名单隔离。"""
 
@@ -410,7 +543,7 @@ class SignedRemoteToolExecutor:
         client: RemoteToolClient,
         *,
         signing_secret: str,
-        expire_seconds: int = 120,
+        expire_seconds: int = REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
     ) -> None:
         if not signing_secret or not signing_secret.strip():
             raise ValueError("remote tool signing_secret must be non-empty")
@@ -433,12 +566,30 @@ class SignedRemoteToolExecutor:
                 payload={"status": "refused", "code": "TOOL_NOT_ALLOWED", "message": "工具未在授权范围内"},
                 refusal_code="TOOL_NOT_ALLOWED",
             )
+        timestamp = int(time.time())
+        clean_args = dict(arguments)
+        scope_envelope = encode_scope_envelope(context.caller)
+        payload_signature = build_remote_tool_payload_signature(
+            self._signing_secret,
+            timestamp=timestamp,
+            expire_seconds=self._expire_seconds,
+            environment=context.environment,
+            tenant_id=context.caller.effective_tenant_id,
+            scope_fingerprint=context.caller.scope_fingerprint,
+            run_id=context.run_id,
+            entry=context.spec.entry,
+            tool_name=tool_name,
+            arguments=clean_args,
+            scope_envelope=scope_envelope,
+        )
         headers = {
             **build_internal_token_headers(
                 self._signing_secret,
                 expire_seconds=self._expire_seconds,
-                timestamp=int(time.time()),
+                timestamp=timestamp,
             ),
+            PAYLOAD_SIGNATURE_HEADER: payload_signature,
+            SCOPE_ENVELOPE_HEADER: scope_envelope,
             "X-AI-Ops-Scope-Fingerprint": context.caller.scope_fingerprint,
             "X-AI-Ops-Tenant-Id": context.caller.effective_tenant_id,
             "X-AI-Ops-Environment": context.environment,
@@ -447,7 +598,7 @@ class SignedRemoteToolExecutor:
         }
         response = self._client.invoke_signed(
             tool_name=tool_name,
-            arguments=dict(arguments),
+            arguments=clean_args,
             scope_fingerprint=context.caller.scope_fingerprint,
             tenant_id=context.caller.effective_tenant_id,
             environment=context.environment,

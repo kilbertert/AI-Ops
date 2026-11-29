@@ -42,6 +42,7 @@ from aiops_diagnostics.execution.agent_runs import (
 )
 from aiops_diagnostics.gateway.dependencies import GatewayDeps
 from aiops_diagnostics.gateway.errors import StandardAPIError
+from aiops_diagnostics.gateway.remote_tool_endpoint import handle_remote_tool_execute
 from aiops_diagnostics.gateway.schemas import (
     NodeCapabilitiesRequest,
     NodeClaimRequest,
@@ -130,6 +131,11 @@ def _is_releasable_run(record: AgentRun | None) -> bool:
 def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     del deps
     selected_settings = context.settings
+
+    @app.post("/v1/internal/remote-tools/execute")
+    async def remote_tool_execute(request: Request) -> JSONResponse:
+        """客户边缘单跳签名只读工具服务端点（ADR-0387）。"""
+        return await handle_remote_tool_execute(context, request)
 
     @app.post("/v1/internal/execution-node/capabilities")
     def execution_node_capabilities(

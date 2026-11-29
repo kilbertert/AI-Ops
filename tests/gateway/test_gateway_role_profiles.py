@@ -663,8 +663,10 @@ def test_managed_customer_units_omit_codex_key_dir_and_legacy_shared_key_dir_mig
     edge_unit = render_container_systemd_unit("jiejia")
     assert "AIOPS_CODEX_KEY_DIR" not in edge_unit
     assert "AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR=/var/lib/aiops-access-jiejia/keys" in edge_unit
+    assert "-e AIOPS_GATEWAY_ROLE=customer-edge" in edge_unit
     cp_unit = render_control_plane_systemd_unit("41")
     assert "AIOPS_CODEX_KEY_DIR=/var/lib/aiops-41/keys" in cp_unit
+    assert "-e AIOPS_GATEWAY_ROLE=control-plane" in cp_unit
 
     # 模拟既有已部署客户机旧单元：同时注入 AIOPS_CODEX_KEY_DIR 与 AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR 指向同一目录
     _clean_model_env(monkeypatch)
