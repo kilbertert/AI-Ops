@@ -1833,3 +1833,26 @@ def test_runtime_check_cli_subprocess_boundary(tmp_path):
     assert migrated["migrated"] is True and migrated["to_version"] == gateway_schema.VERSION
     assert json.loads(run_cli("version").stdout) == {"version": gateway_schema.VERSION}
     assert json.loads(run_cli("existing").stdout)["version"] == gateway_schema.VERSION
+
+
+def test_recover_historical_pending_without_unit_variant_restores_roleless_unit(host):
+    """历史安装器写入的 `pending.json` 若缺少 `previous_unit_variant`，恢复必须还原无角色旧单元。"""
+    apply(host)
+    inst, *_ = host
+    old = inst.read_record("installed.json")
+    assert old is not None
+    inst.record(
+        "pending.json",
+        {
+            **old,
+            "previous": old,
+            "phase": "switching",
+            "previous_unit_legacy": True,
+        },
+    )
+    inst.unit.write_text(inst.unit_text())
+    assert inst.recover()["result"] == "restored"
+    restored = inst.unit.read_text()
+    assert "AIOPS_GATEWAY_ROLE=customer-edge" not in restored
+    assert "AIOPS_CODEX_KEY_DIR=" in restored
+    assert restored == inst.unit_text(include_legacy_codex_key_dir=True, include_role=False)

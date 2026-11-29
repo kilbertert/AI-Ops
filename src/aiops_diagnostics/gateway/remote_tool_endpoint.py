@@ -33,7 +33,7 @@ from aiops_diagnostics.common.http_auth import (
     TIMESTAMP_HEADER,
     validate_internal_token,
 )
-from aiops_diagnostics.common.redaction import contains_secret, redact_text
+from aiops_diagnostics.common.redaction import contains_secret, redact_text, redact_url_credentials
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
 from aiops_diagnostics.consumer import consumer_agent
 from aiops_diagnostics.data import offline_source
@@ -55,6 +55,10 @@ from aiops_diagnostics.execution.scoped_agent_runner import (
 from aiops_diagnostics.execution.tool_catalog import catalog_for_entry
 from aiops_diagnostics.execution.turn_guard import verify_registered_tenant
 from aiops_diagnostics.gateway.errors import StandardAPIError
+from aiops_diagnostics.gateway.gateway_config_groups import (
+    CONTROL_PLANE_ANCHOR_FIELDS,
+    GATEWAY_ROLE_CONTROL_PLANE,
+)
 from aiops_diagnostics.gateway.native_agent_runtime import ConsumerNativeToolExecutor
 from aiops_diagnostics.gateway.schemas import RemoteToolExecuteRequest
 from aiops_diagnostics.identity.order_identity import is_order_identifier
@@ -68,12 +72,27 @@ from aiops_diagnostics.publication.agent_spec import ENTRY_CONSUMER, ENTRY_OPERA
 #: 单跳签名只读工具请求体上限（64 KiB，与 Nginx ``client_max_body_size 64k`` 对齐）。
 MAX_REMOTE_TOOL_REQUEST_BYTES = 65_536
 
-_OFFLINE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
-_OFFLINE_TIME_RE = re.compile(r"^[0-9T:+.Z-]{1,64}$")
 _REMOTE_SECRET_KEY_RE = re.compile(
     r"(?:password|passwd|secret|token|api[_-]?key|signature[_-]?key|authorization|cookie)$",
     re.IGNORECASE,
 )
+
+
+def _is_valid_offline_id(text: str) -> bool:
+    return 1 <= len(text) <= 80 and all(ch.isascii() and (ch.isalnum() or ch in "_.:-") for ch in text)
+
+
+def _is_valid_offline_time(text: str) -> bool:
+    return 1 <= len(text) <= 64 and all(ch.isascii() and (ch.isdigit() or ch in "T:+.Z-") for ch in text)
+
+
+def _is_control_plane_instance(settings: Any) -> bool:
+    """中心控制面永不充当客户边缘只读服务端点（阻断共享 internal_token_secret 跨用途滥用）。"""
+    if getattr(settings, "role", "") == GATEWAY_ROLE_CONTROL_PLANE:
+        return True
+    return any(bool(str(getattr(settings, field, "") or "").strip()) for field in CONTROL_PLANE_ANCHOR_FIELDS)
+
+
 _CONSUMER_BUSINESS_REFUSALS = frozenset(
     {
         "ORDER_NOT_VISIBLE",
@@ -120,14 +139,22 @@ def _configured_secret_values(context: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(candidates))
 
 
-def _sanitize_remote_payload(value: Any, *, preserve: tuple[str, ...]) -> Any:
-    """对只读返回体脱敏凭据字段与自由文本 PII，同时保留授权单号/站号等结构化业务标识。"""
+def _sanitize_remote_payload(
+    value: Any,
+    *,
+    preserve: tuple[str, ...],
+    preserved_urls: frozenset[str] = frozenset(),
+) -> Any:
+    """对只读返回体脱敏凭据字段与自由文本 PII，同时保留授权单号/站号与已核验客服 URL。"""
     if isinstance(value, Mapping):
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
             text_key = str(key)
             if _REMOTE_SECRET_KEY_RE.search(text_key):
                 cleaned[text_key] = "REDACTED"
+                continue
+            if text_key == "url" and isinstance(item, str) and item in preserved_urls:
+                cleaned[text_key] = redact_url_credentials(item)
                 continue
             child_preserve = preserve
             if (
@@ -149,15 +176,64 @@ def _sanitize_remote_payload(value: Any, *, preserve: tuple[str, ...]) -> Any:
                 and item
             ):
                 child_preserve = (*preserve, item)
-            cleaned[text_key] = _sanitize_remote_payload(item, preserve=child_preserve)
+            cleaned[text_key] = _sanitize_remote_payload(
+                item,
+                preserve=child_preserve,
+                preserved_urls=preserved_urls,
+            )
         return cleaned
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return [_sanitize_remote_payload(item, preserve=preserve) for item in value]
+        return [
+            _sanitize_remote_payload(item, preserve=preserve, preserved_urls=preserved_urls) for item in value
+        ]
     if isinstance(value, (bytes, bytearray)):
         value = bytes(value).decode("utf-8", errors="replace")
     if isinstance(value, str):
         return redact_text(value, preserve=preserve)
     return value
+
+
+def _is_external_media_url(url: Any) -> bool:
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
+def _filter_cross_host_source_media(source: Mapping[str, Any]) -> dict[str, Any]:
+    """跨主机检索省略无法打开的本机 `/v1/media/...` 附件，仅保留允许列表内的外链视频。"""
+    cleaned: dict[str, Any] = {}
+    for key, val in source.items():
+        if key == "media" and isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+            cleaned[key] = [
+                item for item in val if isinstance(item, Mapping) and _is_external_media_url(item.get("url"))
+            ]
+        elif (
+            key == "media_urls" and isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray))
+        ):
+            cleaned[key] = [item for item in val if _is_external_media_url(item)]
+        else:
+            cleaned[key] = val
+    return cleaned
+
+
+def _approved_tool_urls(result: ToolExecutionResult) -> frozenset[str]:
+    urls: list[str] = []
+    if result.tool_name == "support":
+        support_map = result.payload.get("support")
+        if isinstance(support_map, Mapping):
+            for route in support_map.values():
+                if isinstance(route, Mapping):
+                    url = route.get("url")
+                    if isinstance(url, str) and url:
+                        urls.append(url)
+    if result.tool_name == "knowledge":
+        for source in result.sources:
+            media = source.get("media") if isinstance(source, Mapping) else None
+            if isinstance(media, Sequence) and not isinstance(media, (str, bytes, bytearray)):
+                for item in media:
+                    if isinstance(item, Mapping):
+                        url = item.get("url")
+                        if isinstance(url, str) and url:
+                            urls.append(url)
+    return frozenset(urls)
 
 
 def _serialize_tool_result(
@@ -196,7 +272,11 @@ def _serialize_tool_result(
             "REMOTE_TOOL_RESPONSE_TOO_LARGE",
             "remote tool response exceeds limit",
         )
-    sanitized = _sanitize_remote_payload(raw_body, preserve=preserve)
+    sanitized = _sanitize_remote_payload(
+        raw_body,
+        preserve=preserve,
+        preserved_urls=_approved_tool_urls(result),
+    )
     encoded = json.dumps(sanitized, ensure_ascii=False).encode("utf-8")
     if contains_secret(encoded.decode("utf-8"), secret_values):
         raise StandardAPIError(
@@ -326,6 +406,27 @@ def _execute_consumer_remote_tool(
             guard.authorize_order(runtime, oid)
         if tool_name == "knowledge" and result.status != "refused":
             guard.authorize_knowledge(runtime)
+            if local_run is None:
+                # 跨主机检索无本机 Dify 媒体会话记录，省略 `/v1/media/...` 附件并保留外链视频。
+                stripped_sources = tuple(_filter_cross_host_source_media(item) for item in result.sources)
+                clean_payload = dict(result.payload)
+                if isinstance(clean_payload.get("sources"), list):
+                    clean_payload["sources"] = [
+                        _filter_cross_host_source_media(item) if isinstance(item, Mapping) else item
+                        for item in clean_payload["sources"]
+                    ]
+                result = ToolExecutionResult(
+                    tool_name=result.tool_name,
+                    status=result.status,
+                    payload=clean_payload,
+                    order_ids=result.order_ids,
+                    station_ids=result.station_ids,
+                    summary_fields=result.summary_fields,
+                    evidence_entry=result.evidence_entry,
+                    sources=stripped_sources,
+                    refusal_code=result.refusal_code,
+                    bound_order_no=result.bound_order_no,
+                )
     except ChatRunUnavailable as exc:
         if exc.code in _CONSUMER_BUSINESS_REFUSALS:
             return _refusal_result(tool_name, exc.code, str(exc))
@@ -352,8 +453,8 @@ def _execute_operator_offline_remote(
         text = val.strip()
         if not text:
             continue
-        pattern = _OFFLINE_TIME_RE if key in {"start", "end"} else _OFFLINE_ID_RE
-        if not pattern.fullmatch(text):
+        validator = _is_valid_offline_time if key in {"start", "end"} else _is_valid_offline_id
+        if not validator(text):
             return _refusal_result(offline_tool.NAME, "OPERATOR_TOOL_ARGUMENTS_INVALID", "离线工具参数非法")
         cleaned[key] = text
 
@@ -393,6 +494,12 @@ def _execute_operator_offline_remote(
             summary_fields={"状态": "unavailable"},
             refusal_code="OPERATOR_OFFLINE_UNAVAILABLE",
         )
+
+    # 交付前二次复核租户准入（防查询期间租户停用导致 TOCTOU 泄数）。
+    try:
+        verify_registered_tenant(context.runtime, caller)
+    except ChatRunUnavailable as exc:
+        raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
 
     projected = order_pricing.project(data, _declared(offline_tool.NAME).evidence_shape)
     station_ids: list[str] = []
@@ -453,6 +560,10 @@ def _execute_operator_remote_tool(
                 )
             except OperatorRefused as exc:
                 return _refusal_result(payload.tool_name, str(exc), f"管家工具被拒绝: {exc}")
+            try:
+                verify_registered_tenant(context.runtime, caller)
+            except ChatRunUnavailable as exc:
+                raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
             return ToolExecutionResult(
                 tool_name=payload.tool_name,
                 status="found",
@@ -486,9 +597,9 @@ def execute_remote_tool_sync(
     """同步执行四道门禁、本机只读取证与出口防泄密守卫（供 FastAPI 线程池调用）。"""
     selected_settings = context.settings
 
-    # 门禁 1：未配置内部签名密钥即 fail-closed 不可达。
+    # 门禁 1：中心控制面或未配置内部签名密钥即 fail-closed 不可达。
     secret = str(getattr(selected_settings, "internal_token_secret", "") or "").strip()
-    if not secret:
+    if not secret or _is_control_plane_instance(selected_settings):
         raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
 
     # 门禁 2a：先验时间窗 HMAC 令牌，早于请求体解析拒绝匿名或过期请求。
@@ -615,7 +726,7 @@ async def handle_remote_tool_execute(context: Any, request: Request) -> JSONResp
     """FastAPI 异步入口：先验未配/匿名鉴权，再按 64 KiB 上限流式读取请求体并交付线程池执行。"""
     selected_settings = context.settings
     secret = str(getattr(selected_settings, "internal_token_secret", "") or "").strip()
-    if not secret:
+    if not secret or _is_control_plane_instance(selected_settings):
         raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
     if not validate_internal_token(
         request.headers.get(INTERNAL_TOKEN_HEADER),

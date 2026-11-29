@@ -143,6 +143,9 @@ def _make_edge_app(
     with_consumer_binding: bool = True,
     live_order_status: bool = True,
     live_billing_record: bool = True,
+    role: str = "customer-edge",
+    dify_publish_api_key: str = "",
+    support_map: dict[str, Any] | None = None,
 ) -> tuple[Any, GatewayServerSettings, GatewayStore]:
     cfg = tmp_path / "production.env"
     write_private_text(
@@ -178,11 +181,15 @@ def _make_edge_app(
         data_home=tmp_path,
         database_file=db_file,
         server_config_file=cfg,
+        role=role,
         environment=environment,
         execution_environment=environment,
         environment_registry_file=str(reg_file),
         chat_route_bindings_file=str(db_file),
         dify_chat_base_url="https://dify.example",
+        dify_console_base_url="https://dify-console.example" if dify_publish_api_key else "",
+        dify_console_api_key="console-secret-key" if dify_publish_api_key else "",
+        dify_publish_api_key=dify_publish_api_key,
         consumer_chatflow_enabled=True,
         internal_token_secret=internal_secret,
         charging_status_base_url="https://api.juxichongdian.cn/charging-pile",
@@ -203,7 +210,8 @@ def _make_edge_app(
                 "environment": environment,
                 "entries": {},
                 "media": {},
-                "support": {
+                "support": support_map
+                or {
                     "zh": {
                         "label": "官方客服热线",
                         "url": "https://support.example/contact",
@@ -719,3 +727,219 @@ def test_egress_secret_redaction_and_response_size_cap(
     assert r_big.status_code == 502
     assert r_big.headers.get("Cache-Control") == "no-store"
     assert r_big.json()["error"]["code"] == "REMOTE_TOOL_RESPONSE_TOO_LARGE"
+
+
+@pytest.mark.parametrize(
+    ("role", "publish_key"),
+    [
+        ("control-plane", "pub-key-control-plane"),
+        ("compat", "pub-key-control-plane"),
+    ],
+)
+def test_control_plane_refuses_remote_tool_endpoint_even_with_valid_signature(
+    tmp_path: Path, role: str, publish_key: str
+) -> None:
+    """控制面（含显式角色或锚点键的 compat 档）永不开放远程只读端点，阻断共享密钥滥用。"""
+    app, _, _ = _make_edge_app(
+        tmp_path,
+        environment="41",
+        role=role,
+        dify_publish_api_key=publish_key,
+    )
+    client = TestClient(app)
+    caller = _consumer_scope("T-EDGE", "c-user-1")
+    h, b = _signed_request(caller=caller, environment="41", entry=ENTRY_CONSUMER, tool_name="support")
+    resp = client.post("/v1/internal/remote-tools/execute", headers=h, json=b)
+    assert resp.status_code == 404
+    assert resp.headers.get("Cache-Control") == "no-store"
+    assert resp.json()["error"]["code"] == "REMOTE_TOOL_DISABLED"
+
+
+def test_operator_offline_post_query_tenant_revocation_returns_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """查询中途租户被停用时，交付前二次复核必须拒绝并返回 403，不泄漏离线业务证据。"""
+    app, settings, _ = _make_edge_app(tmp_path)
+    reg_path = Path(settings.environment_registry_file)
+    client = TestClient(app)
+    caller = _operator_scope("T-EDGE", "b-user-1", site_ids=("SITE-1",))
+
+    @contextmanager
+    def fake_mysql_source(_diag_settings: Any, _scope: Any):
+        yield SimpleNamespace(tag="fake-mysql")
+
+    def read_and_revoke(_source: Any, sites: Any, start: Any, end: Any, _now: Any, device_id: str = ""):
+        del sites, start, end, device_id
+        doc = json.loads(reg_path.read_text(encoding="utf-8"))
+        doc["environments"][0]["tenants"][0]["enabled"] = False
+        write_private_text(reg_path, json.dumps(doc))
+        return (
+            None,
+            {
+                "schema": "aiops-device-offline/1",
+                "as_of": "2026-11-29T12:00:00+00:00",
+                "window": {
+                    "start": "2026-11-22T00:00:00+00:00",
+                    "end": "2026-11-29T00:00:00+00:00",
+                    "timezone": "Asia/Shanghai",
+                },
+                "summary": {
+                    "new_events": 1,
+                    "devices": 1,
+                    "offline_seconds": 120,
+                    "known_offline_seconds": 120,
+                    "unknown_duration_devices": 0,
+                },
+                "top_devices": {
+                    "total": 1,
+                    "truncated": False,
+                    "items": [
+                        {
+                            "device_id": "DEV-REVOKED-1",
+                            "device_code": "PILE-REVOKED",
+                            "site_id": "SITE-1",
+                            "site_name": "待撤权站",
+                            "online_status": 0,
+                            "incidents": 1,
+                            "raw_events": 1,
+                            "new_events": 1,
+                            "offline_seconds": 120,
+                            "offline_time": "2026-11-29T10:00:00+08:00",
+                            "seconds_open": 0,
+                            "unclosed_events": 0,
+                            "platform_state_conflict": False,
+                            "known_offline_seconds": 120,
+                            "duration_complete": True,
+                        }
+                    ],
+                    "ordering": "offline_seconds_desc",
+                    "ranking_complete": True,
+                },
+                "open_incident_list": {
+                    "as_of": "2026-11-29T12:00:00+00:00",
+                    "total": 0,
+                    "truncated": False,
+                    "items": [],
+                    "unknown_duration_devices": 0,
+                },
+                "order_overlap": {"abnormal_orders": 0, "evaluable": True, "items": []},
+                "quality": {},
+                "scope": {"sites": ["SITE-1"]},
+                "limitations": "recorded overlap only",
+                "references": [("SITE-1", "DEV-REVOKED-1")],
+            },
+        )
+
+    monkeypatch.setattr(remote_tool_endpoint, "scoped_mysql_source", fake_mysql_source)
+    monkeypatch.setattr(remote_tool_endpoint.offline_source, "read", read_and_revoke)
+    monkeypatch.setattr(remote_tool_endpoint.offline_source, "require_references", lambda _src, _refs: None)
+
+    h, b = _signed_request(
+        caller=caller,
+        entry=ENTRY_OPERATOR,
+        tool_name="cpms_device_offline",
+        arguments={"site_id": "SITE-1"},
+    )
+    resp = client.post("/v1/internal/remote-tools/execute", headers=h, json=b)
+    assert resp.status_code == 403
+    assert resp.headers.get("Cache-Control") == "no-store"
+    assert "DEV-REVOKED-1" not in resp.text
+    assert "待撤权站" not in resp.text
+
+
+def test_support_tel_urls_preserved_while_redacting_credentials(tmp_path: Path) -> None:
+    """已核验客服 `tel:` 热线 URL 在脱敏后保持可用，同时 URL 内嵌 userinfo 仍会被脱敏。"""
+    app, _, _ = _make_edge_app(
+        tmp_path,
+        support_map={
+            "zh": {"label": "国内客服热线", "url": "tel:+8613812345678"},
+            "en": {"label": "Global Hotline", "url": "tel:+441234567890"},
+            "de": {"label": "Web Help", "url": "https://support.example/help"},
+        },
+    )
+    client = TestClient(app)
+    caller = _consumer_scope("T-EDGE", "c-user-1")
+    h, b = _signed_request(caller=caller, entry=ENTRY_CONSUMER, tool_name="support")
+    resp = client.post("/v1/internal/remote-tools/execute", headers=h, json=b)
+    assert resp.status_code == 200
+    support = resp.json()["payload"]["support"]
+    assert support["zh"]["url"] == "tel:+8613812345678"
+    assert support["en"]["url"] == "tel:+441234567890"
+    assert support["de"]["url"] == "https://support.example/help"
+
+    # 即便 URL 落入 preserved_urls，内嵌 userinfo 仍须经过 redact_url_credentials 脱敏
+    cred_url = "https://user:secretpass@support.example/help"
+    sanitized = remote_tool_endpoint._sanitize_remote_payload(
+        {"url": cred_url},
+        preserve=(),
+        preserved_urls=frozenset({cred_url}),
+    )
+    assert sanitized["url"] == "https://REDACTED@support.example/help"
+
+
+def test_cross_host_knowledge_strips_gateway_media_and_preserves_external_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """跨主机知识检索省略无法打开的本机 `/v1/media/...` 附件，同时保留外链视频 URL 不被误脱敏。"""
+    app, _, _ = _make_edge_app(tmp_path)
+    client = TestClient(app)
+    caller = _consumer_scope("T-EDGE", "c-user-1")
+
+    fake_sources = (
+        {
+            "reference_id": "source-1",
+            "title": "充电操作指引",
+            "content": "请先扫码启动充电。",
+            "media": [
+                {
+                    "resource_id": "media_local_1",
+                    "url": "/v1/media/media_1234567890ABCDEFG.sig",
+                    "kind": "image",
+                    "mime_type": "image/png",
+                    "title": "本机图片",
+                    "reference_id": "source-1",
+                },
+                {
+                    "resource_id": "media_ext_1",
+                    "url": "https://www.youtube.com/watch?v=1234567890ABCDEFG",
+                    "kind": "video",
+                    "mime_type": "video/mp4",
+                    "title": "教程视频",
+                    "reference_id": "source-1",
+                },
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        "aiops_diagnostics.gateway.native_agent_runtime.ConsumerNativeToolExecutor.execute",
+        lambda self, tool_name, arguments, *, context: SimpleNamespace(
+            tool_name=tool_name,
+            status="found",
+            payload={"mode": "documents", "status": "found", "sources": [dict(fake_sources[0])]},
+            order_ids=(),
+            station_ids=(),
+            summary_fields={"状态": "found", "来源数": 1},
+            evidence_entry=None,
+            sources=fake_sources,
+            refusal_code="",
+            bound_order_no="",
+        ),
+    )
+    monkeypatch.setattr(
+        "aiops_diagnostics.execution.turn_guard.LiveTurnGuard.authorize_knowledge",
+        lambda self, runtime: None,
+    )
+
+    h, b = _signed_request(
+        caller=caller,
+        entry=ENTRY_CONSUMER,
+        tool_name="knowledge",
+        arguments={"query": "怎么充电"},
+    )
+    resp = client.post("/v1/internal/remote-tools/execute", headers=h, json=b)
+    assert resp.status_code == 200
+    body = resp.json()
+    for src in (body["sources"][0], body["payload"]["sources"][0]):
+        assert len(src["media"]) == 1
+        assert src["media"][0]["url"] == "https://www.youtube.com/watch?v=1234567890ABCDEFG"
+    assert "/v1/media/" not in resp.text

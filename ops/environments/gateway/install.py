@@ -1048,11 +1048,11 @@ WantedBy=multi-user.target
                 if pending.get("previous_unit_legacy"):
                     variant = pending.get("previous_unit_variant") or {
                         "include_legacy_codex_key_dir": True,
-                        "include_role": True,
+                        "include_role": False,
                     }
                     expected_unit = self.unit_text(
                         include_legacy_codex_key_dir=bool(variant.get("include_legacy_codex_key_dir", True)),
-                        include_role=bool(variant.get("include_role", True)),
+                        include_role=bool(variant.get("include_role", False)),
                     )
                     if self.unit.read_text() != expected_unit:
                         write(self.unit, expected_unit)

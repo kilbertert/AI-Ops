@@ -50,7 +50,7 @@
    ```
    （`--oci-image` 仅接受带 `@sha256:<64hex>` 的合法不可变引用，拒绝 `:latest`、缺摘要或含 shell 元字符的输入，且必须与 `--commit` 或 `--rollback-to` 配合使用。）
 3. **运维窗口一次性落盘宿主机容器单元（保留旧 venv 以便随时回退）**：
-   在 `41` 宿主机备份既有 `/etc/systemd/system/aiops-gateway-41.service`，**保留 `/opt/aiops-41/.venv` 与 `/opt/aiops-41/src` 不删除**；按 `render_control_plane_systemd_unit("41")` 写入容器版单元并准备不含明文密钥的 `/opt/aiops-41/container.env`（含 `IMAGE_REF`、`RUN_UID`、`RUN_GID` 等运行参数），执行 `systemctl daemon-reload`。
+   在 `41` 宿主机备份既有 `/etc/systemd/system/aiops-gateway-41.service`，**保留 `/opt/aiops-41/.venv` 与 `/opt/aiops-41/src` 不删除**；按 `render_control_plane_systemd_unit("41")` 写入容器版单元并准备不含明文密钥的 `/opt/aiops-41/container.env`（可用 `render_control_plane_container_env()` 生成，含 `IMAGE_REF`、`RUN_UID`、`RUN_GID` 与默认 `AIOPS_GATEWAY_ROLE=control-plane`，且后加载的 `/etc/aiops-41/gateway.env` 仍可在回滚时以 `AIOPS_GATEWAY_ROLE=compat` 覆盖），执行 `systemctl daemon-reload`。
 4. **执行受控 OCI 切换（默认启用在飞优雅排空）**：
    去掉 `--dry-run` 执行 `deploy/deploy-41.sh --commit <完整SHA> --oci-image <repo>@sha256:<64hex>`。脚本跳过 `src/` tarball 上传，在远端依次拉取不可变镜像、验证镜像内 `__version__` 与 `openssh-client`（`ssh`/`scp`/`ssh-keygen`/`ssh-keyscan`）、以服务身份只读打开 `file:<db>?mode=ro` 等待 4 张重启敏感表（`agent_runs.state`、`async_jobs.status`、`assistant_questions.status`、`health_report_jobs.status`）排空（默认上限 `DRAIN_TIMEOUT_SEC=45` 秒；超时输出 `in-flight-drain=refused` 干净中止、不改写 `container.env` 也不中断旧服务；经业务确认需强制立即切换时可显式传 `--force-drain` 或设 `FORCE_DRAIN=1`）、原子备份并替换 `/opt/aiops-41/container.env`、重启服务并核验 `/health`。自检失败时自动还原 `container.env.bak` 并重启旧镜像。
 

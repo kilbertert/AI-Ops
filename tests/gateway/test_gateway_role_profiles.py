@@ -657,6 +657,7 @@ def test_managed_customer_units_omit_codex_key_dir_and_legacy_shared_key_dir_mig
     """新客户机单元不再声明 AIOPS_CODEX_KEY_DIR；旧单元共享 Dify 目录无模型键时可切边缘角色。"""
     from aiops_diagnostics.onboarding.container_registry import (
         render_container_systemd_unit,
+        render_control_plane_container_env,
         render_control_plane_systemd_unit,
     )
 
@@ -666,7 +667,16 @@ def test_managed_customer_units_omit_codex_key_dir_and_legacy_shared_key_dir_mig
     assert "-e AIOPS_GATEWAY_ROLE=customer-edge" in edge_unit
     cp_unit = render_control_plane_systemd_unit("41")
     assert "AIOPS_CODEX_KEY_DIR=/var/lib/aiops-41/keys" in cp_unit
-    assert "-e AIOPS_GATEWAY_ROLE=control-plane" in cp_unit
+    assert "--env-file /opt/aiops-41/container.env --env-file /etc/aiops-41/gateway.env" in cp_unit
+    assert "-e AIOPS_GATEWAY_ROLE=" not in cp_unit
+    cp_env = render_control_plane_container_env(
+        "41",
+        "qushi-registry.cn-hangzhou.cr.aliyuncs.com/release/aiops-gateway@sha256:" + "ab" * 32,
+        8788,
+        998,
+        996,
+    )
+    assert "AIOPS_GATEWAY_ROLE=control-plane\n" in cp_env
 
     # 模拟既有已部署客户机旧单元：同时注入 AIOPS_CODEX_KEY_DIR 与 AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR 指向同一目录
     _clean_model_env(monkeypatch)

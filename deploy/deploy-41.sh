@@ -1102,6 +1102,7 @@ defaults = [
     ("LOCAL_PORT", "8788"),
     ("RUN_UID", run_uid),
     ("RUN_GID", run_gid),
+    ("AIOPS_GATEWAY_ROLE", "control-plane"),
 ]
 for key, value in defaults:
     if key == "IMAGE_REF" and found_image:
