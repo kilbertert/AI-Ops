@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 143 份核心架构决策**（其中 142 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 144 份核心架构决策**（其中 143 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -140,7 +140,7 @@
 | [ADR-0302](adr/0302-scoped-knowledge-delegation.md) | 跨环境知识能力按应用与既有授权世代委派 | Accepted |
 | [ADR-0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md) | 确立「保留 Dify 受控管理面 + P1–P4 运行时简化」总纲，重构认知入口与三份 SOP 对齐，设立 `MIN_SERVICEABLE_CALLBACK_VERSION=6` 并退役 `legacy_callbacks.py` 与 `consumer_intent.py` | 已采纳 |
 
-## 五、管家端 (Operator / CPMS) 与运行追踪（13 份）
+## 五、管家端 (Operator / CPMS) 与运行追踪（14 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -152,11 +152,12 @@
 | [ADR-0176](adr/0176-tool-arguments-gated-against-the-question.md) | 工具参数在网关侧对照原始提问做作用域放行校验 | 已采纳（设计定型） |
 | [ADR-0177](adr/0177-site-query-has-one-implementation-three-entries.md) | 站点查询收口为一份后端实现、服务三处业务入口 | 已采纳（设计定型） |
 | [ADR-0210](adr/0210-site-query-plan-precedes-tool-evidence.md) | 地点关键词先于工具取证确定，代理层复用统一站点查询实现 | 已采纳 |
-| [ADR-0242](adr/0242-operator-run-metadata-readback.md) | Java 运行元数据按调用者当前本人权限读取，与业务结果解耦 | Accepted |
+| [ADR-0242](adr/0242-operator-run-metadata-readback.md) | Java 运行元数据按调用者当前本人权限读取，与业务结果解耦 | Accepted（平台超管按授权租户只读排障及远端边缘节点代理扩展见 ADR-0390） |
 | [ADR-0249](adr/0249-run-log-detail-projection.md) | 运行日志投影扩展涵盖用户问题、订单号与执行步骤明细 | Accepted |
 | [ADR-0251](adr/0251-run-log-tool-summaries-and-readable-trace.md) | 运行日志行级明细：工具入参/出参摘要投影及可人读 trace | Accepted |
 | [ADR-0252](adr/0252-answer-review-observe-only.md) | 管家答复语义复核处于观察记录模式，不阻断诊断交付 | Accepted |
 | [ADR-0374](adr/0374-operator-mall-settlement-verification.md) | 管家端商城结算金额只读取证、6 大清分规则确定性核验与诚实待验证边界 | 已采纳 |
+| [ADR-0390](adr/0390-platform-and-remote-edge-operator-run-log-readback.md) | 平台超管经环境与目标租户实时授权后按 `(app_id, tenant_id)` 只读排障本机及远端边缘节点（`aiops-app-bundle/1` `?mode=ro` `app-run-logs`）脱敏运行轨迹，普通租户维持既有本人场站隔离 | 已采纳 |
 
 ## 六、多环境开通、版本发布与容器分发（22 份）
 
@@ -210,7 +211,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0389`**。新增 ADR **必须从 `0390` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0390`**。新增 ADR **必须从 `0391` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

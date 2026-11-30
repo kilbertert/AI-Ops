@@ -39,6 +39,47 @@ def read_runs(store, caller, app_id, *, page=1, limit=20, run_id=None):
     return [metadata(run, question=questions.get(run.qa_id)) for run in runs], len(rows) > limit
 
 
+def read_tenant_runs(store, tenant_id: str, app_id: str, *, page: int = 1, limit: int = 20, run_id=None):
+    """经授权平台排障视角：按 `(app_id, tenant_id)` 只读投影全租户脱敏管家运行元数据（ADR-0390）。
+
+    - 严禁空租户或平台哨兵 `"-1"` 进入查询（fail-closed）；
+    - 仅投影 `metadata()` 既有白名单字段，绝不暴露答案、证据原文、员工身份或权限指纹；
+    - 问题文本沿用同一只读连接，强制逐条匹配 `(qa_id, scope_fingerprint)` 与 `tenant_id`，
+      防止错绑 `qa_id` 跨指纹/跨租户泄漏，且绝不调用会写库收敛的 `get_assistant_question`。
+    """
+    normalized_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+    normalized_app = app_id.strip() if isinstance(app_id, str) else ""
+    if not normalized_tenant or normalized_tenant == "-1" or not normalized_app:
+        raise ValueError("tenant_id and app_id are required")
+    where = """publication_app_id = ?
+        AND operation = 'operator_agent'
+        AND json_extract(scope_json, '$.effective_tenant_id') = ?"""
+    params = [normalized_app, normalized_tenant]
+    if run_id is not None:
+        where += " AND run_id = ?"
+        params.append(run_id)
+    with store._connection() as connection:
+        rows = connection.execute(
+            f"SELECT * FROM agent_runs WHERE {where} ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?",
+            (*params, limit + 1, (page - 1) * limit),
+        ).fetchall()
+        runs = [_run_from_row(row) for row in rows[:limit]]
+        qa_ids = list({run.qa_id for run in runs if run.qa_id})
+        questions_by_pair: dict[tuple[str, str], str] = {}
+        if qa_ids:
+            marks = ", ".join("?" for _ in qa_ids)
+            for row in connection.execute(
+                "SELECT qa_id, scope_fingerprint, tenant_id, question FROM assistant_questions "
+                f"WHERE qa_id IN ({marks})",
+                tuple(qa_ids),
+            ).fetchall():
+                if row["tenant_id"] in (None, "", normalized_tenant):
+                    questions_by_pair[(row["qa_id"], row["scope_fingerprint"])] = row["question"]
+    return [
+        metadata(run, question=questions_by_pair.get((run.qa_id, run.scope_fingerprint))) for run in runs
+    ], len(rows) > limit
+
+
 def metadata(run, *, question=None):
     # 投影运行事实与已批准的业务标识（问题、订单号）；答案、证据 data、工具
     # 参数、凭据与权限指纹仍不投影，过期记录不通过这里回读业务结果。
