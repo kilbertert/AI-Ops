@@ -285,3 +285,43 @@ def test_ci_workflow_delegates_to_fleet_kit_actions_and_preserves_verify_gate() 
     assert first_step.get("if") == "cancelled()"
     verify_uses = [step.get("uses", "") for step in verify_job["steps"]]
     assert "kilbertert/fleet-kit/actions/ci-verify@v1" in verify_uses
+
+
+def test_sharding_weights_exist_and_shards_partition_disjointly() -> None:
+    """所有静态权重路径必须存在，且 LPT 3 分片并集等于全量测试文件、两两零重叠。"""
+    cfg = _ci_gate_config()["sharding"]
+    for rel_path in cfg["weights"]:
+        assert (REPO_ROOT / rel_path).is_file(), f"ci_gate.sharding.weights 中声明的文件不存在：{rel_path}"
+
+    cli = _locate_ci_gate_cli()
+    if cli is None or not shutil.which("node"):
+        return
+
+    all_disk = sorted(p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests").rglob("test_*.py"))
+    seen: list[str] = []
+    total_shards = cfg["shards"]
+    for idx in range(1, total_shards + 1):
+        res = subprocess.run(
+            [
+                "node",
+                str(cli),
+                "--repo",
+                str(REPO_ROOT),
+                "--shard-files",
+                "--shard",
+                f"{idx}/{total_shards}",
+                "--tier",
+                "full",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        payload = json.loads(res.stdout)
+        assert payload["files"], f"shard {idx}/{total_shards} 不能为空"
+        seen.extend(payload["files"])
+
+    assert len(seen) == len(set(seen)), "分片间存在重复测试文件"
+    assert sorted(seen) == all_disk, "分片并集未完整覆盖 tests/**/test_*.py"

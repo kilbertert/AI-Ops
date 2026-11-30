@@ -128,7 +128,7 @@ jobs:
           name: ci-shard-${{ matrix.shard }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-results/
           if-no-files-found: warn
-          retention-days: 1
+          retention-days: 7
 
   package-and-console:
     needs: plan
@@ -193,7 +193,7 @@ jobs:
           name: ci-image-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-image/
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 7
 
   verify:
     name: verify
@@ -255,8 +255,33 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ci-image-*
-          path: ${{ runner.temp }}/ci-results/image
-          merge-multiple: true
+          path: ${{ runner.temp }}/ci-raw-images
+          merge-multiple: false
+
+      - name: Select latest attempt for image evidence
+        if: needs.plan.outputs.tier != 'docs'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/ci-raw-images" ]; then
+            best_attempt=0
+            best_dir=""
+            for dir in "$RUNNER_TEMP/ci-raw-images"/ci-image-*; do
+              [ -d "$dir" ] || continue
+              base=$(basename "$dir")
+              if [[ "$base" =~ ^ci-image-([0-9]+)$ ]]; then
+                attempt="${BASH_REMATCH[1]}"
+                if [ "$attempt" -ge "$best_attempt" ]; then
+                  best_attempt="$attempt"
+                  best_dir="$dir"
+                fi
+              fi
+            done
+            if [ -n "$best_dir" ]; then
+              mkdir -p "$RUNNER_TEMP/ci-results/image"
+              cp -f "$best_dir"/* "$RUNNER_TEMP/ci-results/image/" 2>/dev/null || true
+            fi
+          fi
 
       - name: Verify aggregated test results
         id: gate
