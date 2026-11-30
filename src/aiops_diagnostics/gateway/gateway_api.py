@@ -619,7 +619,9 @@ def authenticated_operator_console(context, session):
         identity["tenant_id"], caller.effective_tenant_id
     ):
         raise OperatorRefused("OPERATOR_TRIAL_IDENTITY_MISMATCH")
-    return context.operator_cpms.refresh_scope(caller, allow_empty=True), identity["token"]
+    return context.operator_cpms.refresh_scope(caller, allow_empty=True, bearer=identity["token"]), identity[
+        "token"
+    ]
 
 
 def authenticated_chat_order_reader(context, caller, request):

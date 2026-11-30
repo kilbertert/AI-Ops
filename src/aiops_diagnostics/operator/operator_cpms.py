@@ -130,14 +130,14 @@ class OperatorCpms:
     def _note_refusal(self, task, tool, exc):
         cpms_task_store.note_refusal(task, tool, exc)
 
-    def progress(self, caller, qa_id, qa=None):
-        return cpms_task_store.progress(self, caller, qa_id, qa=qa)
+    def progress(self, caller, qa_id, qa=None, *, bearer=""):
+        return cpms_task_store.progress(self, caller, qa_id, qa=qa, bearer=bearer)
 
     def console_identity(self, session):
         return cpms_task_store.console_identity(self, session)
 
-    def refresh_scope(self, caller, *, allow_empty=False):
-        return cpms_task_store.refresh_scope(self, caller, allow_empty=allow_empty)
+    def refresh_scope(self, caller, *, allow_empty=False, bearer=""):
+        return cpms_task_store.refresh_scope(self, caller, allow_empty=allow_empty, bearer=bearer)
 
     def authorize_readback(self, caller, qa_id, bearer, *, candidate_authorize=None):
         return cpms_task_store.authorize_readback(

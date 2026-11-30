@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -40,6 +41,7 @@ from aiops_diagnostics.identity.query_scope import (
     resolve_query_scope,
 )
 from aiops_diagnostics.identity.scope_context import (
+    SCOPE_ERROR_AUTH_FAILED,
     SCOPE_TYPE_ALL,
     SCOPE_TYPE_ORGAN,
     DataScope,
@@ -65,6 +67,10 @@ CALLER_AUTH_CONFIG_MISSING = "caller_auth.config_missing"
 #: 与 ``http_auth.INTERNAL_TOKEN_HEADER`` 同一条形状：AI-Ops 自己的入站秘密走独立的头，
 #: 不复用 ``Authorization``（那一个装的是被校验的凭据，不是「这一跳可信」的断言）。
 SOURCE_KEY_HEADER = "X-AIOps-Source-Key"
+
+
+def _is_safe_bearer_token(token: str) -> bool:
+    return bool(token) and not token.startswith("aops_") and all(33 <= ord(c) <= 126 for c in token)
 
 
 def source_key_accepted(configured: str, presented: str | None) -> bool:
@@ -268,10 +274,12 @@ class EntryCallerResolver:
         fallback: CallerContextResolver,
         *,
         site_scope: Callable[[str, str], QueryScope] | None = None,
+        token_site_scope: Callable[[str, str, str], QueryScope] | None = None,
     ) -> None:
         self._upms = upms
         self._fallback = fallback
         self._site_scope = site_scope
+        self._token_site_scope = token_site_scope
 
     def resolve(
         self,
@@ -287,7 +295,7 @@ class EntryCallerResolver:
         del source_key
         if is_operator_entry(platform_entry):
             context = self._upms.resolve(token, required_scope=required_scope)
-            return self._normalize_operator_scope(context)
+            return self._normalize_operator_scope(context, token=token)
         return self._fallback.resolve(
             token,
             required_scope=required_scope,
@@ -295,14 +303,14 @@ class EntryCallerResolver:
             platform_entry=platform_entry,
         )
 
-    def _normalize_operator_scope(self, context: ScopeContext) -> ScopeContext:
+    def _normalize_operator_scope(self, context: ScopeContext, *, token: str = "") -> ScopeContext:
         """UPMS 混合断言（org/shop/site）规范化到**实时站点集合**（ADR-0320 后续）。
 
         与 ``OperatorCpms.refresh_scope`` 同一种权威口径：账号的站点集合由 UPMS
         店铺归属 + 充电库站点映射**此刻**给出。不规范化时，首次鉴权的范围指纹带
         ``/user/ds`` 断言的 organ/shop ID，复核/回读换成纯站点集合——同一组站点
         被指纹判成「权限已变」而误拒；纯店铺断言更会在复核前就被当成空站点拒绝。
-        ``all``/``self`` 与接缝未注入（服务侧内部凭据未配）时原样透传：前者由
+        ``all``/``self`` 与接缝未注入时原样透传：前者由
         ``refresh_scope`` 同样放行，后者按复核既有 fail closed 处理。
         目录答复跨租户或不可达：不落回会话链，按本链真实分类拒绝。
 
@@ -335,11 +343,26 @@ class EntryCallerResolver:
                 data_scope=target_scope,
                 scope_fingerprint="",
             )
-        if self._site_scope is None or scope.type != SCOPE_TYPE_ORGAN:
+        if scope.type != SCOPE_TYPE_ORGAN:
             return context
+        lookup = self._site_scope
+        if lookup is None:
+            if self._token_site_scope is None:
+                return context
+            if not _is_safe_bearer_token(token):
+                raise CallerAuthError("invalid operator bearer token", code=CALLER_AUTH_INVALID)
+            lookup = partial(self._token_site_scope, token)
         try:
-            resolved = self._site_scope(context.subject.b_user_id, context.effective_tenant_id)
+            resolved = lookup(context.subject.b_user_id, context.effective_tenant_id)
         except Exception as exc:
+            if (
+                self._site_scope is None
+                and isinstance(exc, ScopeError)
+                and exc.code == SCOPE_ERROR_AUTH_FAILED
+            ):
+                raise CallerAuthError(
+                    "operator bearer rejected by shop lookup", code=CALLER_AUTH_INVALID
+                ) from exc
             raise CallerAuthError(
                 "operator site scope is unavailable",
                 code=CALLER_AUTH_UNAVAILABLE,
@@ -377,6 +400,8 @@ class UpmsCallerResolver:
         # #1040：``required_scope`` 同理 —— 本链是 UNASSERTED 档，请求的 scope 不被
         # 读取；读它就是给「有任意权限就放行」的错配检查复活。
         del third_session, source_key, platform_entry, required_scope
+        if not _is_safe_bearer_token(token):
+            raise CallerAuthError("invalid platform access token", code=CALLER_AUTH_INVALID)
         try:
             context = self.resolver.resolve(ScopeRequest(credential=token))
         except ScopeError as exc:

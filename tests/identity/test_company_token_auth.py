@@ -39,6 +39,7 @@ from operator_support import (
     java_session,
     mysql_settings,
     order_queries,
+    upms_settings,
 )
 
 from aiops_diagnostics.common.config import Settings
@@ -1229,6 +1230,58 @@ def _no_shop_ids_claims() -> dict[str, Any]:
     return claims
 
 
+@pytest.mark.parametrize("entry", ["operator", "consumer"])
+def test_personal_bearer_shop_lookup_only_for_operator(monkeypatch, entry):
+    token = _jwt(_no_shop_ids_claims())
+    runtime = upms_settings()
+    requests = []
+
+    def shops(request, **_):
+        requests.append((request.full_url, request.get_header("Authorization")))
+        return _Response({"code": 0, "data": ["SHOP-1"]})
+
+    monkeypatch.setattr("urllib.request.urlopen", shops)
+    resolver = CompanyTokenCallerResolver(_parity_settings(), runtime, scope_mapper_factory=_Mapper())
+    context = resolver.resolve(token, required_scope="aiops:orders:read", platform_entry=entry)
+    if entry == "operator":
+        assert requests == [
+            (f"{runtime.upms.base_url}/shopuser/getShops?userId={B_USER_ID}", f"Bearer {token}")
+        ]
+        assert context.data_scope.type == SCOPE_TYPE_ORGAN
+        assert context.data_scope.site_ids == (SITE_IN,)
+    else:
+        assert not requests
+        assert context.data_scope.type == SCOPE_TYPE_SELF
+
+
+@pytest.mark.parametrize("status", [401, 403, 503])
+def test_personal_bearer_shop_lookup_failure(monkeypatch, status):
+    def fail(request, **_):
+        raise urllib.error.HTTPError(request.full_url, status, "failed", {}, None)
+
+    monkeypatch.setattr("urllib.request.urlopen", fail)
+    resolver = CompanyTokenCallerResolver(_parity_settings(), upms_settings(), scope_mapper_factory=_Mapper())
+    with pytest.raises(CallerAuthError) as error:
+        resolver.resolve(
+            _jwt(_no_shop_ids_claims()), required_scope="aiops:orders:read", platform_entry="operator"
+        )
+    assert error.value.code == (CALLER_AUTH_UNAVAILABLE if status == 503 else CALLER_AUTH_INVALID)
+    assert error.value.retryable is (status == 503)
+
+
+@pytest.mark.parametrize("suffix", [" bad", "\r\nbad", "é"])
+def test_unsafe_company_bearer_never_reaches_upms(monkeypatch, suffix):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: pytest.fail("unexpected HTTP request"))
+    resolver = CompanyTokenCallerResolver(_parity_settings(), upms_settings(), scope_mapper_factory=_Mapper())
+    with pytest.raises(CallerAuthError, match="company token is invalid") as error:
+        resolver.resolve(
+            _jwt(_no_shop_ids_claims()) + suffix,
+            required_scope="aiops:orders:read",
+            platform_entry="operator",
+        )
+    assert error.value.code == CALLER_AUTH_INVALID and not error.value.retryable
+
+
 @pytest.mark.parametrize("entry", ["consumer", None, "not-an-entry"])
 def test_a_non_operator_entry_never_queries_the_shop_directory(entry: str | None) -> None:
     """非管家端入口：范围是 `self`，**一次店铺查询都不该发生**。"""
@@ -1544,3 +1597,43 @@ def test_an_unconfigured_upms_never_calls_the_upstream() -> None:
 
     source = CompanyPermissionSource(UpmsSettings(base_url=None), fetcher=fetcher)
     assert source.roles_for(TOKEN) == frozenset()
+
+
+def test_configured_shop_directory_auth_failure_stays_unavailable_and_never_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已配置服务侧 shop_directory 时，其认证失败保持 503 UNAVAILABLE 且绝不退回个人 Bearer。"""
+    from operator_support import upms_settings
+
+    from aiops_diagnostics.identity.scope_context import SCOPE_ERROR_AUTH_FAILED
+
+    http_calls: list[str] = []
+
+    def forbidden_transport(req: Any, **_kwargs: Any) -> Any:
+        http_calls.append(req.full_url)
+        raise AssertionError("must not fall back to caller bearer when shop_directory is configured")
+
+    class _ServiceAuthFailed:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def shop_ids_by_b_user_id(self, _b_user_id: str) -> tuple[str, ...]:
+            self.calls += 1
+            raise ScopeError("service credential rejected", code=SCOPE_ERROR_AUTH_FAILED)
+
+    monkeypatch.setattr("aiops_diagnostics.common.bounded_http.urllib.request.urlopen", forbidden_transport)
+    directory = _ServiceAuthFailed()
+    resolver = CompanyTokenCallerResolver(
+        _parity_settings(),
+        upms_settings(),
+        scope_mapper_factory=lambda _s: _Mapper(),
+        shop_directory=directory,
+    )
+    with pytest.raises(CallerAuthError) as excinfo:
+        resolver.resolve(
+            _jwt(_no_shop_ids_claims()), required_scope="aiops:faq:read", platform_entry="operator"
+        )
+    assert excinfo.value.code == CALLER_AUTH_UNAVAILABLE
+    assert excinfo.value.retryable is True
+    assert directory.calls == 1
+    assert http_calls == []
