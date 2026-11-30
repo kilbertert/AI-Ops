@@ -39,8 +39,10 @@ import { LiquidGlassSurface } from './liquid-glass'
 import OnboardingWizard from './aiops-onboarding-wizard'
 
 export default function EnvironmentManagement({
+  canOpenRawContainer = false,
   onOpenStudio,
 }: {
+  canOpenRawContainer?: boolean
   onOpenStudio?: (target: StudioTarget) => void
 } = {}) {
   const [data, setData] = useState<Catalogue | null>(null)
@@ -85,7 +87,7 @@ export default function EnvironmentManagement({
       window.location.assign(
         knowledge
           ? `/__aiops/knowledge-open?workspace=${encodeURIComponent(workspaceId)}`
-          : '/apps',
+          : '/apps?raw=1',
       )
     } catch (e) {
       setError(e instanceof Error ? e.message : '进入工作区失败')
@@ -1105,6 +1107,7 @@ export default function EnvironmentManagement({
               {/* ================================================================= */}
               {!showWizard && activeTab === 'onboard' && (
                 <EnvironmentOnboardTab
+                  canOpenRawContainer={canOpenRawContainer}
                   selected={selected}
                   sessionEnv={sessionEnv}
                   isScopedReadonly={isScopedReadonly}

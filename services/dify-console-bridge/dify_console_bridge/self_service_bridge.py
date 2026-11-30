@@ -717,6 +717,16 @@ def handle(handler):
     ):
         handler._json(200, {"managed": False})
         return
+    if (
+        action == "studio-apps"
+        and code == 200
+        and isinstance(result, dict)
+        and isinstance(result.get("apps"), list)
+        and isinstance(verdict, dict)
+    ):
+        result.setdefault(
+            "platform_account", str(verdict.get("company_user_type") or "") == bridge.PLATFORM_USER_TYPE
+        )
     if action == "workspace" and code == 200 and isinstance(result, dict):
         _switch_workspace(handler, session, result)
     handler._json(code, result if isinstance(result, dict) else {"error": {"code": "SETUP_UNAVAILABLE"}})
