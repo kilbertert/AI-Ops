@@ -7,6 +7,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,7 +59,16 @@ def test_http_batches_use_real_routes_hash_orders_and_handle_inconclusive_and_er
                 body = json.dumps({"analysis_id": "an_1", "status": "inconclusive"}).encode("utf-8")
                 code = 200
             elif self.path == "/v1/site-ops/availability-reports/pr_1":
-                body = json.dumps({"report_id": "pr_1", "status": "completed"}).encode("utf-8")
+                body = json.dumps(
+                    {
+                        "report_id": "pr_1",
+                        "status": "completed",
+                        "result": {
+                            "ai_diagnosis_status": "degraded_model_unavailable",
+                            "report_markdown": "private report body",
+                        },
+                    }
+                ).encode("utf-8")
                 code = 200
             else:
                 body = b"{}"
@@ -126,6 +136,7 @@ def test_http_batches_use_real_routes_hash_orders_and_handle_inconclusive_and_er
         )
         assert so_std["total_calls"] == 2 and so_std["passed"] == 2
         assert "Secret Station Name" not in json.dumps(so_std)
+        assert "report_id" not in so_std["samples"][0]
 
         so_new = runner.run_site_ops_http_batch(
             [{"id": "S-1"}],
@@ -138,6 +149,9 @@ def test_http_batches_use_real_routes_hash_orders_and_handle_inconclusive_and_er
             delay_ms=0,
         )
         assert so_new["total_calls"] == 1 and so_new["passed"] == 1
+        assert so_new["samples"][0]["report_id"] == "pr_1"
+        assert so_new["samples"][0]["ai_diagnosis_status"] == "degraded_model_unavailable"
+        assert "private report body" not in json.dumps(so_new)
         assert "POST /v1/site-ops/availability-reports" in seen_paths
         assert "GET /v1/site-ops/availability-reports/pr_1" in seen_paths
 
@@ -213,3 +227,37 @@ def test_invalid_limits_cards_sites_and_cli_args_fail_closed() -> None:
         runner.main(["--tenant-id", "T-1", "--window-days", "0"])
     with pytest.raises(SystemExit):
         runner.main(["--tenant-id", "T-1", "--delay-ms", "-5"])
+
+
+def test_periodic_poll_timeout_retains_accepted_report_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    methods = []
+    ticks = iter((0.0, 30.0))
+
+    def http_json(method, url, **kwargs):
+        methods.append((method, url))
+        if method == "POST":
+            return 202, {"report_id": "pr_pending", "status": "queued"}
+        # Only the accepted POST is guaranteed to provide the ID.
+        return 200, {"status": "running"}
+
+    monkeypatch.setattr(runner, "_http_json", http_json)
+    monkeypatch.setattr(
+        runner, "time", SimpleNamespace(monotonic=lambda: next(ticks), perf_counter=lambda: 0.0)
+    )
+    result = runner.run_site_ops_http_batch(
+        [{"id": "S-1"}],
+        gateway_url="http://127.0.0.1:1",
+        headers={},
+        target="periodic-availability",
+        window_start="2026-11-23T00:00:00+00:00",
+        window_end="2026-11-30T00:00:00+00:00",
+        delay_ms=0,
+    )
+    assert result["failed"] == 1 and result["error_codes"] == {"poll_timeout": 1}
+    sample = result["samples"][0]
+    assert sample["report_id"] == "pr_pending"
+    assert sample["ai_diagnosis_status"] is None
+    assert methods == [
+        ("POST", "http://127.0.0.1:1/v1/site-ops/availability-reports"),
+        ("GET", "http://127.0.0.1:1/v1/site-ops/availability-reports/pr_pending"),
+    ]

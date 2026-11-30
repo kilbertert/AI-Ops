@@ -42,6 +42,15 @@ TERMINAL_JOB_STATUSES: frozenset[str] = frozenset(
     {"completed", "inconclusive", "failed", "cancelled", "expired"}
 )
 SUCCESS_JOB_STATUSES: frozenset[str] = frozenset({"completed", "inconclusive"})
+PERIODIC_AI_DIAGNOSIS_STATUSES: frozenset[str] = frozenset(
+    {
+        "completed",
+        "skipped_no_anomalies",
+        "skipped_customer_edge",
+        "degraded_model_unavailable",
+        "degraded_timeout_or_budget",
+    }
+)
 
 _NORMAL_BUSINESS_STOP_MARKERS: tuple[str, ...] = (
     "余额不足",
@@ -386,19 +395,36 @@ def run_site_ops_http_batch(
                 or f"HTTP_{poll_http_status}"
             )
             error_codes[err_code] += 1
-        results.append(
-            {
-                "site_id": site_id,
-                "target": target,
-                "unit": unit,
-                "post_http_status": post_status,
-                "poll_http_status": poll_http_status,
-                "job_status": final_status or "unknown",
-                "ok": ok,
-                "error_code": err_code,
-                "latency_ms": elapsed_ms,
-            }
-        )
+        sample = {
+            "site_id": site_id,
+            "target": target,
+            "unit": unit,
+            "post_http_status": post_status,
+            "poll_http_status": poll_http_status,
+            "job_status": final_status or "unknown",
+            "ok": ok,
+            "error_code": err_code,
+            "latency_ms": elapsed_ms,
+        }
+        if target == "periodic-availability":
+            # Use the accepted POST's ID even when polling times out or fails.
+            sample["report_id"] = (
+                job_id
+                if post_status in (200, 202) and isinstance(post_body.get(id_key), str) and job_id
+                else None
+            )
+            report = final_body.get("result")
+            diagnosis_status = (
+                report.get("ai_diagnosis_status")
+                if poll_http_status == 200 and final_status == "completed" and isinstance(report, dict)
+                else None
+            )
+            sample["ai_diagnosis_status"] = (
+                diagnosis_status
+                if isinstance(diagnosis_status, str) and diagnosis_status in PERIODIC_AI_DIAGNOSIS_STATUSES
+                else None
+            )
+        results.append(sample)
         if delay_ms > 0 and index + 1 < len(work_units):
             time.sleep(delay_ms / 1000.0)
 
