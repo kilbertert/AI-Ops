@@ -1153,3 +1153,25 @@ def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
         remote_app_management.run_remote_app_command(
             SimpleNamespace(), d["env"], "app-run-logs", {"environment": d["env"]}
         )
+
+    # 6. 返回 JSON 含 U+2028 / U+2029 Unicode 行分隔符时不被 splitlines() 误截断
+    unicode_payload = {
+        "ok": True,
+        "items": [{"run_id": run_ok.run_id, "question": "排查订单\u2028分账异常\u2029核对"}],
+        "page": 1,
+        "has_more": False,
+    }
+    monkeypatch.setattr(
+        host_enrollment,
+        "run_pinned_ssh",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            args=["ssh"],
+            returncode=0,
+            stdout=json.dumps(unicode_payload, ensure_ascii=False) + "\n",
+            stderr="",
+        ),
+    )
+    decoded = remote_app_management.run_remote_app_command(
+        SimpleNamespace(), d["env"], "app-run-logs", {"environment": d["env"]}
+    )
+    assert decoded == unicode_payload

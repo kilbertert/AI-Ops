@@ -116,7 +116,10 @@ def run_remote_app_command(
     if not stdout:
         raise auth.SetupRefused("SETUP_UNAVAILABLE")
     try:
-        parsed = json.loads(stdout.splitlines()[-1])
+        # 严禁使用 str.splitlines()：用户提问若含 Unicode 行分隔符（U+2028/U+2029），
+        # ensure_ascii=False 的单行 JSON 会被 splitlines() 截断导致解析失败。
+        last_line = stdout.split("\n")[-1].rstrip("\r")
+        parsed = json.loads(last_line)
     except ValueError as exc:
         raise auth.SetupRefused("SETUP_UNAVAILABLE") from exc
     if not isinstance(parsed, dict):

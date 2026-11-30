@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from aiops_diagnostics.common.private_files import write_private_text
+from aiops_diagnostics.common.scalar_rules import REFERENCE_PATTERN
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 from aiops_diagnostics.dify import (
     SCENARIO_CONSUMER,
@@ -64,8 +65,6 @@ SUPPORTED_SUBCMDS = frozenset(
 
 _ENV_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?$")
 _APP_ID_RE = re.compile(r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$")
-_RUN_ID_RE = re.compile(r"^run_[A-Za-z0-9_-]{43}$")
-_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SCENARIO_BY_ENTRY: dict[str, str] = {
     "operator": SCENARIO_OPERATOR,
     "consumer": SCENARIO_CONSUMER,
@@ -606,15 +605,24 @@ def _handle_app_knowledge_grant(payload: dict[str, Any], *, etc_root: Path, var_
     return {"ok": True, "id": kb_id, "allowed": allowed_raw}
 
 
+def _is_valid_run_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith("run_")
+        and len(value) == 47
+        and bool(REFERENCE_PATTERN.fullmatch(value[4:]))
+    )
+
+
 def _handle_app_run_logs(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
     _ = etc_root
     env = validate_environment(payload.get("environment"))
     tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_RUN_LOGS")
-    if tenant_id == "-1" or not _TENANT_ID_RE.fullmatch(tenant_id):
+    if tenant_id == "-1" or not REFERENCE_PATTERN.fullmatch(tenant_id):
         raise AppBundleError("INVALID_APP_RUN_LOGS")
     app_id = validate_app_id(payload.get("app_id"), error_code="INVALID_APP_RUN_LOGS")
     run_id = payload.get("run_id")
-    if run_id is not None and (not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id)):
+    if run_id is not None and not _is_valid_run_id(run_id):
         raise AppBundleError("INVALID_APP_RUN_LOGS")
     page = _require_int(payload.get("page", 1), error_code="INVALID_APP_RUN_LOGS")
     limit = _require_int(payload.get("limit", 20), error_code="INVALID_APP_RUN_LOGS")
