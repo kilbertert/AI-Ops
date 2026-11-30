@@ -153,10 +153,19 @@ def test_zero_json_self_validation_exchanges_session_revokes_token_and_leaks_zer
     assert revoked_on_err["called"] is True
 
 
-def test_post_publish_smoke_exchanges_consumer_phone_revokes_operator_token_zero_leaks(tmp_path) -> None:
+def test_post_publish_smoke_exchanges_consumer_phone_revokes_operator_token_zero_leaks(
+    tmp_path, monkeypatch
+) -> None:
     from types import SimpleNamespace
 
-    from aiops_diagnostics.onboarding import registry, wizard_dispatch
+    from aiops_diagnostics.onboarding import public_smoke, registry, wizard_dispatch
+
+    real_run_smoke = public_smoke.run_post_publish_https_smoke
+    monkeypatch.setattr(
+        public_smoke,
+        "run_post_publish_https_smoke",
+        lambda *args, **kwargs: real_run_smoke(*args, sleep_fn=lambda _s: None, **kwargs),
+    )
 
     reg_path = tmp_path / "registry.json"
     registry.apply(

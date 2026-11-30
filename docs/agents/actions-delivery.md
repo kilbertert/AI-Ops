@@ -128,19 +128,16 @@ DIRTY 由原作者解决冲突，不自动加标签启动付费修复 agent。
 
 ## 代码检查的范围与证据
 
-- checkout 默认验证 PR 的测试合并提交；Workflow policy 读 head，以核对该分支提交的 ADR。
-- 默认全量；仅所有改动均为 `docs/` 中的 Markdown 或根层 Markdown 才选文档档。
-  两点 diff 保守纳入 base 前进造成的差异；文件集合为空或无 PR 身份时全量。
-- 文档档复用现有按测试源码引用选择的集合，未宣称完整依赖分析；间接读取文档仍有漏选风险。
-  新增此类读取时应更新既有选择规则和反例，不降低基线。
-- pytest 退出码决定成败，JUnit XML 提供计数；保留全量 passed>=4000、文档 passed>=400、
-  skipped<=10 的既有异常门槛。门槛只捕捉明显异常，不能证明测试完整。
-- `ci-results-<attempt>` 保存合成测试日志、XML 和全量档的镜像身份记录 7 天。
-  下载制品排查失败，不在证据中放真实设备令牌或生产数据。
-- wheel/sdist 每次构建；全量档复用 `build-image.sh` 验证固定基础镜像、构建身份及镜像内导入，
-  不上传镜像、不运行生产。Java 节点及多服务真实验收仍按各自手册执行。
+- checkout 默认验证 PR 的测试合并提交；Workflow policy 读 head，以核对该分支提交的 ADR；两者均支持 `pull_request` 与 `merge_group`。
+- 分档、路径路由、LPT 水平三分片与多 XML 聚合门禁由 `.fleet-kit.json` 的 `ci_gate` 段声明，经 `kilbertert/fleet-kit/actions/{ci-plan,ci-shard,ci-verify}@v1` 零拷贝执行（详见 [ADR-0392](../adr/0392-adopt-fleet-ci-sharding-and-preemptive-review-protocol.md)）。
+- 默认全量（3 路并行分片 × `-n 4 --dist loadfile`）；采用**三点 merge-base diff（`--no-renames`）**仅统计本 PR 相对 `merge-base` 的真实变更，所有改动均为 `docs/**/*.md`、根层 `*.md`、`llmdoc/**/*.mdx` 或 `.spec/**` 时选文档档（1 路分片）；缺失/浅检出、空 diff 或文档测试匹配为空时一律 fail-closed 回退全量并开启全部重型路由。
+- 路径路由精确激活 `docker`（仅 Dify 部署/补丁与 3 个 docker 回归测试自身）、`browser`、`deploy_tooling` 与 `console`（触及 `services/aiops-console/**` 或 `deploy/dify-36/edge/**` 时在并行 `package-and-console` 作业中执行 `npm run typecheck` 与 `npm test`）。
+- 终态必需门禁作业保持名称 `verify`（`if: always() && needs.plan.result != 'skipped'`，首步 `if: cancelled()` fail-closed 拦截取消绕过），自动按分片与镜像制品选取最新 attempt（保留 7 天，7 天内兼容 `gh run rerun <RUN> --failed` 局部重跑；超过 7 天过期窗口须使用全量 `gh run rerun <RUN>`），汇总全部分片 JUnit XML 并校验 `upstream_ok == true`、`expected_reports == total_shards`、全量 `passed >= 4000`（文档档 `>= 400`）、`skipped <= 10` 且 `failed == 0`。
+- `ci-results-<attempt>` 合并保存全部分片日志/XML 与全量档 Gateway 镜像身份记录 7 天；下载制品排查失败，不在证据中放真实设备令牌或生产数据。
+- wheel/sdist、`ruff`、`compileall`、`uv pip check`、按需前端 `aiops-console` 检查与全量档 Gateway 镜像构建都在与测试分片并行的 `package-and-console` 作业完成，不串行叠加在测试末尾。
 - CI 与 Workflow policy 按 PR/ref 取消过期运行；CD 的整轮发布锁不取消运行中的发布。
   GitHub concurrency 默认只保留一个 pending，不能理解为每个合并提交都会顺序部署。
+- **推送前 10 秒本地预检与 2.5m 抢占式评审协同**：推送前先在本地跑完 `ruff`、`policy-gate`、`sdlc_pilot_check.py` 与受影响模块的 `-n 0` 定向单测（高风险改动在开 Ready PR 前先过独立 `V1` 验证）；PR 标 Ready 后勿盲等 `gh pr checks --watch` 跑完才读评审，应在 ~2.5 分钟同步检查 Devin Review 与 `origin/main` 漂移，有修改时一次性合并推送利用 `cancel-in-progress: true` 截断旧跑。
 
 ## 先定位失败阶段
 
