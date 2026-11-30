@@ -129,8 +129,8 @@ DIRTY 由原作者解决冲突，不自动加标签启动付费修复 agent。
 ## 代码检查的范围与证据
 
 - checkout 默认验证 PR 的测试合并提交；Workflow policy 读 head，以核对该分支提交的 ADR；两者均支持 `pull_request` 与 `merge_group`。
-- 分档、路径路由、LPT 水平三分片与多 XML 聚合门禁由 `.fleet-kit.json` 的 `ci_gate` 段声明，经 `kilbertert/fleet-kit/actions/{ci-plan,ci-shard,ci-verify}@v1` 零拷贝执行（详见 [ADR-0392](../adr/0392-adopt-fleet-ci-sharding-and-preemptive-review-protocol.md)）。
-- 默认全量（3 路并行分片 × `-n 4 --dist loadfile`）；采用**三点 merge-base diff（`--no-renames`）**仅统计本 PR 相对 `merge-base` 的真实变更，所有改动均为 `docs/**/*.md`、根层 `*.md`、`llmdoc/**/*.mdx` 或 `.spec/**` 时选文档档（1 路分片）；缺失/浅检出、空 diff 或文档测试匹配为空时一律 fail-closed 回退全量并开启全部重型路由。
+- 分档、路径路由、LPT 水平 6 分片与多 XML 聚合门禁由 `.fleet-kit.json` 的 `ci_gate` 段声明，经 `kilbertert/fleet-kit/actions/{ci-plan,ci-shard,ci-verify}@v1` 零拷贝执行（详见 [ADR-0392](../adr/0392-adopt-fleet-ci-sharding-and-preemptive-review-protocol.md)）。
+- 默认全量（6 路并行分片 × `-n 4 --dist loadfile`）；采用**三点 merge-base diff（`--no-renames`）**仅统计本 PR 相对 `merge-base` 的真实变更，所有改动均为 `docs/**/*.md`、根层 `*.md`、`llmdoc/**/*.mdx` 或 `.spec/**` 时选文档档（1 路分片）；缺失/浅检出、空 diff 或文档测试匹配为空时一律 fail-closed 回退全量并开启全部重型路由。
 - 路径路由精确激活 `docker`（仅 Dify 部署/补丁与 3 个 docker 回归测试自身）、`browser`、`deploy_tooling` 与 `console`（触及 `services/aiops-console/**` 或 `deploy/dify-36/edge/**` 时在并行 `package-and-console` 作业中执行 `npm run typecheck` 与 `npm test`）。
 - 终态必需门禁作业保持名称 `verify`（`if: always() && needs.plan.result != 'skipped'`，首步 `if: cancelled()` fail-closed 拦截取消绕过），自动按分片与镜像制品选取最新 attempt（保留 7 天，7 天内兼容 `gh run rerun <RUN> --failed` 局部重跑；超过 7 天过期窗口须使用全量 `gh run rerun <RUN>`），汇总全部分片 JUnit XML 并校验 `upstream_ok == true`、`expected_reports == total_shards`、全量 `passed >= 4000`（文档档 `>= 400`）、`skipped <= 10` 且 `failed == 0`。
 - `ci-results-<attempt>` 合并保存全部分片日志/XML 与全量档 Gateway 镜像身份记录 7 天；下载制品排查失败，不在证据中放真实设备令牌或生产数据。
