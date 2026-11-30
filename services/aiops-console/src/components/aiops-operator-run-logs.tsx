@@ -325,7 +325,7 @@ export function OperatorRunLogs({
   const normalizedTenantName = tenantName?.trim() || ''
   const normalizedTenantId = tenantId?.trim() || ''
   const normalizedEnv = environmentName?.trim() || ''
-  const distinctTenantId = normalizedTenantName && normalizedTenantId && normalizedTenantName !== normalizedTenantId
+  const distinctTenantId = Boolean(normalizedTenantName && normalizedTenantId && normalizedTenantName !== normalizedTenantId)
   const tenantDisplay = distinctTenantId
     ? `${normalizedTenantName}（${normalizedTenantId}）`
     : normalizedTenantName || normalizedTenantId
@@ -417,39 +417,39 @@ export function OperatorRunLogs({
               <table className="w-full text-left text-sm">
                 <thead className="border-b border-divider-subtle bg-background-section-burn/55 text-xs font-medium text-text-tertiary">
                   <tr>
-                    {showTenantAttribution && <th className="px-3 py-2.5 whitespace-nowrap">所属租户</th>}
-                    <th className="px-3 py-2.5">开始时间（UTC）</th>
-                    <th className="px-3 py-2.5">问题</th>
-                    <th className="px-3 py-2.5">订单号</th>
-                    <th className="px-3 py-2.5">状态</th>
-                    <th className="px-3 py-2.5">耗时</th>
-                    <th className="px-3 py-2.5 text-right">详情</th>
+                    {showTenantAttribution && <th className="px-2.5 py-2.5 whitespace-nowrap">所属租户</th>}
+                    <th className="px-2.5 py-2.5 whitespace-nowrap">开始时间（UTC）</th>
+                    <th className="px-2.5 py-2.5">问题</th>
+                    <th className="px-2.5 py-2.5 whitespace-nowrap">订单号</th>
+                    <th className="px-2.5 py-2.5 whitespace-nowrap">状态</th>
+                    <th className="px-2.5 py-2.5 whitespace-nowrap">耗时</th>
+                    <th className="px-2.5 py-2.5 text-right whitespace-nowrap">详情</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-divider-subtle/70">
                   {result.items.map((run) => (
                     <tr key={run.run_id} className="transition-colors hover:bg-state-base-hover/60">
                       {showTenantAttribution && (
-                        <td className="px-3 py-2.5">
-                          <div className="text-xs font-medium text-text-primary">{normalizedTenantName || normalizedTenantId}</div>
-                          {distinctTenantId && <div className="font-mono text-[11px] text-text-tertiary">{normalizedTenantId}</div>}
+                        <td className="max-w-[144px] px-2.5 py-2.5" title={tenantDisplay}>
+                          <div className="truncate text-xs font-medium text-text-primary">{normalizedTenantName || normalizedTenantId}</div>
+                          {distinctTenantId && <div className="truncate font-mono text-[11px] text-text-tertiary">{normalizedTenantId}</div>}
                         </td>
                       )}
-                      <td title={run.created_at} className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-text-secondary tabular-nums">
+                      <td title={run.created_at} className="px-2.5 py-2.5 font-mono text-xs whitespace-nowrap text-text-secondary tabular-nums">
                         {formatCompactUtc(run.created_at)}
                       </td>
                       <td
-                        className="w-[220px] max-w-[220px] truncate px-3 py-2.5 text-text-primary"
+                        className={`${showTenantAttribution ? 'w-[180px] max-w-[180px]' : 'w-[220px] max-w-[220px]'} truncate px-2.5 py-2.5 text-text-primary`}
                         title={run.question || ''}
                       >
-                        <span className="block truncate [contain:inline-size]">{brief(run.question, 22)}</span>
+                        <span className="block truncate [contain:inline-size]">{brief(run.question, showTenantAttribution ? 18 : 22)}</span>
                       </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap">
+                      <td className="px-2.5 py-2.5 whitespace-nowrap">
                         <span className="inline-flex rounded-md bg-background-section-burn/75 px-2 py-0.5 font-mono text-xs text-text-secondary">
                           {run.order_no || '未绑定'}
                         </span>
                       </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap">
+                      <td className="px-2.5 py-2.5 whitespace-nowrap">
                         <span
                           className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
                             run.state === 'succeeded'
@@ -463,10 +463,10 @@ export function OperatorRunLogs({
                           {run.result_expired && '（结果已过期）'}
                         </span>
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-text-tertiary tabular-nums">
+                      <td className="px-2.5 py-2.5 font-mono text-xs whitespace-nowrap text-text-tertiary tabular-nums">
                         {elapsed(run.elapsed_ms)}
                       </td>
-                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
                         <Button
                           variant="secondary"
                           size="small"

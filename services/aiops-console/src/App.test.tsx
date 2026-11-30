@@ -1147,9 +1147,13 @@ describe('AI-Ops Standalone Console', () => {
 
   it.each(['tenant_admin', 'self'] as const)('shows operator run logs for %s scope (ADR-0390)', async (scope) => {
     window.history.pushState(null, '', '/aiops/studio')
-    const remoteAppId = 'native-operator-jiejia-1990990768688599040'
-    const sampleRunId = `run_${'A'.repeat(43)}`
     const platform = scope === 'tenant_admin'
+    const appId = platform ? 'native-operator-jiejia-1990990768688599040' : 'native-operator-41-59'
+    const environment = platform ? 'jiejia' : '41'
+    const environmentName = platform ? '捷佳四轮国内充电' : '41 测试环境'
+    const tenantId = platform ? '1990990768688599040' : '59'
+    const tenantName = platform ? '捷佳' : '优链充'
+    const sampleRunId = `run_${'A'.repeat(43)}`
     const run = {
       run_id: sampleRunId,
       qa_id: 'qa_1',
@@ -1180,19 +1184,19 @@ describe('AI-Ops Standalone Console', () => {
             platform_account: platform,
             apps: [
               {
-                app_id: remoteAppId,
-                environment: 'jiejia',
-                environment_name: '捷佳四轮国内充电',
-                tenant_id: '1990990768688599040',
-                tenant_name: '捷佳',
+                app_id: appId,
+                environment,
+                environment_name: environmentName,
+                tenant_id: tenantId,
+                tenant_name: tenantName,
                 entry: 'operator',
-                agent_name: 'operator-jiejia',
+                agent_name: platform ? 'operator-jiejia' : 'operator-41',
                 published: true,
                 version_no: 2,
                 route_revision: 2,
-                remote_managed: true,
+                remote_managed: platform,
                 model: 'deepseek-v4-1-flash-261017',
-                workspace_id: 'ws-jiejia',
+                workspace_id: platform ? 'ws-jiejia' : 'ws-41',
                 native_managed: true,
                 channel: 'connected',
               },
@@ -1202,12 +1206,12 @@ describe('AI-Ops Standalone Console', () => {
         if (body.action === 'operator-studio') {
           return Response.json({
             managed: true,
-            app_id: remoteAppId,
-            environment: 'jiejia',
-            environment_name: '捷佳四轮国内充电',
-            tenant_id: '1990990768688599040',
-            tenant_name: '捷佳',
-            remote_managed: true,
+            app_id: appId,
+            environment,
+            environment_name: environmentName,
+            tenant_id: tenantId,
+            tenant_name: tenantName,
+            remote_managed: platform,
             native_managed: true,
             published: true,
             version_no: 2,
@@ -1220,8 +1224,8 @@ describe('AI-Ops Standalone Console', () => {
             model: 'deepseek-v4-1-flash-261017',
             model_options: [],
             channel: 'connected',
-            can_diagnose: false,
-            readiness_reason: '当前智能体运行于独立客户节点',
+            can_diagnose: !platform,
+            readiness_reason: platform ? '当前智能体运行于独立客户节点' : '',
           })
         }
         if (body.action === 'run-log' && body.run_id === sampleRunId) return Response.json(run)
@@ -1255,12 +1259,13 @@ describe('AI-Ops Standalone Console', () => {
       expect(logs.getByText(badge)).toBeTruthy()
       expect(logs.getByText(/平台排障视图：仅只读展示 捷佳（1990990768688599040） 在此智能体下/)).toBeTruthy()
       expect(logs.getByRole('columnheader', { name: '所属租户' })).toBeTruthy()
-      expect(cells.getByRole('cell', { name: '捷佳 1990990768688599040' })).toBeTruthy()
+      const tenantCell = cells.getByRole('cell', { name: '捷佳 1990990768688599040' })
+      expect(tenantCell.title).toBe('捷佳（1990990768688599040）')
     } else {
       expect(logs.getByText('仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段。')).toBeTruthy()
       expect(logs.queryByText(/^归属租户：/)).toBeNull()
       expect(logs.queryByRole('columnheader', { name: '所属租户' })).toBeNull()
-      expect(cells.queryByText('1990990768688599040')).toBeNull()
+      expect(cells.queryByText(tenantId)).toBeNull()
     }
 
     fireEvent.click(viewRun)
