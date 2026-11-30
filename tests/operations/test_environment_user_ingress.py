@@ -59,6 +59,7 @@ _IDS = {
     "{conversation_id}": "conv_0123456789abcdef0123456789abcdef",
     "{job_id}": "hrj_0123456789abcdef0123456789abcdef",
     "{analysis_id}": "an_0123456789abcdef0123456789abcdef",
+    "{report_id}": "par_0123456789abcdef0123456789abcdef",
     "{order_no}": "ORDER-2026-001",
     "{signed_id}": "media_Abcdefghijklmnopqrstuvwxyz012_-9.0123456789abcdef01234567",
 }

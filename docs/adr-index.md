@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 148 份核心架构决策**（其中 147 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 149 份核心架构决策**（其中 148 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -142,7 +142,7 @@
 | [ADR-0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md) | 确立「保留 Dify 受控管理面 + P1–P4 运行时简化」总纲，重构认知入口与三份 SOP 对齐，设立 `MIN_SERVICEABLE_CALLBACK_VERSION=6` 并退役 `legacy_callbacks.py` 与 `consumer_intent.py` | 已采纳 |
 | [ADR-0393](adr/0393-consumer-caller-location-nearby-sites-and-station-support.md) | 接入 C 端 `longitude`/`latitude` 请求头三态 fail-closed 解析，提供 `GET /v1/sites?scope=nearby` 与 C 端 `nearby_sites` / `support` 就近场站及站场客服聚合（兼容既有 `own_orders`、冻结 5 工具指纹、Schema v4 与跨主机单跳签名端点及边缘 Nginx 白名单转发，仅保真已核验场站标识与公开电话） | 已采纳 |
 
-## 五、管家端 (Operator / CPMS) 与运行追踪（14 份）
+## 五、管家端 (Operator / CPMS) 与运行追踪（15 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -160,6 +160,7 @@
 | [ADR-0252](adr/0252-answer-review-observe-only.md) | 管家答复语义复核处于观察记录模式，不阻断诊断交付 | Accepted |
 | [ADR-0374](adr/0374-operator-mall-settlement-verification.md) | 管家端商城结算金额只读取证、6 大清分规则确定性核验与诚实待验证边界 | 已采纳 |
 | [ADR-0390](adr/0390-platform-and-remote-edge-operator-run-log-readback.md) | 平台超管经环境与目标租户实时授权后按 `(app_id, tenant_id)` 只读排障本机及远端边缘节点（`aiops-app-bundle/1` `?mode=ro` `app-run-logs`）脱敏运行轨迹，普通租户维持既有本人场站隔离 | 已采纳 |
+| [ADR-0395](adr/0395-periodic-site-availability-report-phase1a.md) | 管家周期可用报告 Phase-1a：新增异步启动/轮询接口 `/v1/site-ops/availability-reports`（复用 `async_jobs` Schema v4 零迁移）、Stage-1 确定性枪秒可用率与 `status IN (2,3,5)` 异常去噪基线引擎及 5 个只读原子取证工具（AI 研判显式保持 `pending_phase1b`） | 已采纳 |
 
 ## 六、多环境开通、版本发布与容器分发（22 份）
 
@@ -215,7 +216,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0394`**。新增 ADR **必须从 `0395` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0395`**。新增 ADR **必须从 `0396` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。
