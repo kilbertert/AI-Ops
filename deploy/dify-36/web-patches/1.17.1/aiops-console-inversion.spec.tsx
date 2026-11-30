@@ -1,5 +1,6 @@
 import type { ConfigurationViewModel } from '@/app/components/app/configuration/hooks/configuration-view-model'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
 import ConfigurationView from '@/app/components/app/configuration/configuration-view'
 import { Apps } from '@/app/components/apps'
 import { MainNav } from '@/app/components/main-nav'
@@ -8,7 +9,9 @@ import {
   isLoopbackEmergencyOrigin,
   resetConsoleAccessCacheForTest,
 } from '@/service/aiops-management'
-import { renderWithConsoleQuery } from '@/test/console/query-data'
+import * as base from '@/service/base'
+import { consoleQuery } from '@/service/console'
+import { createConsoleQueryClient, renderWithConsoleQuery } from '@/test/console/query-data'
 
 vi.mock('@/next/navigation', async (original) => ({
   ...(await original<typeof import('@/next/navigation')>()),
@@ -123,6 +126,41 @@ it.each([
     expect(request).toHaveBeenCalledTimes(2)
   },
 )
+
+it.each([
+  ['/apps?raw=1', 'https://console.example/apps?raw=1'],
+  ['/datasets', 'https://console.example'],
+])('switches the workspace from %s without changing its landing behavior', async (path, target) => {
+  const { WorkspaceCard } = await vi.importActual<
+    typeof import('@/app/components/main-nav/components/workspace-card')
+  >('@/app/components/main-nav/components/workspace-card')
+  const assign = vi.fn()
+  vi.stubGlobal('location', Object.assign(new URL(path, 'https://console.example'), { assign }))
+  const queryClient = createConsoleQueryClient()
+  queryClient.setQueryData(consoleQuery.workspaces.get.queryKey(), {
+    workspaces: [
+      { id: 'workspace-1', name: 'Workspace One', current: true },
+      { id: 'workspace-2', name: 'Workspace Two', current: false },
+    ],
+  })
+  const request = vi.spyOn(base, 'request').mockResolvedValue(
+    Response.json({ result: 'success', new_tenant: { id: 'workspace-2' } }),
+  )
+  try {
+    renderWithConsoleQuery(
+      <NuqsTestingAdapter><WorkspaceCard /></NuqsTestingAdapter>,
+      { queryClient, currentWorkspace: { id: 'workspace-1', name: 'Workspace One' } },
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Workspace One/ }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Workspace Two' }))
+    await waitFor(() => expect(assign).toHaveBeenCalledWith(target))
+    const switchRequest = request.mock.calls.find(([url]) => url.endsWith('/workspaces/switch'))?.[2]?.request
+    expect(switchRequest?.method).toBe('POST')
+    expect(await switchRequest?.json()).toEqual({ tenant_id: 'workspace-2' })
+  } finally {
+    request.mockRestore()
+  }
+})
 
 it('renders /apps?raw=1 as soon as studio-apps resolves without waiting for environments', async () => {
   vi.stubGlobal(

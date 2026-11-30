@@ -38,14 +38,14 @@ status: active
 - **每租户固定双槽位**：`services/aiops-console/src/components/aiops-agent-studio.tsx` 左侧「双端智能体目录」对每个 `(environment, tenant_id)` 严格只渲染 1 张管家卡与 1 张客户端客服卡（默认选中生效/主版本实例）；同端存在多个历史受管 `app_id` 时，收纳于右半屏顶部「切换历史受管实例（共 N 个）」选择器，杜绝多卡片视觉噪音。
 - **跨租户下钻强制前置切空间**：
   - `ConsumerStudioWorkspace` 点击「打开工作流画布」改为受控异步动作：若 `app.workspace_id` 非空，先 `await manage('workspace', { workspace_id })` 完成成员授权与 Dify 工作区切换，成功后再跳 `/app/<app_id>/workflow`；失败则原地报错阻断跳转。
-  - `App.tsx` 移除「返回 Dify 控制台 (`/apps`)」，新增独立顶栏「退出登录」（先调 `/console/api/logout`，上游不可达时降级 `/__aiops/login/logout` 清 Cookie 回 `/signin`，保障纯管家租户可随时安全登出）；顶栏「知识库」在存在当前选中租户 `activeWorkspaceId` 时先 `await manage('workspace', { workspace_id })` 再进入 `/__aiops/knowledge-open?workspace=...`，彻底消除跨租户串知识库隐患。
+  - `App.tsx` 移除「返回 Dify 控制台 (`/apps`)」，新增独立顶栏「退出登录」（先调 `/console/api/logout`，上游不可达时降级 `/__aiops/login/logout` 清 Cookie 回 `/signin`，保障纯管家租户可随时安全登出）；当所选管家应用缺少 `workspace_id` 时，`activeWorkspaceId` 回退到同一 `(environment, tenant_id)` 下兄弟应用的 `workspace_id`。存在 `activeWorkspaceId` 时，顶栏「知识库」与「底层容器排障」（`<a href="/apps?raw=1">`）均先 `await manage('workspace', { workspace_id })`；成功后分别进入 `/__aiops/knowledge-open?workspace=...` 与 `/apps?raw=1`，失败则原地报错，不跳转。
 
 ### 4. Dify Web 退居受控子编辑器与假现场拦截（`deploy/dify-36/web-patches/1.17.1/`）
 
 - **导航精简（`17-environment-directory-tab.patch`）**：将 Dify 左侧栏 `工作室 (/apps)` 替换为 `智能体工作台 (/aiops/studio)`，同步修正命令面板（`goto-anything/index.tsx`）路由键映射，隐藏 `主页`、`Agents`、`Marketplace` 与底部重复 `WEB APPS` 列表；顶部 Logo 指向 `/aiops/studio`；`环境与租户` 仅 `canManageEnvironments` 可见，`Skills` / `集成` 仅 `platform_account === true` 可见。
 - **旧首页与 `/apps` 归流 + 管家假发布封堵（`11-home-only-tenant-apps.patch`、`19-console-host-inversion.patch`）**：
-  - `/` 与未带 `?raw=1` 的 `/apps` 挂载即 `window.location.replace('/aiops/studio')`；带 `?raw=1` 且确认为 `platform_account === true` 时在顶部渲染琥珀色超管排障警示条后展示原生列表。
-  - `/app/<id>/configuration`（`configuration-view/index.tsx`）仅通过只读缓存的 `studio-apps` 目录（不触发 `status`/`adopt_draft` 写库）与 `cpms-node` 工具特征识别管家应用：命中的受管管家整页替换为带 `data-aiops-operator-migrated="true"` 的迁移卡并导回 `/aiops/studio?app=<id>&entry=operator`；未登记的 `cpms-node` 历史副本同样拦截并导回 `/aiops/studio`（不带失效 `?app=`）；目录核验失败时 fail-closed 拒开旧编辑器；`127.0.0.1:10009` / `localhost:10009` 应急回环直接豁免放行原生配置页。
+  - `/` 与未带 `?raw=1` 的 `/apps` 挂载即 `window.location.replace('/aiops/studio')`；带 `?raw=1` 且确认为 `platform_account === true` 时展示原生列表及适配深浅主题的信息态状态栏（`data-aiops-raw-debug-banner="true"`），有当前工作区名称时一并显示。在 `/apps?raw=1` 通过左上角 `WorkspaceCard` 切换工作区后原地刷新 `/apps?raw=1`，不再经 `/` 导回工作台。
+  - `/app/<id>/configuration`（`configuration-view/index.tsx`）仅通过只读缓存的 `studio-apps` 目录（不触发 `status`/`adopt_draft` 写库）与 `cpms-node` 工具特征识别管家应用：命中的受管管家整页替换为带 `data-aiops-operator-migrated="true"` 的迁移卡并导回 `/aiops/studio?app=<id>&entry=operator`；未登记的 `cpms-node` 历史副本同样拦截并导回 `/aiops/studio`（不带失效 `?app=`）；迁移卡仅对已核验的平台超管额外展示「返回底层容器列表」（`/apps?raw=1`）链接；目录核验失败时 fail-closed 拒开旧编辑器；`127.0.0.1:10009` / `localhost:10009` 应急回环直接豁免放行原生配置页。
 - **C 端画布一键回流（`aiops-workflow-managed.tsx`）**：在 `WorkflowManagedStrip` 顶栏按钮旁与抽屉内新增 `返回工作台` 链接直达 `/aiops/studio?app=<id>&entry=<entry>`；同步更新 `build-web-image.sh` 上游文件 SHA-256 锁定与落盘标记校验（15 个 `.patch`），并新增独立 Vitest 回归测试 `aiops-console-inversion.spec.tsx`。
 
 ### 5. 阶段合入条件、混合版本兼容与回滚策略（遵循 [`docs/agents/actions-delivery.md`](../agents/actions-delivery.md#阶段合入条件)）
@@ -77,6 +77,6 @@ status: active
   - 严格区分「平台超管（`platform_account`）」与「环境目录管理员（`canManageEnvironments`）」，普通租户运营零 `403` 撞墙，同时保留超管 `/apps?raw=1` 与宿主机 `127.0.0.1:10009` 应急排障通路。
   - 零网关代码改动、零 DDL、零新增暴露路由（维持 31 条），为未来全网切完 `engine="native"` 后原地升级客服右半屏编辑器铺平无感迁移跑道。
 - **代价与限制**：
-  - Dify Web 补丁集由 14 个增至 15 个 `.patch`（新增 `19-console-host-inversion.patch`，同时移除 `17` 号补丁对上游 1700 行 `main-nav/__tests__/index.spec.tsx` 的脆弱侵入），Dify 上游升级时需同步核验新增的两个 `check_sha` 锚点。
+  - Dify Web 补丁集由 14 个增至 15 个 `.patch`（新增 `19-console-host-inversion.patch`，同时移除 `17` 号补丁对上游 1700 行 `main-nav/__tests__/index.spec.tsx` 的脆弱侵入），Dify 上游升级时需同步核验新增的三个 `check_sha` 锚点。
   - 严格要求按「先 `aiops-dify-edge`、后 `aiops-dify-web`」顺序发布，避免旧桥缺少 `platform_account` 字段导致平台超管在过渡窗口短暂看不到 `/apps?raw=1`。
   - 历史 Dify 工作区内残留的旧候选应用仅从日常视野收口隐藏，不在本变更中做破坏性删库清理。

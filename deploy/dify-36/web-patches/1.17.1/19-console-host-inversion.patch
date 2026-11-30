@@ -151,3 +151,19 @@ index 00ae6eb7..6464ef5f 100644
 +    </>
 +  )
  }
+diff --git a/web/app/components/main-nav/components/workspace-card.tsx b/web/app/components/main-nav/components/workspace-card.tsx
+--- a/web/app/components/main-nav/components/workspace-card.tsx
++++ b/web/app/components/main-nav/components/workspace-card.tsx
+@@ -311,5 +311,11 @@
+       await switchWorkspaceMutation.mutateAsync({ body: { tenant_id } })
+       toast.success(t(($) => $['actionMsg.modifiedSuccessfully'], { ns: 'common' }))
+-      location.assign(`${location.origin}${basePath}`)
++      const prefix = basePath.replace(/\/$/, '')
++      const isRawApps =
++        (location.pathname === `${prefix}/apps` || location.pathname === `${prefix}/apps/`) &&
++        new URLSearchParams(location.search).get('raw') === '1'
++      location.assign(
++        isRawApps ? `${location.origin}${prefix}/apps?raw=1` : `${location.origin}${basePath}`,
++      )
+     } catch {
+       toast.error(t(($) => $['actionMsg.modifiedUnsuccessfully'], { ns: 'common' }))
