@@ -1,6 +1,6 @@
 --- a/web/app/components/workflow-app/components/workflow-header/features-trigger.tsx
 +++ b/web/app/components/workflow-app/components/workflow-header/features-trigger.tsx
-@@ -23,6 +23,7 @@
+@@ -24,6 +24,7 @@
    useChecklistBeforePublish,
  } from '@/app/components/workflow/hooks/use-checklist'
  import { useNodesSyncDraft } from '@/app/components/workflow/hooks/use-nodes-sync-draft'
@@ -8,7 +8,7 @@
  import { useIsChatMode, useNodesReadOnly } from '@/app/components/workflow/hooks/use-workflow'
  import { isAgentV2NodeData } from '@/app/components/workflow/nodes/agent-v2/types'
  import { useStore, useWorkflowStore } from '@/app/components/workflow/store'
-@@ -48,6 +49,7 @@
+@@ -46,6 +47,7 @@
    const { theme } = useTheme()
    const isChatMode = useIsChatMode()
    const workflowStore = useWorkflowStore()
@@ -16,7 +16,7 @@
    const queryClient = useQueryClient()
    const appDetail = useAppStore((s) => s.appDetail)
    const setAppDetail = useAppStore((s) => s.setAppDetail)
-@@ -302,6 +304,8 @@
+@@ -293,6 +295,8 @@
          <WorkflowManagedStrip
            status={managedStatus}
            save={() => onPublish()}

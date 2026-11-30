@@ -1,0 +1,125 @@
+diff --git a/web/app/components/app/configuration/configuration-view/index.tsx b/web/app/components/app/configuration/configuration-view/index.tsx
+index 5138469b..e768896e 100644
+--- a/web/app/components/app/configuration/configuration-view/index.tsx
++++ b/web/app/components/app/configuration/configuration-view/index.tsx
+@@ -39,10 +39,15 @@ import ModelParameterModal from '@/app/components/header/account-setting/model-p
+ import PluginDependency from '@/app/components/workflow/plugin-dependency'
+ import ConfigContext from '@/context/debug-configuration'
+ import { isAgentV2Enabled } from '@/features/agent-v2/feature-flag'
++import {
++  isLoopbackEmergencyOrigin,
++  useEmergencyLoopback,
++  useManagedApp,
++} from '@/service/aiops-management'
+ import { AppModeEnum, ModelModeType } from '@/types/app'
+ import { LegacyAgentBadge } from './legacy-agent-badge'
+ 
+-const ConfigurationView: FC<ConfigurationViewModel> = ({
++const NativeConfigurationView: FC<ConfigurationViewModel> = ({
+   appPublisherProps,
+   contextValue,
+   featuresData,
+@@ -296,4 +301,45 @@ const ConfigurationView: FC<ConfigurationViewModel> = ({
+   )
+ }
+ 
++const ConfigurationView: FC<ConfigurationViewModel> = (props) => {
++  const appId = props.contextValue.appId
++  const emergency = useEmergencyLoopback()
++  const managed = useManagedApp(isLoopbackEmergencyOrigin() ? '' : appId)
++  const hasOperatorTools = (props.modelConfig.agentConfig?.tools || []).some(
++    (tool) => 'provider_name' in tool && tool.provider_name === 'cpms-node',
++  )
++  const isManagedOperator = hasOperatorTools || managed.status?.entry === 'operator'
++  const studioUrl = `/aiops/studio?app=${encodeURIComponent(appId)}&entry=operator`
++  React.useEffect(() => {
++    if (isLoopbackEmergencyOrigin()) return
++    if (isManagedOperator && new URLSearchParams(window.location.search).get('raw') !== '1')
++      window.location.replace(studioUrl)
++  }, [isManagedOperator, studioUrl])
++
++  if (isManagedOperator) {
++    return (
++      <main
++        data-aiops-operator-migrated="true"
++        className="m-6 max-w-xl rounded-xl bg-background-section-burn p-6"
++      >
++        <h1 className="system-xl-semibold">管家配置已迁移</h1>
++        <p className="my-4">
++          管家端已统一迁入智能体工作台，在此修改提示词、调试或发布不会生效至生产路由
++        </p>
++        <div className="flex gap-4 text-text-accent underline">
++          <a href={studioUrl}>前往智能体工作台管理此管家</a>
++          <a href="/aiops/studio">返回工作台首页</a>
++        </div>
++      </main>
++    )
++  }
++  if (appId && !emergency && !managed.status && !managed.error)
++    return (
++      <p role="status" className="p-6">
++        正在核验应用归属…
++      </p>
++    )
++  return <NativeConfigurationView {...props} />
++}
++
+ export default React.memo(ConfigurationView)
+diff --git a/web/app/components/apps/index.tsx b/web/app/components/apps/index.tsx
+index 00ae6eb7..583825ca 100644
+--- a/web/app/components/apps/index.tsx
++++ b/web/app/components/apps/index.tsx
+@@ -4,7 +4,7 @@ import type { App } from '@/models/explore'
+ import type { TryAppSelection } from '@/types/try-app'
+ import type { TrackCreateAppParams } from '@/utils/create-app-tracking'
+ import { useAtomValue } from 'jotai'
+-import { useCallback, useRef, useState } from 'react'
++import { useCallback, useEffect, useRef, useState } from 'react'
+ import { EducationExpireNotice } from '@/app/education/expire-notice'
+ import AppListContext from '@/context/app-list-context'
+ import { workspacePermissionKeysAtom } from '@/context/permission-state'
+@@ -12,6 +12,7 @@ import { useImportDSL } from '@/hooks/use-import-dsl'
+ import { DSLImportMode } from '@/models/app'
+ import dynamic from '@/next/dynamic'
+ import { useRouter, useSearchParams } from '@/next/navigation'
++import { isLoopbackEmergencyOrigin, useConsoleAccess } from '@/service/aiops-management'
+ import { fetchAppDetail } from '@/service/explore'
+ import { trackCreateApp } from '@/utils/create-app-tracking'
+ import { hasPermission } from '@/utils/permission'
+@@ -227,5 +228,35 @@ const AppsContent = () => {
+ }
+ 
+ export function Apps() {
+-  return <AppsContent />
++  const raw = useSearchParams().get('raw') === '1'
++  const { isPlatformSuperAdmin, ready, emergencyLoopback } = useConsoleAccess()
++  useEffect(() => {
++    if (!isLoopbackEmergencyOrigin() && (!raw || (ready && !isPlatformSuperAdmin)))
++      window.location.replace('/aiops/studio')
++  }, [raw, ready, isPlatformSuperAdmin])
++
++  if (emergencyLoopback) return <AppsContent />
++  if (raw && !ready)
++    return (
++      <p role="status" className="p-6">
++        正在核验排障视图权限…
++      </p>
++    )
++  if (!raw || !isPlatformSuperAdmin)
++    return (
++      <main className="p-6">
++        <a href="/aiops/studio">进入智能体工作台</a>
++      </main>
++    )
++  return (
++    <>
++      <aside className="bg-amber-100 px-4 py-2 text-amber-950">
++        底层 Dify 容器排障视图（仅平台超管可见）
++        <a className="ml-3 underline" href="/aiops/studio">
++          返回智能体工作台
++        </a>
++      </aside>
++      <AppsContent />
++    </>
++  )
+ }

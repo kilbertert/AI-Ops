@@ -4,7 +4,9 @@
 
 ## 1. 目录结构
 
-- `1.17.1/*.patch`：对上游 `langgenius/dify@1.17.1` 前端现有文件的增量补丁（共 14 个 `.patch`，由 `build-web-image.sh` 按 `--fuzz=0` + SHA-256 严格校验后应用；按 [ADR-0377](../../../docs/adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md) 已移除管家专属 `14-operator-run-logs.patch`、`08-operator-followup-tests.patch`，并将 `04-self-service.patch` 精简为仅保留 `web/service/base.ts` 的 `/__aiops/` 透传）。
+- `1.17.1/*.patch`：对上游 `langgenius/dify@1.17.1` 前端现有文件的增量补丁（共 15 个 `.patch`，由 `build-web-image.sh` 按 `--fuzz=0` + SHA-256 严格校验后应用；按 [ADR-0377](../../../docs/adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md) 已移除管家专属 `14-operator-run-logs.patch`、`08-operator-followup-tests.patch`，并将 `04-self-service.patch` 精简为仅保留 `web/service/base.ts` 的 `/__aiops/` 透传）。
+- 首页和 `/apps` 默认进入智能体工作台。仅服务端 `studio-apps` 明确返回 `platform_account: true` 的账号可在 `/apps?raw=1` 查看原生排障列表和使用平台专属导航；「环境与租户」独立以 `environments` 目录读取权控制。两项探测失败时各自隐藏对应入口。原生工作流可返回对应应用的工作台，管家配置页只保留迁移提示与工作台入口。
+- 回环直连排障：仅 `127.0.0.1:10009` 和 `localhost:10009` 保留原生应用列表，避免跳转到该端口未部署的工作台；这不授予服务端管理权。
 - `1.17.1/aiops-*.tsx` / `1.17.1/aiops-management.ts` / `1.17.1/aiops-liquid-glass.*` / `1.17.1/ExternalKnowledgeIdPicker.tsx`：Dify 控制台内嵌轻量组件（`WorkflowManagedStrip`、`/datasets` 页 `AiopsKnowledgeOpenCard` 等；`/aiops/*` 环境管理与双端智能体工作台、原 `aiops-operator-run-logs.tsx` 运行日志已分别按 ADR-0368 / ADR-0377 迁入 `services/aiops-console/`，原 Nginx `sub_filter` 注入脚本已按 ADR-0366 退役）。
 - `1.17.1/*.spec.tsx`：基于真实 Chromium（Vitest Browser）的内嵌组件回归测试。
 - `build-web-image.sh`：核心镜像构建脚本（拉取钉死版本源码 → 校验受补丁触及的上游文件 SHA-256 → 打补丁 → `pnpm build --webpack` 构建独立可运行 OCI 镜像）。

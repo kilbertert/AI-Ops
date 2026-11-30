@@ -98,6 +98,14 @@ def safe_redirect_path(raw: Any) -> str:
     return text
 
 
+DEFAULT_CONSOLE_LANDING = "/aiops/studio"
+
+
+def login_redirect_path(raw: Any) -> str:
+    path = safe_redirect_path(raw)
+    return DEFAULT_CONSOLE_LANDING if path in {"/", "/apps", "/apps/"} else path
+
+
 def assert_public_origin_is_https(origin: str) -> str:
     """TLS 硬前置：对外入口必须是 https，否则拒绝启动。
 
@@ -437,7 +445,7 @@ class LoginProxyHandler(BaseHTTPRequestHandler):
         for cookie in session.cookies(secure=True):
             self.send_header("Set-Cookie", cookie)
         body = json.dumps(
-            {"ok": True, "redirect": safe_redirect_path(payload.get("redirect"))},
+            {"ok": True, "redirect": login_redirect_path(payload.get("redirect"))},
             ensure_ascii=False,
         ).encode("utf-8")
         self.send_header("Content-Length", str(len(body)))

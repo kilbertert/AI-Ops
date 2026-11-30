@@ -57,6 +57,9 @@ check_sha web/app/components/plugins/plugin-detail-panel/tool-selector/component
 check_sha web/app/components/plugins/plugin-detail-panel/tool-selector/hooks/use-tool-selector.ts 5e89c75af8f052801ac6a173ad191c03429b967cba0d53340df2bf380bad469e
 
 check_sha web/app/components/apps/index.tsx f64172a2ce46876cc3e8769fe1dd06480ba97dd9aae270aafeac19dd4d6c204f
+check_sha web/app/components/goto-anything/index.tsx 0eb3ea020a3781237e4f6a4e024895c09772460c3a63dd8f6aac6f0870a058f3
+check_sha web/app/components/main-nav/index.tsx 6efa3c2bed841bd8b5f8bf03dc927830c9f66d7047fb53f131a1f76abde17092
+check_sha web/app/components/app/configuration/configuration-view/index.tsx 2596b65ca35888c96c59f100b35a260e82af248459247ea13392deb713a63317
 check_sha web/app/components/main-nav/routes.ts d137e7b31ee0b294cf430c90f67015fc04d8dd7aa06dff2992dc1abc86393a1d
 check_sha web/app/components/main-nav/components/nav-link.tsx 5f2e369b8d17d945a5a130512f9702835535efcf8d44f0fb4d93f22c394248f8
 check_sha web/app/components/main-nav/__tests__/index.spec.tsx 5e67ebce8e696ab5572286a81187b9cf6034e286e3d5e9054fcafa30cc146d61
@@ -103,7 +106,7 @@ cp "$VERSION_DIR/ExternalKnowledgeIdPicker.tsx" \
 # **打完补丁要验它真的进去了。** 上面所有防护都是"让失败变明显"，但没有一条
 # 证明改动真的落到了源里 —— 而这个脚本一旦产出镜像就会上生产。
 # 判据是每个补丁里 `+++ b/` 指到的文件，都得带着一个只有我们才有的标记。
-for marker in "knowledge-sync" "ExternalKnowledgeIdPicker" "useKnowledgeSync" "environment-directory" "aiops-liquid-glass" "AiopsKnowledgeOpenCard"; do
+for marker in "knowledge-sync" "ExternalKnowledgeIdPicker" "useKnowledgeSync" "environment-directory" "aiops-liquid-glass" "AiopsKnowledgeOpenCard" "data-aiops-operator-migrated" "aiops-studio"; do
   if ! grep -rq "$marker" "$WORK/web/app" "$WORK/web/service" 2>/dev/null; then
     echo "FAIL: 补丁没打上（找不到 $marker）—— 拒绝构建" >&2
     exit 1

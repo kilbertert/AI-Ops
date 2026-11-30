@@ -42,6 +42,30 @@ def test_edge_dockerfile_pins_dependencies_and_non_root_permissions() -> None:
     assert "COPY --from=console-builder /build/dist /opt/aiops-edge/console-dist" in df
 
 
+@pytest.mark.parametrize(
+    ("user_type", "provided", "expected"),
+    [("-1", None, True), ("1", None, False), ("-1", False, False)],
+)
+def test_studio_apps_reports_platform_account(monkeypatch, user_type, provided, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from dify_console_bridge import self_service_bridge as api
+
+    handler = Mock()
+    handler._verified_login_identity = {"company_user_type": user_type}
+    handler.settings.gateway_base_url = "https://gateway.test"
+    handler.settings.publish_key = "test-key"
+    handler._read_bounded_json.return_value = {"action": "studio-apps"}
+    result = {"apps": []}
+    if provided is not None:
+        result["platform_account"] = provided
+    monkeypatch.setattr(api, "_verify_browser_session", lambda _: SimpleNamespace(access_token="session"))
+    monkeypatch.setattr(api.bridge, "_request", lambda *args, **kwargs: (200, result))
+    api.handle(handler)
+    handler._json.assert_called_once_with(200, {"apps": [], "platform_account": expected})
+
+
 def test_decoupled_admin_console_bridge_and_web_patch_slimdown(tmp_path: Path) -> None:
     from dify_console_bridge.bridge import make_server
     from dify_console_bridge.config import BridgeSettings
@@ -78,13 +102,15 @@ def test_decoupled_admin_console_bridge_and_web_patch_slimdown(tmp_path: Path) -
 
     opener = urllib.request.build_opener(_NoRedirect)
     try:
-        # 1. 无 Cookie 访问 /aiops/environments 返回 307 -> /signin?redirect=%2Faiops%2Fenvironments
-        try:
-            opener.open(f"{base}/aiops/environments")
-            raise AssertionError("expected 307 redirect")
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 307
-            assert exc.headers["Location"] == "/signin?redirect=%2Faiops%2Fenvironments"
+        for path, target in (
+            ("/aiops", "studio"),
+            ("/aiops/", "studio"),
+            ("/aiops/environments", "environments"),
+        ):
+            with pytest.raises(urllib.error.HTTPError) as redirect:
+                opener.open(base + path)
+            assert redirect.value.code == 307
+            assert redirect.value.headers["Location"] == f"/signin?redirect=%2Faiops%2F{target}"
 
         # 2. 带 Dify 会话 Cookie 返回 200 HTML 与安全头（并透传 X-Request-Id）
         req = urllib.request.Request(
