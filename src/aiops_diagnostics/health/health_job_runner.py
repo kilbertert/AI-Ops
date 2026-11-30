@@ -11,7 +11,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiops_diagnostics.common.bounded_http import (
     ENVELOPE_SUCCESS_CODES,
@@ -22,7 +22,6 @@ from aiops_diagnostics.common.bounded_http import (
     request_json,
 )
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE
-from aiops_diagnostics.common.scalar_rules import as_datetime
 from aiops_diagnostics.data.sources import (
     COMM_FRAME_CODES,
     COMM_STREAM_CODES,
@@ -33,7 +32,11 @@ from aiops_diagnostics.data.sources import (
 )
 from aiops_diagnostics.health.health_curves import build_curves
 from aiops_diagnostics.health.health_metrics import enrich_report
-from aiops_diagnostics.health.health_report import HealthReportError, build_minimal_health_report
+from aiops_diagnostics.health.health_report import (
+    HealthReportError,
+    build_minimal_health_report,
+    parse_order_timestamp,
+)
 from aiops_diagnostics.health.ykc_frames import (
     YkcProtocolEvidence,
     extract_gun_no,
@@ -90,13 +93,20 @@ class _TsdataInvalidColumnError(SourceError):
     """TDengine 门面因缺少可选列拒绝 ``fields`` 列表，仅允许单次无 ``fields`` 回退。"""
 
 
+def _query_local_time(value: datetime, timezone_name: str) -> datetime:
+    if value.tzinfo is None:
+        return value
+    tz = timezone_name.strip()
+    if not tz:
+        raise SourceError("query timezone is required for aware timestamp")
+    try:
+        return value.astimezone(ZoneInfo(tz))
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise SourceError(f"invalid query timezone: {tz}") from exc
+
+
 def _format_tsdata_time(value: datetime, timezone_name: str) -> str:
-    if value.tzinfo is not None:
-        try:
-            value = value.astimezone(ZoneInfo(timezone_name))
-        except Exception:  # noqa: BLE001 - 未知时区时退回本地 naive 表达
-            value = value.replace(tzinfo=None)
-    return value.strftime("%Y-%m-%d %H:%M:%S")
+    return _query_local_time(value, timezone_name).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _parse_tsdata_health_envelope(
@@ -229,8 +239,9 @@ def execute_health_report(
         getattr(getattr(runtime, "gateway_settings", None), "operator_tsdata_url", "") or ""
     ).strip()
     safety = runtime.diagnostic_settings.safety
-    tz_name = str(
-        getattr(getattr(runtime.diagnostic_settings, "mysql", None), "timezone", "") or "Asia/Shanghai"
+    tz_name = (
+        str(getattr(getattr(runtime.diagnostic_settings, "mysql", None), "timezone", "") or "").strip()
+        or "Asia/Shanghai"
     )
     td_limit = int(safety.tdengine_max_rows)
     td_timeout = float(safety.query_timeout_seconds)
@@ -246,18 +257,24 @@ def execute_health_report(
                 order_no,
                 safety,
                 language=job_language,
+                timezone_name=tz_name,
             )
             order = sources.get_orders(order_no)[0]
             gun_device = str(order.get("child_device_code") or order.get("device_code"))
             pile_device = str(order.get("device_code") or "").strip()
-            created_at = as_datetime(order.get("created_time"))
-            stopped_at = as_datetime(order.get("stop_time"))
+            created_at = parse_order_timestamp(order.get("created_time"), tz_name)
+            stopped_at = parse_order_timestamp(order.get("stop_time"), tz_name)
+            query_start: datetime | None = None
+            query_end: datetime | None = None
 
             try:
                 if created_at is None or stopped_at is None:
                     raise SourceError("order timestamps unavailable")
+                # 直连 TDengine 的 SQL 使用本地墙钟，不携带偏移；非法时区 fail closed。
+                query_start = _query_local_time(created_at, tz_name)
+                query_end = _query_local_time(stopped_at, tz_name)
                 try:
-                    raw_samples = sources.get_gun_samples(gun_device, created_at, stopped_at, None)
+                    raw_samples = sources.get_gun_samples(gun_device, query_start, query_end, None)
                 except SourceError:
                     if not tsdata_url:
                         raise
@@ -265,8 +282,8 @@ def execute_health_report(
                     raw_samples = fetch_tsdata_gun_samples(
                         tsdata_url,
                         gun_device,
-                        created_at,
-                        stopped_at,
+                        query_start,
+                        query_end,
                         timezone_name=tz_name,
                         limit=td_limit,
                         timeout=td_timeout,
@@ -281,8 +298,8 @@ def execute_health_report(
             protocol = YkcProtocolEvidence()
             if (
                 pile_device
-                and created_at is not None
-                and stopped_at is not None
+                and query_start is not None
+                and query_end is not None
                 and hasattr(sources, "get_pile_comm_frames")
             ):
                 try:
@@ -290,10 +307,10 @@ def execute_health_report(
                         # 拆分低频关键帧（0x15/17/19）与高频周期帧（0x23/25），防止长充电会话
                         # 周期报文占满 LIMIT 2000 导致末段 0x19 结算帧丢失。
                         summary_frames = sources.get_pile_comm_frames(
-                            pile_device, created_at, stopped_at, codes=COMM_SUMMARY_CODES
+                            pile_device, query_start, query_end, codes=COMM_SUMMARY_CODES
                         )
                         stream_frames = sources.get_pile_comm_frames(
-                            pile_device, created_at, stopped_at, codes=COMM_STREAM_CODES
+                            pile_device, query_start, query_end, codes=COMM_STREAM_CODES
                         )
                         raw_frames = [*summary_frames, *stream_frames]
                     except SourceError:
@@ -302,8 +319,8 @@ def execute_health_report(
                         raw_frames = fetch_tsdata_comm_frames(
                             tsdata_url,
                             pile_device,
-                            created_at,
-                            stopped_at,
+                            query_start,
+                            query_end,
                             timezone_name=tz_name,
                             limit=td_limit,
                             timeout=td_timeout,
@@ -317,6 +334,8 @@ def execute_health_report(
                         tx_serial_no=read_tx_serial_no(order),
                     )
                     report["source_summary"]["protocol"] = "available" if protocol.has_data else "unavailable"
+            elif pile_device and hasattr(sources, "get_pile_comm_frames"):
+                report["source_summary"]["protocol"] = "unavailable"
 
             report["curves"] = build_curves(samples, job_language, protocol=protocol)
             report = enrich_report(

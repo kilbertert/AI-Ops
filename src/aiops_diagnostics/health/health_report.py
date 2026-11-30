@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiops_diagnostics.common.config import SafetySettings
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE
-from aiops_diagnostics.common.scalar_rules import as_datetime
+from aiops_diagnostics.common.scalar_rules import as_datetime, declared_timezone
 from aiops_diagnostics.data.order_status import is_charging
 from aiops_diagnostics.health.health_metrics import RULE_VERSION as HEALTH_RULE_VERSION
 from aiops_diagnostics.health.health_report_copy import health_summary
@@ -29,11 +30,33 @@ class OrderSource(Protocol):
     def get_orders(self, order_no: str, tenant_id: str | None = None) -> list[dict[str, Any]]: ...
 
 
+def parse_order_timestamp(value: object, timezone_name: str = "") -> datetime | None:
+    """保留显式偏移；仅将无偏移的订单墙钟解释为配置的 MySQL 时区（DST 歧义或空洞时 fail closed）。"""
+    parsed = as_datetime(value)
+    tz = timezone_name.strip()
+    if parsed is None or not tz or declared_timezone(value) is not None:
+        return parsed
+    try:
+        zone = ZoneInfo(tz)
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+    naive = parsed.replace(tzinfo=None)
+    first, second = naive.replace(tzinfo=zone, fold=0), naive.replace(tzinfo=zone, fold=1)
+    if (
+        first.utcoffset() != second.utcoffset()
+        or first.astimezone(UTC).astimezone(zone).replace(tzinfo=None) != naive
+    ):
+        return None
+    return first
+
+
 def build_minimal_health_report(
     sources: OrderSource,
     order_no: str,
     safety: SafetySettings,
     language: str = DEFAULT_LANGUAGE,
+    *,
+    timezone_name: str = "",
 ) -> dict[str, Any]:
     orders = sources.get_orders(order_no)
     if not orders:
@@ -49,9 +72,12 @@ def build_minimal_health_report(
     if not (order.get("child_device_code") or order.get("device_code")):
         raise HealthReportError("order device is missing", code="DEVICE_MISSING")
 
-    started_at = as_datetime(order.get("created_time"))
-    stopped_at = as_datetime(order.get("stop_time"))
-    if started_at is None or stopped_at is None or stopped_at <= started_at:
+    started_at = parse_order_timestamp(order.get("created_time"), timezone_name)
+    stopped_at = parse_order_timestamp(order.get("stop_time"), timezone_name)
+    if started_at is None or stopped_at is None:
+        raise HealthReportError("order time window is invalid", code="ORDER_WINDOW_INVALID")
+    started_at, stopped_at = started_at.astimezone(UTC), stopped_at.astimezone(UTC)
+    if stopped_at <= started_at:
         raise HealthReportError("order time window is invalid", code="ORDER_WINDOW_INVALID")
     if (stopped_at - started_at).total_seconds() > safety.max_order_window_hours * 3600:
         raise HealthReportError("order time window is too large", code="ORDER_WINDOW_TOO_LARGE")
@@ -96,8 +122,8 @@ def build_minimal_health_report(
     return {
         "order_no": order_no,
         "order_window": {
-            "started_at": started_at.astimezone(UTC).isoformat(),
-            "stopped_at": stopped_at.astimezone(UTC).isoformat(),
+            "started_at": started_at.isoformat(),
+            "stopped_at": stopped_at.isoformat(),
         },
         "summary": summary,
         "indicators": [indicator],

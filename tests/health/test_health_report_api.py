@@ -4,14 +4,16 @@ import contextlib
 import json
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from aiops_diagnostics.common.config import Settings
-from aiops_diagnostics.data.sources import COMM_STREAM_CODES, COMM_SUMMARY_CODES, SourceError
+from aiops_diagnostics.data.sources import COMM_STREAM_CODES, COMM_SUMMARY_CODES, SourceError, _format_time
 from aiops_diagnostics.gateway.gateway_api import create_gateway_app
 from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
 from aiops_diagnostics.gateway.gateway_store import GatewayStore
@@ -298,8 +300,20 @@ def test_health_report_v3_post_execute_and_poll_end_to_end(tmp_path: Path) -> No
     assert seen_comm_code_sets == [COMM_SUMMARY_CODES, COMM_STREAM_CODES]
 
 
-def test_health_report_tsdata_fallback_missing_column_and_comm_table_absent(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2026-11-27 04:00:00", "2026-11-27 04:10:00"),
+        (datetime(2026, 11, 27, 4), datetime(2026, 11, 27, 4, 10)),
+        ("2026-11-26T20:00:00+00:00", "2026-11-26T20:10:00+00:00"),
+    ],
+    ids=["mysql-text", "mysql-datetime", "explicit-utc"],
+)
+def test_health_report_tsdata_fallback_missing_column_and_comm_table_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: datetime | str, end: datetime | str
+) -> None:
     """直连 TDengine 不可用时，通用 tsdata 回退支持缺列单次回退全列与 comm 缺表安全降级。"""
+    monkeypatch.setenv("AIOPS_MYSQL_TIMEZONE", "Asia/Shanghai")
     seen_requests: list[dict[str, object]] = []
 
     class _TsdataHandler(BaseHTTPRequestHandler):
@@ -358,8 +372,8 @@ def test_health_report_tsdata_fallback_missing_column_and_comm_table_absent(tmp_
                     "status": 1,
                     "device_code": "20260701000001",
                     "child_device_code": "20260701000001-1",
-                    "created_time": "2026-11-27 04:00:00",
-                    "stop_time": "2026-11-27 04:10:00",
+                    "created_time": start,
+                    "stop_time": end,
                     "stopped_reason_code": "0",
                     "stopped_reason_content": "正常停止",
                     "start_soc": 0,
@@ -369,9 +383,17 @@ def test_health_report_tsdata_fallback_missing_column_and_comm_table_absent(tmp_
             ]
 
         def get_gun_samples(self, device, start_time, end_time, tx_serial_no):
+            assert (_format_time(start_time), _format_time(end_time)) == (
+                "2026-11-27 04:00:00.000",
+                "2026-11-27 04:10:00.000",
+            )
             raise SourceError("TDengine 只读账号未配置")
 
         def get_pile_comm_frames(self, device, start_time, end_time, *, codes=()):
+            assert (_format_time(start_time), _format_time(end_time)) == (
+                "2026-11-27 04:00:00.000",
+                "2026-11-27 04:10:00.000",
+            )
             raise SourceError("TDengine 只读账号未配置")
 
     @contextlib.contextmanager
@@ -453,6 +475,13 @@ def test_health_report_tsdata_fallback_missing_column_and_comm_table_absent(tmp_
             "charging-gun_property",
             "charging-pile_comm",
         ]
+        assert {(req["start"], req["end"]) for req in seen_requests} == {
+            ("2026-11-27 04:00:00", "2026-11-27 04:10:00")
+        }
+        assert report["order_window"] == {
+            "started_at": "2026-11-26T20:00:00+00:00",
+            "stopped_at": "2026-11-26T20:10:00+00:00",
+        }
         assert "fields" in seen_requests[0]
         assert "fields" not in seen_requests[1]
     finally:
@@ -648,3 +677,196 @@ def test_health_report_tsdata_comm_frames_drive_full_v3_metrics(tmp_path: Path) 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_health_report_invalid_timezone_fails_closed_for_aware_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非法或空白时区遇到带偏移订单时间必须 fail closed，不得静默发 UTC 墙钟查库。"""
+    from datetime import UTC
+
+    from aiops_diagnostics.health.health_job_runner import _query_local_time, fetch_tsdata_gun_samples
+
+    aware = datetime(2026, 11, 26, 20, 0, 0, tzinfo=UTC)
+    for bad_tz in ("", "   ", "Unknown/Zone"):
+        with pytest.raises(SourceError):
+            _query_local_time(aware, bad_tz)
+        with pytest.raises(SourceError):
+            fetch_tsdata_gun_samples(
+                "http://127.0.0.1:9", "20260701000001-1", aware, aware, timezone_name=bad_tz
+            )
+
+    monkeypatch.setenv("AIOPS_MYSQL_TIMEZONE", "Unknown/Zone")
+    called: list[str] = []
+
+    class _GuardedSources:
+        def get_orders(self, order_no: str, tenant_id: str | None = None):
+            return [
+                {
+                    "order_no": order_no,
+                    "status": 1,
+                    "device_code": "20260701000001",
+                    "child_device_code": "20260701000001-1",
+                    "created_time": "2026-11-26T20:00:00+00:00",
+                    "stop_time": "2026-11-26T20:10:00+00:00",
+                    "stopped_reason_code": "0",
+                    "stopped_reason_content": "正常停止",
+                }
+            ]
+
+        def get_gun_samples(self, *args):
+            called.append("gun")
+            return []
+
+        def get_pile_comm_frames(self, *args, **kwargs):
+            called.append("comm")
+            return []
+
+    @contextlib.contextmanager
+    def _fake_scoped_sources(_settings, *, scope):
+        yield _GuardedSources()
+
+    fake_runtime_mod = SimpleNamespace(
+        resolve_query_scope=lambda ctx: object(),
+        scoped_live_sources=_fake_scoped_sources,
+    )
+    settings = GatewayServerSettings(
+        data_home=tmp_path,
+        database_file=tmp_path / "gateway.db",
+        server_config_file=tmp_path / "production.env",
+    )
+    settings.server_config_file.write_text("# test\n", encoding="utf-8")
+    store = GatewayStore(settings.database_file)
+
+    class _InlineRuntime:
+        def __init__(self) -> None:
+            self.store = store
+            self.gateway_settings = settings
+            self.diagnostic_settings = Settings.from_env()
+
+        def start_health_report(self, context: ScopeContext, order_no: str, *, language: str = "zh"):
+            job, created = self.store.create_or_reuse_health_job(
+                context.scope_fingerprint, order_no, RULE_VERSION, language=language
+            )
+            if created:
+                execute_health_report(self, job["job_id"], context, order_no, runtime_mod=fake_runtime_mod)
+            return self.store.get_health_job(job["job_id"], context.scope_fingerprint)
+
+        def get_health_report(self, context: ScopeContext, job_id: str):
+            return self.store.get_health_job(job_id, context.scope_fingerprint)
+
+        def shutdown(self) -> None:
+            pass
+
+    app = create_gateway_app(
+        settings=settings,
+        store=store,
+        runtime=_InlineRuntime(),  # type: ignore[arg-type]
+        caller_resolver=_Resolver(),
+        order_authorizer=_Orders(),
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/v1/health-report-jobs",
+            headers={"Authorization": "Bearer token"},
+            json={"order_no": "O-1"},
+        )
+        assert created.status_code == 202
+        polled = client.get(
+            f"/v1/health-report-jobs/{created.json()['job_id']}",
+            headers={"Authorization": "Bearer token"},
+        )
+    assert polled.status_code == 200
+    body = polled.json()
+    assert body["status"] == "completed"
+    assert called == []
+    assert body["report"]["source_summary"]["telemetry"] == "unavailable"
+    assert body["report"]["source_summary"]["protocol"] == "unavailable"
+
+
+def test_health_report_whitespace_mysql_timezone_defaults_to_shanghai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """空白 AIOPS_MYSQL_TIMEZONE 经 strip 后回落 Asia/Shanghai，不退化成无时区查询。"""
+    monkeypatch.setenv("AIOPS_MYSQL_TIMEZONE", "   ")
+    seen_td: list[tuple[str, str]] = []
+
+    class _Sources:
+        def get_orders(self, order_no: str, tenant_id: str | None = None):
+            return [
+                {
+                    "order_no": order_no,
+                    "status": 1,
+                    "device_code": "20260701000001",
+                    "child_device_code": "20260701000001-1",
+                    "created_time": "2026-11-27 04:00:00",
+                    "stop_time": "2026-11-27 04:10:00",
+                    "stopped_reason_code": "0",
+                    "stopped_reason_content": "正常停止",
+                }
+            ]
+
+        def get_gun_samples(self, device, start_time, end_time, tx_serial_no):
+            seen_td.append((_format_time(start_time), _format_time(end_time)))
+            return []
+
+    @contextlib.contextmanager
+    def _fake_scoped_sources(_settings, *, scope):
+        yield _Sources()
+
+    fake_runtime_mod = SimpleNamespace(
+        resolve_query_scope=lambda ctx: object(),
+        scoped_live_sources=_fake_scoped_sources,
+    )
+    settings = GatewayServerSettings(
+        data_home=tmp_path,
+        database_file=tmp_path / "gateway.db",
+        server_config_file=tmp_path / "production.env",
+    )
+    settings.server_config_file.write_text("# test\n", encoding="utf-8")
+    store = GatewayStore(settings.database_file)
+
+    class _InlineRuntime:
+        def __init__(self) -> None:
+            self.store = store
+            self.gateway_settings = settings
+            self.diagnostic_settings = Settings.from_env()
+
+        def start_health_report(self, context: ScopeContext, order_no: str, *, language: str = "zh"):
+            job, created = self.store.create_or_reuse_health_job(
+                context.scope_fingerprint, order_no, RULE_VERSION, language=language
+            )
+            if created:
+                execute_health_report(self, job["job_id"], context, order_no, runtime_mod=fake_runtime_mod)
+            return self.store.get_health_job(job["job_id"], context.scope_fingerprint)
+
+        def get_health_report(self, context: ScopeContext, job_id: str):
+            return self.store.get_health_job(job_id, context.scope_fingerprint)
+
+        def shutdown(self) -> None:
+            pass
+
+    app = create_gateway_app(
+        settings=settings,
+        store=store,
+        runtime=_InlineRuntime(),  # type: ignore[arg-type]
+        caller_resolver=_Resolver(),
+        order_authorizer=_Orders(),
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/v1/health-report-jobs",
+            headers={"Authorization": "Bearer token"},
+            json={"order_no": "O-1"},
+        )
+        assert created.status_code == 202
+        polled = client.get(
+            f"/v1/health-report-jobs/{created.json()['job_id']}",
+            headers={"Authorization": "Bearer token"},
+        )
+    assert polled.status_code == 200
+    assert seen_td == [("2026-11-27 04:00:00.000", "2026-11-27 04:10:00.000")]
+    assert polled.json()["report"]["order_window"] == {
+        "started_at": "2026-11-26T20:00:00+00:00",
+        "stopped_at": "2026-11-26T20:10:00+00:00",
+    }
