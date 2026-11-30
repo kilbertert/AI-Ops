@@ -10,11 +10,27 @@ from aiops_diagnostics.common.scalar_rules import format_stored_time
 from aiops_diagnostics.conversation.faq import PLATFORM_OPERATOR
 from aiops_diagnostics.gateway.dependencies import GatewayDeps, request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
-from aiops_diagnostics.gateway.schemas import HealthReportJobRequest, OperationsAnalysisRequest
+from aiops_diagnostics.gateway.schemas import (
+    HealthReportJobRequest,
+    OperationsAnalysisRequest,
+    PeriodicAvailabilityReportRequest,
+)
 from aiops_diagnostics.identity.scope_context import ScopeContext
 
 
 def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
+
+    def operator_caller(
+        identity: tuple[ScopeContext, Any] = Depends(deps.operator_diagnosis_identity),  # noqa: B008
+    ) -> ScopeContext:
+        caller, decision = identity
+        if str(decision.platform) != PLATFORM_OPERATOR:
+            raise StandardAPIError(
+                status.HTTP_403_FORBIDDEN,
+                "OPERATOR_ENTRY_REQUIRED",
+                "operator entry required",
+            )
+        return caller
 
     @app.post("/v1/health-report-jobs", status_code=status.HTTP_202_ACCEPTED)
     def create_health_report_job(
@@ -66,17 +82,10 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     @app.post("/v1/standard/analyses", status_code=status.HTTP_202_ACCEPTED)
     def create_operations_analysis(
         payload: OperationsAnalysisRequest,
-        identity: tuple[ScopeContext, Any] = Depends(deps.operator_diagnosis_identity),  # noqa: B008
+        caller: ScopeContext = Depends(operator_caller),  # noqa: B008
         language: str = Depends(request_language),  # noqa: B008
     ) -> dict[str, Any]:
         """管家端专用运维分析面：站点集合 + 时间窗 → 一张确定性报告卡。"""
-        caller, decision = identity
-        if str(decision.platform) != PLATFORM_OPERATOR:
-            raise StandardAPIError(
-                status.HTTP_403_FORBIDDEN,
-                "OPERATOR_ENTRY_REQUIRED",
-                "operator entry required",
-            )
         site_ids = tuple(payload.site_ids) if payload.site_ids is not None else None
         try:
             if payload.card == "failure_rate":
@@ -103,16 +112,9 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     @app.get("/v1/standard/analyses/{analysis_id}")
     def get_operations_analysis(
         analysis_id: str,
-        identity: tuple[ScopeContext, Any] = Depends(deps.operator_diagnosis_identity),  # noqa: B008
+        caller: ScopeContext = Depends(operator_caller),  # noqa: B008
         language: str = Depends(request_language),  # noqa: B008
     ) -> dict[str, Any]:
-        caller, decision = identity
-        if str(decision.platform) != PLATFORM_OPERATOR:
-            raise StandardAPIError(
-                status.HTTP_403_FORBIDDEN,
-                "OPERATOR_ENTRY_REQUIRED",
-                "operator entry required",
-            )
         try:
             job = context.runtime.get_operations_analysis(caller, analysis_id)
         except (ValueError, RuntimeError) as exc:
@@ -124,3 +126,36 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 "analysis not found",
             )
         return api._analysis_job_response(job, language)
+
+    @app.post("/v1/site-ops/availability-reports", status_code=status.HTTP_202_ACCEPTED)
+    def start_periodic_report(
+        payload: PeriodicAvailabilityReportRequest,
+        caller: ScopeContext = Depends(operator_caller),  # noqa: B008
+        language: str = Depends(request_language),  # noqa: B008
+    ) -> dict[str, Any]:
+        try:
+            job = context.runtime.start_periodic_availability_report(
+                caller,
+                period_type=payload.period_type,
+                site_ids=tuple(payload.site_ids) if payload.site_ids is not None else None,
+                window_start=payload.window_start,
+                window_end=payload.window_end,
+                language=language,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise api._runtime_unavailable("PERIODIC_REPORT_UNAVAILABLE", "report unavailable", exc) from exc
+        return api._periodic_report_response(job, language)
+
+    @app.get("/v1/site-ops/availability-reports/{report_id}")
+    def get_periodic_report(
+        report_id: str,
+        caller: ScopeContext = Depends(operator_caller),  # noqa: B008
+        language: str = Depends(request_language),  # noqa: B008
+    ) -> dict[str, Any]:
+        try:
+            job = context.runtime.get_periodic_availability_report(caller, report_id)
+        except (ValueError, RuntimeError) as exc:
+            raise api._runtime_unavailable("PERIODIC_REPORT_UNAVAILABLE", "report unavailable", exc) from exc
+        if job is None:
+            raise StandardAPIError(status.HTTP_404_NOT_FOUND, "PERIODIC_REPORT_NOT_FOUND", "report not found")
+        return api._periodic_report_response(job, language)

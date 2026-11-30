@@ -352,6 +352,13 @@ def _inject_runtime_hook(runtime: Any, method_name: str, dependency: Any) -> Non
         hook(dependency)
 
 
+def _periodic_report_response(job: dict[str, Any], language: str) -> dict[str, Any]:
+    body = _analysis_job_response(job, language)
+    body["report_id"] = body.pop("analysis_id")
+    body["period_type"] = body.pop("card")
+    return body
+
+
 def create_gateway_app(
     *,
     settings: GatewayServerSettings | None = None,

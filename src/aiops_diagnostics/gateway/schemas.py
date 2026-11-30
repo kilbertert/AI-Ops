@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -20,7 +21,7 @@ from pydantic import (
 
 from aiops_diagnostics.identity.order_identity import ORDER_ID_ATOM
 from aiops_diagnostics.operator import operator_tools
-from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
+from aiops_diagnostics.publication.agent_lifecycle import SAFE_ID, AgentConfig
 
 
 class ChargingStatusDelegationRequest(BaseModel):
@@ -177,6 +178,33 @@ class OperationsAnalysisRequest(BaseModel):
     site_ids: list[str] | None = Field(default=None, max_length=1000)
     window_start: datetime
     window_end: datetime
+
+
+class PeriodicAvailabilityReportRequest(BaseModel):
+    """运营枪口在指定周期的可用性；两端时间都必须包含时区。"""
+
+    model_config = ConfigDict(extra="forbid")
+    period_type: Literal["daily", "weekly", "monthly"]
+    window_start: AwareDatetime
+    window_end: AwareDatetime
+    site_ids: list[Annotated[str, Field(pattern=SAFE_ID.pattern)]] | None = Field(
+        default=None, max_length=1000
+    )
+
+    @field_validator("window_start", "window_end", mode="before")
+    @classmethod
+    def _require_offset_timestamp(cls, value: object) -> object:
+        if not isinstance(value, datetime) and not (
+            isinstance(value, str) and re.search(r"(?:[Zz]|[+-]\d{2}:?\d{2})$", value)
+        ):
+            raise ValueError("window bounds must include a timezone offset")
+        return value
+
+    @model_validator(mode="after")
+    def _check_window(self) -> PeriodicAvailabilityReportRequest:
+        if not timedelta(0) < self.window_end - self.window_start <= timedelta(days=93):
+            raise ValueError("report window must be positive and at most 93 days")
+        return self
 
 
 MANAGED_APP_ID_PATTERN = r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$"

@@ -6,10 +6,11 @@ import contextlib
 import logging
 import sys
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 
 from aiops_diagnostics.common.caller_location import CallerLocation
@@ -35,7 +36,11 @@ from aiops_diagnostics.execution import chat_data_grant, chat_execution
 from aiops_diagnostics.execution.agent_runs import AgentRunStore
 from aiops_diagnostics.gateway import chat_job_runner, gateway_schema, trial_job_runner
 from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
-from aiops_diagnostics.gateway.gateway_store import ACTIVE_DIAGNOSIS_STATUSES, GatewayStore
+from aiops_diagnostics.gateway.gateway_store import (
+    ACTIVE_DIAGNOSIS_STATUSES,
+    PERIODIC_REPORT_ID_PREFIX,
+    GatewayStore,
+)
 from aiops_diagnostics.gateway.metrics_store import MetricsStore
 from aiops_diagnostics.health import health_job_runner
 from aiops_diagnostics.health.health_report import HEALTH_RULE_VERSION
@@ -51,7 +56,7 @@ from aiops_diagnostics.knowledge.knowledge_retrieval import (
     MediaResponse,
 )
 from aiops_diagnostics.knowledge.tenant_scope import namespace_for
-from aiops_diagnostics.operator import ops_analysis_runner
+from aiops_diagnostics.operator import ops_analysis_runner, periodic_availability_runner
 from aiops_diagnostics.operator.ops_analysis import (
     OPERATIONS_CARD_FAILURE_RATE,
     OPERATIONS_CARDS,
@@ -59,6 +64,7 @@ from aiops_diagnostics.operator.ops_analysis import (
 from aiops_diagnostics.operator.ops_analysis import (
     RULE_VERSION as OPS_ANALYSIS_RULE_VERSION,
 )
+from aiops_diagnostics.operator.periodic_availability import RULE_VERSION as PERIODIC_RULE_VERSION
 from aiops_diagnostics.publication.agent_lifecycle import VIEW_ROLES, AgentStore
 
 _LOGGER = logging.getLogger("aiops.gateway_runtime")
@@ -256,6 +262,91 @@ class GatewayRuntime:
             context,
             order_no,
             runtime_mod=sys.modules[__name__],
+        )
+
+    def start_periodic_availability_report(
+        self,
+        context: ScopeContext,
+        *,
+        period_type: str,
+        site_ids: tuple[str, ...] | None,
+        window_start: datetime,
+        window_end: datetime,
+        language: str = DEFAULT_LANGUAGE,
+    ) -> dict[str, Any]:
+        job = self.store.create_analysis_job(
+            context.scope_fingerprint,
+            kind="periodic_availability",
+            card=period_type,
+            rule_version=PERIODIC_RULE_VERSION,
+            tenant_id=context.effective_tenant_id,
+            site_ids=site_ids,
+            window_start=format_stored_time(window_start),
+            window_end=format_stored_time(window_end),
+            language=language,
+        )
+        report_id = job["diagnosis_id"]
+        try:
+            future = self._executor.submit(
+                self._execute_periodic_report,
+                report_id,
+                context,
+                period_type,
+                site_ids,
+                window_start,
+                window_end,
+            )
+        except RuntimeError:
+            self._end_analysis_job(
+                report_id,
+                context.effective_tenant_id,
+                result=None,
+                error_code="PERIODIC_REPORT_FAILED",
+                started_ms=time.monotonic(),
+            )
+            raise
+        self._futures[report_id] = future
+        future.add_done_callback(lambda _: self._futures.pop(report_id, None))
+        return job
+
+    def _execute_periodic_report(
+        self,
+        report_id: str,
+        context: ScopeContext,
+        period_type: str,
+        site_ids: tuple[str, ...] | None,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> None:
+        started = time.monotonic()
+        try:
+            if not self.store.update_standard_diagnosis(report_id, status="running"):
+                return
+            result = periodic_availability_runner.compute_report(
+                self,
+                context,
+                period_type=period_type,
+                site_ids=site_ids,
+                window_start=window_start,
+                window_end=window_end,
+            )
+        except Exception as exc:
+            self._end_analysis_job(
+                report_id,
+                context.effective_tenant_id,
+                result=None,
+                error_code="PERIODIC_REPORT_FAILED",
+                error_message=type(exc).__name__,
+                started_ms=started,
+            )
+            return
+        self._end_analysis_job(report_id, context.effective_tenant_id, result=result, started_ms=started)
+
+    def get_periodic_availability_report(
+        self, context: ScopeContext, report_id: str
+    ) -> dict[str, Any] | None:
+        return self.store.get_async_job(
+            report_id, context.scope_fingerprint, allowed_prefixes=(PERIODIC_REPORT_ID_PREFIX,)
         )
 
     def start_operations_analysis(

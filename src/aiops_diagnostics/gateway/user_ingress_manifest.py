@@ -27,6 +27,7 @@ PLACEHOLDER_PATTERNS: dict[str, str] = {
     "conversation_id": r"conv_[0-9a-f]{32}",
     "job_id": r"hrj_[0-9a-f]{32}",
     "analysis_id": r"an_[0-9a-f]{32}",
+    "report_id": r"par_[0-9a-f]{32}",
     "signed_id": r"media_[A-Za-z0-9_-]{32}\.[0-9a-f]{24}",
     "order_no": ORDER_ID_ATOM,
 }
@@ -47,6 +48,7 @@ _PARAM_PREFIX_SLUG: dict[str, str] = {
     "/v1/orders/": "order",
     "/v1/health-report-jobs/": "hrj",
     "/v1/standard/analyses/": "analysis",
+    "/v1/site-ops/availability-reports/": "availability_report",
 }
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")

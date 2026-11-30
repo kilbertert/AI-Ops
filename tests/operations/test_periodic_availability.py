@@ -1,0 +1,155 @@
+"""周期报告的固定业务口径，以枪秒、笔数和事件簇交叉核对。"""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from aiops_diagnostics.operator.periodic_availability import build_report
+
+START = datetime(2026, 7, 1, tzinfo=UTC)
+END = START + timedelta(hours=1)
+DEVICE = {"device_id": "d", "device_code": "D", "site_id": "1", "site_name": "北站"}
+
+
+def fault(lo, hi, gun="a"):
+    return {
+        **DEVICE,
+        "child_device_id": gun,
+        "child_device_code": gun.upper(),
+        "error_code": "E",
+        "error_reason": "过温",
+        "firmware_version": "1.0",
+        "fault_time": START + timedelta(seconds=lo),
+        "recover_time": START + timedelta(seconds=hi) if hi is not None else None,
+    }
+
+
+def outage(lo, hi):
+    return {
+        **DEVICE,
+        "offline_time": START + timedelta(seconds=lo),
+        "recover_time": START + timedelta(seconds=hi) if hi is not None else None,
+    }
+
+
+def report(assets=(), orders=(), faults=(), offline=()):
+    return build_report(
+        assets=assets,
+        orders=orders,
+        faults=faults,
+        offline=offline,
+        window_start=START,
+        window_end=END,
+        period_type="daily",
+    )
+
+
+def test_clip_then_merge_per_operational_gun():
+    guns = [{**DEVICE, "child_device_id": g, "type": 1} for g in "ab"]
+    r = report(
+        assets=guns + [guns[0]],
+        faults=[
+            fault(-10, 300),
+            fault(100, 700),
+            fault(3450, 4000),
+            fault(800, 2200, "retired"),
+            fault(-100, -1),
+        ],
+        offline=[outage(-30, 600), outage(3200, None), outage(3700, None)],
+    )
+    # a = [0,700] + [3200,3600]；b = [0,600] + [3200,3600]。
+    assert r["total_operational_guns"] == 2
+    assert r["unavailable_gun_seconds"] == 2100
+    assert r["device_time_availability"] == 0.708333
+    assert r["sites"][0]["site_name"] == "北站"
+    assert r["sites"][0]["continuously_offline_devices"][0]["offline_seconds"] == 400
+
+
+def test_incident_fold_is_transitive_and_scoped_to_code_and_gun():
+    r = report(
+        faults=[
+            fault(600, None),
+            fault(0, 10),
+            fault(300, 310),
+            fault(901, 910),
+            fault(300, 301, "b"),
+            {**fault(300, 301), "error_code": "F"},
+            fault(-200, 1),
+        ]
+    )
+    clusters = r["sites"][0]["fault_clusters"]
+    assert [c["trigger_count"] for c in clusters] == [3, 1, 1, 1]
+    assert clusters[0] == {
+        **{k: v for k, v in fault(0, None).items() if k not in ("fault_time", "recover_time", "site_name")},
+        "trigger_count": 3,
+        "first_fault_time": START.isoformat(),
+        "last_fault_time": (START + timedelta(seconds=600)).isoformat(),
+        "all_recovered": False,
+    }
+    assert clusters[1]["all_recovered"] is True
+
+
+def test_open_inventory_uses_null_recovery_and_actual_duration_without_threshold():
+    r = report(
+        faults=[fault(-5, None), fault(3600, None), fault(3601, None), fault(150, 3700)],
+        offline=[
+            outage(-7200, None),
+            outage(-30, None),
+            {**outage(3599, None), "device_id": "new"},
+            outage(3601, None),
+        ],
+    )
+    station = r["sites"][0]
+    assert len(station["unrecovered_hardware_faults"]) == 2
+    assert [(x["device_id"], x["offline_seconds"]) for x in station["continuously_offline_devices"]] == [
+        ("d", 10800),
+        ("new", 1),
+    ]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "余额不足",
+        "用户手动停止",
+        "用户主动停止",
+        "APP 远程停止",
+        "充满自停",
+        "充满自动停止",
+        "正常停止",
+        "正常结束",
+        "拔枪停止",
+        "达到设定",
+    ],
+)
+def test_noise_funnel_types_and_station_ranking(reason):
+    r = report(
+        assets=[{**DEVICE, "type": 1, "child_device_id": "a"}, {**DEVICE, "type": 2, "child_device_id": "b"}],
+        orders=[
+            {**DEVICE, "status": 2, "type": 0, "stopped_reason_content": "记录：" + reason},
+            {**DEVICE, "status": 3, "type": 0, "balance_insufficient_stop": 1},
+            {**DEVICE, "status": 1, "type": 1},
+            {"site_id": "2", "status": 5, "type": 1, "order_count": 2},
+        ],
+    )
+    assert r["total_valid_orders"] == 5
+    assert r["effective_abnormal_orders"] == 2
+    assert r["true_fault_free_order_rate"] == 0.6
+    assert r["noise_funnel"] == {
+        "status_breakdown": {"2": 1, "3": 1, "5": 2},
+        "raw_abnormal_orders": 4,
+        "stripped_business_stops": 2,
+    }
+    assert [s["site_id"] for s in r["sites"]] == ["2", "1"]
+    assert r["sites"][0]["device_time_availability"] is None
+    assert r["sites"][1]["orders_by_vehicle_type"] == {"four_wheel": 2, "two_wheel": 1}
+    assert r["sites"][1]["guns_by_vehicle_type"] == {"four_wheel": 1, "two_wheel": 1}
+
+
+def test_empty_denominators_are_unknown():
+    r = report()
+    assert r["reason_code"] == "NO_OPERATIONAL_GUNS"
+    assert r["device_time_availability"] is None
+    assert r["true_fault_free_order_rate"] is None
+    assert r["phase"] == "phase1a_deterministic_baseline"
+    assert r["ai_diagnosis_status"] == "pending_phase1b"

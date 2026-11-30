@@ -224,6 +224,7 @@ class GatewayStore:
         language: str = "zh",
         tenant_id: str | None = None,
         card: str = "failure_rate",
+        kind: str = "analysis",
     ) -> dict[str, Any]:
         """Create an operations-analysis job (#697/#698) on the diagnosis job table.
 
@@ -248,9 +249,11 @@ class GatewayStore:
         # ``None`` means "the caller's whole resolved site set" — the same
         # convention ``QueryScope.site_ids`` uses — and the caller's live scope
         # is only known in the worker, so the row stores NULL and the worker
-        # narrows it. An *explicit* empty tuple is a different thing: a request
-        # for nothing, refused rather than silently widened into a full scan.
-        if site_ids is not None and not site_ids:
+        # narrows it. Legacy analysis rejects an empty tuple; a periodic report
+        # persists it unchanged and returns SCOPE_EMPTY without reading MySQL.
+        if kind not in {"analysis", "periodic_availability"}:
+            raise ValueError("invalid analysis job kind")
+        if kind == "analysis" and site_ids is not None and not site_ids:
             raise ValueError("analysis requires at least one site")
         if site_ids is not None and len(site_ids) > MAX_SCOPE_IDS:
             raise ValueError(f"analysis job site count exceeds {MAX_SCOPE_IDS}")
@@ -265,7 +268,8 @@ class GatewayStore:
         card = _scope(card, "card")
         language = _language(language)
         now = now_utc()
-        analysis_id = ANALYSIS_ID_PREFIX + uuid.uuid4().hex
+        prefix = PERIODIC_REPORT_ID_PREFIX if kind == "periodic_availability" else ANALYSIS_ID_PREFIX
+        analysis_id = prefix + uuid.uuid4().hex
         with self._connection(write=True) as connection:
             self._expire_diagnoses(connection, now)
             connection.execute(
@@ -274,7 +278,7 @@ class GatewayStore:
                     diagnosis_id, scope_fingerprint, order_no, question, indicator_code, language,
                     internal_run_id, status, created_at, updated_at, deadline_at,
                     kind, site_ids_json, window_start, window_end, rule_version, card, tenant_id
-                ) VALUES (?, ?, '', '', NULL, ?, NULL, 'queued', ?, ?, ?, 'analysis', ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, '', '', NULL, ?, NULL, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     analysis_id,
@@ -283,6 +287,7 @@ class GatewayStore:
                     format_stored_time(now),
                     format_stored_time(now),
                     format_stored_time(now + DIAGNOSIS_DEADLINE),
+                    kind,
                     json.dumps(list(clean_sites), ensure_ascii=False) if clean_sites is not None else None,
                     format_stored_time(start),
                     format_stored_time(end),
@@ -1273,6 +1278,7 @@ def _order_no(value: str, name: str) -> str:
 
 #: 运维分析作业的 id 前缀（#697）。与 ``dx_`` 并列在诊断作业表上，靠它区分种类。
 ANALYSIS_ID_PREFIX = "an_"
+PERIODIC_REPORT_ID_PREFIX = "par_"
 #: 试运行作业的 id 前缀（#781）。与 ``an_`` / ``dx_`` 一样带前缀，是为了让
 #: ``get_async_job`` / ``get_studio_trial_job`` 能在不查库的前提下把明显不是本表的 id 判掉。
 TRIAL_ID_PREFIX = "tr_"

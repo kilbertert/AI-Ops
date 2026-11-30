@@ -1,0 +1,116 @@
+"""周期可用报告的数据边界：调用方只能收窄冻结站点范围。"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from aiops_diagnostics.data.sources import MySQLSource, SourceError, _placeholders
+from aiops_diagnostics.identity.query_scope import QueryScope
+
+REPORT_ROWS = 100_000
+EVIDENCE_ROWS = 50
+TEXT_CHARS = 512
+OPERATING_DEVICE = "m.operation_type = 1 AND m.enable_status = 1"
+SITE_JOIN = " LEFT JOIN ch_site s ON s.tenant_id=m.tenant_id AND s.id=m.site_id "
+
+
+@contextmanager
+def scoped_read(source: MySQLSource, site_ids=None) -> Iterator:
+    scope = source.scope
+    if not isinstance(scope, QueryScope) or not scope.tenant_id.strip():
+        raise SourceError("周期报告需要明确的租户与站点权限")
+    sites = source._bounded_sites(site_ids)
+    if scope.user_id is not None or sites == ():
+        yield None
+        return
+    where = "m.tenant_id = %s"
+    params = [scope.tenant_id]
+    if sites is not None:
+        where += f" AND m.site_id IN ({_placeholders(len(sites))})"
+        params.extend(sites)
+    with source._cursor(consistent_snapshot=True) as cur:
+        yield cur, where, params
+
+
+def db_zone(source):
+    if not source.settings.mysql.timezone:
+        raise SourceError("周期报告需要明确 MySQL 业务时区")
+    return ZoneInfo(source.settings.mysql.timezone)
+
+
+def db_time(value: datetime, zone):
+    if value.utcoffset() is None:
+        raise ValueError("时间必须包含时区")
+    return value.astimezone(zone).replace(tzinfo=None)
+
+
+def read_baseline(source, site_ids, window_start, window_end):
+    """在同一快照读取分母和事实。超限失败而不返回部分 KPI。"""
+    result = {key: [] for key in ("assets", "orders", "faults", "offline")}
+    with scoped_read(source, site_ids) as read:
+        if read is None:
+            return result
+        cur, where, params = read
+        zone = db_zone(source)
+        start, end = db_time(window_start, zone), db_time(window_end, zone)
+        sites = source._bounded_sites(site_ids)
+        allowed = None if sites is None else set(sites)
+        for key, relation, columns, cond, bounds in (
+            (
+                "assets",
+                "iot_charging_device m JOIN iot_charging_child_device c ON c.parent_device_id=m.id "
+                "LEFT JOIN ch_device_type t ON t.id=m.device_type_id AND t.tenant_id=m.tenant_id "
+                "AND t.operation_type = 1",
+                "c.id AS child_device_id,c.device_code AS child_device_code,c.tenant_id AS child_tenant_id,"
+                "m.id AS device_id,m.device_code,m.device_type_id,m.protocol,m.brand,m.spec,"
+                "m.fireware_version AS firmware_version,t.type",
+                OPERATING_DEVICE + " AND c.enable_status = 1 AND c.tenant_id = %s",
+                [source.scope.tenant_id],
+            ),
+            (
+                "orders",
+                "ch_order_info m",
+                "m.status,m.type,m.balance_insufficient_stop,m.stopped_reason_content",
+                "m.is_test = 0 AND m.created_time >= %s AND m.created_time < %s",
+                [start, end],
+            ),
+            (
+                "faults",
+                "iot_device_failure_records m",
+                "m.device_id,m.device_code,m.child_device_id,m.child_device_code,m.error_code,"
+                "m.error_reason,m.firmware_version,m.fault_time,m.recover_time",
+                "m.operation_type = 1 AND m.fault_time <= %s "
+                "AND (m.recover_time IS NULL OR m.recover_time > %s)",
+                [end, start],
+            ),
+            (
+                "offline",
+                "iot_device_offline_monitor m",
+                "m.device_id,m.device_code,m.offline_time,m.recover_time",
+                "m.operation_type = 1 AND m.offline_time <= %s "
+                "AND (m.recover_time IS NULL OR m.recover_time > %s)",
+                [end, start],
+            ),
+        ):
+            cur.execute(
+                f"SELECT m.tenant_id,m.site_id,s.name AS site_name,{columns} FROM {relation} "
+                + SITE_JOIN
+                + f" WHERE {where} AND {cond} LIMIT %s",
+                [*params, *bounds, REPORT_ROWS + 1],
+            )
+            rows = cur.fetchall()
+            if len(rows) > REPORT_ROWS:
+                raise SourceError("周期报告超过单次上限，请缩小时间窗或站点范围")
+            for row in rows:
+                if (
+                    str(row["tenant_id"]) != source.scope.tenant_id
+                    or (key == "assets" and str(row["child_tenant_id"]) != source.scope.tenant_id)
+                    or (allowed is not None and str(row["site_id"]) not in allowed)
+                ):
+                    raise SourceError("周期报告数据超出授权范围", code="mysql.scope_mismatch")
+                for field in ("fault_time", "offline_time", "recover_time"):
+                    if isinstance(row.get(field), datetime) and row[field].tzinfo is None:
+                        row[field] = row[field].replace(tzinfo=zone)
+            result[key] = list(rows)
+    return result

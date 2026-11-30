@@ -72,11 +72,19 @@ OPERATIONS = {
     ("get", "/v1/sites"): ("站点", "查询本人订单关联站点，或按定位查询附近站点", "Sites"),
     ("post", "/v1/health-report-jobs"): ("健康报告", "创建充电健康报告", "Health"),
     ("get", "/v1/health-report-jobs/{job_id}"): ("健康报告", "查询健康报告", "Health"),
+    ("post", "/v1/site-ops/availability-reports"): ("管家分析", "创建周期可用报告", "PeriodicReport"),
+    ("get", "/v1/site-ops/availability-reports/{report_id}"): (
+        "管家分析",
+        "查询周期可用报告",
+        "PeriodicReport",
+    ),
     ("post", "/v1/standard/analyses"): ("管家分析", "创建站点时间窗分析", "Analysis"),
     ("get", "/v1/standard/analyses/{analysis_id}"): ("管家分析", "查询站点分析报告", "Analysis"),
 }
 
 OPERATOR_ONLY_PATHS = {
+    "/v1/site-ops/availability-reports",
+    "/v1/site-ops/availability-reports/{report_id}",
     "/v1/assistant/agents",
     "/v1/assistant/files",
     "/v1/assistant/files/{file_id}",
@@ -90,7 +98,7 @@ DESCRIPTION = """用户接口测试规范。C端：third-session + X-Business-En
 管家：公司个人Bearer + X-Business-Entry: operator，不发送third-session。身份不得混用。
 凭据由正常公司登录取得，服务密钥与代理来源头不属于客户端参数。
 当前服务器是现役入口：提交问答可能读取业务数据、消耗模型额度；使用授权测试账号和少量请求。
-202仅表示受理。按type选qa_id/diagnosis_id/analysis_id，按retry_after_ms轮询对应GET；
+202仅表示受理。按type选qa_id/diagnosis_id/analysis_id/report_id，按retry_after_ms轮询对应GET；
 终态或HTTP错误即停止，POST超时不要盲目重发。HTTP 200并不代表业务结论正确。
 本规范只公开用户接口；内部回调和管理接口不在本清单中。
 """
@@ -241,6 +249,19 @@ def _schemas() -> dict[str, Any]:
             reference_id=string,
         ),
         "Analysis": analysis,
+        "PeriodicReport": {
+            **_object(
+                **job,
+                report_id=string,
+                period_type={"enum": ["daily", "weekly", "monthly"]},
+                kind={"const": "periodic_availability"},
+                site_ids={"type": ["array", "null"], "items": string},
+                window_start={"type": "string", "format": "date-time"},
+                window_end={"type": "string", "format": "date-time"},
+                rule_version=string,
+            ),
+            "required": ["report_id", "period_type", "status", "result"],
+        },
         "Health": _object(
             **{k: v for k, v in job.items() if k not in {"result", "rule_version", "language"}},
             job_id=string,
@@ -458,7 +479,7 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
             if method == "post" and path == "/v1/assistant/files":
                 code = "201"
             elif method == "post" and (
-                (name in {"Health", "Analysis"} and not path.endswith("/cancel"))
+                (name in {"Health", "Analysis", "PeriodicReport"} and not path.endswith("/cancel"))
                 or path.endswith("/regenerate")
             ):
                 code = "202"
@@ -467,7 +488,7 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
             responses[code] = _response(
                 name,
                 "读取status判断是否终态；completed/inconclusive后核正文"
-                if name in {"QA", "Health", "Analysis"}
+                if name in {"QA", "Health", "Analysis", "PeriodicReport"}
                 else "成功响应",
             )
         operation["responses"] = responses

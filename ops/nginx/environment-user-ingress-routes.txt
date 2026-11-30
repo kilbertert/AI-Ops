@@ -34,6 +34,8 @@ GET    /v1/orders/{order_no}/access
 GET    /v1/sites
 POST   /v1/health-report-jobs
 GET    /v1/health-report-jobs/{job_id}
+POST   /v1/site-ops/availability-reports
+GET    /v1/site-ops/availability-reports/{report_id}
 POST   /v1/standard/analyses
 GET    /v1/standard/analyses/{analysis_id}
 POST   /v1/conversations
