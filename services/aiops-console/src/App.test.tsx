@@ -741,6 +741,10 @@ describe('AI-Ops Standalone Console', () => {
           return new Response(JSON.stringify(overview), { status: 200 })
         }
         if (body.wizard_action === action) {
+          return new Response(JSON.stringify({ ...failedResponse, state: 'queued', steps: [] }), { status: 200 })
+        }
+        if (body.wizard_action === 'infra_status') {
+          expect(body.wizard_payload).toEqual({ environment: 'jiejia', action, job_id: failedResponse.job_id })
           return new Response(JSON.stringify(failedResponse), { status: 200 })
         }
       }
@@ -756,10 +760,53 @@ describe('AI-Ops Standalone Console', () => {
     fireEvent.click(screen.getByRole('button', {
       name: isUpgrade ? '确认执行升级' : '确认执行回滚',
     }))
-    expect(await screen.findByText(message)).toBeTruthy()
+    expect(await screen.findByText(message, undefined, { timeout: 4000 })).toBeTruthy()
     expect(actions.filter(candidate => candidate === action)).toHaveLength(1)
+    expect(actions.filter(candidate => candidate === 'infra_status')).toHaveLength(1)
     expect(actions).not.toContain('release_probe')
     expect(screen.queryByText(/升级完成：|已安全回滚至上一版本/)).toBeNull()
+  })
+
+  it.each([false, true])('restores release caution on return unless a later probe passed: %s', async (probed) => {
+    const partialRollback = {
+      job_id: 'wizjob_000000000000000000000098',
+      action: 'environment_rollback',
+      environment: 'jiejia',
+      state: 'failed',
+      passed: false,
+      failed_step: 'public_smoke',
+      updated_at: 1795835725,
+      steps: [{ step: 'switch_and_verify', state: 'passed' }],
+    }
+    const newerProbe = {
+      job_id: 'wizjob_000000000000000000000099',
+      action: 'release_probe',
+      environment: 'jiejia',
+      state: probed ? 'completed' : 'failed',
+      passed: probed,
+      updated_at: 1795835726,
+      current_version: '1.43.23+c4dfba594c69',
+    }
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+      if (body.action === 'environment-drafts') {
+        return new Response(JSON.stringify(mockCatalogue), { status: 200 })
+      }
+      if (body.action === 'environment-wizard' && body.wizard_action === 'release_overview') {
+        return new Response(JSON.stringify({ ...mockReleases, history: [newerProbe, partialRollback] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ tasks: [], sources: [], plans: [] }), { status: 200 })
+    }))
+    window.history.pushState(null, '', '/aiops/environments')
+    render(<App />)
+    fireEvent.click(await screen.findByText('版本与发版'))
+    expect((await screen.findAllByText(mockReleases.current_version)).length).toBeGreaterThan(0)
+    const hint = /目标机已切换至回滚版本，但回滚尚未确认.*刷新实时版本/
+    if (probed) {
+      expect(screen.queryByText(hint)).toBeNull()
+    } else {
+      expect(await screen.findByText(hint)).toBeTruthy()
+    }
   })
 
   it('renders structured changelog, compact rollback trigger, and live-synchronized probe/change history', async () => {
