@@ -215,8 +215,9 @@ export async function logoutConsole(): Promise<void> {
     throw e
   }
   if (!response.ok) {
+    let fallback: Response
     try {
-      await fetch('/__aiops/login/logout', {
+      fallback = await fetch('/__aiops/login/logout', {
         method: 'POST',
         credentials: 'same-origin',
       })
@@ -224,6 +225,7 @@ export async function logoutConsole(): Promise<void> {
       if (e instanceof TypeError) throw new Error('无法连接登录服务，请检查网络后重试')
       throw e
     }
+    if (!fallback.ok) throw new Error('退出登录失败，请稍后重试')
   }
   if (typeof window !== 'undefined') {
     window.location.assign('/signin')

@@ -243,20 +243,69 @@ it('blocks unregistered cpms-node copy and links to /aiops/studio root without s
   await waitFor(() => expect(replace).toHaveBeenCalledWith('/aiops/studio'))
 })
 
-it('fails closed on /app/<id>/configuration when studio-apps verification fails', async () => {
+it('fails closed on /app/<id>/configuration when studio-apps verification fails and retries on next mount', async () => {
   visit('https://console.example/app/unknown/configuration')
+  let attempts = 0
   vi.stubGlobal(
     'fetch',
-    vi.fn(async () => Response.json({ reason: '网关暂时不可达' }, { status: 503 })),
+    vi.fn(async (_url, init) => {
+      const { action } = JSON.parse(init.body)
+      if (action === 'studio-apps') {
+        attempts += 1
+        if (attempts === 1) return Response.json({ reason: '网关暂时不可达' }, { status: 503 })
+        return Response.json({ platform_account: false, apps: [] })
+      }
+      return Response.json({}, { status: 403 })
+    }),
   )
   const props = {
-    contextValue: { appId: 'unknown-app' },
+    appPublisherProps: { debugWithMultipleModel: false },
+    contextValue: { appId: 'unknown-app', mode: 'chat' },
+    featuresData: {},
+    isMobile: false,
     modelConfig: { agentConfig: { tools: [] } },
-  } as ConfigurationViewModel
-  render(<ConfigurationView {...props} />)
+    showLoading: false,
+  } as unknown as ConfigurationViewModel
+  const first = render(<ConfigurationView {...props} />)
   const alert = await screen.findByRole('alert')
   expect(alert).toHaveTextContent(/无法核验应用归属/)
   expect(screen.queryByText(/^原生(发布|配置|调试)$/)).not.toBeInTheDocument()
+  first.unmount()
+
+  // 服务恢复后重新挂载应重新探测，不再卡死在旧失败缓存
+  render(<ConfigurationView {...props} />)
+  expect(await screen.findByText('原生配置')).toBeInTheDocument()
+  expect(attempts).toBe(2)
+})
+
+it('retains native editor for ordinary apps under SETUP_DISABLED while still blocking cpms-node and raw list', async () => {
+  visit('https://console.example/app/plain/configuration')
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => Response.json({ error: { code: 'SETUP_DISABLED' } }, { status: 403 })),
+  )
+  const plainProps = {
+    appPublisherProps: { debugWithMultipleModel: false },
+    contextValue: { appId: 'plain-app', mode: 'chat' },
+    featuresData: {},
+    isMobile: false,
+    modelConfig: { agentConfig: { tools: [] } },
+    showLoading: false,
+  } as unknown as ConfigurationViewModel
+  const first = render(<ConfigurationView {...plainProps} />)
+  expect(await screen.findByText('原生配置')).toBeInTheDocument()
+  first.unmount()
+
+  const cpmsProps = {
+    ...plainProps,
+    contextValue: { appId: 'cpms-app', mode: 'agent-chat' },
+    modelConfig: { agentConfig: { tools: [{ provider_name: 'cpms-node' }] } },
+  } as unknown as ConfigurationViewModel
+  render(<ConfigurationView {...cpmsProps} />)
+  expect(await screen.findByRole('link', { name: '前往智能体工作台查看生效管家' })).toHaveAttribute(
+    'href',
+    '/aiops/studio',
+  )
 })
 
 it('exempts 127.0.0.1:10009 emergency loopback from operator configuration blocker', async () => {

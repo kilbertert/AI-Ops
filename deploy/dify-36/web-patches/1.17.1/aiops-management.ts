@@ -283,7 +283,19 @@ export async function manage(
   }
   const body = await response.json().catch(() => null)
   if (!response.ok || (expectedStatus !== undefined && response.status !== expectedStatus)) {
-    throw new Error(failureText(body, `管理操作未完成（${response.status}），请稍后重试`))
+    const err = new Error(
+      failureText(body, `管理操作未完成（${response.status}），请稍后重试`),
+    ) as Error & { code?: string }
+    const code =
+      body && typeof body === 'object'
+        ? String(
+            (body as { error?: { code?: unknown }; error_code?: unknown }).error?.code ??
+              (body as { error_code?: unknown }).error_code ??
+              '',
+          )
+        : ''
+    if (code) err.code = code
+    throw err
   }
   // 2xx 但响应体不是 JSON：桥/代理层故障，不是业务答复。原来的 `Unexpected token`
   // 原文直接上屏，现在说人话。
@@ -343,6 +355,20 @@ async function probeStudioAccess(): Promise<StudioAccessResult> {
       studioReady: true,
     }
   } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : ''
+    if (code === 'SETUP_DISABLED') {
+      return {
+        isPlatformSuperAdmin: false,
+        operatorAppIds: [],
+        studioError: '',
+        studioReady: true,
+      }
+    }
+    // 瞬时验证失败不永久缓存在模块级，后续客户端路由切页可自动重新探测。
+    studioAccessRequest = undefined
     return {
       isPlatformSuperAdmin: false,
       operatorAppIds: [],

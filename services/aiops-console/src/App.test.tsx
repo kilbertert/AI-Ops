@@ -1099,4 +1099,25 @@ describe('AI-Ops Standalone Console', () => {
       expect(calledUrls).not.toContain('/__aiops/login/logout')
     }
   })
+
+  it('surfaces an error and stays on page when both logout endpoints fail', async () => {
+    window.history.pushState(null, '', '/aiops/studio')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/console/api/logout') return Response.json({ result: 'error' }, { status: 502 })
+        if (url === '/__aiops/login/logout') return Response.json({ ok: false }, { status: 503 })
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.action === 'environments') return Response.json({ reason: '无权' }, { status: 403 })
+        return Response.json({ apps: [], platform_account: false })
+      }),
+    )
+    render(<App />)
+    await screen.findByText('当前登录环境暂无获授权的受管智能体')
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }))
+    expect((await screen.findByRole('alert')).textContent).toContain('退出登录失败，请稍后重试')
+    expect(assign).not.toHaveBeenCalled()
+  })
 })
