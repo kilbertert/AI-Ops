@@ -15,6 +15,18 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.48.0] - 2026-11-30
+
+### Added
+- **发布界面双端补齐快捷指令管理与远端客户节点单点同步（ADR-0394，#1901）**：在统一工作台 `aiops-console` Studio（管家「快捷指令」Tab 与客户端知识库授权下方）及 Dify Web「受管发布」抽屉双端支持编辑 3 类行为（选择订单 `requires_order`、站内导航 `jump_path`、预设提示词 `question_templates`）、全 11 语国际化文案与草稿/发布/退回草稿确认/停用/恢复启用/删除全生命周期；本机直调 `ShortcutManager`，远端独立客户节点沿用 ADR-0380 钉扎 SSH 容器内 `app-shortcuts` 单点写入，旧版客户节点 Fail-Closed 提示升级且严禁回退写控制面数据库；保持 Schema v4 零迁移与客户端 `GET /v1/shortcuts` / `GET /v1/banner` 零破坏。
+- **充电桩场地运维周期可用报告 Phase-1a（ADR-0395，#1900）**：新增管家端异步启动与轮询接口 `POST /v1/site-ops/availability-reports`、`GET /v1/site-ops/availability-reports/{report_id}`（复用 Schema v4 `async_jobs`、零迁移，同步 `user_ingress_manifest` 与 Nginx 用户入口白名单），提供单一 `REPEATABLE READ` 事务下的运营枪秒可用率、`status IN (2, 3, 5)` 异常订单去噪漏斗、300 秒故障抖动聚簇与未恢复/持续离线资产清单，以及 5 个只读原子取证工具（结构化 JSON 截断前递归脱敏）；AI 研判显式保持 `pending_phase1b` 关闭边界。
+- **C 端经纬度就近场站与站场客服聚合（ADR-0393，#1893/#1897）**：接入 `longitude` / `latitude` 请求头三态 fail-closed 解析，提供 `GET /v1/sites?scope=nearby` 及球面半径严格边界过滤与客服聚合。
+- **客户数据只读批量测试集执行器（#1899）**：新增 `tools/verification/batch_customer_eval.py`，支持非测试异常订单（`status IN (2, 3, 5)`）与按场站批量评估，默认 SHA-256 订单脱敏、防 3xx 重定向泄露 Bearer 凭据并强制 `https://`（或回环）传输。
+
+### Fixed
+- **修复电池健康报告将 MySQL 朴素本地订单时间误判为 UTC 后二次偏移导致时序窗口错位的缺陷（#1898）**：`health_report.py` 与 `health_job_runner.py` 按配置的 `AIOPS_MYSQL_TIMEZONE` 严格解析朴素时间（DST 异常 Fail-Closed），避免 `tsdata` 查询落入充电结束后的空闲窗口返回零功率/空温度曲线。
+- **优化平台超管运行日志租户归属展示（#1895）**：在 `/aiops/studio` 平台超管视角显式标注所属租户与环境，并优化表格列宽与 UTC 时间格式。
+
 ## [1.47.1] - 2026-11-30
 
 ### Fixed
