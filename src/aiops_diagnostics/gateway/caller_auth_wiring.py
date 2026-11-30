@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from fastapi import status
 
 from aiops_diagnostics.common.config import Settings
@@ -31,7 +33,7 @@ from aiops_diagnostics.identity.company_token_auth import (
     CompanyTokenSettings,
     PermissionSource,
 )
-from aiops_diagnostics.identity.query_scope import ShopDirectory, UpmsShopDirectory
+from aiops_diagnostics.identity.query_scope import QueryScope, ShopDirectory, UpmsShopDirectory
 from aiops_diagnostics.identity.scope_context import ScopeContext
 from aiops_diagnostics.identity.third_session_auth import (
     BSubjectDirectory,
@@ -50,6 +52,13 @@ _PLATFORM_ERROR_STATUS = {
     PLATFORM_FORBIDDEN: status.HTTP_403_FORBIDDEN,
     PLATFORM_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE,
 }
+
+
+def extract_bearer_token(authorization: str | None) -> str:
+    """提取 ``Authorization: Bearer <token>`` 中的原始令牌，不做静默 strip。"""
+    if not authorization or not authorization.startswith("Bearer "):
+        return ""
+    return authorization.removeprefix("Bearer ")
 
 
 def _inside_credential(runtime: Settings) -> str:
@@ -77,7 +86,7 @@ def _shop_directory(runtime: Settings) -> ShopDirectory | None:
     """令牌不带 ``shop_ids`` 时的店铺归属来源（公司权威端点）。
 
     与 C→B 映射、运营商站点范围共用**同一套配置前提**（UPMS 地址 + 服务侧内部凭据）：
-    未配置时返回 ``None``，此时令牌缺 ``shop_ids`` 一律拒绝（拿不到归属就是拿不到范围）。
+    未配置时返回 ``None``，公司令牌解析器可改用调用者自己的 Bearer 查询。
     """
     credential = _inside_credential(runtime)
     if not runtime.upms.base_url or not credential:
@@ -97,6 +106,18 @@ def _operator_site_scope(runtime: Settings) -> OperatorSiteScope | None:
     if not runtime.upms.base_url or not credential:
         return None
     return UpmsOperatorSiteScope(runtime, credential)
+
+
+def _token_operator_site_scope(runtime: Settings) -> Callable[[str, str, str], QueryScope] | None:
+    if not all(
+        (value or "").strip() for value in (runtime.upms.base_url, runtime.mysql.user, runtime.mysql.password)
+    ):
+        return None
+
+    def site_scope(token: str, b_user_id: str, tenant_id: str) -> QueryScope:
+        return UpmsOperatorSiteScope(runtime, token).site_scope_by_b_user_id(b_user_id, tenant_id)
+
+    return site_scope
 
 
 def _permission_source(runtime: Settings) -> PermissionSource | None:
@@ -150,6 +171,7 @@ def _fallback_caller_resolver(settings: GatewayServerSettings) -> CallerContextR
     if settings.third_session_service_token:
         try:
             runtime = Settings.from_config(settings.server_config_file)
+            directory = _operator_site_scope(runtime)
             resolver: CallerContextResolver = RedisThirdSessionResolver(
                 ThirdSessionSettings(
                     host=runtime.redis.host,
@@ -161,19 +183,19 @@ def _fallback_caller_resolver(settings: GatewayServerSettings) -> CallerContextR
                     key_prefix=settings.third_session_key_prefix,
                 ),
                 b_subject_directory=_b_subject_directory(runtime),
-                operator_scope=_operator_site_scope(runtime),
+                operator_scope=directory,
             )
         except (ValueError, OSError):
             return DisabledCallerResolver()
         if settings.environment_registry_file and (runtime.upms.base_url or "").strip():
             # 与 ``OperatorCpms.refresh_scope`` 同一个实时站点目录：首次鉴权就把
             # UPMS 的混合断言规范化到站点集合，初/复核/回读比较同一口径的范围指纹；
-            # 服务侧内部凭据未配时注入 None——分派原样透传，复核按既有 fail closed。
-            directory = _operator_site_scope(runtime)
+            # 没有服务侧凭据且充电库可配时，改用本次请求的个人 Bearer。
             resolver = EntryCallerResolver(
                 UpmsCallerResolver(runtime),
                 resolver,
                 site_scope=None if directory is None else directory.site_scope_by_b_user_id,
+                token_site_scope=_token_operator_site_scope(runtime) if directory is None else None,
             )
         return resolver
     # #444 起，公司令牌路径**不再出现在这条链里**：它由上面的来源密钥门分派，只有密钥验过的

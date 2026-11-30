@@ -26,6 +26,7 @@ from aiops_diagnostics.conversation.clarification import (
 from aiops_diagnostics.data.sources import SourceError
 from aiops_diagnostics.execution import chat_execution, node_publication
 from aiops_diagnostics.gateway import request_observation
+from aiops_diagnostics.gateway.caller_auth_wiring import extract_bearer_token
 from aiops_diagnostics.gateway.dependencies import (
     STANDARD_DIAGNOSIS_SCOPE,
     GatewayDeps,
@@ -144,6 +145,7 @@ def _try_operator_cpms_route(
             raise operator_cpms.OperatorRefused("OPERATOR_TARGET_MISSING")
     authorization = request.headers.get("Authorization")
     source = request.headers.get(SOURCE_KEY_HEADER)
+    bearer = extract_bearer_token(authorization)
 
     def authenticated_operator_task():
         authenticated = api._authenticate_caller(
@@ -154,7 +156,7 @@ def _try_operator_cpms_route(
             platform_entry="operator",
             source_key=source,
         )
-        return context.operator_cpms.refresh_scope(authenticated, allow_empty=not order)
+        return context.operator_cpms.refresh_scope(authenticated, allow_empty=not order, bearer=bearer)
 
     resolved_attachments = list(attachments or [])
     attachment_ids = [str(item["file_id"]) for item in resolved_attachments]
@@ -183,7 +185,7 @@ def _try_operator_cpms_route(
                 order_no=order,
                 conversation_turn=conv_turn,
                 operator_service=context.operator_cpms,
-                bearer=(authorization or "").removeprefix("Bearer "),
+                bearer=bearer,
                 authorize=authenticated_operator_task,
                 cpms_base_url=cpms_base_url,
                 attachments=resolved_attachments,
@@ -198,7 +200,7 @@ def _try_operator_cpms_route(
                 binding,
                 order,
                 payload.question,
-                bearer=(authorization or "").removeprefix("Bearer "),
+                bearer=bearer,
                 authorize=authenticated_operator_task,
                 base=target.cpms_base_url,
                 proxy=target.proxy_base_url,
@@ -470,7 +472,9 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             )
         api._require_current_chat_order(context, caller, qa, request)
         response.headers["Cache-Control"] = "no-store"
-        progress = context.operator_cpms.progress(caller, qa_id, qa)
+        progress = context.operator_cpms.progress(
+            caller, qa_id, qa, bearer=extract_bearer_token(request.headers.get("Authorization"))
+        )
         qa_attachment_ids = list(qa.get("attachment_ids") or [])
         qa_attachments = (
             [
@@ -511,7 +515,9 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             )
         api._require_current_chat_order(context, caller, qa, request)
         response.headers["Cache-Control"] = "no-store"
-        progress = context.operator_cpms.progress(caller, qa_id, qa)
+        progress = context.operator_cpms.progress(
+            caller, qa_id, qa, bearer=extract_bearer_token(request.headers.get("Authorization"))
+        )
         if str(qa.get("status")) == "cancelled" and not context.qa_events.has_terminal_event(qa_id):
             elapsed = (progress or {}).get("elapsed_ms") or 0
             context.qa_events.append(

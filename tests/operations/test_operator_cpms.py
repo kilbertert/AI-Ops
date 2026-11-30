@@ -4,7 +4,7 @@ import json
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -106,7 +106,12 @@ def environment(tmp_path, monkeypatch):
                 "gunPower": 23,
                 "phone": "PRIVATE-PHONE",
             }
-            if self.path.startswith("/chOrderInfo/getOrderUserPage?"):
+            if self.path == "/shopuser/getShops?userId=OPERATOR-A":
+                if state.get("upms_error"):
+                    self.send_error(503)
+                    return
+                data = state["shops"]
+            elif self.path.startswith("/chOrderInfo/getOrderUserPage?"):
                 assert self.headers.get("user-id") == "USER-A"
                 rows = [] if state.get("empty_orders") else [row]
                 data = {"records": rows, "total": len(rows), "size": 50, "current": 1}
@@ -459,6 +464,106 @@ def terminal(f, qa):
             return response
         time.sleep(0.01)
     raise AssertionError("no terminal")
+
+
+def use_caller_scope_directory(f, monkeypatch):
+    from aiops_diagnostics.common.config import Settings, UpmsSettings
+    from aiops_diagnostics.identity import third_session_auth
+    from aiops_diagnostics.identity.query_scope import static_site_mapper
+
+    runtime = f["ctx"].runtime
+    runtime._trial_operator_scope = None
+    runtime.diagnostic_settings = Settings(upms=UpmsSettings(base_url=f["target"].cpms_base_url))
+    f["state"]["shops"] = ["SHOP-A"]
+    mapper = static_site_mapper(sites_by_shop={"SHOP-A": ("SITE-1",)})
+    monkeypatch.setattr(third_session_auth, "mysql_site_mapper", lambda _: nullcontext(mapper))
+    return f["ctx"].operator_cpms
+
+
+def test_caller_bearer_refreshes_operator_scope_at_each_read(operator, monkeypatch):
+    f = operator
+    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
+    qa = request(f["client"]).json()["qa_id"]
+    assert terminal(f, qa).json()["status"] == "completed"
+
+    service = use_caller_scope_directory(f, monkeypatch)
+    caller = f["resolver"].current
+    token = "operator-private"
+    refreshed = service.refresh_scope(caller, bearer=token)
+    assert refreshed.data_scope.site_ids == ("SITE-1",)
+    assert refreshed.scope_fingerprint == caller.scope_fingerprint
+    for read in (
+        lambda: service.progress(caller, qa, bearer=token),
+        lambda: service.authorize_readback(caller, qa, token),
+        lambda: service.verify_live_stream_access(caller, qa, token),
+    ):
+        f["state"]["calls"].clear()
+        read()
+        shops = [auth for path, auth in f["state"]["calls"] if path == "/shopuser/getShops?userId=OPERATOR-A"]
+        assert shops and all(auth == "Bearer " + token for auth in shops)
+
+    f["state"]["shops"] = []
+    assert service.progress(caller, qa, bearer=token) is None
+    with pytest.raises(operator_cpms.OperatorRefused, match="^OPERATOR_SCOPE_CHANGED$"):
+        service.verify_live_stream_access(caller, qa, token)
+
+
+def test_missing_or_unsafe_scope_bearer_makes_no_request(operator, monkeypatch):
+    service = use_caller_scope_directory(operator, monkeypatch)
+    for bearer in (
+        "",
+        "aops_internal",
+        "invalid\r\nheader",
+        "token\r\n",
+        " token",
+        "token ",
+        "token\t",
+        "token\x0b",
+        "token\u00a0",
+        "tokené",
+    ):
+        with pytest.raises(operator_cpms.OperatorRefused, match="^OPERATOR_SITE_SCOPE_REQUIRED$"):
+            service.refresh_scope(scope(), bearer=bearer)
+    assert not operator["state"]["calls"]
+
+
+def test_http_operator_qa_and_poll_work_without_inside_token(operator, monkeypatch):
+    """端到端 HTTP 路由验证：_trial_operator_scope=None 时 POST/GET/cancel 透传个人 Bearer。"""
+    f = operator
+    use_caller_scope_directory(f, monkeypatch)
+    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
+
+    headers = {"Authorization": "Bearer operator-private", "X-Business-Entry": "operator"}
+    order_no = f["state"]["order"]
+    started = f["client"].post(
+        "/v1/assistant/questions",
+        headers=headers,
+        json={"question": f"请分析订单 {order_no} 的异常原因", "order_no": order_no},
+    )
+    assert started.status_code == 202, started.text
+    qa_id = started.json()["qa_id"]
+
+    polled = None
+    for _ in range(40):
+        polled = f["client"].get(f"/v1/assistant/questions/{qa_id}", headers=headers)
+        assert polled.status_code == 200, polled.text
+        if polled.json()["status"] in {"completed", "failed", "expired", "cancelled"}:
+            break
+        time.sleep(0.05)
+    assert polled is not None and polled.json()["status"] == "completed", polled.text
+    shops = [auth for path, auth in f["state"]["calls"] if path == "/shopuser/getShops?userId=OPERATOR-A"]
+    assert shops and all(auth == "Bearer operator-private" for auth in shops)
+
+    cancelled = f["client"].post(f"/v1/assistant/questions/{qa_id}/cancel", headers=headers)
+    assert cancelled.status_code == 200, cancelled.text
+
+
+def test_caller_scope_upms_error_fails_closed(operator, monkeypatch):
+    service = use_caller_scope_directory(operator, monkeypatch)
+    operator["state"]["upms_error"] = True
+    with pytest.raises(operator_cpms.OperatorRefused, match="^OPERATOR_SCOPE_UNAVAILABLE$"):
+        service.refresh_scope(scope(), bearer="operator-private")
+    assert operator["state"]["calls"] == [("/shopuser/getShops?userId=OPERATOR-A", "Bearer operator-private")]
 
 
 def test_operator_dispatch_waits_for_a_valid_run_after_the_old_timeout(operator, monkeypatch):
