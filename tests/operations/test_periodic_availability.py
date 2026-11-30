@@ -114,6 +114,7 @@ def test_open_inventory_uses_null_recovery_and_actual_duration_without_threshold
         "用户手动停止",
         "用户主动停止",
         "APP 远程停止",
+        "APP远程停止",
         "充满自停",
         "充满自动停止",
         "正常停止",
@@ -153,3 +154,58 @@ def test_empty_denominators_are_unknown():
     assert r["true_fault_free_order_rate"] is None
     assert r["phase"] == "phase1a_deterministic_baseline"
     assert r["ai_diagnosis_status"] == "pending_phase1b"
+
+
+def test_snapshot_cutoff_and_health_slices():
+    asset = {
+        **DEVICE,
+        "child_device_id": "a",
+        "device_type_name": "M",
+        "pile_brand": "B",
+        "firmware_version": "v",
+        "protocol": "P",
+    }
+    start = START + timedelta(seconds=100)
+    args = dict(
+        window_start=START,
+        window_end=END,
+        period_type="daily",
+        assets=[asset, asset],
+        orders=[],
+        faults=[fault(n, n + 1) for n in (2, 4, 6)],
+        offline=[],
+    )
+    r = build_report(**args, as_of=start)
+    assert r["total_operational_devices"] == 1
+    assert r["sub_health_candidates"][0]["trigger_count"] == 3
+    assert r["window_seconds"] == 100
+    for dim in ("firmware_version", "protocol", "device_type_name", "pile_brand"):
+        (sl,) = r["stability_slices"][dim]
+        assert (sl["affected_fault_devices"], sl["fault_event_count"], sl["fault_device_ratio"]) == (1, 3, 1)
+    args["offline"] = [dict(outage(50, 200), spec="S", protocol="P")]
+    r = build_report(**args, as_of=start)
+    assert r["unavailable_gun_seconds"] == 53
+    assert r["sub_health_candidates"] == []
+    outage_row = r["sites"][0]["continuously_offline_devices"][0]
+    assert (outage_row["offline_seconds"], outage_row["spec"], outage_row["protocol"]) == (50, "S", "P")
+    with pytest.raises(ValueError, match="报告时间窗尚未开始"):
+        build_report(**args, as_of=START)
+
+
+def test_sample_prefers_ambiguous_reason_and_scrubs_embedded_json():
+    orders = [
+        dict(
+            DEVICE,
+            status=2,
+            order_no=f"o-{i}",
+            stopped_reason_content="设备过温",
+            error_info='{"password":"private-value"}',
+        )
+        for i in range(32)
+    ]
+    orders[-1]["stopped_reason_content"] = None
+    r = report(orders=orders)
+    assert r["sites"][0]["abnormal_orders_by_device"] == {"d": 32}
+    samples = r["abnormal_order_samples"]
+    assert len(samples) == 30 and samples[0]["order_no"] == "o-31"
+    assert "private-value" not in str(samples)

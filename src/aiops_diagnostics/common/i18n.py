@@ -711,6 +711,7 @@ _DIAGNOSIS_ERROR_KEYS: dict[str, str] = {
     # 会被说成"过一会儿再试"，与代码缺陷长得一模一样（实测 2026-10-21：结果面板上
     # 只显示"状态 failed"，运营无从判断该做什么）。
     "TRIAL_FAILED": "failed",
+    "PERIODIC_REPORT_FAILED": "failed",
 }
 
 

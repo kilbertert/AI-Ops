@@ -1,0 +1,385 @@
+"""以注入的模型回合检验工具交互、预算、归因守恒和退化交付。"""
+
+import json
+from contextlib import nullcontext
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from aiops_diagnostics.common.model_request import ModelRequestError, ModelTurnResult, ToolCall
+from aiops_diagnostics.operator import periodic_availability_attribution as ai
+from aiops_diagnostics.operator import periodic_availability_runner as runner
+from aiops_diagnostics.operator.periodic_availability_report import assemble_periodic_report
+from operations.test_periodic_availability import DEVICE, END, START, fault, outage, report
+
+
+def run(step, **kwargs):
+    r = report(faults=[fault(1, None)], offline=[outage(2, None)], orders=[dict(DEVICE, status=2)])
+    out = ai.run_ai_attribution(
+        baseline=r,
+        mysql_source=None,
+        site_ids=("1",),
+        agent_settings=None,
+        provider=SimpleNamespace(wire_api="responses"),
+        model_step=step,
+        api_key_resolver=kwargs.pop("api_key_resolver", lambda *a, **k: "fake"),
+        **kwargs,
+    )
+    return r, out
+
+
+def test_multi_call_and_conservation(monkeypatch):
+    monkeypatch.setattr(ai.evidence, "evidence_individual_timeline", lambda src, **kw: [kw["ascending"]])
+
+    def step(**kw):
+        assert kw["max_output_tokens"] >= 8192
+        if kw["tools"]:
+            assert len(kw["tools"]) == 5
+            return ModelTurnResult(
+                "",
+                (
+                    ToolCall("a", "evidence_individual_timeline", '{"device_id":"d"}'),
+                    ToolCall("b", "evidence_site_spatial", '{"site_id":"other"}'),
+                ),
+            )
+        assert kw["messages"][-2]["content"] == "[true]"
+        assert "error" in kw["messages"][-1]["content"]
+        data = {
+            "device_time_availability": 99,
+            "cluster_attributions": [
+                {
+                    "cluster_id": "FC-001",
+                    "category": "hardware_fault",
+                    "evidence_chain": ["个体时序确认枪头持续过温"],
+                    "event_count": 888,
+                },
+                {"cluster_id": "FAKE", "category": "hardware_fault", "evidence_chain": ["伪造"]},
+            ],
+            "site_narratives": {"outside": "bad", "1": "核对设备"},
+        }
+        return ModelTurnResult("```json\n" + json.dumps(data) + "\n```")
+
+    baseline, out = run(step, max_rounds=2)
+    assert out.status == "completed" and out.trace["tool_calls"] == 2
+    assert len(out.cluster_attributions) == 1 and out.site_narratives == {"1": "核对设备"}
+    r = assemble_periodic_report(baseline, out)
+    for k in baseline.keys() - {"phase", "ai_diagnosis_status"}:
+        assert r[k] == baseline[k]
+    cats = r["sections"]["root_cause_distribution"]["categories"]
+    assert len(cats) == 6 and sum(c["event_count"] for c in cats) == 2
+    assert sum(c["affected_abnormal_orders"] for c in cats) == cats[0]["affected_abnormal_orders"] == 1
+    for title in ("运营概览", "根因分布", "场站运营明细", "质量洞察", "下一周期优先建议"):
+        assert title in r["report_markdown"]
+
+
+def test_invalid_category_and_status():
+    _, out = run(
+        lambda **kw: ModelTurnResult('{"cluster_attributions":[{"cluster_id":"FC-001","category":"other"}]}')
+    )
+    assert out.cluster_attributions[0]["category"] == "insufficient_evidence"
+    for content in ("not json", "{}", "[]"):
+        baseline, out = run(lambda value=content, **kw: ModelTurnResult(value))
+        assert out.status == "degraded_timeout_or_budget"
+        assert out.status in assemble_periodic_report(baseline, out)["report_markdown"]
+    _, out = run(lambda **kw: ModelTurnResult("", (ToolCall("a", "tool", "{}"),)), max_rounds=1)
+    assert out.status == "degraded_timeout_or_budget"
+
+    def reject(**kw):
+        raise ModelRequestError("quota_exhausted")
+
+    for _, out in (run(reject), run(None, api_key_resolver=lambda *a, **kw: "")):
+        assert out.status == "degraded_model_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("role", "faults", "expected"),
+    [
+        ("customer-edge", [fault(1, None)], "skipped_customer_edge"),
+        ("control-plane", [], "skipped_no_anomalies"),
+    ],
+)
+def test_no_model_branches(monkeypatch, role, faults, expected):
+    monkeypatch.setattr(
+        runner, "resolve_query_scope", lambda _: SimpleNamespace(site_ids=("1",), user_id=None)
+    )
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *args: nullcontext(None))
+    monkeypatch.setattr(
+        runner, "read_baseline", lambda *args: dict(assets=[], orders=[], faults=faults, offline=[])
+    )
+    monkeypatch.setattr(runner, "run_ai_attribution", lambda **kw: pytest.fail("不应调用模型"))
+    runtime = SimpleNamespace(gateway_settings=SimpleNamespace(role=role), diagnostic_settings=None)
+    assert (
+        runner.compute_report(
+            runtime, None, period_type="daily", site_ids=None, window_start=START, window_end=END
+        )["ai_diagnosis_status"]
+        == expected
+    )
+
+
+def test_wall_clock_and_per_round_limits():
+    _, out = run(lambda **kw: pytest.fail("预算已耗尽"), max_seconds=0)
+    assert out.status == "degraded_timeout_or_budget" and out.trace["rounds"] == 0
+    call = ToolCall("a", "evidence_physical_specs", '{"spec":"test"}')
+    _, out = run(lambda **kw: ModelTurnResult("", (call, call)), max_tool_calls_per_round=1)
+    assert out.status == "degraded_timeout_or_budget" and out.trace["tool_calls"] == 0
+
+
+def test_packet_caps_and_fallback_for_unseen_clusters():
+    baseline = report(faults=[dict(fault(0, None), error_code=str(i)) for i in range(35)])
+    packet = ai.build_baseline_packet(baseline)
+    assert len(packet["fault_clusters"]) == len(packet["unrecovered_hardware_faults"]) == 30
+    assert "abnormal_orders_by_device" not in packet["sites"][0]
+    r = assemble_periodic_report(baseline, ai.AttributionOutcome("degraded_model_unavailable"))
+    distribution = r["sections"]["root_cause_distribution"]
+    assert len(distribution["cluster_attributions"]) == distribution["categories"][-1]["event_count"] == 35
+
+
+@pytest.mark.parametrize("load_success", [True, False])
+def test_reloads_settings_only_for_attribution(monkeypatch, tmp_path, load_success):
+    path = tmp_path / "settings.env"
+    path.touch()
+    old, new = object(), object()
+
+    def load(selected):
+        assert selected == path
+        if not load_success:
+            raise ValueError
+        return SimpleNamespace(agent=new)
+
+    monkeypatch.setattr(runner.Settings, "from_config", load)
+    monkeypatch.setattr(
+        runner, "resolve_query_scope", lambda _: SimpleNamespace(site_ids=("1",), user_id=None)
+    )
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *args: nullcontext("scoped"))
+    monkeypatch.setattr(
+        runner, "read_baseline", lambda *args: dict(assets=[], orders=[], faults=[fault(1, None)], offline=[])
+    )
+
+    def stage2(**kw):
+        assert kw["mysql_source"] == "scoped" and kw["site_ids"] == ("1",)
+        assert kw["agent_settings"] is (new if load_success else old)
+        return ai.AttributionOutcome("completed", global_summary="复核")
+
+    monkeypatch.setattr(runner, "run_ai_attribution", stage2)
+    runtime = SimpleNamespace(
+        gateway_settings=SimpleNamespace(server_config_file=path),
+        diagnostic_settings=SimpleNamespace(agent=old),
+    )
+    r = runner.compute_report(
+        runtime, None, period_type="daily", site_ids=None, window_start=START, window_end=END
+    )
+    assert r["sections"]["overview"]["global_summary"] == "复核"
+
+
+def test_snowflake_ids_cross_window_unrecovered_and_null_tool_args(monkeypatch):
+    sid = "1900000000000000101"
+    did = "1823456789012345678"
+    cid = "1823456789012345679"
+    dcode = "20260611010121"
+    ono = "2026113012345678901"
+    dev = {"device_id": did, "device_code": dcode, "site_id": sid, "site_name": "南站"}
+    baseline = report(
+        assets=[{**dev, "child_device_id": cid, "type": 1, "device_type_name": "FastDC"}],
+        orders=[
+            {
+                **dev,
+                "order_no": ono,
+                "child_device_id": cid,
+                "status": 5,
+                "type": 0,
+                "stopped_reason_content": "[E001] 枪头过温",
+            }
+        ],
+        faults=[
+            {
+                **dev,
+                "child_device_id": cid,
+                "child_device_code": "G1",
+                "error_code": "E001",
+                "error_reason": "[E001] 枪头过温",
+                "firmware_version": "v2",
+                "fault_time": START - timedelta(seconds=600),
+                "recover_time": None,
+            }
+        ],
+    )
+    packet = ai.build_baseline_packet(baseline)
+    assert packet["sites"][0]["site_id"] == sid
+    assert packet["abnormal_order_samples"][0]["site_id"] == sid
+    assert packet["abnormal_order_samples"][0]["order_no"] == ono
+    assert packet["unrecovered_hardware_faults"][0]["fault_id"] == "UF-001"
+
+    seen = {}
+
+    def fake_timeline(source, device_id, window_start, window_end, **kw):
+        seen["device_id"] = device_id
+        seen["child_device_id"] = kw.get("child_device_id")
+        return [
+            {
+                "event_id": 1823456789012345601,
+                "site_id": sid,
+                "device_id": did,
+                "device_code": dcode,
+                "order_no": ono,
+                "error_reason": "[E001] 枪头过温",
+            }
+        ]
+
+    monkeypatch.setattr(ai.evidence, "evidence_individual_timeline", fake_timeline)
+    turns = iter(
+        [
+            ModelTurnResult(
+                "",
+                (
+                    ToolCall(
+                        "t1",
+                        "evidence_individual_timeline",
+                        json.dumps({"device_id": did, "child_device_id": None}),
+                    ),
+                ),
+            ),
+            ModelTurnResult(
+                json.dumps(
+                    {
+                        "global_summary": f"桩 {dcode} 关联订单 {ono} 持续过温",
+                        "site_narratives": {sid: f"站点 {sid} 需排查桩 {dcode}"},
+                        "unrecovered_fault_categories": {"UF-001": "hardware_fault"},
+                        "unrecovered_fault_notes": {"UF-001": f"跨窗未恢复，涉及单号 {ono}"},
+                    },
+                    ensure_ascii=False,
+                )
+            ),
+        ]
+    )
+    seen_tool_payload = {}
+
+    def step(**kw):
+        for msg in kw["messages"]:
+            if msg.get("role") == "tool":
+                seen_tool_payload["body"] = json.loads(msg["content"])
+        return next(turns)
+
+    outcome = ai.run_ai_attribution(
+        baseline=baseline,
+        mysql_source="mysql",
+        site_ids=(sid,),
+        agent_settings=SimpleNamespace(select_provider=lambda _: SimpleNamespace(wire_api="responses")),
+        model_step=step,
+        api_key_resolver=lambda *a, **k: "k",
+    )
+    assert outcome.status == "completed"
+    assert seen["device_id"] == did and seen["child_device_id"] is None
+    assert seen_tool_payload["body"][0]["site_id"] == sid
+    assert seen_tool_payload["body"][0]["order_no"] == ono
+    assembled = assemble_periodic_report(baseline, outcome, tenant_id="1900000000000000001")
+    assert assembled["sections"]["overview"]["meta"]["tenant_id"] == "1900000000000000001"
+    assert dcode in assembled["sections"]["overview"]["global_summary"]
+    assert ono in assembled["sections"]["overview"]["global_summary"]
+    station = assembled["sections"]["site_operations"][0]
+    assert sid in station["site_summary"]
+    uf = station["unrecovered_hardware_faults"][0]
+    assert uf["fault_id"] == "UF-001"
+    assert uf["category"] == "hardware_fault"
+    assert ono in uf["diagnosis_note"]
+    assert "[E001] 枪头过温" in assembled["report_markdown"]
+
+
+def test_evidence_required_offline_attribution_carryover_and_tool_deadline(monkeypatch):
+    import time
+
+    # 1. 跨窗离线仅计枪秒，不冒充本期新发离线事件；窗内新发离线 OE-001 可获归因。
+    baseline = report(
+        assets=[{**DEVICE, "child_device_id": "a", "type": 1}],
+        offline=[outage(-600, 300), outage(600, 900)],
+    )
+    assert baseline["raw_offline_records"] == 2
+    assert baseline["in_window_offline_events"] == 1
+    assert baseline["effective_abnormal_events"] == 1
+    packet = ai.build_baseline_packet(baseline)
+    assert packet["in_window_offline_events"][0]["event_id"] == "OE-001"
+
+    # 2. 无 evidence_chain 的具体分类被降级为 insufficient_evidence；有证据的 OE-001 正确计入分类。
+    out_unverified = ai.run_ai_attribution(
+        baseline=baseline,
+        mysql_source="mysql",
+        site_ids=("1",),
+        agent_settings=SimpleNamespace(select_provider=lambda _: SimpleNamespace(wire_api="responses")),
+        model_step=lambda **kw: ModelTurnResult(
+            json.dumps(
+                {
+                    "cluster_attributions": [
+                        {"cluster_id": "OE-001", "category": "site_common_cause", "evidence_chain": []}
+                    ]
+                }
+            )
+        ),
+        api_key_resolver=lambda *a, **k: "k",
+    )
+    assert out_unverified.cluster_attributions[0]["category"] == "insufficient_evidence"
+
+    out_verified = ai.run_ai_attribution(
+        baseline=baseline,
+        mysql_source="mysql",
+        site_ids=("1",),
+        agent_settings=SimpleNamespace(select_provider=lambda _: SimpleNamespace(wire_api="responses")),
+        model_step=lambda **kw: ModelTurnResult(
+            json.dumps(
+                {
+                    "cluster_attributions": [
+                        {
+                            "cluster_id": "OE-001",
+                            "category": "site_common_cause",
+                            "evidence_chain": ["同站多桩同期离线"],
+                        }
+                    ]
+                }
+            )
+        ),
+        api_key_resolver=lambda *a, **k: "k",
+    )
+    assembled = assemble_periodic_report(baseline, out_verified)
+    cats = {c["category"]: c for c in assembled["sections"]["root_cause_distribution"]["categories"]}
+    assert cats["site_common_cause"]["event_count"] == 1
+    assert cats["insufficient_evidence"]["event_count"] == 0
+
+    # 3. 仅有已恢复的窗内离线事件时，runner 仍会触发 Stage-2 归因而不是 skipped_no_anomalies。
+    called = []
+    monkeypatch.setattr(
+        runner, "resolve_query_scope", lambda _: SimpleNamespace(tenant_id="t", site_ids=("1",), user_id=None)
+    )
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *a: nullcontext("mysql"))
+    monkeypatch.setattr(
+        runner,
+        "read_baseline",
+        lambda *a: dict(assets=[], orders=[], faults=[], offline=[outage(600, 900)]),
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_ai_attribution",
+        lambda **kw: (called.append(True), ai.AttributionOutcome("completed", global_summary="ok"))[1],
+    )
+    runtime = SimpleNamespace(
+        gateway_settings=SimpleNamespace(role="control-plane"), diagnostic_settings=None
+    )
+    res = runner.compute_report(
+        runtime, None, period_type="daily", site_ids=None, window_start=START, window_end=END
+    )
+    assert called == [True] and res["ai_diagnosis_status"] == "completed"
+
+    # 4. 慢取证调用遵守 max_seconds 截止时间，不在等待中长期阻塞；超长取证仍返回合法 JSON。
+    monkeypatch.setattr(ai.evidence, "evidence_physical_specs", lambda *a, **kw: time.sleep(0.25))
+    t0 = time.monotonic()
+    _, out_timeout = run(
+        lambda **kw: ModelTurnResult("", (ToolCall("t", "evidence_physical_specs", '{"spec":"x"}'),)),
+        max_seconds=0.05,
+    )
+    assert out_timeout.status == "degraded_timeout_or_budget"
+    assert time.monotonic() - t0 < 0.2
+    monkeypatch.setattr(
+        ai.evidence, "evidence_physical_specs", lambda *a, **kw: [{"blob": "z" * 500} for _ in range(25)]
+    )
+    ok, payload = ai._tool_result(
+        ToolCall("t", "evidence_physical_specs", '{"spec":"x"}'), "mysql", ("1",), START, END
+    )
+    assert ok and json.loads(payload)["truncated"] is True

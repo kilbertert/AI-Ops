@@ -295,6 +295,7 @@ class GatewayRuntime:
                 site_ids,
                 window_start,
                 window_end,
+                language,
             )
         except RuntimeError:
             self._end_analysis_job(
@@ -317,6 +318,7 @@ class GatewayRuntime:
         site_ids: tuple[str, ...] | None,
         window_start: datetime,
         window_end: datetime,
+        language: str = DEFAULT_LANGUAGE,
     ) -> None:
         started = time.monotonic()
         try:
@@ -329,6 +331,7 @@ class GatewayRuntime:
                 site_ids=site_ids,
                 window_start=window_start,
                 window_end=window_end,
+                language=language,
             )
         except Exception as exc:
             self._end_analysis_job(

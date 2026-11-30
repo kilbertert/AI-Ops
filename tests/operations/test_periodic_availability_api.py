@@ -76,6 +76,9 @@ def test_scoped_report_lifecycle(client, monkeypatch):
 
     monkeypatch.setattr(runner, "scoped_mysql_source", source)
     monkeypatch.setattr(runner, "read_baseline", read)
+    monkeypatch.setattr(
+        runner, "run_ai_attribution", lambda **kw: runner.AttributionOutcome("degraded_model_unavailable")
+    )
     created = client.post(PATH, json={**BODY, "site_ids": ["S-1", "other"]}, headers=_headers())
     assert created.status_code == 202, created.text
     body = created.json()
@@ -87,7 +90,8 @@ def test_scoped_report_lifecycle(client, monkeypatch):
     report_id = body["report_id"]
     polled = _poll(client, report_id)
     assert polled["status"] == "completed"
-    assert polled["result"]["ai_diagnosis_status"] == "pending_phase1b"
+    assert polled["result"]["ai_diagnosis_status"] == "degraded_model_unavailable"
+    assert "质量洞察" in polled["result"]["report_markdown"]
     assert polled["result"]["effective_abnormal_orders"] == 1
     for path, headers in (
         (f"{PATH}/{report_id}", {**_headers(), "Authorization": "Bearer other"}),
@@ -116,7 +120,22 @@ def test_worker_failure_is_terminal(client, monkeypatch):
     created = client.post(PATH, json=BODY, headers=_headers())
     body = _poll(client, created.json()["report_id"])
     assert body["status"] == "failed" and body["error"]["code"] == "PERIODIC_REPORT_FAILED"
+    assert "未能完成" in body["error"]["message"]
     assert body["result"] is None and body["retry_after_ms"] is None
+
+
+def test_request_language_is_forwarded_to_runner(client, monkeypatch):
+    seen = {}
+
+    def fake_compute(runtime, caller, **kwargs):
+        seen["language"] = kwargs["language"]
+        return {"phase": "phase1_full_report", "ai_diagnosis_status": "skipped_no_anomalies"}
+
+    monkeypatch.setattr(runner, "compute_report", fake_compute)
+    created = client.post(PATH, json=BODY, headers={**_headers(), "Accept-Language": "en"})
+    assert created.status_code == 202
+    assert _poll(client, created.json()["report_id"])["status"] == "completed"
+    assert seen["language"] == "en"
 
 
 def test_consumer_denied_and_only_operator_bearer_documented(client):
