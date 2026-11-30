@@ -499,7 +499,7 @@ def register(app, context, api=None):
             (operator_cpms.PREFIX, chat_execution.NATIVE_RUN_PREFIX)
         ):
             raise StandardAPIError(404, "TRIAL_NOT_FOUND", "trial not found")
-        progress = context.operator_cpms.progress(caller, payload.trial_id, qa)
+        progress = context.operator_cpms.progress(caller, payload.trial_id, qa, bearer=bearer)
         result = None
         if qa["status"] == "completed":
             rendered = context.operator_cpms.authorize_readback(caller, payload.trial_id, bearer)
@@ -534,9 +534,9 @@ def register(app, context, api=None):
         payload: OperatorPreviewResultRequest,
         session=Depends(session),  # noqa: B008
     ):
-        _gw_api, caller, _bearer, _run = _resolve_operator_preview_run(payload, session)
+        _gw_api, caller, bearer, _run = _resolve_operator_preview_run(payload, session)
         qa = context.runtime.cancel_assistant_qa(caller, payload.trial_id)
-        context.operator_cpms.progress(caller, payload.trial_id, qa)
+        context.operator_cpms.progress(caller, payload.trial_id, qa, bearer=bearer)
         return {"trial_id": payload.trial_id, "status": qa["status"]}
 
     from aiops_diagnostics.gateway.routers.operator_run_logs import register as register_run_logs

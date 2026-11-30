@@ -16,6 +16,7 @@ from aiops_diagnostics.conversation.conversation_store import (
     RegenerateNotAllowed,
 )
 from aiops_diagnostics.execution import chat_execution, node_publication
+from aiops_diagnostics.gateway.caller_auth_wiring import extract_bearer_token
 from aiops_diagnostics.gateway.dependencies import STANDARD_DIAGNOSIS_SCOPE, GatewayDeps, request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.schemas import (
@@ -78,7 +79,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 context.operator_cpms.verify_live_stream_access(
                     caller,
                     target_qa["qa_id"],
-                    request.headers.get("Authorization", "").removeprefix("Bearer "),
+                    extract_bearer_token(request.headers.get("Authorization")),
                 )
 
         qa = await run_in_threadpool(context.runtime.get_assistant_qa, caller, qa_id)
@@ -244,7 +245,9 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 "REPORT_NOT_READY",
                 "diagnosis answer is not completed and cannot be exported",
             )
-        progress = context.operator_cpms.progress(caller, qa_id, qa)
+        progress = context.operator_cpms.progress(
+            caller, qa_id, qa, bearer=extract_bearer_token(request.headers.get("Authorization"))
+        )
         steps = list((progress or {}).get("steps") or [])
         citations = list((qa.get("result") or {}).get("citations") or [])
         file_name, content_type, report_bytes = report_export.render_diagnosis_report(
@@ -431,6 +434,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             order = ""
         authorization = request.headers.get("Authorization")
         source = request.headers.get(SOURCE_KEY_HEADER)
+        bearer = extract_bearer_token(authorization)
 
         def authenticated_operator_task():
             authenticated = api._authenticate_caller(
@@ -441,7 +445,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 platform_entry="operator",
                 source_key=source,
             )
-            return context.operator_cpms.refresh_scope(authenticated, allow_empty=not order)
+            return context.operator_cpms.refresh_scope(authenticated, allow_empty=not order, bearer=bearer)
 
         try:
             if is_native:
@@ -453,7 +457,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                     order_no=order,
                     conversation_turn=(conversation_id, caller.scope_fingerprint, turn_no),
                     operator_service=context.operator_cpms,
-                    bearer=(authorization or "").removeprefix("Bearer "),
+                    bearer=bearer,
                     authorize=authenticated_operator_task,
                     cpms_base_url=cpms_base_url,
                     attachments=resolved_attachments,
@@ -470,7 +474,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                     binding,
                     order,
                     str(regen["question"]),
-                    bearer=(authorization or "").removeprefix("Bearer "),
+                    bearer=bearer,
                     authorize=authenticated_operator_task,
                     base=target.cpms_base_url,
                     proxy=target.proxy_base_url,

@@ -116,15 +116,18 @@ from aiops_diagnostics.identity.caller_auth import (
     CALLER_AUTH_INVALID,
     CALLER_AUTH_UNAVAILABLE,
     CallerAuthError,
+    _is_safe_bearer_token,
 )
 from aiops_diagnostics.identity.capability import CAPABILITY_DERIVED
 from aiops_diagnostics.identity.data_scope_rule import entry_data_scope
 from aiops_diagnostics.identity.query_scope import (
     ShopDirectory,
     SiteScopeMapper,
+    UpmsShopDirectory,
     operator_site_scope_from_shops,
 )
 from aiops_diagnostics.identity.scope_context import (
+    SCOPE_ERROR_AUTH_FAILED,
     DataScope,
     ScopeContext,
     ScopeError,
@@ -232,11 +235,36 @@ class CompanyTokenCallerResolver:
         self.scoped_settings = scoped_settings
         self._scope_mapper: ScopeMapperFactory = scope_mapper_factory or mysql_site_mapper
         #: 令牌不带 ``shop_ids`` 时的店铺归属来源（公司权威端点，与后端隔离集合同源）。
-        #: 为 ``None`` 时该情形一律拒绝 —— 拿不到归属就是拿不到范围，不放宽。
+        #: 没有服务侧目录时，用调用者自己的凭据向本环境 UPMS 查询。
         self._shop_directory = shop_directory
         #: 角色来源（公司权限码）。**为 ``None`` 时保持空角色集** —— 那是本票之前的行为，
         #: 因此「没配 UPMS」的部署不会因为本改动而多给任何权限。
         self._permission_source = permission_source
+
+    def _shop_ids_from_claims(self, claims: Mapping[str, Any], token: str, b_user_id: str) -> tuple[str, ...]:
+        """显式空集合表示无绑定；只有缺键才查询公司实时店铺归属。"""
+        if "shop_ids" in claims:
+            return _parse_shop_ids(claims["shop_ids"])
+
+        directory = self._shop_directory
+        if not b_user_id or (directory is None and not (self.scoped_settings.upms.base_url or "").strip()):
+            raise CallerAuthError("company token is missing its shop ids", code=CALLER_AUTH_INVALID)
+        try:
+            if directory is None:
+                directory = UpmsShopDirectory(self.scoped_settings.upms, token)
+            return directory.shop_ids_by_b_user_id(b_user_id)
+        except (ScopeError, SourceError, ValueError) as exc:
+            if (
+                self._shop_directory is None
+                and isinstance(exc, ScopeError)
+                and exc.code == SCOPE_ERROR_AUTH_FAILED
+            ):
+                raise CallerAuthError(
+                    "company token rejected by shop lookup", code=CALLER_AUTH_INVALID
+                ) from exc
+            raise CallerAuthError(
+                "company token shop lookup is unavailable", code=CALLER_AUTH_UNAVAILABLE, retryable=True
+            ) from exc
 
     def _roles(self, token: str) -> frozenset[str]:
         if self._permission_source is None:
@@ -259,8 +287,8 @@ class CompanyTokenCallerResolver:
         # #1040：``required_scope`` 同理 —— 本链是 DERIVED 档，请求的 scope 不被
         # 读取；读它就是把回声写回 ``permissions`` 的形状复活。
         del third_session, source_key, required_scope
-        if not token or token.startswith("aops_"):
-            raise CallerAuthError("invalid access token", code=CALLER_AUTH_INVALID)
+        if not _is_safe_bearer_token(token):
+            raise CallerAuthError("company token is invalid", code=CALLER_AUTH_INVALID)
         claims = self._claims(token)
         subject = _subject_from_claims(claims)
         # ⚠️ **非管家端入口不解析店铺集合**（2026-09-29 修正）：``_data_scope`` 对 consumer/缺失/
@@ -279,9 +307,7 @@ class CompanyTokenCallerResolver:
         # —— 提前返回与 ``_data_scope`` 里那一条同判据，并省掉可能触发 ``/shopuser/getShops``
         # 的那一跳。
         if is_operator_entry(platform_entry) and not is_tenant_level_account(subject.user_type):
-            shop_ids = _shop_ids_from_claims(
-                claims, shop_directory=self._shop_directory, b_user_id=subject.b_user_id
-            )
+            shop_ids = self._shop_ids_from_claims(claims, token, subject.b_user_id)
         else:
             shop_ids = ()
         return ScopeContext.build(
@@ -572,33 +598,7 @@ def _subject_from_claims(claims: Mapping[str, Any]) -> SubjectRecord:
     )
 
 
-def _shop_ids_from_claims(
-    claims: Mapping[str, Any], *, shop_directory: ShopDirectory | None = None, b_user_id: str = ""
-) -> tuple[str, ...]:
-    """令牌里的店铺集合（``shop_ids``），形状不符即拒绝。
-
-    口径有意不对称，因为两者的信息来源不同：**键缺失**说明这条通道根本没给这个答案
-    （客户端凭据令牌就没有身份、异常响应也不会带），拒；**值为 null / 空列表**说明上游明确答了
-    「没有绑定店铺」—— 那是真实账号的合法状态（41 上验收账号即如此），交给共享解析产出**空
-    范围**并记一条 ``no_shop_binding``（下游据此拒绝，见 §5 的站点绑定缺口）。
-    """
-    if "shop_ids" not in claims:
-        # ⚠️ 生产令牌实测**不带** ``shop_ids``（keys: exp/id/organ_id/role_ids/shop_id/system_id/
-        # tenant_id/type/username），``shop_id`` 对代理商账号还是空串 —— 也就是说「店铺集合」这条
-        # 声明在令牌里**常常没有**。此时退回公司权威的店铺归属查询（``/shopuser/getShops``，
-        # 与后端 ``@ShopDataScope`` 的隔离集合同源）。这不是放宽：拿不到归属仍然得到空集合。
-        if shop_directory is None or not b_user_id:
-            raise CallerAuthError("company token is missing its shop ids", code=CALLER_AUTH_INVALID)
-        try:
-            return shop_directory.shop_ids_by_b_user_id(b_user_id)
-        except (ScopeError, SourceError, ValueError) as exc:
-            # ⚠️ 归属查询的失败**必须**译成 ``CallerAuthError``：网关只捕获这一种并译成
-            # 401/503（``_authenticate_caller``），让它逃出去就是 500 —— 一个授权依赖不可用
-            # 会被报成服务端崩溃。失败关闭的方向：拒绝，而不是放行或 500。
-            raise CallerAuthError(
-                "company token shop lookup is unavailable", code=CALLER_AUTH_UNAVAILABLE, retryable=True
-            ) from exc
-    value = claims.get("shop_ids")
+def _parse_shop_ids(value: object) -> tuple[str, ...]:
     if value is None:
         return ()
     if isinstance(value, str):

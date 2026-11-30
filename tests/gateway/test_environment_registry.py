@@ -3,7 +3,9 @@
 import copy
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
+from urllib.error import URLError
 from urllib.parse import urlsplit
 
 import pytest
@@ -15,7 +17,13 @@ from aiops_diagnostics.consumer.knowledge_access import approved_business_endpoi
 from aiops_diagnostics.gateway.gateway_api import create_gateway_app
 from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
 from aiops_diagnostics.gateway.gateway_store import GatewayStore
-from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
+from aiops_diagnostics.identity.caller_auth import (
+    CALLER_AUTH_INVALID,
+    CALLER_AUTH_UNAVAILABLE,
+    CallerAuthError,
+)
+from aiops_diagnostics.identity.query_scope import static_site_mapper
+from aiops_diagnostics.identity.scope_context import SCOPE_TYPE_ORGAN, DataScope, ScopeContext, SubjectRecord
 from aiops_diagnostics.onboarding.registry import EnvironmentRegistry, RegistryError, apply, load
 
 
@@ -344,7 +352,9 @@ def _session_payload(tenant_id="same-tenant", user_id="C-1"):
     return json.dumps({"userId": user_id, "tenantId": tenant_id}).encode()
 
 
-def _entry_app(tmp_path, monkeypatch, *, transport, redis_store, tenants=None, environment="env-a"):
+def _entry_app(
+    tmp_path, monkeypatch, *, transport, redis_store, tenants=None, environment="env-a", mysql=False
+):
     """真实装配：登记表 + 会话链 + UPMS 三项都满足时 ``_caller_resolver`` 选分派器。"""
     registry = tmp_path / "registry" / "directory.json"
     data = rows(tmp_path)
@@ -357,6 +367,7 @@ def _entry_app(tmp_path, monkeypatch, *, transport, redis_store, tenants=None, e
         "AIOPS_REDIS_HOST=127.0.0.1\n"
         "AIOPS_REDIS_PASSWORD=stub-password\n"
         "AIOPS_UPMS_BASE_URL=https://upms.example.test\n"
+        + ("AIOPS_MYSQL_USER=readonly\nAIOPS_MYSQL_PASSWORD=test-only\n" if mysql else "")
     )
     config.chmod(0o600)
     settings = GatewayServerSettings(
@@ -554,6 +565,90 @@ def test_upms_operator_scope_uses_ds_and_shop_mapping(tmp_path, monkeypatch):
     # /user/ds 断言的两个来源都不能丢：siteIds 原样 + shopIds 经归属映射换算。
     assert query_scope.site_ids == ("SITE-DS-1", "SITE-SHOP-1")
     assert query_scope.user_id is None and query_scope.tenant_id == "same-tenant"
+
+
+@pytest.mark.parametrize("shop_status", [200, 403, 503])
+def test_registered_operator_resolves_sites_with_personal_bearer(tmp_path, monkeypatch, shop_status):
+    info = _operator_info()
+    info["sysUser"]["type"] = "5"
+    upms = _FakeUpmsTransport(user_info=info, data_scope={"type": 1, "siteIds": ["STALE"]})
+    shop_requests = []
+
+    def transport(request, timeout=None):
+        if urlsplit(request.full_url).path != "/shopuser/getShops":
+            return upms(request, timeout)
+        shop_requests.append((urlsplit(request.full_url).query, request.get_header("Authorization")))
+        if shop_status == 503:
+            raise URLError("unavailable")
+        return _FakeUpmsResponse({"code": 0 if shop_status == 200 else shop_status, "data": ["SHOP-1"]})
+
+    mapper = static_site_mapper(sites_by_shop={"SHOP-1": ("SITE-1",)})
+    monkeypatch.setattr(
+        "aiops_diagnostics.identity.third_session_auth.mysql_site_mapper", lambda _: nullcontext(mapper)
+    )
+    redis = _RedisStore()
+    app = _entry_app(tmp_path, monkeypatch, transport=transport, redis_store=redis, mysql=True)
+    resolve = app.state.gateway.caller_resolver.resolve
+    if shop_status == 200:
+        context = resolve(OPERATOR_TOKEN, required_scope="aiops:orders:read", platform_entry="operator")
+        assert context.effective_tenant_id == "same-tenant"
+        assert context.data_scope == DataScope(type=SCOPE_TYPE_ORGAN, site_ids=("SITE-1",))
+    else:
+        with pytest.raises(CallerAuthError) as error:
+            resolve(OPERATOR_TOKEN, required_scope="aiops:orders:read", platform_entry="operator")
+        assert error.value.code == (CALLER_AUTH_INVALID if shop_status == 403 else CALLER_AUTH_UNAVAILABLE)
+        assert error.value.retryable is (shop_status == 503)
+    assert shop_requests == [("userId=B-OPS-1", f"Bearer {OPERATOR_TOKEN}")]
+    assert not redis.gets
+
+
+def test_entry_caller_resolver_configured_site_scope_takes_precedence_and_stays_unavailable():
+    """显式配置 site_scope 时优先使用它，其认证错误保持 503 UNAVAILABLE 且绝不退回 token_site_scope。"""
+    from aiops_diagnostics.identity.caller_auth import (
+        CALLER_AUTH_UNAVAILABLE,
+        CallerAuthError,
+        EntryCallerResolver,
+    )
+    from aiops_diagnostics.identity.scope_context import (
+        SCOPE_ERROR_AUTH_FAILED,
+        SCOPE_TYPE_ORGAN,
+        DataScope,
+        ScopeContext,
+        ScopeError,
+        SubjectRecord,
+    )
+
+    subject = SubjectRecord(b_user_id="B-OPS-1", tenant_id="same-tenant", user_type="5")
+    ctx = ScopeContext.build(
+        caller=subject,
+        subject=subject,
+        delegated=False,
+        effective_tenant_id="same-tenant",
+        data_scope=DataScope(type=SCOPE_TYPE_ORGAN, shop_ids=("SHOP-1",)),
+        roles=frozenset(),
+        permissions=frozenset(),
+    )
+    fallback_called = False
+
+    def service_scope(_b_user_id: str, _tenant_id: str):
+        raise ScopeError("inside credential rejected", code=SCOPE_ERROR_AUTH_FAILED)
+
+    def caller_scope(_token: str, _b_user_id: str, _tenant_id: str):
+        nonlocal fallback_called
+        fallback_called = True
+        raise AssertionError("must not fall back when site_scope is configured")
+
+    resolver = EntryCallerResolver(
+        SimpleNamespace(resolve=lambda _t, **_kw: ctx),
+        SimpleNamespace(),
+        site_scope=service_scope,
+        token_site_scope=caller_scope,
+    )
+    with pytest.raises(CallerAuthError) as excinfo:
+        resolver.resolve(OPERATOR_TOKEN, required_scope="aiops:faq:read", platform_entry="operator")
+    assert excinfo.value.code == CALLER_AUTH_UNAVAILABLE
+    assert excinfo.value.retryable is True
+    assert fallback_called is False
 
 
 def test_require_enabled_and_is_manager_enforce_scope_schema_and_drift(tmp_path):

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import secrets
@@ -26,6 +27,7 @@ from aiops_diagnostics.data.sources import SourceError
 from aiops_diagnostics.execution import chat_execution, execution_manifest
 from aiops_diagnostics.execution.agent_runs import NATIVE_NODE_ID, AgentRunConfig
 from aiops_diagnostics.execution.run_deliverability import expired
+from aiops_diagnostics.identity.caller_auth import _is_safe_bearer_token
 from aiops_diagnostics.operator import operator_agent, operator_conversation
 from aiops_diagnostics.operator.cpms_evidence import (
     FEEDBACK_REFUSALS,
@@ -231,13 +233,13 @@ def note_refusal(task: ActiveTask | None, tool: str | None, exc: OperatorRefused
 
 
 def progress(
-    service: Any, caller: Any, qa_id: str, qa: dict[str, Any] | None = None
+    service: Any, caller: Any, qa_id: str, qa: dict[str, Any] | None = None, *, bearer: str = ""
 ) -> dict[str, Any] | None:
     """只在调用方完成当前入口授权后读取；不包含业务对象或答案。"""
     run = service.context.agent_run_store.by_qa(qa_id)
     if run is None or not operator_agent.is_agent(run):
         return None
-    caller = service.refresh_scope(caller, allow_empty=True)
+    caller = _invoke_refresh_scope(service, caller, allow_empty=True, bearer=bearer)
     if run.scope_fingerprint != caller.scope_fingerprint:
         return None
     task = service.tasks.get(run.run_id)
@@ -315,7 +317,14 @@ def console_identity(service: Any, session: str) -> dict[str, Any]:
     return result
 
 
-def refresh_scope(service: Any, caller: Any, *, allow_empty: bool = False) -> Any:
+def _invoke_refresh_scope(service: Any, caller: Any, *, allow_empty: bool = False, bearer: str = "") -> Any:
+    refresh = service.refresh_scope
+    if "bearer" in inspect.signature(refresh).parameters:
+        return refresh(caller, allow_empty=allow_empty, bearer=bearer)
+    return refresh(caller, allow_empty=allow_empty)
+
+
+def refresh_scope(service: Any, caller: Any, *, allow_empty: bool = False, bearer: str = "") -> Any:
     from aiops_diagnostics.common.environment_registry import (
         EnvironmentRegistryError,
         require_registered,
@@ -329,6 +338,16 @@ def refresh_scope(service: Any, caller: Any, *, allow_empty: bool = False) -> An
     if operator_scope(caller, allow_empty=allow_empty).site_ids is None:
         return caller
     directory = getattr(service.context.runtime, "_trial_operator_scope", None)
+    if directory is None:
+        settings = getattr(service.context.runtime, "diagnostic_settings", None)
+        if (
+            isinstance(bearer, str)
+            and _is_safe_bearer_token(bearer)
+            and (getattr(getattr(settings, "upms", None), "base_url", "") or "").strip()
+        ):
+            from aiops_diagnostics.identity.third_session_auth import UpmsOperatorSiteScope
+
+            directory = UpmsOperatorSiteScope(settings, bearer)
     if directory is None:
         raise OperatorRefused("OPERATOR_SITE_SCOPE_REQUIRED")
     try:
@@ -744,7 +763,9 @@ def authorize_readback(
             raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
         caller = candidate_authorize()
     else:
-        caller = service.refresh_scope(caller, allow_empty=bool(run and not diagnoses_an_order(run)))
+        caller = _invoke_refresh_scope(
+            service, caller, allow_empty=bool(run and not diagnoses_an_order(run)), bearer=bearer
+        )
     if run is None or run.scope_fingerprint != caller.scope_fingerprint:
         raise OperatorRefused("QA_NOT_FOUND")
     if run.state != "succeeded" or not run.snapshot:
@@ -777,7 +798,8 @@ def authorize_readback(
         task = ActiveTask(
             caller,
             binding,
-            candidate_authorize or (lambda: service.refresh_scope(caller, allow_empty=True)),
+            candidate_authorize
+            or (lambda: _invoke_refresh_scope(service, caller, allow_empty=True, bearer=bearer)),
             bearer,
             cpms_base,
             proxy_base,
@@ -814,7 +836,7 @@ def authorize_readback(
     validate_body(body, caller, run.order_no, TOOL_NAMES[0])
     if body["data"]["siteId"] != run.snapshot["evidence"][TOOL_NAMES[0]]["data"]["siteId"]:
         raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
-    refreshed = service.refresh_scope(caller)
+    refreshed = _invoke_refresh_scope(service, caller, bearer=bearer)
     if refreshed.scope_fingerprint != caller.scope_fingerprint:
         raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
     return service.result(caller, qa_id)
@@ -834,7 +856,7 @@ def verify_live_stream_access(
         raise OperatorRefused("QA_NOT_FOUND")
     task = service.tasks.get(run.run_id)
     needs_order = bool(run.order_no or (task is not None and task.order_site_id))
-    current = service.refresh_scope(caller, allow_empty=not needs_order)
+    current = _invoke_refresh_scope(service, caller, allow_empty=not needs_order, bearer=bearer)
     if run.scope_fingerprint != current.scope_fingerprint:
         raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
     binding = chat_execution.binding_for_key(service.context.settings, run.chat_binding)
@@ -870,7 +892,7 @@ def verify_live_stream_access(
     check_task = ActiveTask(
         current,
         binding,
-        lambda: service.refresh_scope(current, allow_empty=not needs_order),
+        lambda: _invoke_refresh_scope(service, current, allow_empty=not needs_order, bearer=bearer),
         bearer,
         cpms_base,
         proxy_base,
