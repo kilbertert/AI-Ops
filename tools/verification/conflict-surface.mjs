@@ -5,8 +5,9 @@
  *
  * The ordinary report describes conflicts; a shared path can be intentional.
  * The CI check asks a narrower question: do files with a `removed` disposition
- * remain untracked in the checkout? Exclusive and shared paths are reported
- * but do not cause `--check` to fail.
+ * remain untracked in the checkout? `--check` exits without printing a
+ * conflict report, even with `--json`. Exclusive and shared conflicts appear
+ * only in a report, not in check output.
  *
  * Run these from the repository root:
  *   node tools/verification/conflict-surface.mjs
