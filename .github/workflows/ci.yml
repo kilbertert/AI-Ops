@@ -1,10 +1,12 @@
 name: CI
 
-# PR 的确定性代码检查；必需检查名 verify 保持稳定。设计与排障见 docs/agents/actions-delivery.md。
+# PR 的确定性代码检查；通过 fleet-kit@v1 零拷贝分档、LPT 水平三分片并发与聚合门禁，
+# 保持 GitHub Ruleset 必需检查名 `verify` 零中断。设计与排障见 docs/agents/actions-delivery.md 与 ADR-0392。
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
 
 permissions:
   contents: read
@@ -14,19 +16,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
+  plan:
     if: >-
       github.event_name != 'pull_request' ||
       github.event.action == 'ready_for_review' ||
       github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      tier: ${{ steps.plan.outputs.tier }}
+      floor: ${{ steps.plan.outputs.floor }}
+      max_skipped: ${{ steps.plan.outputs.max_skipped }}
+      shards_json: ${{ steps.plan.outputs.shards_json }}
+      total_shards: ${{ steps.plan.outputs.total_shards }}
+      routes_json: ${{ steps.plan.outputs.routes_json }}
+      route_docker: ${{ fromJson(steps.plan.outputs.routes_json || '{}').docker }}
+      route_browser: ${{ fromJson(steps.plan.outputs.routes_json || '{}').browser }}
+      route_deploy_tooling: ${{ fromJson(steps.plan.outputs.routes_json || '{}').deploy_tooling }}
+      route_console: ${{ fromJson(steps.plan.outputs.routes_json || '{}').console }}
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-          # 两点 diff 刻意保守：base 前进时，额外代码差异也走全量。
+          fetch-depth: 0
+
+      - name: Decide the test tier and routes
+        id: plan
+        uses: kilbertert/fleet-kit/actions/ci-plan@v1
+
+  test:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards_json) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Install uv
@@ -39,98 +70,35 @@ jobs:
         run: uv sync --locked --dev
 
       - name: Install HTTPS integration prerequisites
+        if: needs.plan.outputs.tier != 'docs'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends nginx openssl
           nginx -V
           openssl version
 
-      - name: Run static checks
-        run: |
-          uv run ruff check .
-          uv run ruff format --check .
-
-      - name: Decide the test tier
-        id: tier
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -eo pipefail
-          base="$PR_BASE"
-          head="$PR_HEAD"
-          if [ -z "$base" ] || [ -z "$head" ]; then
-            echo "tier=full" >> "$GITHUB_OUTPUT"
-            echo "run_docker=true" >> "$GITHUB_OUTPUT"
-            echo "run_browser=true" >> "$GITHUB_OUTPUT"
-            echo "run_deploy_tooling=true" >> "$GITHUB_OUTPUT"
-            echo "没有 PR base/head —— 跑全量"
-            exit 0
-          fi
-          changed=$(git diff --name-only "$base" "$head")
-          if [ -z "$changed" ]; then
-            echo "tier=full" >> "$GITHUB_OUTPUT"
-            echo "run_docker=true" >> "$GITHUB_OUTPUT"
-            echo "run_browser=true" >> "$GITHUB_OUTPUT"
-            echo "run_deploy_tooling=true" >> "$GITHUB_OUTPUT"
-            echo "diff 为空 —— 跑全量"
-            exit 0
-          fi
-          echo "本次改动的文件："
-          printf '%s\n' "$changed" | sed 's/^/  /'
-          off_docs=$(printf '%s\n' "$changed" | grep -vE '^docs/.*\.md$|^[^/]+\.md$' || true)
-          if [ -n "$off_docs" ]; then
-            echo "tier=full" >> "$GITHUB_OUTPUT"
-            echo "白名单之外有改动 ⇒ 全量："
-            printf '%s\n' "$off_docs" | sed 's/^/  /'
-            if printf '%s\n' "$changed" | grep -qE '^(deploy/dify|ops/dify|src/aiops_diagnostics/dify/|tests/dify/|\.github/workflows/ci\.yml|pyproject\.toml|uv\.lock|tests/conftest\.py)'; then
-              echo "run_docker=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "run_docker=false" >> "$GITHUB_OUTPUT"
-            fi
-            if printf '%s\n' "$changed" | grep -qE '^(src/aiops_diagnostics/consumer/|tools/verification/consumer-status/|tests/consumer/|static/|\.github/workflows/ci\.yml|pyproject\.toml|uv\.lock|tests/conftest\.py)'; then
-              echo "run_browser=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "run_browser=false" >> "$GITHUB_OUTPUT"
-            fi
-            if printf '%s\n' "$changed" | grep -qE '^(deploy/|ops/|services/|tools/|tests/tooling/|\.github/workflows/ci\.yml|pyproject\.toml|uv\.lock|tests/conftest\.py)'; then
-              echo "run_deploy_tooling=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "run_deploy_tooling=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "tier=docs" >> "$GITHUB_OUTPUT"
-            echo "run_docker=false" >> "$GITHUB_OUTPUT"
-            echo "run_browser=false" >> "$GITHUB_OUTPUT"
-            echo "run_deploy_tooling=false" >> "$GITHUB_OUTPUT"
-            echo "改动全在文档 —— 只跑读文档的那批"
-          fi
+      - name: Partition shard test files
+        id: shard
+        uses: kilbertert/fleet-kit/actions/ci-shard@v1
+        with:
+          shard: ${{ matrix.shard }}
+          total_shards: ${{ needs.plan.outputs.total_shards }}
+          tier: ${{ needs.plan.outputs.tier }}
 
       - name: Run tests
         id: tests
         env:
-          TEST_TIER: ${{ steps.tier.outputs.tier }}
-          RUN_DOCKER: ${{ steps.tier.outputs.run_docker }}
-          RUN_BROWSER: ${{ steps.tier.outputs.run_browser }}
-          RUN_DEPLOY_TOOLING: ${{ steps.tier.outputs.run_deploy_tooling }}
+          TEST_TIER: ${{ needs.plan.outputs.tier }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_FILE_LIST: ${{ steps.shard.outputs.file_list_path }}
+          RUN_DOCKER: ${{ needs.plan.outputs.route_docker }}
+          RUN_BROWSER: ${{ needs.plan.outputs.route_browser }}
+          RUN_DEPLOY_TOOLING: ${{ needs.plan.outputs.route_deploy_tooling }}
           MALLOC_ARENA_MAX: "2"
         run: |
           set -eo pipefail
-          tier="$TEST_TIER"
           marker_args=()
-          if [ "$tier" = "docs" ]; then
-            targets=$(grep -rlE 'docs/|"docs" */|README\.md|qa-plan\.md|acceptance\.feature|SOP\.md|GLOSSARY\.md' \
-              tests --include='*.py' | grep -E '(^|/)test_.*\.py$' | sort | tr '\n' ' ' || true)
-            echo "文档档：$(printf '%s' "$targets" | wc -w) 个文件"
-            if [ -z "${targets// /}" ]; then
-              echo "::warning::文档档没算出任何文件 —— 退回全量，避免收集为空"
-              targets=""; floor=4000; tier=full
-            else
-              floor=400
-            fi
-          else
-            targets=""
-            floor=4000
+          if [ "$TEST_TIER" != "docs" ]; then
             mark_parts=()
             [ "${RUN_DOCKER:-true}" = "false" ] && mark_parts+=("not docker")
             [ "${RUN_BROWSER:-true}" = "false" ] && mark_parts+=("not browser")
@@ -143,13 +111,49 @@ jobs:
               marker_args=(-m "$expr")
             fi
           fi
-          echo "tier=$tier" >> "$GITHUB_OUTPUT"
+          mapfile -t targets < "$SHARD_FILE_LIST"
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "::error::分片 ${SHARD_INDEX} 未分配到任何测试文件"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/ci-results"
-          # pytest 的失败退出码由 pipefail 保留；XML 只负责结果计数与摘要。
-          # targets 是仓库测试路径列表，有意按空格分词。
-          # shellcheck disable=SC2086
-          uv run pytest -rs -n 4 "${marker_args[@]}" --junitxml="$RUNNER_TEMP/ci-results/pytest.xml" $targets | tee "$RUNNER_TEMP/ci-results/pytest.log"
-          uv run python tools/verification/ci_results.py "$RUNNER_TEMP/ci-results/pytest.xml" --floor "$floor" --tier "$tier"
+          uv run pytest -rs -n 4 --dist loadfile "${marker_args[@]}" \
+            --junitxml="$RUNNER_TEMP/ci-results/pytest-shard-${SHARD_INDEX}.xml" \
+            "${targets[@]}" | tee "$RUNNER_TEMP/ci-results/pytest-shard-${SHARD_INDEX}.log"
+
+      - name: Upload shard test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-results/
+          if-no-files-found: warn
+          retention-days: 1
+
+  package-and-console:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@bd01e18f51369d5a26f1651c3cb451d3417e3bba # v6.3.1
+        with:
+          enable-cache: false
+          python-version: "3.13"
+
+      - name: Install locked dependencies
+        run: uv sync --locked --dev
+
+      - name: Run static checks
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
 
       - name: Check imports and dependencies
         run: |
@@ -159,35 +163,136 @@ jobs:
       - name: Build wheel and sdist
         run: uv build --out-dir "$RUNNER_TEMP/dist"
 
-      - name: Build and inspect Gateway image
-        if: steps.tests.outputs.tier != 'docs'
+      - name: Set up Node.js for aiops-console
+        if: needs.plan.outputs.route_console == 'true'
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Verify aiops-console typecheck and tests
+        if: needs.plan.outputs.route_console == 'true'
         run: |
+          npm --prefix services/aiops-console ci --ignore-scripts --no-audit --no-fund
+          npm --prefix services/aiops-console run typecheck
+          npm --prefix services/aiops-console test
+
+      - name: Build and inspect Gateway image
+        if: needs.plan.outputs.tier != 'docs'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-image"
           base=$(python -c 'import json; print(json.load(open("deploy/m2-live-03/images.lock.json"))["gateway_image"]["base_digest"])')
           docker pull "$base"
-          M2LIVE_GATEWAY_IMAGE=aiops-gateway:ci M2LIVE_DIST="$RUNNER_TEMP/ci-results" deploy/m2-live-03/build-image.sh
+          M2LIVE_GATEWAY_IMAGE=aiops-gateway:ci M2LIVE_DIST="$RUNNER_TEMP/ci-image" deploy/m2-live-03/build-image.sh
           docker run --rm --network none --read-only --entrypoint python aiops-gateway:ci \
             -c 'from aiops_diagnostics.gateway.gateway_api import create_gateway_app; print("Gateway import: passed")'
+
+      - name: Upload image evidence
+        if: needs.plan.outputs.tier != 'docs'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-image/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  verify:
+    name: verify
+    needs: [plan, test, package-and-console]
+    if: >-
+      always() &&
+      needs.plan.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail closed on cancelled workflow run
+        if: cancelled()
+        run: |
+          echo "::error::CI 运行被取消，必需门禁 verify 按 fail-closed 拒绝放行"
+          exit 1
+
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download shard test artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: ci-shard-*
+          path: ${{ runner.temp }}/ci-raw-shards
+          merge-multiple: false
+
+      - name: Select latest attempt per shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-results/junit"
+          if [ -d "$RUNNER_TEMP/ci-raw-shards" ]; then
+            declare -A best_attempt=()
+            declare -A best_dir=()
+            for dir in "$RUNNER_TEMP/ci-raw-shards"/ci-shard-*; do
+              [ -d "$dir" ] || continue
+              base=$(basename "$dir")
+              if [[ "$base" =~ ^ci-shard-([0-9]+)-([0-9]+)$ ]]; then
+                shard="${BASH_REMATCH[1]}"
+                attempt="${BASH_REMATCH[2]}"
+                prev="${best_attempt[$shard]:-0}"
+                if [ "$attempt" -ge "$prev" ]; then
+                  best_attempt[$shard]="$attempt"
+                  best_dir[$shard]="$dir"
+                fi
+              fi
+            done
+            for shard in "${!best_dir[@]}"; do
+              cp -f "${best_dir[$shard]}"/* "$RUNNER_TEMP/ci-results/junit/" 2>/dev/null || true
+            done
+          fi
+
+      - name: Download image evidence
+        if: needs.plan.outputs.tier != 'docs'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: ci-image-*
+          path: ${{ runner.temp }}/ci-results/image
+          merge-multiple: true
+
+      - name: Verify aggregated test results
+        id: gate
+        uses: kilbertert/fleet-kit/actions/ci-verify@v1
+        with:
+          reports_path: ${{ runner.temp }}/ci-results/junit
+          tier: ${{ needs.plan.outputs.tier }}
+          floor: ${{ needs.plan.outputs.floor }}
+          max_skipped: ${{ needs.plan.outputs.max_skipped }}
+          expected_reports: ${{ needs.plan.outputs.total_shards }}
+          upstream_ok: ${{ needs.plan.result == 'success' && needs.test.result == 'success' && needs.package-and-console.result == 'success' }}
 
       - name: Summarize CI
         if: always()
         env:
           RESULT: ${{ job.status }}
-          TEST_RESULT: ${{ steps.tests.outcome }}
-          TEST_TIER: ${{ steps.tests.outputs.tier || steps.tier.outputs.tier }}
-          RUN_DOCKER: ${{ steps.tier.outputs.run_docker }}
-          RUN_BROWSER: ${{ steps.tier.outputs.run_browser }}
-          RUN_DEPLOY_TOOLING: ${{ steps.tier.outputs.run_deploy_tooling }}
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.package-and-console.result }}
+          TEST_TIER: ${{ needs.plan.outputs.tier }}
+          TOTAL_SHARDS: ${{ needs.plan.outputs.total_shards }}
+          RUN_DOCKER: ${{ needs.plan.outputs.route_docker }}
+          RUN_BROWSER: ${{ needs.plan.outputs.route_browser }}
+          RUN_DEPLOY_TOOLING: ${{ needs.plan.outputs.route_deploy_tooling }}
+          RUN_CONSOLE: ${{ needs.plan.outputs.route_console }}
         run: |
           {
             echo '### 代码检查（verify）'
-            echo "- 结果：$RESULT；测试：$TEST_RESULT；分档：${TEST_TIER:-未判定}（docker=${RUN_DOCKER:-true}, browser=${RUN_BROWSER:-true}, deploy_tooling=${RUN_DEPLOY_TOOLING:-true}）"
+            echo "- 结果：$RESULT；测试分片（${TOTAL_SHARDS:-1} 路）：$TEST_RESULT；静态/构建/前端：$BUILD_RESULT"
+            echo "- 分档：${TEST_TIER:-未判定}（docker=${RUN_DOCKER:-true}, browser=${RUN_BROWSER:-true}, deploy_tooling=${RUN_DEPLOY_TOOLING:-true}, console=${RUN_CONSOLE:-true}）"
             echo "- 被验证的合并提交：$GITHUB_SHA"
-            echo '- 失败时先看首个失败步骤；测试日志/XML 见 ci-results 制品。'
+            echo '- 失败时先看首个失败作业与分片 XML/日志（ci-results 制品）。'
             echo '- 本检查不代表已部署或已完成业务验收。'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload test evidence
-        if: always() && steps.tests.outcome != 'skipped'
+      - name: Upload combined test evidence
+        if: always() && !cancelled()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ci-results-${{ github.run_attempt }}

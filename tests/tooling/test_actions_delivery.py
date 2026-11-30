@@ -27,6 +27,17 @@ def test_result_guard_uses_junit_outcomes(tmp_path):
     report = tmp_path / "pytest.xml"
     report.write_text('<testsuites><testsuite><testcase name="ok"/></testsuite></testsuites>')
     assert module.check_results(report, 1) == "passed=1 skipped=0 failed=0"
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    (shard_dir / "pytest-shard-1.xml").write_text('<testsuite><testcase name="a"/></testsuite>')
+    (shard_dir / "pytest-shard-2.xml").write_text(
+        '<testsuite><testcase name="b"/><testcase name="c"><skipped/></testcase></testsuite>'
+    )
+    assert module.check_results(shard_dir, 2) == "passed=2 skipped=1 failed=0"
+    assert (
+        module.check_results([shard_dir / "pytest-shard-1.xml", shard_dir / "pytest-shard-2.xml"], 2)
+        == "passed=2 skipped=1 failed=0"
+    )
     for cases in ("", "<testcase><failure/></testcase>", "<testcase><error/></testcase>"):
         report.write_text(f"<testsuite>{cases}</testsuite>")
         with pytest.raises(ValueError):
@@ -103,27 +114,20 @@ def test_automatic_sync_events_only_report_via_fleet_kit():
     assert job["secrets"] == "inherit"
 
 
-def test_empty_document_selection_propagates_full_tier(tmp_path):
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests/test_sample.py").write_text("# no document references\n")
-    cli = tmp_path / "uv"
-    cli.write_text("#!/bin/sh\nexit 0\n")
-    cli.chmod(0o700)
-    output = tmp_path / "output"
-    subprocess.run(
-        ["bash", "-c", workflow_step("ci.yml", "Run tests")],
-        cwd=tmp_path,
-        env={
-            **os.environ,
-            "PATH": f"{tmp_path}:{os.environ['PATH']}",
-            "TEST_TIER": "docs",
-            "RUNNER_TEMP": str(tmp_path),
-            "GITHUB_OUTPUT": str(output),
-        },
-        check=True,
-        capture_output=True,
-    )
-    assert output.read_text().strip() == "tier=full"
-    steps = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["verify"]["steps"]
-    build = next(s for s in steps if s.get("name") == "Build and inspect Gateway image")
-    assert build["if"] == "steps.tests.outputs.tier != 'docs'"
+def test_ci_workflow_gates_gateway_image_and_console_on_plan_outputs():
+    doc = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    jobs = doc["jobs"]
+    pkg_steps = jobs["package-and-console"]["steps"]
+    build = next(s for s in pkg_steps if s.get("name") == "Build and inspect Gateway image")
+    assert build["if"] == "needs.plan.outputs.tier != 'docs'"
+    console_step = next(s for s in pkg_steps if s.get("name") == "Verify aiops-console typecheck and tests")
+    assert console_step["if"] == "needs.plan.outputs.route_console == 'true'"
+    assert "npm --prefix services/aiops-console run typecheck" in console_step["run"]
+    assert "npm --prefix services/aiops-console test" in console_step["run"]
+
+    verify_steps = jobs["verify"]["steps"]
+    gate = next(s for s in verify_steps if s.get("name") == "Verify aggregated test results")
+    assert gate["uses"] == "kilbertert/fleet-kit/actions/ci-verify@v1"
+    assert gate["with"]["expected_reports"] == "${{ needs.plan.outputs.total_shards }}"
+    assert "needs.test.result == 'success'" in gate["with"]["upstream_ok"]
+    assert "needs.package-and-console.result == 'success'" in gate["with"]["upstream_ok"]
