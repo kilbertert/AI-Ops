@@ -37,3 +37,31 @@ it('keeps native preview for unmanaged apps and uses managed preview for custome
   render(<WorkflowHeader />)
   expect(screen.getByText('native-preview')).toBeInTheDocument()
 })
+
+it('links the closed managed strip back to its application', async () => {
+  const { WorkflowManagedStrip } = await import('@/app/components/aiops-workflow-managed')
+  render(
+    <WorkflowManagedStrip
+      status={{
+        managed: true,
+        app_id: 'a/b',
+        platform: false,
+        published_prompt: '',
+        published_tools: [],
+        model: '',
+        profile: '',
+        model_options: {},
+        route_revision: 0,
+        published: false,
+      }}
+      save={vi.fn()}
+      sync={vi.fn()}
+      nodes={[]}
+      updateNode={vi.fn()}
+    />,
+  )
+  expect(screen.getByRole('link', { name: '返回工作台' })).toHaveAttribute(
+    'href',
+    '/aiops/studio?app=a%2Fb&entry=consumer',
+  )
+})

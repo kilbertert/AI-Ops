@@ -54,6 +54,7 @@ export type EnvironmentOnboardTabProps = {
   dirty: boolean
   draftReady: boolean
   overviewBusy: boolean
+  canOpenRawContainer: boolean
   workspaceBusyKey: string
   draft: Draft
   saved?: SavedDraft
@@ -98,6 +99,7 @@ export default function EnvironmentOnboardTab({
   dirty,
   draftReady,
   overviewBusy,
+  canOpenRawContainer,
   workspaceBusyKey,
   draft,
   saved,
@@ -886,24 +888,26 @@ export default function EnvironmentOnboardTab({
                               )}
                               {tenant.workspace.id && (
                                 <>
-                                  <button
-                                    type="button"
-                                    disabled={workspaceBusyKey !== ''}
-                                    onClick={() =>
-                                      onOpenTenantWorkspace(tenant.workspace.id, false)
-                                    }
-                                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-accent/40 bg-components-badge-bg-blue-light-soft px-2.5 py-1 system-xs-medium text-text-accent transition-colors hover:bg-state-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
-                                  >
-                                    <span
-                                      aria-hidden="true"
-                                      className="i-ri-apps-2-line size-3.5"
-                                    />
-                                    <span>
-                                      {workspaceBusyKey === `${tenant.workspace.id}:apps`
-                                        ? '切换中…'
-                                        : '进入工作区'}
-                                    </span>
-                                  </button>
+                                  {canOpenRawContainer && (
+                                    <button
+                                      type="button"
+                                      disabled={workspaceBusyKey !== ''}
+                                      onClick={() =>
+                                        onOpenTenantWorkspace(tenant.workspace.id, false)
+                                      }
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-accent/40 bg-components-badge-bg-blue-light-soft px-2.5 py-1 system-xs-medium text-text-accent transition-colors hover:bg-state-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className="i-ri-apps-2-line size-3.5"
+                                      />
+                                      <span>
+                                        {workspaceBusyKey === `${tenant.workspace.id}:apps`
+                                          ? '切换中…'
+                                          : '底层容器排障'}
+                                      </span>
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     disabled={workspaceBusyKey !== ''}

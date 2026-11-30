@@ -128,7 +128,14 @@ export function WorkflowManagedStrip({
       ? `${status.environment_name} · ${status.tenant_name}`
       : status.environment_name
     : ''
-  // 头行只有这一个触发钮：受管操作收进右侧抽屉，不再与上游按钮抢一行。
+  const studioLink = (
+    <a
+      className="system-sm-medium text-text-accent underline"
+      href={`/aiops/studio?app=${encodeURIComponent(status.app_id)}&entry=${status.entry || 'consumer'}`}
+    >
+      返回工作台
+    </a>
+  )
   return (
     <section
       aria-label="受管发布"
@@ -144,6 +151,7 @@ export function WorkflowManagedStrip({
           {envBadge}
         </span>
       )}
+      {studioLink}
       <Drawer swipeDirection="right">
         <DrawerTrigger
           render={<Button variant="secondary" size="small" className="aiops-glass-pill-btn" />}
@@ -166,6 +174,7 @@ export function WorkflowManagedStrip({
                     {envBadge ? `受管发布 · ${envBadge}` : '受管发布'}
                   </DrawerTitle>
                 </div>
+                {studioLink}
                 <DrawerCloseButton aria-label="关闭受管发布" />
               </div>
               <DrawerContent>
@@ -203,7 +212,9 @@ export function WorkflowManagedStrip({
                         className="rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3 system-sm-regular text-text-secondary"
                       >
                         跨环境编辑模式：支持编辑提示词、知识库授权及发布/回滚至{' '}
-                        {envBadge || status.environment} 生产；带真实业务订单的预览验证请在该业务环境内或「环境与租户 → 验证」中执行。
+                        {envBadge || status.environment}{' '}
+                        生产；带真实业务订单的预览验证请在该业务环境内或「环境与租户 →
+                        验证」中执行。
                       </div>
                     ) : (
                       <>

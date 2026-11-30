@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 
 export type EntryKey = 'consumer' | 'operator'
 
@@ -80,7 +80,8 @@ export const messages: Record<string, string> = {
   ENVIRONMENT_WIZARD_UNAVAILABLE: '自助开通向导服务暂时不可用，请稍后重试',
   ENVIRONMENT_ACCESS_DENIED: '当前账号无权操作该客户环境',
   ENVIRONMENT_HOST_FINGERPRINT_MISMATCH: '目标主机 SSH 指纹与已钉扎记录不一致，已安全拒绝连接',
-  ENVIRONMENT_HOST_PASSWORD_AUTH_OR_BOOTSTRAP_FAILED: '一次性 SSH 口令认证或宿主机自举失败，请核对凭据与网络连通',
+  ENVIRONMENT_HOST_PASSWORD_AUTH_OR_BOOTSTRAP_FAILED:
+    '一次性 SSH 口令认证或宿主机自举失败，请核对凭据与网络连通',
   ENVIRONMENT_HOST_UNREACHABLE: '目标主机 SSH 不可达，请核对公网 IP、端口及防火墙策略',
   ENVIRONMENT_BOOTSTRAP_TOKEN_EXPIRED_OR_USED: '一次性引导令牌已过期或已使用，请重新生成引导命令',
   ENVIRONMENT_DB_REMEDIATION_CONFIRMATION_REQUIRED: '执行受限库修复前必须完成运维二次确认',
@@ -253,7 +254,11 @@ export function failureText(body: unknown, fallback = '管理操作未完成，�
   return code ? `${fallback}（${code}）` : fallback
 }
 
-export async function manage(action: string, payload: Record<string, unknown> = {}) {
+export async function manage(
+  action: string,
+  payload: Record<string, unknown> = {},
+  expectedStatus?: number,
+) {
   const cookie = document.cookie
     .split(';')
     .map((x) => x.trim())
@@ -277,13 +282,136 @@ export async function manage(action: string, payload: Record<string, unknown> = 
     throw e
   }
   const body = await response.json().catch(() => null)
-  if (!response.ok) {
-    throw new Error(failureText(body, `管理操作未完成（${response.status}），请稍后重试`))
+  if (!response.ok || (expectedStatus !== undefined && response.status !== expectedStatus)) {
+    const err = new Error(
+      failureText(body, `管理操作未完成（${response.status}），请稍后重试`),
+    ) as Error & { code?: string }
+    const code =
+      body && typeof body === 'object'
+        ? String(
+            (body as { error?: { code?: unknown }; error_code?: unknown }).error?.code ??
+              (body as { error_code?: unknown }).error_code ??
+              '',
+          )
+        : ''
+    if (code) err.code = code
+    throw err
   }
   // 2xx 但响应体不是 JSON：桥/代理层故障，不是业务答复。原来的 `Unexpected token`
   // 原文直接上屏，现在说人话。
   if (body === null || typeof body !== 'object') throw new Error('管理服务返回了无法解析的响应')
   return body
+}
+
+export function isLoopbackEmergencyOrigin() {
+  return (
+    typeof window !== 'undefined' &&
+    (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') &&
+    window.location.port === '10009'
+  )
+}
+
+// Origin 在当前文档内不会变；SSR 不知道浏览器所在端口，水合前按普通入口展示。
+const subscribeOrigin = () => () => {}
+export function useEmergencyLoopback() {
+  return useSyncExternalStore(subscribeOrigin, isLoopbackEmergencyOrigin, () => false)
+}
+
+type StudioAccessResult = {
+  isPlatformSuperAdmin: boolean
+  operatorAppIds: string[]
+  studioError: string
+  studioReady: boolean
+}
+
+const initialAccess = {
+  isPlatformSuperAdmin: false,
+  canManageEnvironments: false,
+  operatorAppIds: [] as string[],
+  studioError: '',
+  studioReady: false,
+}
+
+async function probeStudioAccess(): Promise<StudioAccessResult> {
+  try {
+    const body = await manage('studio-apps', {}, 200)
+    const operatorAppIds = Array.isArray(body.apps)
+      ? body.apps
+          .filter(
+            (item): item is { app_id: string; entry?: unknown } =>
+              Boolean(
+                item &&
+                  typeof item === 'object' &&
+                  (item as { entry?: unknown }).entry === 'operator' &&
+                  typeof (item as { app_id?: unknown }).app_id === 'string',
+              ),
+          )
+          .map((item) => item.app_id)
+      : []
+    return {
+      isPlatformSuperAdmin: body.platform_account === true,
+      operatorAppIds,
+      studioError: '',
+      studioReady: true,
+    }
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : ''
+    if (code === 'SETUP_DISABLED') {
+      return {
+        isPlatformSuperAdmin: false,
+        operatorAppIds: [],
+        studioError: '',
+        studioReady: true,
+      }
+    }
+    // 瞬时验证失败不永久缓存在模块级，后续客户端路由切页可自动重新探测。
+    studioAccessRequest = undefined
+    return {
+      isPlatformSuperAdmin: false,
+      operatorAppIds: [],
+      studioError: err instanceof Error ? err.message : '核验应用归属失败',
+      studioReady: true,
+    }
+  }
+}
+
+async function probeEnvironmentsAccess(): Promise<boolean> {
+  return manage('environments', {}, 200).then(
+    () => true,
+    () => false,
+  )
+}
+
+let studioAccessRequest: Promise<StudioAccessResult> | undefined
+let envAccessRequest: Promise<boolean> | undefined
+
+export function resetConsoleAccessCacheForTest() {
+  studioAccessRequest = undefined
+  envAccessRequest = undefined
+}
+
+export function useConsoleAccess() {
+  const emergencyLoopback = useEmergencyLoopback()
+  const [access, setAccess] = useState(initialAccess)
+  useEffect(() => {
+    if (isLoopbackEmergencyOrigin()) return
+    let active = true
+    studioAccessRequest ??= probeStudioAccess()
+    envAccessRequest ??= probeEnvironmentsAccess()
+    void studioAccessRequest.then((result) => {
+      if (active) setAccess((prev) => ({ ...prev, ...result }))
+    })
+    void envAccessRequest.then((canManageEnvironments) => {
+      if (active) setAccess((prev) => ({ ...prev, canManageEnvironments }))
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+  return { ...access, ready: emergencyLoopback || access.studioReady, emergencyLoopback }
 }
 
 export async function publishManaged(

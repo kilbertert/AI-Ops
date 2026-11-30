@@ -103,10 +103,12 @@ const mockReleases = {
 
 describe('AI-Ops Standalone Console', () => {
   beforeEach(() => {
+    window.history.pushState(null, '', '/aiops/environments')
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
         const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.action === 'studio-apps') return Response.json({ apps: [], platform_account: true })
         if (body.action === 'environment-drafts') {
           return new Response(JSON.stringify(mockCatalogue), { status: 200 })
         }
@@ -127,12 +129,83 @@ describe('AI-Ops Standalone Console', () => {
     vi.unstubAllGlobals()
   })
 
+  it.each(['/aiops', '/aiops/', '/aiops/studio', '/'])('opens Studio at %s without directory permission', async (path) => {
+    window.history.pushState(null, '', path)
+    vi.stubGlobal('fetch', vi.fn(async (_, init) => {
+      const { action } = JSON.parse(init.body)
+      if (action === 'environments') return Response.json({ reason: '没有目录授权' }, { status: 403 })
+      return Response.json({ apps: [], platform_account: false })
+    }))
+    render(<App />)
+    await screen.findByText('当前登录环境暂无获授权的受管智能体')
+    expect(screen.queryByRole('button', { name: '环境与租户' })).toBeNull()
+    expect(screen.queryByText('没有目录授权')).toBeNull()
+    expect(screen.queryByRole('link', { name: '底层容器排障' })).toBeNull()
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    fireEvent.click(screen.getByRole('button', { name: '知识库' }))
+    expect(assign).toHaveBeenCalledWith('/datasets')
+  })
+
+  it('recovers a disabled environment only after directory permission is confirmed', async () => {
+    window.history.pushState(null, '', '/aiops/studio')
+    let grant!: (response: Response) => void
+    vi.stubGlobal('fetch', vi.fn(async (_, init) => {
+      const { action } = JSON.parse(init.body)
+      if (action === 'environments') return new Promise<Response>((resolve) => { grant = resolve })
+      if (action === 'studio-apps') return Response.json({ reason: '仅允许环境目录管理' }, { status: 403 })
+      return Response.json(mockCatalogue)
+    }))
+    render(<App />)
+    await screen.findByText(/仅允许环境目录管理/)
+    expect(window.location.pathname).toBe('/aiops/studio')
+    grant(Response.json({}))
+    await waitFor(() => expect(window.location.pathname).toBe('/aiops/environments'))
+  })
+
+  it('opens knowledge for the deep-linked workspace only after the switch succeeds', async () => {
+    window.history.pushState(null, '', '/aiops?app=other')
+    const requests: string[] = []
+    let switched = false
+    vi.stubGlobal('fetch', vi.fn(async (_, init) => {
+      const body = JSON.parse(init.body)
+      if (body.action === 'environments') throw new TypeError('offline')
+      if (body.action === 'studio-apps') return Response.json({
+        platform_account: true,
+        apps: ['default', 'other'].map((id) => ({
+          app_id: id, agent_name: id, environment: '41', tenant_id: id,
+          tenant_name: id, entry: 'consumer', workspace_id: 'ws/' + id,
+        })),
+      })
+      if (body.action === 'workspace') {
+        requests.push(body.workspace_id)
+        return switched ? Response.json({}) : Response.json({ reason: '空间未授权' }, { status: 403 })
+      }
+      return Response.json({})
+    }))
+    render(<App />)
+    expect((await screen.findByRole('link', { name: '底层容器排障' })).getAttribute('href')).toBe('/apps?raw=1')
+    expect(screen.queryByRole('button', { name: '环境与租户' })).toBeNull()
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    const knowledge = screen.getByRole('button', { name: '知识库' })
+    fireEvent.click(knowledge)
+    await screen.findByText('空间未授权')
+    expect(requests).toEqual(['ws/other'])
+    expect(assign).not.toHaveBeenCalled()
+    switched = true
+    fireEvent.click(knowledge)
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('/__aiops/knowledge-open?workspace=ws%2Fother'))
+    expect(requests).toEqual(['ws/other', 'ws/other'])
+  })
+
   it('renders standalone header, environments list, and release panel without Dify dependencies', async () => {
     render(<App />)
 
     expect(screen.getByText('AI-Ops 管理工作台')).toBeTruthy()
-    const backLink = screen.getByRole('link', { name: '返回 Dify 控制台' })
-    expect(backLink.getAttribute('href')).toBe('/apps')
+    expect(screen.queryByRole('link', { name: '返回 Dify 控制台' })).toBeNull()
+    const backLink = await screen.findByRole('link', { name: '底层容器排障' })
+    expect(backLink.getAttribute('href')).toBe('/apps?raw=1')
 
     await waitFor(() => {
       expect(screen.getAllByText(/捷佳四轮国内充电/).length).toBeGreaterThan(0)
@@ -146,7 +219,7 @@ describe('AI-Ops Standalone Console', () => {
     expect(screen.queryByText('一键安全回滚')).toBeNull()
   })
 
-  it('shows environment login switch on foreign env and workspace buttons on current env', async () => {
+  it.each([true, false])('gates raw container access for a directory admin (platform: %s)', async (platform) => {
     const tenantOverview = {
       id: '2001',
       name: '捷佳',
@@ -184,6 +257,8 @@ describe('AI-Ops Standalone Console', () => {
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
         const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.action === 'studio-apps') return Response.json({ apps: [], platform_account: platform })
+        if (body.action === 'environments') return Response.json({})
         if (body.action === 'environment-drafts') {
           return new Response(JSON.stringify(foreignSessionCatalogue), { status: 200 })
         }
@@ -194,10 +269,10 @@ describe('AI-Ops Standalone Console', () => {
     await waitFor(() => {
       expect(screen.getByText('切换至此环境登录')).toBeTruthy()
     })
-    expect(screen.queryByText('进入工作区')).toBeNull()
+    expect(screen.queryByRole('button', { name: '底层容器排障' })).toBeNull()
     unmount()
 
-    // 场景 2：jiejia system 会话查看 jiejia -> 只读展示当前环境与租户，显示「进入工作区」与「进入知识库」
+    // 同环境可进入知识库；仅平台账号可打开底层容器。
     const customerScopedCatalogue = {
       ...mockCatalogue,
       can_create: false,
@@ -216,6 +291,8 @@ describe('AI-Ops Standalone Console', () => {
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
         const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.action === 'studio-apps') return Response.json({ apps: [], platform_account: platform })
+        if (body.action === 'environments') return Response.json({})
         if (body.action === 'environment-drafts') {
           return new Response(JSON.stringify(customerScopedCatalogue), { status: 200 })
         }
@@ -224,12 +301,25 @@ describe('AI-Ops Standalone Console', () => {
     )
     render(<App />)
     await waitFor(() => {
-      expect(screen.getByText('进入工作区')).toBeTruthy()
       expect(screen.getByText('进入知识库')).toBeTruthy()
       expect(screen.getByRole('link', { name: '打开画布' }).getAttribute('href')).toBe(
         '/app/con-1/workflow',
       )
     })
+    expect(screen.getByRole('button', { name: '环境与租户' })).toBeTruthy()
+    if (!platform) {
+      expect(screen.queryByRole('link', { name: '底层容器排障' })).toBeNull()
+      expect(screen.queryByRole('button', { name: '底层容器排障' })).toBeNull()
+      return
+    }
+    await screen.findByRole('button', { name: '底层容器排障' })
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    fireEvent.click(screen.getByRole('button', { name: '底层容器排障' }))
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('/apps?raw=1'))
+    expect(fetch).toHaveBeenCalledWith('/__aiops/manage', expect.objectContaining({
+      body: JSON.stringify({ action: 'workspace', workspace_id: tenantOverview.workspace.id }),
+    }))
     expect(screen.queryByText('5 步自助开通向导')).toBeNull()
     expect(screen.queryByText('切换至此环境登录')).toBeNull()
   })
@@ -278,6 +368,7 @@ describe('AI-Ops Standalone Console', () => {
         if (body.action === 'studio-apps') {
           return new Response(
             JSON.stringify({
+              platform_account: true,
               apps: [
                 {
                   app_id: 'native-operator-jiejia-2001',
@@ -349,7 +440,7 @@ describe('AI-Ops Standalone Console', () => {
     // 点击顶栏「环境与租户」切回
     fireEvent.click(screen.getByRole('button', { name: '环境与租户' }))
     await waitFor(() => {
-      expect(screen.getByText('进入工作区')).toBeTruthy()
+      expect(screen.getByRole('button', { name: '底层容器排障' })).toBeTruthy()
     })
   })
 
@@ -966,5 +1057,67 @@ describe('AI-Ops Standalone Console', () => {
       environment: 'jiejia',
       confirm_rollback: true,
     })
+  })
+
+  it.each([
+    { nativeStatus: 200, expectFallback: false },
+    { nativeStatus: 502, expectFallback: true },
+  ])('provides header sign-out for all accounts (native logout status=$nativeStatus)', async ({
+    nativeStatus,
+    expectFallback,
+  }) => {
+    window.history.pushState(null, '', '/aiops/studio')
+    const calledUrls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calledUrls.push(String(url))
+        if (url === '/console/api/logout') {
+          return Response.json(
+            nativeStatus === 200 ? { result: 'success' } : { result: 'error' },
+            { status: nativeStatus },
+          )
+        }
+        if (url === '/__aiops/login/logout') {
+          return Response.json({ ok: true }, { status: 200 })
+        }
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.action === 'environments') return Response.json({ reason: '无权' }, { status: 403 })
+        return Response.json({ apps: [], platform_account: false })
+      }),
+    )
+    render(<App />)
+    await screen.findByText('当前登录环境暂无获授权的受管智能体')
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }))
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('/signin'))
+    expect(calledUrls).toContain('/console/api/logout')
+    if (expectFallback) {
+      expect(calledUrls).toContain('/__aiops/login/logout')
+    } else {
+      expect(calledUrls).not.toContain('/__aiops/login/logout')
+    }
+  })
+
+  it('surfaces an error and stays on page when both logout endpoints fail', async () => {
+    window.history.pushState(null, '', '/aiops/studio')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/console/api/logout') return Response.json({ result: 'error' }, { status: 502 })
+        if (url === '/__aiops/login/logout') return Response.json({ ok: false }, { status: 503 })
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.action === 'environments') return Response.json({ reason: '无权' }, { status: 403 })
+        return Response.json({ apps: [], platform_account: false })
+      }),
+    )
+    render(<App />)
+    await screen.findByText('当前登录环境暂无获授权的受管智能体')
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }))
+    expect((await screen.findByRole('alert')).textContent).toContain('退出登录失败，请稍后重试')
+    expect(assign).not.toHaveBeenCalled()
   })
 })

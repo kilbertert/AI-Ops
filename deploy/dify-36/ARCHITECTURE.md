@@ -52,9 +52,9 @@
 
 | 想改的内容 | 代码位置 | 发布流与构建耗时 | 说明 |
 |---|---|---|---|
-| **独立管理台**（`/aiops/*`：环境与租户 + 双端智能体工作台、原生管家编辑/发版/预览/运行日志） | `services/aiops-console/` | 自动构建 `aiops-dify-edge`（约 30s） | 脱离 Dify Next.js 与 Dify API 故障域独立打包（ADR-0368 / ADR-0369 / ADR-0377） |
-| **边缘鉴权与同源桥**（`/__aiops/manage`、`/__aiops/knowledge-*`、`/__aiops/login*`） | `services/dify-console-bridge/`、`services/dify-login-proxy/` | 同上，仅重建 `aiops-dify-edge` | 旧 `build-bundle.sh` / systemd 已退役（ADR-0369）；旧 `/__aiops/operator-preview*` 已退役（ADR-0377） |
-| **Dify 内嵌前端扩展**（C 端工作流发布条、RAGFlow 入口卡） | `deploy/dify-36/web-patches/1.17.1/` | 自动构建 `aiops-dify-web`（约 6m） | 14 个 `.patch` 强绑定上游 `1.17.1`（ADR-0377 已移除 2 个管家专属补丁及 `04-self-service.patch` 单模型劫持） |
+| **独立管理台**（`/aiops/*`：默认 `/aiops/studio` 双端智能体工作台 + 按目录权展示 `/aiops/environments`、原生管家全闭环与跨租户受控画布/知识库切换） | `services/aiops-console/` | 自动构建 `aiops-dify-edge`（约 30s） | 脱离 Dify Next.js 与 Dify API 故障域独立打包（ADR-0368 / ADR-0369 / ADR-0377 / ADR-0389）；发布须先升 `aiops-dify-edge` 再升 `aiops-dify-web` |
+| **边缘鉴权与同源桥**（`/__aiops/manage`、`/__aiops/knowledge-*`、`/__aiops/login*`） | `services/dify-console-bridge/`、`services/dify-login-proxy/` | 同上，仅重建 `aiops-dify-edge` | 旧 `build-bundle.sh` / systemd 已退役（ADR-0369）；旧 `/__aiops/operator-preview*` 已退役（ADR-0377）；登录缺省 `/` 与 `/apps` 归流 `/aiops/studio` 且 `studio-apps` 透传服务端 `platform_account`（ADR-0389） |
+| **Dify 内嵌前端扩展**（精简侧栏、`/` 与 `/apps` 归流、超管 `?raw=1`、管家配置页迁移拦截卡、C 端画布返回工作台与 RAGFlow 入口卡） | `deploy/dify-36/web-patches/1.17.1/` | 自动构建 `aiops-dify-web`（约 6m） | 15 个 `.patch` 强绑定上游 `1.17.1`（ADR-0377 迁出管家专属补丁；ADR-0389 新增 `19-console-host-inversion.patch` 封堵 `/app/<id>/configuration` 假发布并保留 `:10009` 应急回环） |
 | **Dify 后端补丁**（idempotent import 等） | `deploy/dify-36/patches/1.17.1/` | 手工 `apply.sh` 只读挂载 `api`/`worker` | 仅升级 Dify 上游主版本时重做 |
 
 ## 5. 跨跳排障速查（`X-Request-Id`）

@@ -380,6 +380,11 @@ def _logout(base: str) -> tuple[int, dict[str, Any], dict[str, str]]:
         "\\\\evil.test",
         "/apps\r\nSet-Cookie: x=1",
         "/apps\nX: 1",
+        "/\t/evil.test",
+        "/\x00/evil.test",
+        "/\x0b/evil.test",
+        "/\x7f/evil.test",
+        "/apps\t?raw=1",
         "",
         "   ",
         "apps",
@@ -411,12 +416,25 @@ def test_a_same_site_relative_path_is_kept(raw: str, expected: str) -> None:
     assert safe_redirect_path(raw) == expected
 
 
-def test_the_login_response_carries_the_validated_redirect(stack) -> None:
-    """端到端：请求里给 redirect ⇒ 返回体里是**校验过**的那个。"""
-    _status, payload, _headers = _login(stack[0], redirect="//evil.test")
-    assert payload["redirect"] == "/"
-    _status, payload, _headers = _login(stack[0], redirect="/apps")
-    assert payload["redirect"] == "/apps"
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("/", "/aiops/studio"),
+        ("/apps", "/aiops/studio"),
+        ("/apps/", "/aiops/studio"),
+        ("//evil.test", "/aiops/studio"),
+        ("/\t/evil.test", "/aiops/studio"),
+        ("/\x00/evil.test", "/aiops/studio"),
+        ("/apps?raw=1", "/apps?raw=1"),
+        ("/datasets", "/datasets"),
+        ("/aiops/environments", "/aiops/environments"),
+        ("/app/abc/workflow", "/app/abc/workflow"),
+    ],
+)
+def test_the_login_response_carries_the_validated_redirect(stack, raw, expected) -> None:
+    status, payload, _headers = _login(stack[0], redirect=raw)
+    assert status == 200
+    assert payload["redirect"] == expected
 
 
 def test_prefixed_cookies_refuse_to_be_issued_without_secure() -> None:
@@ -446,7 +464,7 @@ def test_a_company_login_yields_a_dify_session_cookie(stack) -> None:
     base, _data = stack
     status, payload, headers = _login(base)
     assert status == 200, payload
-    assert payload["ok"] is True and payload["redirect"] == "/"
+    assert payload["ok"] is True and payload["redirect"] == "/aiops/studio"
     cookies = headers["set-cookie-all"]
     assert "access_token=" in cookies and "csrf_token=" in cookies
     # 目标是"给浏览器一枚 Dify 会接受的会话"：形状必须是三段 JWT。

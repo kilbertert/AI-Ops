@@ -110,7 +110,14 @@ it('publishes the newly saved digest instead of the initial page digest', async 
       save={() => publishManagedWorkflow('app-c', 2, 'saved-hash')}
     />,
   )
+  const returnUrl = '/aiops/studio?app=app-c&entry=consumer'
+  await expect
+    .element(screen.getByRole('link', { name: '返回工作台' }))
+    .toHaveAttribute('href', returnUrl)
   await openStrip(screen)
+  await expect
+    .element(screen.getByRole('dialog').getByRole('link', { name: '返回工作台' }))
+    .toHaveAttribute('href', returnUrl)
   await screen.getByRole('button', { name: '发布到客户端客服' }).click()
   await expect
     .element(screen.getByText(/已发布到客户端客服|草稿已被其他操作修改/))

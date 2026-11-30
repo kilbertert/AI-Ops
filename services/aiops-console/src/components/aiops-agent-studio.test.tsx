@@ -534,6 +534,7 @@ describe('AgentStudio', () => {
 
   it('manages consumer knowledge access, workflow link, and consumer draft preview in the same console', async () => {
     const calls: { action: string; payload: Record<string, unknown> }[] = []
+    let workspaceAllowed = false
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
@@ -541,8 +542,9 @@ describe('AgentStudio', () => {
         const action = String(body.action || '')
         calls.push({ action, payload: body })
 
+        if (action === 'workspace') return workspaceAllowed ? Response.json({}) : Response.json({ reason: '无法切换空间' }, { status: 403 })
         if (action === 'studio-apps') {
-          return new Response(JSON.stringify({ apps: baseApps }), { status: 200 })
+          return new Response(JSON.stringify({ apps: [baseApps[0], { ...baseApps[1], tenant_id: '2002', workspace_id: 'ws-2002' }] }), { status: 200 })
         }
         if (action === 'operator-studio') {
           return new Response(JSON.stringify(baseOperatorStudio), { status: 200 })
@@ -608,11 +610,16 @@ describe('AgentStudio', () => {
       expect(screen.getByText('趋视常见问答库')).toBeTruthy()
     })
 
-    // 工作流画布按需外链
-    const canvasLink = screen.getByRole('link', { name: /打开工作流画布/ })
-    expect(canvasLink.getAttribute('href')).toBe(
-      '/app/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/workflow',
-    )
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    const canvas = screen.getByRole('button', { name: /打开工作流画布/ })
+    fireEvent.click(canvas)
+    await screen.findByText('无法切换空间')
+    expect(assign).not.toHaveBeenCalled()
+    workspaceAllowed = true
+    fireEvent.click(canvas)
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('/app/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/workflow'))
+    expect(calls.filter((call) => call.action === 'workspace').map((call) => call.payload.workspace_id)).toEqual(['ws-2002', 'ws-2002'])
 
     // 授权知识库开关
     fireEvent.click(screen.getByLabelText('允许对客：活动说明库'))
@@ -635,6 +642,23 @@ describe('AgentStudio', () => {
     await waitFor(() => {
       expect(screen.getByText('客服预览答复：支持微信与支付宝扫码充电。')).toBeTruthy()
     })
+  })
+
+  it('opens the canvas directly when the consumer app has no workspace', async () => {
+    const actions: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_, init) => {
+      const { action } = JSON.parse(init.body)
+      actions.push(action)
+      return Response.json(action === 'studio-apps' ? { apps: [{ ...baseApps[1], workspace_id: null }] } : {})
+    }))
+    render(<AgentStudio />)
+    const canvas = await screen.findByRole('button', { name: '打开工作流画布' })
+    expect(screen.queryByRole('combobox', { name: /切换历史受管实例/ })).toBeNull()
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    fireEvent.click(canvas)
+    expect(assign).toHaveBeenCalledWith('/app/' + baseApps[1].app_id + '/workflow')
+    expect(actions).not.toContain('workspace')
   })
 
   it('displays translated refusal reason when operator preview returns error_code', async () => {
@@ -757,22 +781,92 @@ describe('AgentStudio', () => {
     const aside = screen.getByLabelText('受管智能体目录')
     await waitFor(() => {
       expect(aside.querySelector(`[title="${liveConsumer.app_id}"]`)).toBeTruthy()
-      expect(aside.querySelector(`[title="${draftConsumer.app_id}"]`)).toBeTruthy()
-    })
-
-    // Published live consumer app appears before unpublished draft and is selected first
-    const liveEl = aside.querySelector(`[title="${liveConsumer.app_id}"]`)!
-    const draftEl = aside.querySelector(`[title="${draftConsumer.app_id}"]`)!
-    expect(Boolean(liveEl.compareDocumentPosition(draftEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
-    await waitFor(() => {
+      expect(aside.querySelector(`[title="${draftConsumer.app_id}"]`)).toBeNull()
       expect(requestedStatusIds).toContain(liveConsumer.app_id)
     })
-    const draftBtn = draftEl.closest('button')
-    expect(draftBtn).toBeTruthy()
-    fireEvent.click(draftBtn!)
+    fireEvent.change(screen.getByLabelText('筛选租户或环境'), { target: { value: 'consumer-draft-app' } })
+    expect(aside.querySelector(`[title="${liveConsumer.app_id}"]`)).toBeTruthy()
+    expect(aside.querySelectorAll('button')).toHaveLength(2)
+    fireEvent.click(screen.getByRole('combobox', { name: /切换历史受管实例（共 2 个）/ }))
+    fireEvent.click(screen.getByRole('option', { name: /consumer-draft-app/ }))
+    await waitFor(() => {
+      expect(aside.querySelector(`[title="${liveConsumer.app_id}"]`)).toBeNull()
+      expect(aside.querySelector(`[title="${draftConsumer.app_id}"]`)).toBeTruthy()
+      expect(requestedStatusIds).toContain(draftConsumer.app_id)
+    })
+  })
+
+  it('shows an explicit alert banner when deep-linked ?app= is absent from managed catalogue', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        if (body.action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: baseApps }), { status: 200 })
+        }
+        if (body.action === 'operator-studio') {
+          return new Response(JSON.stringify(baseOperatorStudio), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    const onClearTarget = vi.fn()
+    render(
+      <AgentStudio
+        initialTarget={{ appId: 'unregistered-copy-99', entry: 'operator' }}
+        onClearTarget={onClearTarget}
+      />,
+    )
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('unregistered-copy-99')
+    fireEvent.click(screen.getByRole('button', { name: '清除提示' }))
+    expect(onClearTarget).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves tenant workspace from sibling consumer app when selecting an empty native-init operator slot', async () => {
+    const consumerOnly = {
+      ...baseApps[1],
+      app_id: 'consumer-only-41-3003',
+      environment: '41',
+      tenant_id: '3003',
+      tenant_name: '空管家租户',
+      workspace_id: 'ws-tenant-3003',
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        if (body.action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: [consumerOnly] }), { status: 200 })
+        }
+        if (body.action === 'operator-studio') {
+          return new Response(
+            JSON.stringify({
+              ...baseOperatorStudio,
+              app_id: 'native-operator-41-3003',
+              tenant_id: '3003',
+              tenant_name: '空管家租户',
+              published: false,
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    const onActiveWorkspaceChange = vi.fn()
+    render(
+      <AgentStudio
+        initialTarget={{ environment: '41', tenantId: '3003', entry: 'operator' }}
+        onActiveWorkspaceChange={onActiveWorkspaceChange}
+      />,
+    )
 
     await waitFor(() => {
-      expect(requestedStatusIds).toContain(draftConsumer.app_id)
+      expect(onActiveWorkspaceChange).toHaveBeenLastCalledWith('ws-tenant-3003')
     })
   })
 })

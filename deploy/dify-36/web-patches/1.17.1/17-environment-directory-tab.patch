@@ -1,22 +1,18 @@
---- a/web/app/components/main-nav/__tests__/index.spec.tsx
-+++ b/web/app/components/main-nav/__tests__/index.spec.tsx
-@@ -694,6 +694,8 @@ describe('MainNav', () => {
-     expect(agentsLink).toHaveAttribute('href', '/agents')
-     expect(screen.getByRole('link', { name: /Agents common.menus.status/ })).toBeInTheDocument()
-     expect(agentsLink.querySelector('.i-custom-vender-main-nav-agent')).toBeInTheDocument()
-+    const environmentLink = screen.getByRole('link', { name: '环境与租户' })
-+    expect(environmentLink).toHaveAttribute('href', '/aiops/environments')
-     const skillsLink = screen.getByRole('link', { name: /common.mainNav.skills/ })
-     expect(skillsLink).toHaveAttribute('href', '/skills')
-     expect(skillsLink.querySelector('.i-custom-vender-main-nav-skill')).toBeInTheDocument()
-@@ -721,6 +723,7 @@ describe('MainNav', () => {
-       '/apps',
-       '/agents',
-       '/datasets',
-+      '/aiops/environments',
-       '/skills',
-       '/integrations/model-provider',
-       '/marketplace',
+diff --git a/web/app/components/goto-anything/index.tsx b/web/app/components/goto-anything/index.tsx
+index 052eaaef..3276b635 100644
+--- a/web/app/components/goto-anything/index.tsx
++++ b/web/app/components/goto-anything/index.tsx
+@@ -101,7 +101,7 @@ const groupLabelKeys = {
+ type MainNavRouteKey = (typeof MAIN_NAV_ROUTES)[number]['key']
+ 
+ const scopeMainNavRouteKeys = {
+-  '@app': 'apps',
++  '@app': 'aiops-studio',
+   '@knowledge': 'datasets',
+   '@plugin': 'marketplace',
+   '@skill': 'skills',
+diff --git a/web/app/components/main-nav/components/nav-link.tsx b/web/app/components/main-nav/components/nav-link.tsx
+index 32843793..d7aa067f 100644
 --- a/web/app/components/main-nav/components/nav-link.tsx
 +++ b/web/app/components/main-nav/components/nav-link.tsx
 @@ -18,23 +18,35 @@ type MainNavLinkProps = {
@@ -66,9 +62,186 @@
      </Link>
    )
  }
+diff --git a/web/app/components/main-nav/index.tsx b/web/app/components/main-nav/index.tsx
+index a3b7dfc7..67c38226 100644
+--- a/web/app/components/main-nav/index.tsx
++++ b/web/app/components/main-nav/index.tsx
+@@ -4,9 +4,8 @@ import type { MainNavItem, MainNavProps } from './types'
+ import { cn } from '@langgenius/dify-ui/cn'
+ import { useQuery, useSuspenseQuery } from '@tanstack/react-query'
+ import { useAtomValue } from 'jotai'
+-import { lazy, Suspense, useMemo, useRef } from 'react'
++import { useMemo, useRef } from 'react'
+ import { useTranslation } from 'react-i18next'
+-import Badge from '@/app/components/base/badge'
+ import { DifyLogo } from '@/app/components/base/logo/dify-logo'
+ import EnvNav from '@/app/components/header/env-nav'
+ import StepByStepTourMount from '@/app/components/step-by-step-tour/mount'
+@@ -15,8 +14,8 @@ import { userProfileQueryOptions } from '@/features/account-profile/client'
+ import { isAgentV2Enabled } from '@/features/agent-v2/feature-flag'
+ import { useCanViewSkills } from '@/features/skills/permissions'
+ import { systemFeaturesQueryOptions } from '@/features/system-features/client'
+-import Link from '@/next/link'
+ import { usePathname } from '@/next/navigation'
++import { useConsoleAccess } from '@/service/aiops-management'
+ import { consoleQuery } from '@/service/console'
+ import AccountSection from './components/account-section'
+ import HelpMenu from './components/help-menu'
+@@ -25,10 +24,9 @@ import { MainNavSearchButton } from './components/search-button'
+ import { WorkspaceCard } from './components/workspace-card'
+ import { isMainNavRouteVisible, MAIN_NAV_ROUTES } from './routes'
+ 
+-const WebAppsSection = lazy(() => import('./components/web-apps-section'))
+-
+ export function MainNav({ className, initialPlatform }: MainNavProps) {
+   const { t } = useTranslation()
++  const { isPlatformSuperAdmin, canManageEnvironments, emergencyLoopback } = useConsoleAccess()
+   const pathname = usePathname()
+   const isCurrentWorkspaceDatasetOperator = useAtomValue(isCurrentWorkspaceDatasetOperatorAtom)
+   const { data: systemFeatures } = useSuspenseQuery(systemFeaturesQueryOptions())
+@@ -50,22 +48,33 @@ export function MainNav({ className, initialPlatform }: MainNavProps) {
+     () =>
+       MAIN_NAV_ROUTES.filter((route) =>
+         isMainNavRouteVisible(route, {
++          isPlatformSuperAdmin: isPlatformSuperAdmin || emergencyLoopback,
++          canManageEnvironments,
+           agentV2Enabled,
+           canViewSkills,
+           isCurrentWorkspaceDatasetOperator,
+           marketplaceEnabled: systemFeatures.enable_marketplace,
+           skillEnabled: enableSkill === true,
+         }),
+-      ).map((route) => ({
+-        href: route.href,
+-        label: 'label' in route ? route.label : t(($) => $[route.labelKey], { ns: 'common' }),
+-        active: route.active,
+-        icon: route.icon,
+-        activeIcon: route.activeIcon,
+-      })),
++      ).map((route) => {
++        if (emergencyLoopback && route.key === 'aiops-studio')
++          return {
++            ...route,
++            href: '/apps',
++            label: '应用',
++            active: (path: string) => path === '/apps' || route.active(path),
++          }
++        return {
++          ...route,
++          label: 'label' in route ? route.label : t(($) => $[route.labelKey], { ns: 'common' }),
++        }
++      }),
+     [
+       agentV2Enabled,
++      canManageEnvironments,
+       canViewSkills,
++      emergencyLoopback,
++      isPlatformSuperAdmin,
+       enableSkill,
+       isCurrentWorkspaceDatasetOperator,
+       systemFeatures.enable_marketplace,
+@@ -80,8 +89,8 @@ export function MainNav({ className, initialPlatform }: MainNavProps) {
+         : 'Dify'
+ 
+     return (
+-      <Link
+-        href="/"
++      <a
++        href={emergencyLoopback ? '/apps' : '/aiops/studio'}
+         className="flex h-8 shrink-0 items-center overflow-hidden focus-visible:ring-2 focus-visible:ring-state-accent-solid focus-visible:outline-hidden"
+         aria-label={appTitle}
+       >
+@@ -94,7 +103,7 @@ export function MainNav({ className, initialPlatform }: MainNavProps) {
+         ) : (
+           <DifyLogo alt="" />
+         )}
+-      </Link>
++      </a>
+     )
+   }
+ 
+@@ -118,23 +127,9 @@ export function MainNav({ className, initialPlatform }: MainNavProps) {
+           className="isolate flex flex-col gap-px p-2"
+         >
+           {navItems.map((item) => (
+-            <MainNavLink key={item.href} item={item} pathname={pathname}>
+-              {item.href === '/agents' && (
+-                <Badge
+-                  size="xs"
+-                  variant="dimm"
+-                  text={t(($) => $['menus.status'], { ns: 'common' })}
+-                  className="ml-auto shrink-0"
+-                />
+-              )}
+-            </MainNavLink>
++            <MainNavLink key={item.href} item={item} pathname={pathname} />
+           ))}
+         </nav>
+-        {!isCurrentWorkspaceDatasetOperator && (
+-          <Suspense fallback={null}>
+-            <WebAppsSection />
+-          </Suspense>
+-        )}
+         {showEnvTag && (
+           <div className="mt-auto shrink-0 px-3 pb-2">
+             <EnvNav />
+diff --git a/web/app/components/main-nav/routes.ts b/web/app/components/main-nav/routes.ts
+index 721768ff..1a18dcc3 100644
 --- a/web/app/components/main-nav/routes.ts
 +++ b/web/app/components/main-nav/routes.ts
-@@ -77,6 +77,15 @@ export const MAIN_NAV_ROUTES = [
+@@ -17,6 +17,8 @@ export type MainNavRouteConfig = {
+ 
+ export type MainNavRouteVisibilityOptions = {
+   agentV2Enabled: boolean
++  isPlatformSuperAdmin: boolean
++  canManageEnvironments: boolean
+   canViewSkills: boolean
+   isCurrentWorkspaceDatasetOperator: boolean
+   marketplaceEnabled: boolean
+@@ -30,7 +32,10 @@ export type DetailSidebarVisibilityOptions = Pick<
+ 
+ const VISIBLE_TO_ALL: MainNavRouteVisibility = () => true
+ const SKILL_ENABLED_FOR_WORKSPACE: MainNavRouteVisibility = (options) =>
+-  options.skillEnabled && options.canViewSkills && !options.isCurrentWorkspaceDatasetOperator
++  options.isPlatformSuperAdmin === true &&
++  options.skillEnabled &&
++  options.canViewSkills &&
++  !options.isCurrentWorkspaceDatasetOperator
+ 
+ function isPathUnderRoute(pathname: string, route: string) {
+   return pathname === route || pathname.startsWith(`${route}/`)
+@@ -44,16 +49,14 @@ export const MAIN_NAV_ROUTES = [
+     active: (path: string) => path === '/' || path === '/explore/apps',
+     icon: 'i-custom-vender-main-nav-home-v2',
+     activeIcon: 'i-custom-vender-main-nav-home-v2-active',
+-    visibility: VISIBLE_TO_ALL,
++    visibility: () => false,
+   },
+   {
+-    key: 'apps',
+-    href: '/apps',
+-    labelKey: 'menus.apps',
++    key: 'aiops-studio',
++    href: '/aiops/studio',
++    label: '智能体工作台',
+     active: (path: string) =>
+-      isPathUnderRoute(path, '/apps') ||
+-      isPathUnderRoute(path, '/app') ||
+-      isPathUnderRoute(path, '/snippets'),
++      isPathUnderRoute(path, '/aiops/studio') || isPathUnderRoute(path, '/app'),
+     icon: 'i-custom-vender-main-nav-studio-v2',
+     activeIcon: 'i-custom-vender-main-nav-studio-v2-active',
+     visibility: VISIBLE_TO_ALL,
+@@ -65,7 +68,7 @@ export const MAIN_NAV_ROUTES = [
+     active: (path: string) => isPathUnderRoute(path, '/agents'),
+     icon: 'i-custom-vender-main-nav-agent',
+     activeIcon: 'i-custom-vender-main-nav-agent-active',
+-    visibility: VISIBLE_TO_ALL,
++    visibility: () => false,
+     feature: 'agentV2',
+   },
+   {
+@@ -77,6 +80,15 @@ export const MAIN_NAV_ROUTES = [
      activeIcon: 'i-custom-vender-main-nav-knowledge-v2-active',
      visibility: VISIBLE_TO_ALL,
    },
@@ -79,8 +252,26 @@
 +    active: (path: string) => isPathUnderRoute(path, '/aiops/environments'),
 +    icon: 'i-custom-vender-main-nav-integrations-v2',
 +    activeIcon: 'i-custom-vender-main-nav-integrations-v2-active',
-+    visibility: VISIBLE_TO_ALL,
++    visibility: (options) => options.canManageEnvironments === true,
 +  },
    {
      key: 'skills',
      href: '/skills',
+@@ -94,7 +106,7 @@ export const MAIN_NAV_ROUTES = [
+       isPathUnderRoute(path, '/integrations') || isPathUnderRoute(path, '/tools'),
+     icon: 'i-custom-vender-main-nav-integrations-v2',
+     activeIcon: 'i-custom-vender-main-nav-integrations-v2-active',
+-    visibility: VISIBLE_TO_ALL,
++    visibility: (options) => options.isPlatformSuperAdmin === true,
+   },
+   {
+     key: 'marketplace',
+@@ -106,7 +118,7 @@ export const MAIN_NAV_ROUTES = [
+       isPathUnderRoute(path, '/templates'),
+     icon: 'i-custom-vender-main-nav-marketplace-v2',
+     activeIcon: 'i-custom-vender-main-nav-marketplace-v2-active',
+-    visibility: VISIBLE_TO_ALL,
++    visibility: () => false,
+     feature: 'marketplace',
+   },
+ ] as const satisfies readonly MainNavRouteConfig[]

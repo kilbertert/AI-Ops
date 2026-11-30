@@ -170,7 +170,7 @@ class ConsolePublishBridgeHandler(BaseHTTPRequestHandler):
         """提供独立管理台 HTML；无 Dify 会话 cookie 时 307 跳转 `/signin`。"""
         session = _console_access_token_from_cookie(self._single_header("Cookie"))
         if session is None:
-            raw_target = "/aiops/environments" if parsed.path in {"/aiops", "/aiops/"} else parsed.path
+            raw_target = "/aiops/studio" if parsed.path in {"/aiops", "/aiops/"} else parsed.path
             target = raw_target + (f"?{parsed.query}" if parsed.query else "")
             location = f"/signin?redirect={urllib.parse.quote(target, safe='')}"
             self.send_response(307)
