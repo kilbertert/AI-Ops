@@ -275,7 +275,6 @@ class MySQLSource:
         visibility = self._tenant_visibility() if self.scope is not None else caller_visibility(tenant_id)
         if visibility.empty:
             return []
-        (expected_tenant,) = visibility.allowed
         tenant_where, tenant_params = scope_where_sql("tenant_id", visibility, placeholder=_SQL_PARAM)
         where = tenant_where
         params = list(tenant_params)
@@ -310,10 +309,11 @@ class MySQLSource:
                 """,
                 [latitude, latitude, longitude, *params, min(max(limit * 3, 20), 50)],
             )
+            fetched_visibility = visible_orders(cursor.fetchall(), visibility)
+            if fetched_visibility.blocked_tenants:
+                raise SourceError("nearby site row is outside the tenant", code="mysql.tenant_mismatch")
             candidates = []
-            for row in cursor.fetchall():
-                if normalize_tenant(row.get("tenant_id")) != expected_tenant:
-                    raise SourceError("nearby site row is outside the tenant", code="mysql.tenant_mismatch")
+            for row in fetched_visibility.rows:
                 try:
                     site_lon = float(row.get("longitude"))
                     site_lat = float(row.get("latitude"))
@@ -377,7 +377,7 @@ class MySQLSource:
                 {
                     "site_id": site_id,
                     "id": site_id,
-                    "tenant_id": expected_tenant,
+                    "tenant_id": normalize_tenant(row.get("tenant_id")) or "",
                     "shop_id": shop_id,
                     "name": str(row.get("name") or ""),
                     "address": str(row.get("address") or ""),
