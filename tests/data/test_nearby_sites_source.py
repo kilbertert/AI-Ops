@@ -335,3 +335,44 @@ def test_nearby_sites_supports_numeric_leading_upms_schema_and_degrades_malforme
     assert degraded[0]["customer_service"]["service_phone"] == "400-800-2026"
     assert degraded[0]["customer_service"]["staff_names"] == []
     assert not any("`sys_user`" in sql for sql, _ in bad_cursor.calls)
+
+
+@pytest.mark.parametrize(
+    ("origin", "station", "expect_longitude_filter"),
+    [
+        ((0.0, 85.0), (21.0, 85.3305775), True),
+        ((179.0, 0.0), (-179.8, 0.0), False),
+        ((0.0, 89.0), (150.0, 89.5), False),
+    ],
+    ids=["high-latitude-edge", "antimeridian", "polar-cap"],
+)
+def test_nearby_sites_prefilter_keeps_stations_inside_spherical_radius(
+    monkeypatch, origin, station, expect_longitude_filter
+) -> None:
+    """经纬度初筛不得排除仍在 200 km 球面半径内的场站。"""
+    site_lon, site_lat = station
+
+    class BoundingBoxCursor(_ScriptedCursor):
+        def execute(self, sql: str, params=None) -> None:
+            super().execute(sql, params)
+            if "`ch_site`" not in sql:
+                return
+            has_lon = "longitude BETWEEN %s AND %s" in sql
+            assert has_lon is expect_longitude_filter
+            bounds = params[-(5 if has_lon else 3) : -1]
+            if not bounds[0] <= site_lat <= bounds[1] or (has_lon and not bounds[2] <= site_lon <= bounds[3]):
+                self._last_result = []
+
+    cursor = BoundingBoxCursor(
+        site_rows=[
+            {"id": "SITE-1", "tenant_id": "T-1", "longitude": site_lon, "latitude": site_lat},
+        ],
+    )
+    conn = _ScriptedConnection(cursor)
+    monkeypatch.setattr("aiops_diagnostics.data.sources.pymysql.connect", lambda **kwargs: conn)
+    scope = QueryScope(tenant_id="T-1", site_ids=None, user_id="C-1")
+    result = MySQLSource(_settings(), scope=scope).nearby_sites(
+        longitude=origin[0], latitude=origin[1], max_distance_km=200.0
+    )
+    assert [item["site_id"] for item in result] == ["SITE-1"]
+    assert 0 < result[0]["distance_km"] < 200.0

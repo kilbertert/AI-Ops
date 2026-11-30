@@ -287,15 +287,17 @@ class MySQLSource:
                 where += f" AND {column} LIKE %s"
                 params.append(f"%{term}%")
 
-        # 保守球面盒初筛（外扩 0.05° 避免边界截断），最终仍由 Python Haversine 精确截断 max_distance_km。
-        lat_delta = max_distance_km / 111.0 + 0.05
+        # 球面半径的保守包围盒；实际结果仍由 Haversine 精确截断。
+        angular_radius = max_distance_km / 6371.0088
+        lat_delta = math.degrees(angular_radius) + 0.05
         lat_min = max(-90.0, latitude - lat_delta)
         lat_max = min(90.0, latitude + lat_delta)
         where += " AND latitude BETWEEN %s AND %s"
         params.extend([lat_min, lat_max])
-        cos_lat = math.cos(math.radians(latitude))
-        if cos_lat > 0.05:
-            lon_delta = max_distance_km / (111.0 * cos_lat) + 0.05
+        # 覆盖极点或跨越日期变更线时，单一经度区间会漏掉有效结果。
+        if abs(latitude) + lat_delta < 90.0:
+            sin_lon_delta = math.sin(angular_radius) / math.cos(math.radians(latitude))
+            lon_delta = math.degrees(math.asin(min(1.0, sin_lon_delta))) + 0.05
             if longitude - lon_delta >= -180.0 and longitude + lon_delta <= 180.0:
                 where += " AND longitude BETWEEN %s AND %s"
                 params.extend([longitude - lon_delta, longitude + lon_delta])
