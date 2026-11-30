@@ -1120,4 +1120,113 @@ describe('AI-Ops Standalone Console', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('退出登录失败，请稍后重试')
     expect(assign).not.toHaveBeenCalled()
   })
+
+  it('renders platform tenant-admin troubleshooting view and friendly upgrade message in operator run logs (ADR-0390)', async () => {
+    window.history.pushState(null, '', '/aiops/studio')
+    const remoteAppId = 'native-operator-jiejia-1990990768688599040'
+    const sampleRunId = `run_${'A'.repeat(43)}`
+    let failWithUpgrade = false
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.action === 'environments') {
+          return Response.json({ environments: [] })
+        }
+        if (body.action === 'studio-apps') {
+          return Response.json({
+            platform_account: true,
+            apps: [
+              {
+                app_id: remoteAppId,
+                environment: 'jiejia',
+                environment_name: '捷佳四轮国内充电',
+                tenant_id: '1990990768688599040',
+                tenant_name: '捷佳',
+                entry: 'operator',
+                agent_name: 'operator-jiejia',
+                published: true,
+                version_no: 2,
+                route_revision: 2,
+                remote_managed: true,
+                model: 'deepseek-v4-1-flash-261017',
+                workspace_id: 'ws-jiejia',
+                native_managed: true,
+                channel: 'connected',
+              },
+            ],
+          })
+        }
+        if (body.action === 'operator-studio') {
+          return Response.json({
+            managed: true,
+            app_id: remoteAppId,
+            environment: 'jiejia',
+            environment_name: '捷佳四轮国内充电',
+            tenant_id: '1990990768688599040',
+            tenant_name: '捷佳',
+            remote_managed: true,
+            native_managed: true,
+            published: true,
+            version_no: 2,
+            route_revision: 2,
+            published_prompt: '你是充电管家',
+            published_tools: ['cpms_order_detail'],
+            available_tools: [
+              { name: 'cpms_order_detail', title: '订单基础详情', description: '查询订单详情', category: '订单基础' },
+            ],
+            model: 'deepseek-v4-1-flash-261017',
+            model_options: [],
+            channel: 'connected',
+            can_diagnose: false,
+            readiness_reason: '当前智能体运行于独立客户节点',
+          })
+        }
+        if (body.action === 'run-logs') {
+          if (failWithUpgrade) {
+            return Response.json(
+              { error: { code: 'ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE' } },
+              { status: 403 },
+            )
+          }
+          return Response.json({
+            scope_mode: 'tenant_admin',
+            page: 1,
+            has_more: false,
+            items: [
+              {
+                run_id: sampleRunId,
+                qa_id: 'qa_1',
+                created_at: '2026-11-30T05:00:00Z',
+                state: 'succeeded',
+                elapsed_ms: 1200,
+                elapsed_source: 'trace',
+                result_expired: false,
+                trace: [],
+                source: 'native',
+                agent_version: 'v2',
+                gateway_version: '1.47.0',
+                node_build: 'native',
+                question: '捷佳订单为什么扣费异常',
+                order_no: 'ORD-JJ-99',
+              },
+            ],
+          })
+        }
+        return Response.json({ ok: true })
+      }),
+    )
+
+    render(<App />)
+    fireEvent.click(await screen.findByText('运行日志与步骤追踪'))
+    await screen.findByText('管家运行日志')
+    expect(document.body.textContent).toContain('平台排障视图：只读展示当前授权租户在此智能体下的脱敏运行轨迹')
+    expect(document.body.textContent).toContain('捷佳订单为什么扣费异常')
+
+    failWithUpgrade = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新日志' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('目标客户节点网关版本较低')
+  })
 })

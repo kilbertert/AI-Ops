@@ -419,3 +419,233 @@ def test_detail_projects_tool_summaries_and_keeps_them_scope_bounded(logged):
     # 无摘要的 run 不给空对象冒充有内容。
     empty = f["issue_log"](state="succeeded")
     assert post(f, {"app_id": APP, "run_id": empty}, PATH + "/detail").json()["tool_summaries"] is None
+
+
+def test_platform_super_admin_reads_local_tenant_runs_without_site_scope_or_writes(logged, monkeypatch):
+    """ADR-0390：平台超管经 require_target 授权后可跨员工/场站只读排障本机管家，零写库。"""
+    f = logged
+    ctx = f["ctx"]
+    r_emp1 = f["issue_log"](caller=scope(user="emp-1", site="SITE-1"), state="succeeded")
+    r_emp2 = f["issue_log"](caller=scope(user="emp-2", site="SITE-2"), state="failed")
+    f["issue_log"](caller=scope(user="emp-other", tenant="TENANT-B"), state="succeeded")
+    f["issue_log"](app=OTHER_APP, caller=scope(user="emp-1", site="SITE-1"), state="succeeded")
+
+    monkeypatch.setattr(
+        ctx.operator_cpms,
+        "console_identity",
+        lambda _session: {"token": "plat-tok", "user_id": "plat-1", "tenant_id": "-1"},
+    )
+    monkeypatch.setattr(
+        auth,
+        "company_get",
+        lambda _ctx, _tok, path, **_kw: (
+            {
+                "sysUser": {"id": "plat-1", "tenantId": "-1", "type": "-1", "username": "system"},
+                "permissions": ["aiops:agent:edit", "aiops:agent:publish"],
+            }
+            if path == "/user/info"
+            else [{"id": "TENANT-A", "name": "租户A"}]
+        ),
+    )
+    # 平台超管绝不走 self_service_operator_identity（无客户场站归属）
+    monkeypatch.setattr(
+        ctx,
+        "self_service_operator_identity",
+        lambda _session: pytest.fail("platform super-admin must not resolve tenant site scope"),
+    )
+
+    original_connection = gateway_db.connection
+    forbidden = []
+
+    def read_only(action, arg1, _arg2, _database, _trigger):
+        if action in {
+            sqlite3.SQLITE_SELECT,
+            sqlite3.SQLITE_READ,
+            sqlite3.SQLITE_FUNCTION,
+            sqlite3.SQLITE_TRANSACTION,
+        }:
+            return sqlite3.SQLITE_OK
+        forbidden.append((action, arg1))
+        return sqlite3.SQLITE_DENY
+
+    @contextmanager
+    def observed_connection(*args, **kwargs):
+        with original_connection(*args, **kwargs) as conn:
+            conn.set_authorizer(read_only)
+            changes = conn.total_changes
+            yield conn
+            assert conn.total_changes == changes
+
+    monkeypatch.setattr(gateway_db, "connection", observed_connection)
+    listed = post(f, {"app_id": APP, "limit": 20})
+    assert listed.status_code == 200
+    assert listed.headers["cache-control"] == "no-store"
+    body = listed.json()
+    assert body["scope_mode"] == "tenant_admin"
+    assert {item["run_id"] for item in body["items"]} == {r_emp1, r_emp2}
+    assert "PRIVATE" not in listed.text
+    assert "emp-1" not in listed.text and "emp-2" not in listed.text
+    assert forbidden == []
+
+    detail = post(f, {"app_id": APP, "run_id": r_emp2}, PATH + "/detail")
+    assert detail.status_code == 200
+    assert detail.headers["cache-control"] == "no-store"
+    assert detail.json()["run_id"] == r_emp2
+    assert set(detail.json()) == set(body["items"][0])
+    assert forbidden == []
+
+    # 未获目标租户授权 -> 403 SETUP_TENANT_FORBIDDEN
+    monkeypatch.setattr(
+        auth,
+        "company_get",
+        lambda _ctx, _tok, path, **_kw: (
+            {
+                "sysUser": {"id": "plat-1", "tenantId": "-1", "type": "-1", "username": "system"},
+                "permissions": ["aiops:agent:edit", "aiops:agent:publish"],
+            }
+            if path == "/user/info"
+            else [{"id": "TENANT-OTHER", "name": "其他租户"}]
+        ),
+    )
+    denied = post(f, {"app_id": APP})
+    assert denied.status_code == 403
+    assert denied.headers["cache-control"] == "no-store"
+    assert denied.json()["error"]["code"] == "SETUP_TENANT_FORBIDDEN"
+
+
+def test_remote_app_run_logs_platform_proxy_env_isolation_and_non_platform_refusal(logged, monkeypatch):
+    """ADR-0390：平台超管同环境读取远端节点日志、跨环境拒绝、旧节点升级提示，非平台硬拒。"""
+    f = logged
+    ctx = f["ctx"]
+    remote_app = "native-operator-jiejia-1990990768688599040"
+    ctx.self_service.store.register(
+        app_id=remote_app,
+        tenant_id="1990990768688599040",
+        workspace_id="ws-jiejia",
+        agent_name="operator-jiejia",
+        profile_id="operator-jiejia",
+        actor="fixture",
+        entry="operator",
+        environment="jiejia",
+    )
+    sample_run_id = "run_" + "A" * 43
+    sample_record = {"run_id": sample_run_id, "state": "succeeded", "source": "java", "trace": []}
+    captured = []
+
+    def fake_remote_runner(env, subcmd, payload):
+        captured.append((env, subcmd, payload))
+        if "run_id" in payload:
+            return {"ok": True, "item": sample_record}
+        return {"ok": True, "items": [sample_record], "page": payload["page"], "has_more": False}
+
+    ctx.remote_app_runner = fake_remote_runner
+
+    # 1. 平台超管登录 jiejia 环境（system_customer_override）成功代理读取列表与详情
+    monkeypatch.setattr(
+        ctx.operator_cpms,
+        "console_identity",
+        lambda _session: {
+            "token": "jiejia-sys-tok",
+            "user_id": "1",
+            "tenant_id": "-1",
+            "environment": "jiejia",
+        },
+    )
+    monkeypatch.setattr(
+        auth,
+        "company_get",
+        lambda _ctx, _tok, path, **_kw: (
+            {"sysUser": {"id": "1", "tenantId": "-1", "type": "-1", "username": "system"}}
+            if path == "/user/info"
+            else [{"id": "1990990768688599040", "name": "捷佳"}]
+        ),
+    )
+    res_list = post(f, {"app_id": remote_app, "page": 1, "limit": 20})
+    assert res_list.status_code == 200
+    assert res_list.headers["cache-control"] == "no-store"
+    assert res_list.json() == {
+        "items": [sample_record],
+        "page": 1,
+        "has_more": False,
+        "scope_mode": "tenant_admin",
+    }
+    res_detail = post(f, {"app_id": remote_app, "run_id": sample_run_id}, PATH + "/detail")
+    assert res_detail.status_code == 200
+    assert res_detail.json() == sample_record
+    assert captured == [
+        (
+            "jiejia",
+            "app-run-logs",
+            {
+                "environment": "jiejia",
+                "tenant_id": "1990990768688599040",
+                "app_id": remote_app,
+                "page": 1,
+                "limit": 20,
+            },
+        ),
+        (
+            "jiejia",
+            "app-run-logs",
+            {
+                "environment": "jiejia",
+                "tenant_id": "1990990768688599040",
+                "app_id": remote_app,
+                "run_id": sample_run_id,
+            },
+        ),
+    ]
+
+    # 2. 旧客户节点未升级 -> 返回 403 ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE
+    ctx.remote_app_runner = lambda *_a: {
+        "ok": False,
+        "refused": "ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE",
+    }
+    upgrade_res = post(f, {"app_id": remote_app})
+    assert upgrade_res.status_code == 403
+    assert upgrade_res.headers["cache-control"] == "no-store"
+    assert upgrade_res.json()["error"]["code"] == "ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"
+
+    # 3. 平台超管登录 41 环境（跨环境）访问 jiejia 应用 -> 403 SETUP_ENVIRONMENT_MISMATCH
+    ctx.remote_app_runner = fake_remote_runner
+    monkeypatch.setattr(
+        ctx.operator_cpms,
+        "console_identity",
+        lambda _session: {"token": "41-sys-tok", "user_id": "1", "tenant_id": "-1"},
+    )
+    monkeypatch.setattr(
+        auth,
+        "company_get",
+        lambda _ctx, _tok, path, **_kw: (
+            {
+                "sysUser": {"id": "1", "tenantId": "-1", "type": "-1", "username": "system"},
+                "permissions": ["aiops:agent:edit", "aiops:agent:publish"],
+            }
+            if path == "/user/info"
+            else [{"id": "1990990768688599040", "name": "捷佳"}]
+        ),
+    )
+    mismatch = post(f, {"app_id": remote_app})
+    assert mismatch.status_code == 403
+    assert mismatch.json()["error"]["code"] == "SETUP_ENVIRONMENT_MISMATCH"
+
+    # 4. 非平台租户账号请求远端应用运行日志 -> 403 SETUP_PLATFORM_PERMISSION_REQUIRED
+    monkeypatch.setattr(
+        ctx.operator_cpms,
+        "console_identity",
+        lambda _session: {
+            "token": "jiejia-emp-tok",
+            "user_id": "emp-jiejia",
+            "tenant_id": "1990990768688599040",
+            "environment": "jiejia",
+        },
+    )
+    monkeypatch.setattr(
+        auth,
+        "company_get",
+        lambda *_a, **_kw: {"sysUser": {"id": "emp-jiejia", "tenantId": "1990990768688599040", "type": "5"}},
+    )
+    non_plat = post(f, {"app_id": remote_app})
+    assert non_plat.status_code == 403
+    assert non_plat.headers["cache-control"] == "no-store"
+    assert non_plat.json()["error"]["code"] == "SETUP_PLATFORM_PERMISSION_REQUIRED"

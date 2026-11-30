@@ -240,20 +240,26 @@ export function OperatorRunLogs({
   appId,
   embedded = false,
   toolTitles,
+  platformView = false,
 }: {
   appId: string
   embedded?: boolean
   toolTitles?: Record<string, string>
+  platformView?: boolean
 }) {
   const [query, setQuery] = useState({ page: 1, run: '', refresh: 0 })
-  const [result, setResult] = useState<{ items: OperatorRunRecord[]; has_more: boolean } | null>(
-    null,
-  )
+  const [result, setResult] = useState<{
+    items: OperatorRunRecord[]
+    has_more: boolean
+    scope_mode?: 'self' | 'tenant_admin'
+  } | null>(null)
+  const [resolvedScopeMode, setResolvedScopeMode] = useState<'self' | 'tenant_admin' | null>(null)
   const [error, setError] = useState('')
 
   useEffect(() => {
     setQuery({ page: 1, run: '', refresh: 0 })
     setResult(null)
+    setResolvedScopeMode(null)
     setError('')
   }, [appId])
 
@@ -268,13 +274,24 @@ export function OperatorRunLogs({
     )
       .then((data) => {
         if (!active) return
+        setError('')
         if (query.run) {
           setResult({ items: [data as OperatorRunRecord], has_more: false })
         } else {
-          const list = data as { items?: OperatorRunRecord[]; has_more?: boolean }
+          const list = data as {
+            items?: OperatorRunRecord[]
+            has_more?: boolean
+            scope_mode?: 'self' | 'tenant_admin'
+          }
+          const mode =
+            list.scope_mode === 'tenant_admin' || list.scope_mode === 'self'
+              ? list.scope_mode
+              : undefined
+          if (mode) setResolvedScopeMode(mode)
           setResult({
             items: Array.isArray(list.items) ? list.items : [],
             has_more: Boolean(list.has_more),
+            scope_mode: mode,
           })
         }
       })
@@ -292,9 +309,14 @@ export function OperatorRunLogs({
     setQuery((prev) => ({ page, run, refresh: prev.refresh + 1 }))
   }
 
+  const isTenantAdminView =
+    result?.scope_mode === 'tenant_admin' ||
+    resolvedScopeMode === 'tenant_admin' ||
+    (resolvedScopeMode === null && platformView)
+
   return (
     <section
-      aria-label="Java 运行日志"
+      aria-label="管家运行日志"
       className={embedded ? 'flex flex-col gap-4' : 'flex h-full flex-col gap-5 overflow-auto p-6'}
     >
       <LiquidGlassSurface
@@ -311,9 +333,11 @@ export function OperatorRunLogs({
             <span className="i-ri-terminal-box-line size-4" />
           </span>
           <div>
-            <h2 className="system-lg-semibold text-text-primary">Java 运行日志</h2>
+            <h2 className="system-lg-semibold text-text-primary">管家运行日志</h2>
             <p className="mt-0.5 system-xs-regular text-text-secondary">
-              仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段。
+              {isTenantAdminView
+                ? '平台排障视图：只读展示当前授权租户在此智能体下的脱敏运行轨迹（不含模型答复原文与业务证据明文）。耗时截至最后已采集阶段。'
+                : '仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段。'}
             </p>
           </div>
         </div>
@@ -423,7 +447,7 @@ export function OperatorRunLogs({
             </div>
             {!result.items.length && (
               <p className="px-4 py-8 text-center system-sm-regular text-text-tertiary">
-                当前没有可见运行记录
+                {isTenantAdminView ? '当前租户在此智能体下暂无运行记录。' : '当前没有可见运行记录'}
               </p>
             )}
           </LiquidGlassSurface>

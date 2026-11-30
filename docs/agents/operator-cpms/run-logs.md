@@ -10,12 +10,14 @@ consumer 与普通应用沿用原生日志。失败运行也在列表中，不�
 - `run-logs`：`app_id`、`page`（1–1000，默认 1）、`limit`（1–50，默认 20）。
 - `run-log`：`app_id`、`run_id`；详情与列表使用同一筛选。
 
-桥每次核对 Origin/Referer、CSRF 会话、工作区角色和 Dify 应用访问权，
+桥每次核对 Origin/Referer、CSRF 会话、工作区角色或登录代理权限，
 再转发 `/v1/dify/management/run-logs` 或 `/detail`。Gateway 使用机器门与该会话，
-查询当前公司身份、重解调用者并刷新场站范围；从已有受管目录只读应用归属。
-按 `publication_app_id`（不是 Snail `app_id`）、本人、租户、权限指纹及
-`operator_agent` 操作筛选。权限指纹变化即不显示旧记录，即使只是扩大范围。
-跨公司、跨应用、跨人、撤权及权限源失败不能取得详情；分页不接受身份覆盖字段。
+查询当前公司身份并从已有受管目录只读应用归属，依 [ADR-0390](../../adr/0390-platform-and-remote-edge-operator-run-log-readback.md) 分双模态执行：
+
+- **普通租户 B 端人员（`scope_mode = "self"`）**：仅限本机受管应用，现场重解调用者并刷新场站范围；按 `publication_app_id`（不是 Snail `app_id`）、本人、租户、权限指纹及 `operator_agent` 操作筛选。权限指纹变化即不显示旧记录，即使只是扩大范围。对 `remote_managed` 独立客户节点一律拒绝 `403 SETUP_PLATFORM_PERMISSION_REQUIRED`。
+- **经核验的平台超管（`scope_mode = "tenant_admin"`）**：核验环境匹配与 `require_target` 目标租户授权后，按 `(publication_app_id, effective_tenant_id, operation='operator_agent')` 只读读取该授权租户在此智能体下的全部脱敏运行轨迹（兼容 `java` 与 `native` 运行来源）；远端客户节点经已钉扎 SSH 容器内 `aiops-admin environment-app-bundle` 的 `?mode=ro` 物理只读子命令 `app-run-logs` 代理读取（未升级旧节点返回 `ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE`）。
+
+跨公司、跨环境、跨应用、撤权及权限源失败不能取得详情；分页不接受身份覆盖字段。
 
 响应字段在 0242 白名单基础上经 [ADR-0249](../../adr/0249-run-log-detail-projection.md)
 扩入：问题全文、绑定订单号、终态原因码、期望/实际执行节点、环境、语言、

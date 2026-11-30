@@ -4,8 +4,9 @@ from fastapi import Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from aiops_diagnostics.execution.operator_run_logs import read_runs
+from aiops_diagnostics.execution.operator_run_logs import read_runs, read_tenant_runs
 from aiops_diagnostics.gateway.schemas import MANAGED_APP_ID_PATTERN
+from aiops_diagnostics.onboarding import remote_app_management
 from aiops_diagnostics.onboarding import self_service_identity as auth
 
 
@@ -39,12 +40,22 @@ def register(app, context, service, session):
             return response
         return await call_next(request)
 
-    def current_caller(app_id, session):
+    def resolve_access(app_id, session):
         manager = auth.identity(context, session)
         # 日志不走惰性纳管：只读已登记应用，避免读取创建 store 或写 schema。
         row = service.store.app(app_id)
-        if not row or row["entry"] != "operator" or row["tenant_id"] != manager.tenant_id:
+        if not row or row["entry"] != "operator" or not row["tenant_id"] or row["tenant_id"] == "-1":
             raise auth.SetupRefused("SETUP_APP_FORBIDDEN")
+        if not service._caller_matches_row_env(manager, row):
+            raise auth.SetupRefused("SETUP_ENVIRONMENT_MISMATCH")
+        if manager.platform:
+            if row["tenant_id"] != manager.tenant_id:
+                auth.require_target(context, manager, row["tenant_id"])
+            return ("tenant_admin", manager, row)
+        if row["tenant_id"] != manager.tenant_id:
+            raise auth.SetupRefused("SETUP_APP_FORBIDDEN")
+        if service.is_remote_app(row):
+            raise auth.SetupRefused("SETUP_PLATFORM_PERMISSION_REQUIRED")
         # 该接缝现场解析公司凭据并 refresh_scope，绝不从请求体接受 caller/tenant。
         caller, _ = context.self_service_operator_identity(session)
         if (
@@ -53,20 +64,45 @@ def register(app, context, service, session):
             or caller.effective_tenant_id != manager.tenant_id
         ):
             raise auth.SetupRefused("SETUP_IDENTITY_MISMATCH")
-        return caller
+        return ("self", caller, row)
 
     @app.post(prefix)
     def listing(payload: LogPage, session=Depends(session)):  # noqa: B008
-        caller = current_caller(payload.app_id, session)
+        mode, actor, row = resolve_access(payload.app_id, session)
+        if mode == "tenant_admin":
+            if service.is_remote_app(row):
+                res = remote_app_management.remote_operator_run_logs(
+                    service, actor, row, page=payload.page, limit=payload.limit
+                )
+                return {**res, "scope_mode": "tenant_admin"}
+            items, more = read_tenant_runs(
+                context.agent_run_store,
+                row["tenant_id"],
+                payload.app_id,
+                page=payload.page,
+                limit=payload.limit,
+            )
+            return {"items": items, "page": payload.page, "has_more": more, "scope_mode": "tenant_admin"}
         items, more = read_runs(
-            context.agent_run_store, caller, payload.app_id, page=payload.page, limit=payload.limit
+            context.agent_run_store, actor, payload.app_id, page=payload.page, limit=payload.limit
         )
-        return {"items": items, "page": payload.page, "has_more": more}
+        return {"items": items, "page": payload.page, "has_more": more, "scope_mode": "self"}
 
     @app.post(prefix + "/detail")
     def detail(payload: LogDetail, session=Depends(session)):  # noqa: B008
-        caller = current_caller(payload.app_id, session)
-        items, _ = read_runs(context.agent_run_store, caller, payload.app_id, run_id=payload.run_id)
+        mode, actor, row = resolve_access(payload.app_id, session)
+        if mode == "tenant_admin":
+            if service.is_remote_app(row):
+                return remote_app_management.remote_operator_run_logs(
+                    service, actor, row, run_id=payload.run_id
+                )
+            items, _ = read_tenant_runs(
+                context.agent_run_store, row["tenant_id"], payload.app_id, run_id=payload.run_id
+            )
+            if not items:
+                raise auth.SetupRefused("OPERATOR_RUN_NOT_FOUND")
+            return items[0]
+        items, _ = read_runs(context.agent_run_store, actor, payload.app_id, run_id=payload.run_id)
         if not items:
             raise auth.SetupRefused("OPERATOR_RUN_NOT_FOUND")
         return items[0]

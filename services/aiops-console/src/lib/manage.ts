@@ -109,6 +109,12 @@ export const messages: Record<string, string> = {
   OPERATOR_PREVIEW_UNAVAILABLE: '管家预览服务暂时不可用，请稍后重试',
   STUDIO_APP_NOT_FOUND: '未找到对应的受管智能体应用',
   SETUP_APP_NOT_MANAGED: '该应用不在受管应用登记中，请核对应用归属或联系平台管理员',
+  SETUP_APP_FORBIDDEN: '当前账号无权查看该智能体的运行记录，请确认所属租户或切换授权账号',
+  SETUP_ENVIRONMENT_MISMATCH: '当前登录环境与目标智能体所属环境不一致，请重新登录对应环境',
+  TENANT_ENVIRONMENT_NOT_ENABLED: '当前租户尚未在该业务环境中启用，请联系平台管理员核对环境目录',
+  OPERATOR_RUN_NOT_FOUND: '未找到该条运行记录，或当前账号无权查看',
+  ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE:
+    '目标客户节点网关版本较低，请先前往「环境与租户 → 版本与发版」将该客户环境升级至最新版本后再试',
   SETUP_APP_CONFLICT: '该应用的登记身份与既有记录冲突（归属或端不一致），请核对应用登记或联系平台管理员',
   SETUP_ACTOR_CHANGED: '开通任务信息已变化，请刷新后重试',
   SETUP_BUSY: '有任务正在执行，请稍后重试',
