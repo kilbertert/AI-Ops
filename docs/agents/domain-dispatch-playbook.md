@@ -1,10 +1,10 @@
-# 正交五域与四波次多智能体派单手册
+# 正交五域与四波次无感自动派单手册
 
-> **触发条件**：仅在规划跨端大特性、改动 `L0` 核心底座契约，或启动 `/swarm` / `hey-my-buddy` 多工作树并行开发时阅读本手册。日常单域需求走单会话闭环，不拆多工作树。
-> **机器真源**：精确路径边界、串行热点与默认验证命令以根层 [`.fleet-kit.json`](../../.fleet-kit.json) 为唯一权威（由 `kilbertert/fleet-kit@v1` 自动校验），不在此手抄目录清单。开发机已将 `fleet-domain-topology` 挂载到 `PATH`（未挂载环境可直接运行 `node <fleet-kit>/packages/policy-gate/domain-topology.mjs`）；随时运行下方命令查看实时汇总：
+> **无感自治原则**：本手册供智能体在静默判定为 `four-wave` 时按需加载，**严禁把分流判断、域代号、`fleet-domain-topology` 命令或 `/swarm` 指令转嫁给用户**。用户只需自然语言提需求；若用户未显式输入 `/swarm`，由主控会话直接在后台经 `hey-my-buddy`（独立 `worktree`）与原生子智能体（`invoke_subagent` / `Task`）完成四波次编排与独立 `V1` 验收。
+> **机器真源**：精确路径边界、串行热点与默认验证命令以根层 [`.fleet-kit.json`](../../.fleet-kit.json) 为唯一权威（由 `kilbertert/fleet-kit@v1` 自动校验，并由 `SessionStart` Hook `fleet-domain-topology-hook` 在三端无感注入）；智能体随时静默调用：
 > ```bash
 > fleet-domain-topology --summary
-> fleet-domain-topology --classify --base origin/main
+> fleet-domain-topology --classify --paths "<候选文件逗号分隔>" --json
 > ```
 
 ---
