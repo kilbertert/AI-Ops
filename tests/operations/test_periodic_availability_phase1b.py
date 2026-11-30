@@ -43,8 +43,9 @@ def test_multi_call_and_conservation(monkeypatch):
                     ToolCall("b", "evidence_site_spatial", '{"site_id":"other"}'),
                 ),
             )
-        assert kw["messages"][-2]["content"] == "[true]"
-        assert "error" in kw["messages"][-1]["content"]
+        tool_msgs = [m["content"] for m in kw["messages"] if m.get("role") == "tool"]
+        assert tool_msgs == ["[true]", tool_msgs[1]] and "error" in tool_msgs[1]
+        assert kw["messages"][-1]["role"] == "user" and "不再提供工具调用" in kw["messages"][-1]["content"]
         data = {
             "device_time_availability": 99,
             "cluster_attributions": [
@@ -383,3 +384,24 @@ def test_evidence_required_offline_attribution_carryover_and_tool_deadline(monke
         ToolCall("t", "evidence_physical_specs", '{"spec":"x"}'), "mysql", ("1",), START, END
     )
     assert ok and json.loads(payload)["truncated"] is True
+
+    # 5. 末轮无工具时追加收敛指令；DSML 伪工具标记 fail-closed 降级，简短前言+合法 JSON 可正常解析。
+    _, out_dsml = run(
+        lambda **kw: ModelTurnResult(
+            '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="x"/></｜｜DSML｜｜ calls>'
+        ),
+        max_rounds=1,
+    )
+    assert out_dsml.status == "degraded_timeout_or_budget"
+    _, out_prefixed = run(
+        lambda **kw: ModelTurnResult(
+            '按 { 格式分析完成：\n```json\n{"global_summary":"DSML模块已收敛"}\n```'
+        ),
+        max_rounds=1,
+    )
+    assert out_prefixed.status == "completed" and out_prefixed.global_summary == "DSML模块已收敛"
+    _, out_unclosed = run(
+        lambda **kw: ModelTurnResult('[{"global_summary":"不应接受"}'),
+        max_rounds=1,
+    )
+    assert out_unclosed.status == "degraded_timeout_or_budget"
