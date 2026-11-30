@@ -1,28 +1,22 @@
 #!/usr/bin/env node
 /**
- * Report every tracked file that more than one branch has to write, worst first.
+ * Report paths that conflict when a remote branch is merged into the base,
+ * with the largest branch count first.
  *
- * Why this exists: "we fixed the conflicts" is a claim that cannot be checked
- * by reading a diff. What can be checked is the shape that *causes* a conflict
- * — a file that many independent branches modify — so this enumerates that
- * shape against the live remote branches instead of against a memory of them.
+ * The ordinary report describes conflicts; a shared path can be intentional.
+ * The CI check asks a narrower question: do files with a `removed` disposition
+ * remain untracked in the checkout? Exclusive and shared paths are reported
+ * but do not cause `--check` to fail.
  *
- * It is a report, not a gate. A file with two writers is not automatically
- * wrong: `README.md` legitimately changes when a milestone changes how the
- * project is used. The point is that the list is *visible and short*, and that
- * every entry has a stated reason it must be shared. A gate would force the
- * honest entries to be waived, and a waivered gate stops being read.
+ * Run these from the repository root:
+ *   node tools/verification/conflict-surface.mjs
+ *   node tools/verification/conflict-surface.mjs --base main
+ *   node tools/verification/conflict-surface.mjs --json
+ *   node tools/verification/conflict-surface.mjs --check
  *
- * Usage:
- *   node .sandcastle/conflict-surface.mjs              # live remote branches
- *   node .sandcastle/conflict-surface.mjs --base main  # explicit base
- *   node .sandcastle/conflict-surface.mjs --json
- *   node .sandcastle/conflict-surface.mjs --check      # exit 1 if a zero-writer
- *                                                      # file has become shared
- *
- * Exit codes: 0 report produced (--check: no new structural conflicts),
- *             1 --check found a file that should have zero writers with more,
- *             2 cannot run (no git, no remote, bad argument).
+ * Exit codes: 0 report produced or check passed;
+ *             1 --check found a removed path still tracked;
+ *             2 could not resolve the base or list remote refs.
  */
 import { execFileSync } from "node:child_process";
 
@@ -33,7 +27,7 @@ const CHECK = args.includes("--check");
 
 /**
  * Every path that must never have two concurrent writers, with the disposition
- * that makes it so. These are the entries `--check` gates on. A path is listed
+ * that makes it so. Only entries with the `removed` disposition are gated. A path is listed
  * here only when the reason is structural — generated from the tree, or a
  * single-valued fact. "We would prefer it weren't shared" does not belong here;
  * that is what the report half is for.
@@ -308,7 +302,7 @@ if (CHECK) {
   //
   //   is a path that was taken out of version control still out of it?
   //
-  // A generated file that is back in the tree at the merge base means the
+  // A generated file that is back in the checkout means the
   // removal was reverted, a copy was committed again, or the gitignore entry
   // was dropped — all three are regressions of a decision, and all three are
   // fixable by the person reading the failure.
