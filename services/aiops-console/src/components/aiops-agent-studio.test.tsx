@@ -795,4 +795,33 @@ describe('AgentStudio', () => {
       expect(requestedStatusIds).toContain(draftConsumer.app_id)
     })
   })
+
+  it('shows an explicit alert banner when deep-linked ?app= is absent from managed catalogue', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        if (body.action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: baseApps }), { status: 200 })
+        }
+        if (body.action === 'operator-studio') {
+          return new Response(JSON.stringify(baseOperatorStudio), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    const onClearTarget = vi.fn()
+    render(
+      <AgentStudio
+        initialTarget={{ appId: 'unregistered-copy-99', entry: 'operator' }}
+        onClearTarget={onClearTarget}
+      />,
+    )
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('unregistered-copy-99')
+    fireEvent.click(screen.getByRole('button', { name: '清除提示' }))
+    expect(onClearTarget).toHaveBeenCalledTimes(1)
+  })
 })

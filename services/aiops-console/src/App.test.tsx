@@ -1058,4 +1058,45 @@ describe('AI-Ops Standalone Console', () => {
       confirm_rollback: true,
     })
   })
+
+  it.each([
+    { nativeStatus: 200, expectFallback: false },
+    { nativeStatus: 502, expectFallback: true },
+  ])('provides header sign-out for all accounts (native logout status=$nativeStatus)', async ({
+    nativeStatus,
+    expectFallback,
+  }) => {
+    window.history.pushState(null, '', '/aiops/studio')
+    const calledUrls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calledUrls.push(String(url))
+        if (url === '/console/api/logout') {
+          return Response.json(
+            nativeStatus === 200 ? { result: 'success' } : { result: 'error' },
+            { status: nativeStatus },
+          )
+        }
+        if (url === '/__aiops/login/logout') {
+          return Response.json({ ok: true }, { status: 200 })
+        }
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.action === 'environments') return Response.json({ reason: '无权' }, { status: 403 })
+        return Response.json({ apps: [], platform_account: false })
+      }),
+    )
+    render(<App />)
+    await screen.findByText('当前登录环境暂无获授权的受管智能体')
+    const assign = vi.fn()
+    vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }))
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('/signin'))
+    expect(calledUrls).toContain('/console/api/logout')
+    if (expectFallback) {
+      expect(calledUrls).toContain('/__aiops/login/logout')
+    } else {
+      expect(calledUrls).not.toContain('/__aiops/login/logout')
+    }
+  })
 })

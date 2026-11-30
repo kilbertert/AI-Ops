@@ -1,4 +1,4 @@
-import { manage, type EntryKey } from './lib/manage'
+import { logoutConsole, manage, type EntryKey } from './lib/manage'
 import type { StudioTarget } from './components/aiops-agent-studio'
 import { useCallback, useEffect, useState } from 'react'
 import AgentStudio from './components/aiops-agent-studio'
@@ -45,6 +45,7 @@ export default function App() {
   const [platformAccount, setPlatformAccount] = useState<boolean | null>(null)
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null)
   const [knowledgeError, setKnowledgeError] = useState('')
+  const [loggingOut, setLoggingOut] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -76,6 +77,18 @@ export default function App() {
       }
     } catch (error) {
       setKnowledgeError(error instanceof Error ? error.message : '切换知识库工作区失败')
+    }
+  }
+
+  async function handleLogout() {
+    setKnowledgeError('')
+    setLoggingOut(true)
+    try {
+      await logoutConsole()
+    } catch (error) {
+      setKnowledgeError(error instanceof Error ? error.message : '退出登录失败')
+    } finally {
+      setLoggingOut(false)
     }
   }
 
@@ -156,6 +169,14 @@ export default function App() {
                 底层容器排障
               </a>
             )}
+            <button
+              type="button"
+              disabled={loggingOut}
+              onClick={handleLogout}
+              className="cursor-pointer rounded-full px-3 py-1.5 system-sm-medium text-text-secondary hover:bg-components-panel-on-panel-item-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {loggingOut ? '退出中…' : '退出登录'}
+            </button>
           </nav>
         </div>
       </header>

@@ -106,16 +106,34 @@ it.each([
       await waitFor(() => expect(replace).toHaveBeenCalledWith('/aiops/studio'))
       expect(screen.queryByText('原生列表')).not.toBeInTheDocument()
     }
-    const links = within(screen.getByRole('navigation')).getAllByRole('link')
-    expect(links.map((link) => link.getAttribute('href'))).toEqual([
-      ...baseRoutes,
-      ...(envStatus === 200 ? [directory] : []),
-      ...(platform ? platformRoutes : []),
-    ])
+    const links = await waitFor(() => {
+      const all = within(screen.getByRole('navigation')).getAllByRole('link')
+      expect(all.map((link) => link.getAttribute('href'))).toEqual([
+        ...baseRoutes,
+        ...(envStatus === 200 ? [directory] : []),
+        ...(platform ? platformRoutes : []),
+      ])
+      return all
+    })
+    expect(links.length).toBeGreaterThanOrEqual(2)
     expect(screen.queryByText(/web apps/i)).not.toBeInTheDocument()
     expect(request).toHaveBeenCalledTimes(2)
   },
 )
+
+it('renders /apps?raw=1 as soon as studio-apps resolves without waiting for environments', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url, init) => {
+      const { action } = JSON.parse(init.body)
+      if (action === 'studio-apps') return Response.json({ apps: [], platform_account: true })
+      return new Promise<Response>(() => {})
+    }),
+  )
+  renderWithConsoleQuery(<Apps />)
+  expect(await screen.findByText('原生列表')).toBeInTheDocument()
+  expect(replace).not.toHaveBeenCalled()
+})
 
 it('denies the raw list when the bridge cannot verify the session', async () => {
   vi.stubGlobal(
@@ -166,19 +184,30 @@ it.each(['localhost:10008', 'console.example:10009'])(
 )
 
 it.each([
-  ['operator', '', ''],
-  ['consumer', 'cpms-node', '?raw=1'],
+  ['', true],
+  ['?raw=1', false],
 ])(
-  'intercepts operator configuration by entry or tool (%s, %s)',
-  async (entry, provider, query) => {
+  'intercepts registered operator configuration via read-only studio-apps (%s)',
+  async (query, shouldRedirect) => {
     visit(`https://console.example/app/id/configuration${query}`)
+    const actions: string[] = []
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => Response.json({ entry })),
+      vi.fn(async (_url, init) => {
+        const { action } = JSON.parse(init.body)
+        actions.push(action)
+        if (action === 'studio-apps') {
+          return Response.json({
+            platform_account: true,
+            apps: [{ app_id: 'a/b', entry: 'operator' }],
+          })
+        }
+        return Response.json({}, { status: 403 })
+      }),
     )
     const props = {
       contextValue: { appId: 'a/b' },
-      modelConfig: { agentConfig: { tools: provider ? [{ provider_name: provider }] : [] } },
+      modelConfig: { agentConfig: { tools: [] } },
     } as ConfigurationViewModel
     render(<ConfigurationView {...props} />)
     const url = '/aiops/studio?app=a%2Fb&entry=operator'
@@ -186,7 +215,64 @@ it.each([
     expect(link).toHaveAttribute('href', url)
     expect(link.closest('[data-aiops-operator-migrated="true"]')).not.toBeNull()
     expect(screen.queryByText(/^原生(发布|配置|调试)$/)).not.toBeInTheDocument()
-    if (query) expect(replace).not.toHaveBeenCalled()
-    else expect(replace).toHaveBeenCalledWith(url)
+    expect(actions).not.toContain('status')
+    if (shouldRedirect) expect(replace).toHaveBeenCalledWith(url)
+    else expect(replace).not.toHaveBeenCalled()
   },
 )
+
+it('blocks unregistered cpms-node copy and links to /aiops/studio root without stale app id', async () => {
+  visit('https://console.example/app/orphan/configuration')
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url, init) => {
+      const { action } = JSON.parse(init.body)
+      if (action === 'studio-apps') return Response.json({ platform_account: true, apps: [] })
+      return Response.json({}, { status: 403 })
+    }),
+  )
+  const props = {
+    contextValue: { appId: 'orphan-copy' },
+    modelConfig: { agentConfig: { tools: [{ provider_name: 'cpms-node' }] } },
+  } as ConfigurationViewModel
+  render(<ConfigurationView {...props} />)
+  const link = await screen.findByRole('link', { name: '前往智能体工作台查看生效管家' })
+  expect(link).toHaveAttribute('href', '/aiops/studio')
+  expect(link.closest('[data-aiops-operator-migrated="true"]')).not.toBeNull()
+  expect(screen.queryByText(/^原生(发布|配置|调试)$/)).not.toBeInTheDocument()
+  await waitFor(() => expect(replace).toHaveBeenCalledWith('/aiops/studio'))
+})
+
+it('fails closed on /app/<id>/configuration when studio-apps verification fails', async () => {
+  visit('https://console.example/app/unknown/configuration')
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => Response.json({ reason: '网关暂时不可达' }, { status: 503 })),
+  )
+  const props = {
+    contextValue: { appId: 'unknown-app' },
+    modelConfig: { agentConfig: { tools: [] } },
+  } as ConfigurationViewModel
+  render(<ConfigurationView {...props} />)
+  const alert = await screen.findByRole('alert')
+  expect(alert).toHaveTextContent(/无法核验应用归属/)
+  expect(screen.queryByText(/^原生(发布|配置|调试)$/)).not.toBeInTheDocument()
+})
+
+it('exempts 127.0.0.1:10009 emergency loopback from operator configuration blocker', async () => {
+  visit('http://127.0.0.1:10009/app/op-1/configuration')
+  const request = vi.fn()
+  vi.stubGlobal('fetch', request)
+  const props = {
+    appPublisherProps: { debugWithMultipleModel: false },
+    contextValue: { appId: 'op-1', mode: 'agent-chat' },
+    featuresData: {},
+    isMobile: false,
+    modelConfig: { agentConfig: { tools: [{ provider_name: 'cpms-node' }] } },
+    showLoading: false,
+  } as unknown as ConfigurationViewModel
+  render(<ConfigurationView {...props} />)
+  expect(await screen.findByText('原生配置')).toBeInTheDocument()
+  expect(request).not.toHaveBeenCalled()
+  expect(replace).not.toHaveBeenCalled()
+})

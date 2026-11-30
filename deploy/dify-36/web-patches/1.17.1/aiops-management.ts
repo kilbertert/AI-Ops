@@ -305,30 +305,66 @@ export function useEmergencyLoopback() {
   return useSyncExternalStore(subscribeOrigin, isLoopbackEmergencyOrigin, () => false)
 }
 
+type StudioAccessResult = {
+  isPlatformSuperAdmin: boolean
+  operatorAppIds: string[]
+  studioError: string
+  studioReady: boolean
+}
+
 const initialAccess = {
   isPlatformSuperAdmin: false,
   canManageEnvironments: false,
-  ready: false,
+  operatorAppIds: [] as string[],
+  studioError: '',
+  studioReady: false,
 }
 
-async function probeConsoleAccess() {
-  const [isPlatformSuperAdmin, canManageEnvironments] = await Promise.all([
-    manage('studio-apps', {}, 200).then(
-      (body) => body.platform_account === true,
-      () => false,
-    ),
-    manage('environments', {}, 200).then(
-      () => true,
-      () => false,
-    ),
-  ])
-  return { isPlatformSuperAdmin, canManageEnvironments, ready: true }
+async function probeStudioAccess(): Promise<StudioAccessResult> {
+  try {
+    const body = await manage('studio-apps', {}, 200)
+    const operatorAppIds = Array.isArray(body.apps)
+      ? body.apps
+          .filter(
+            (item): item is { app_id: string; entry?: unknown } =>
+              Boolean(
+                item &&
+                  typeof item === 'object' &&
+                  (item as { entry?: unknown }).entry === 'operator' &&
+                  typeof (item as { app_id?: unknown }).app_id === 'string',
+              ),
+          )
+          .map((item) => item.app_id)
+      : []
+    return {
+      isPlatformSuperAdmin: body.platform_account === true,
+      operatorAppIds,
+      studioError: '',
+      studioReady: true,
+    }
+  } catch (err) {
+    return {
+      isPlatformSuperAdmin: false,
+      operatorAppIds: [],
+      studioError: err instanceof Error ? err.message : '核验应用归属失败',
+      studioReady: true,
+    }
+  }
 }
 
-let accessRequest: ReturnType<typeof probeConsoleAccess> | undefined
+async function probeEnvironmentsAccess(): Promise<boolean> {
+  return manage('environments', {}, 200).then(
+    () => true,
+    () => false,
+  )
+}
+
+let studioAccessRequest: Promise<StudioAccessResult> | undefined
+let envAccessRequest: Promise<boolean> | undefined
 
 export function resetConsoleAccessCacheForTest() {
-  accessRequest = undefined
+  studioAccessRequest = undefined
+  envAccessRequest = undefined
 }
 
 export function useConsoleAccess() {
@@ -337,15 +373,19 @@ export function useConsoleAccess() {
   useEffect(() => {
     if (isLoopbackEmergencyOrigin()) return
     let active = true
-    accessRequest ??= probeConsoleAccess()
-    void accessRequest.then((result) => {
-      if (active) setAccess(result)
+    studioAccessRequest ??= probeStudioAccess()
+    envAccessRequest ??= probeEnvironmentsAccess()
+    void studioAccessRequest.then((result) => {
+      if (active) setAccess((prev) => ({ ...prev, ...result }))
+    })
+    void envAccessRequest.then((canManageEnvironments) => {
+      if (active) setAccess((prev) => ({ ...prev, canManageEnvironments }))
     })
     return () => {
       active = false
     }
   }, [])
-  return { ...access, ready: emergencyLoopback || access.ready, emergencyLoopback }
+  return { ...access, ready: emergencyLoopback || access.studioReady, emergencyLoopback }
 }
 
 export async function publishManaged(

@@ -250,16 +250,21 @@ export default function AgentStudio({
     tenantId: string
   } | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmDialogState>(null)
+  const [unmatchedAppId, setUnmatchedAppId] = useState('')
 
   const pickInitialSelection = useCallback(
     (list: StudioAppItem[], target?: StudioTarget | null, currentId?: string) => {
       if (target?.appId) {
         const byId = list.find((item) => item.app_id === target.appId)
         if (byId) {
+          setUnmatchedAppId('')
           setSelectedNativeInit(null)
           setSelectedAppId(byId.app_id)
           return
         }
+        setUnmatchedAppId(target.appId)
+      } else {
+        setUnmatchedAppId('')
       }
       if (target?.tenantId) {
         const tenantEntryMatches = list
@@ -457,6 +462,27 @@ export default function AgentStudio({
         >
           {appsError}
         </p>
+      )}
+
+      {unmatchedAppId && (
+        <div
+          role="alert"
+          className="aiops-glass-card flex flex-wrap items-center justify-between gap-2 rounded-xl border-state-warning-active/40 bg-components-badge-bg-orange-soft/85 px-4 py-3 system-sm-medium text-text-warning"
+        >
+          <span>
+            请求的智能体实例（{unmatchedAppId}）不在当前受管目录中（可能为未登记或已清理的历史副本），以下为你展示默认受管目录。
+          </span>
+          <Button
+            variant="ghost"
+            size="small"
+            onClick={() => {
+              setUnmatchedAppId('')
+              onClearTarget?.()
+            }}
+          >
+            清除提示
+          </Button>
+        </div>
       )}
 
       <div className="grid gap-5 lg:grid-cols-[340px_minmax(0,1fr)] lg:items-start">

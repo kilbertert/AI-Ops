@@ -2,15 +2,11 @@ diff --git a/web/app/components/app/configuration/configuration-view/index.tsx b
 index 5138469b..e768896e 100644
 --- a/web/app/components/app/configuration/configuration-view/index.tsx
 +++ b/web/app/components/app/configuration/configuration-view/index.tsx
-@@ -39,10 +39,15 @@ import ModelParameterModal from '@/app/components/header/account-setting/model-p
+@@ -39,10 +39,11 @@ import ModelParameterModal from '@/app/components/header/account-setting/model-p
  import PluginDependency from '@/app/components/workflow/plugin-dependency'
  import ConfigContext from '@/context/debug-configuration'
  import { isAgentV2Enabled } from '@/features/agent-v2/feature-flag'
-+import {
-+  isLoopbackEmergencyOrigin,
-+  useEmergencyLoopback,
-+  useManagedApp,
-+} from '@/service/aiops-management'
++import { isLoopbackEmergencyOrigin, useConsoleAccess } from '@/service/aiops-management'
  import { AppModeEnum, ModelModeType } from '@/types/app'
  import { LegacyAgentBadge } from './legacy-agent-badge'
  
@@ -19,26 +15,35 @@ index 5138469b..e768896e 100644
    appPublisherProps,
    contextValue,
    featuresData,
-@@ -296,4 +301,45 @@ const ConfigurationView: FC<ConfigurationViewModel> = ({
+@@ -296,4 +297,68 @@ const ConfigurationView: FC<ConfigurationViewModel> = ({
    )
  }
  
 +const ConfigurationView: FC<ConfigurationViewModel> = (props) => {
 +  const appId = props.contextValue.appId
-+  const emergency = useEmergencyLoopback()
-+  const managed = useManagedApp(isLoopbackEmergencyOrigin() ? '' : appId)
++  const { operatorAppIds, ready: studioReady, studioError, emergencyLoopback } = useConsoleAccess()
++  const inStudioCatalogue = Boolean(appId && operatorAppIds.includes(appId))
 +  const hasOperatorTools = (props.modelConfig.agentConfig?.tools || []).some(
 +    (tool) => 'provider_name' in tool && tool.provider_name === 'cpms-node',
 +  )
-+  const isManagedOperator = hasOperatorTools || managed.status?.entry === 'operator'
-+  const studioUrl = `/aiops/studio?app=${encodeURIComponent(appId)}&entry=operator`
++  const isOperatorApp = inStudioCatalogue || hasOperatorTools
++  const targetStudioUrl = inStudioCatalogue
++    ? `/aiops/studio?app=${encodeURIComponent(appId)}&entry=operator`
++    : '/aiops/studio'
 +  React.useEffect(() => {
-+    if (isLoopbackEmergencyOrigin()) return
-+    if (isManagedOperator && new URLSearchParams(window.location.search).get('raw') !== '1')
-+      window.location.replace(studioUrl)
-+  }, [isManagedOperator, studioUrl])
++    if (isLoopbackEmergencyOrigin() || !studioReady) return
++    if (isOperatorApp && new URLSearchParams(window.location.search).get('raw') !== '1')
++      window.location.replace(targetStudioUrl)
++  }, [isOperatorApp, studioReady, targetStudioUrl])
 +
-+  if (isManagedOperator) {
++  if (emergencyLoopback) return <NativeConfigurationView {...props} />
++  if (appId && !studioReady)
++    return (
++      <p role="status" className="p-6">
++        正在核验应用归属…
++      </p>
++    )
++  if (isOperatorApp) {
 +    return (
 +      <main
 +        data-aiops-operator-migrated="true"
@@ -46,21 +51,35 @@ index 5138469b..e768896e 100644
 +      >
 +        <h1 className="system-xl-semibold">管家配置已迁移</h1>
 +        <p className="my-4">
-+          管家端已统一迁入智能体工作台，在此修改提示词、调试或发布不会生效至生产路由
++          {inStudioCatalogue
++            ? '管家端已统一迁入智能体工作台，在此修改提示词、调试或发布不会生效至生产路由'
++            : '该历史或未登记的管家副本不在当前智能体工作台受管目录中，在此修改或发布不会生效至生产路由'}
 +        </p>
 +        <div className="flex gap-4 text-text-accent underline">
-+          <a href={studioUrl}>前往智能体工作台管理此管家</a>
-+          <a href="/aiops/studio">返回工作台首页</a>
++          {inStudioCatalogue ? (
++            <>
++              <a href={targetStudioUrl}>前往智能体工作台管理此管家</a>
++              <a href="/aiops/studio">返回工作台首页</a>
++            </>
++          ) : (
++            <a href="/aiops/studio">前往智能体工作台查看生效管家</a>
++          )}
 +        </div>
 +      </main>
 +    )
 +  }
-+  if (appId && !emergency && !managed.status && !managed.error)
++  if (appId && studioError) {
 +    return (
-+      <p role="status" className="p-6">
-+        正在核验应用归属…
-+      </p>
++      <main role="alert" className="m-6 max-w-xl rounded-xl bg-background-section-burn p-6">
++        <p className="mb-4">
++          无法核验应用归属（{studioError}），已暂停打开旧配置页以避免误改管家草稿。
++        </p>
++        <a className="text-text-accent underline" href="/aiops/studio">
++          前往智能体工作台
++        </a>
++      </main>
 +    )
++  }
 +  return <NativeConfigurationView {...props} />
 +}
 +
