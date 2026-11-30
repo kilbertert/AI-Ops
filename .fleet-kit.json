@@ -6,7 +6,8 @@
     "adr_check": true,
     "custom_checks": [
       "node tools/verification/conflict-surface.mjs --self-check",
-      "node tools/verification/conflict-surface.mjs --check"
+      "node tools/verification/conflict-surface.mjs --check",
+      "python3 tools/verification/sdlc_pilot_check.py --policy-gate"
     ]
   },
   "domain_topology": {
@@ -207,6 +208,7 @@
         "role": "verifier",
         "summary": "独立对抗验证、架构门禁、契约规格与实网评测回执 (IV&V)",
         "globs": [
+          ".agents/**",
           ".claude/**",
           ".fleet-kit.json",
           ".gitignore",

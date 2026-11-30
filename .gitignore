@@ -128,3 +128,7 @@ deploy/dify-36/web-patches/work/
 # 独立管理台（services/aiops-console）构建依赖与产物
 services/aiops-console/node_modules/
 services/aiops-console/dist/
+
+# SDLC 试点本地任务包、决策账本与能力索引缓存（不入版本控制）
+.sdlc-run/
+.cache/sdlc/

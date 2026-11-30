@@ -1,0 +1,276 @@
+"""AI-Ops 多智能体 SDLC 试点校验器（tools/verification/sdlc_pilot_check.py）测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "verification" / "sdlc_pilot_check.py"
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Pilot Test",
+        "GIT_AUTHOR_EMAIL": "pilot-test@example.local",
+        "GIT_COMMITTER_NAME": "Pilot Test",
+        "GIT_COMMITTER_EMAIL": "pilot-test@example.local",
+    }
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_fixture_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+
+    skill_dir = repo / ".claude" / "skills" / "verify-sample"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: verify-sample\ndescription: sample\n---\n", encoding="utf-8"
+    )
+
+    agents_dir = repo / ".agents" / "skills"
+    agents_dir.mkdir(parents=True)
+    (repo / ".agents" / "skills.json").write_text(
+        json.dumps({"entries": [{"path": ".claude/skills"}]}),
+        encoding="utf-8",
+    )
+    (agents_dir / "verify-sample").symlink_to("../../.claude/skills/verify-sample")
+
+    (repo / "README.md").write_text("# Fixture\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "chore(init): seed fixture repository")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _run_checker(
+    repo: Path,
+    *args: str,
+    env_override: dict[str, str] | None = None,
+    clear_ci_env: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    if clear_ci_env:
+        for k in ("FLEET_ADR_BASE", "AFK_ADR_BASE", "BASE_SHA", "GITHUB_BASE_REF"):
+            env.pop(k, None)
+    if env_override:
+        env.update(env_override)
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--repo", str(repo), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def test_policy_gate_passes_clean_github_commit_and_valid_zentao_ledger(tmp_path: Path) -> None:
+    repo = tmp_path / "clean"
+    base = _init_fixture_repo(repo)
+
+    # 1. Routine non-Zentao commit passes without requiring a Zentao ledger.
+    (repo / "README.md").write_text("# Updated\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "docs(readme): update overview")
+    res_plain = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_plain.returncode == 0, res_plain.stderr
+    assert "verified 0 Zentao-tagged commit(s)" in res_plain.stdout
+
+    # 2. Zentao-tagged commit with full 4-field ledger passes via BASE_SHA even without tp-* on PATH.
+    (repo / "README.md").write_text("# Updated with ticket\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        (
+            "feat(governance): wire multi-agent check\n\n"
+            "Zentao: ZT-244-PILOT\n"
+            "Red-before-fix: pytest failed on missing .agents/skills.json\n"
+            "Verified: uv run pytest tests/tooling/test_sdlc_pilot_check.py (passed)\n"
+            "Untried: live remote deployment intentionally out of unit scope"
+        ),
+    )
+    minimal_path = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
+    res_zt = _run_checker(
+        repo,
+        "--policy-gate",
+        env_override={"PATH": minimal_path, "BASE_SHA": base},
+    )
+    assert res_zt.returncode == 0, res_zt.stderr
+    assert "verified 1 Zentao-tagged commit(s)" in res_zt.stdout
+
+
+def test_policy_gate_blocks_tracked_transient_paths_and_skill_containment_escapes(tmp_path: Path) -> None:
+    repo = tmp_path / "dirty-sdlc"
+    base = _init_fixture_repo(repo)
+
+    # Able-to-Fail #1: tracked .sdlc-run/ or .cache/sdlc/ artifacts must be rejected.
+    sdlc_dir = repo / ".sdlc-run"
+    sdlc_dir.mkdir()
+    (sdlc_dir / "packet.yaml").write_text("zentao_id: ZT-244-PILOT\n", encoding="utf-8")
+    _git(repo, "add", ".sdlc-run/packet.yaml")
+    res_tracked = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_tracked.returncode == 2
+    assert ".sdlc-run/packet.yaml" in res_tracked.stderr
+    _git(repo, "rm", "-f", ".sdlc-run/packet.yaml")
+
+    cache_dir = repo / ".cache" / "sdlc"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "index.json").write_text("{}\n", encoding="utf-8")
+    _git(repo, "add", ".cache/sdlc/index.json")
+    res_cache = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_cache.returncode == 2
+    assert ".cache/sdlc/index.json" in res_cache.stderr
+    _git(repo, "rm", "-f", ".cache/sdlc/index.json")
+
+    # Able-to-Fail #2: broken symlink under .agents/skills/ rejected.
+    broken = repo / ".agents" / "skills" / "broken-skill"
+    broken.symlink_to("../../.claude/skills/does-not-exist")
+    res_broken = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_broken.returncode == 2
+    assert "broken-skill" in res_broken.stderr
+    broken.unlink()
+
+    # Able-to-Fail #3: symlink escaping repo root rejected.
+    outside_skill = tmp_path / "outside-skill"
+    outside_skill.mkdir()
+    (outside_skill / "SKILL.md").write_text("---\nname: outside\n---\n", encoding="utf-8")
+    escaped_rel = repo / ".agents" / "skills" / "escaped-rel"
+    escaped_rel.symlink_to("../../../outside-skill")
+    res_escape = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_escape.returncode == 2
+    assert "escapes repository root" in res_escape.stderr
+    escaped_rel.unlink()
+
+    # Able-to-Fail #4: absolute in-repo symlink rejected as non-portable.
+    abs_link = repo / ".agents" / "skills" / "abs-skill"
+    abs_link.symlink_to(str((repo / ".claude" / "skills" / "verify-sample").resolve()))
+    res_abs = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_abs.returncode == 2
+    assert "absolute symlink" in res_abs.stderr.lower()
+    abs_link.unlink()
+
+    # Able-to-Fail #5: unlinked skill under .claude/skills/ fails parity check.
+    unlinked = repo / ".claude" / "skills" / "verify-unlinked"
+    unlinked.mkdir()
+    (unlinked / "SKILL.md").write_text("---\nname: verify-unlinked\n---\n", encoding="utf-8")
+    res_parity = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_parity.returncode == 2
+    assert "verify-unlinked" in res_parity.stderr
+    (unlinked / "SKILL.md").unlink()
+    unlinked.rmdir()
+
+    # Able-to-Fail #6: non-UTF-8 .agents/skills.json fails cleanly with exit 2 (not traceback).
+    skills_json = repo / ".agents" / "skills.json"
+    orig_json = skills_json.read_bytes()
+    skills_json.write_bytes(b"\xff\xfe\x00invalid")
+    res_utf8 = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_utf8.returncode == 2
+    assert "SDLC_PILOT_CHECK_FAILED" in res_utf8.stderr
+    skills_json.write_bytes(orig_json)
+
+
+def test_policy_gate_enforces_base_sha_and_fails_closed_on_bad_base_or_ledger(tmp_path: Path) -> None:
+    minimal_path = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
+
+    # Able-to-Fail #7: BASE_SHA (as set by fleet-kit policy-gate GitHub Action) catches incomplete ledger.
+    repo_missing = tmp_path / "missing-field"
+    base_missing = _init_fixture_repo(repo_missing)
+    (repo_missing / "README.md").write_text("# Missing field\n", encoding="utf-8")
+    _git(repo_missing, "add", "README.md")
+    _git(
+        repo_missing,
+        "commit",
+        "-m",
+        (
+            "fix(pilot): incomplete ledger\n\n"
+            "Zentao: ZT-244-PILOT\n"
+            "Verified: pytest passed\n"
+            "Untried: none in unit fixture"
+        ),
+    )
+    res_missing = _run_checker(
+        repo_missing,
+        "--policy-gate",
+        env_override={"PATH": minimal_path, "BASE_SHA": base_missing},
+    )
+    assert res_missing.returncode == 2
+    assert "Red-before-fix" in res_missing.stderr
+
+    # Able-to-Fail #8: Unresolvable explicit --base MUST fail closed (exit 2), never silently pass.
+    res_bad_base = _run_checker(
+        repo_missing,
+        "--policy-gate",
+        "--base",
+        "refs/does-not-exist",
+        env_override={"PATH": minimal_path},
+    )
+    assert res_bad_base.returncode == 2
+    assert "cannot be resolved" in res_bad_base.stderr
+
+    # Able-to-Fail #9: Commit mixing two Zentao IDs must fail One-Commit-One-Goal.
+    repo_multi = tmp_path / "multi-zt"
+    base_multi = _init_fixture_repo(repo_multi)
+    (repo_multi / "README.md").write_text("# Two tickets\n", encoding="utf-8")
+    _git(repo_multi, "add", "README.md")
+    _git(
+        repo_multi,
+        "commit",
+        "-m",
+        (
+            "fix(pilot): mix ZT-1001 and ZT-1002\n\n"
+            "Zentao: ZT-1001\n"
+            "Red-before-fix: observed failure on ZT-1002\n"
+            "Verified: pytest passed\n"
+            "Untried: remote integration"
+        ),
+    )
+    res_multi = _run_checker(
+        repo_multi,
+        "--policy-gate",
+        "--base",
+        base_multi,
+        env_override={"PATH": minimal_path},
+    )
+    assert res_multi.returncode == 2
+    assert "One Commit, One Goal" in res_multi.stderr
+
+
+def test_inner_loop_flag_skips_gracefully_without_host_kit_and_fails_with_require_sdlc(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "no-host-kit"
+    base = _init_fixture_repo(repo)
+    minimal_path = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
+
+    res_optional = _run_checker(
+        repo,
+        "--inner-loop",
+        "--base",
+        base,
+        env_override={"PATH": minimal_path},
+    )
+    assert res_optional.returncode == 0, res_optional.stderr
+    assert "SKIPPED external guards" in res_optional.stdout
+
+    res_required = _run_checker(
+        repo,
+        "--inner-loop",
+        "--base",
+        base,
+        "--require-sdlc",
+        env_override={"PATH": minimal_path},
+    )
+    assert res_required.returncode == 2
+    assert "--require-sdlc" in res_required.stderr
