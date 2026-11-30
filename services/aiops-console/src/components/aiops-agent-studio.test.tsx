@@ -825,6 +825,21 @@ describe('AgentStudio', () => {
     expect(onClearTarget).toHaveBeenCalledTimes(1)
   })
 
+  it('reports the sibling consumer workspace for a selected operator without one', async () => {
+    const operator = { ...baseApps[0], workspace_id: '' }
+    const apps = [
+      { ...baseApps[1], environment: 'other', app_id: 'other-env', workspace_id: 'wrong-env' },
+      { ...baseApps[1], tenant_id: 'other', app_id: 'other-tenant', workspace_id: 'wrong-tenant' },
+      operator, baseApps[1],
+    ]
+    vi.stubGlobal('fetch', vi.fn(async (_, init) => (
+      Response.json(JSON.parse(init.body).action === 'studio-apps' ? { apps } : baseOperatorStudio)
+    )))
+    const onActiveWorkspaceChange = vi.fn()
+    render(<AgentStudio initialTarget={{ appId: operator.app_id }} onActiveWorkspaceChange={onActiveWorkspaceChange} />)
+    await waitFor(() => expect(onActiveWorkspaceChange).toHaveBeenLastCalledWith('ws-41'))
+  })
+
   it('preserves tenant workspace from sibling consumer app when selecting an empty native-init operator slot', async () => {
     const consumerOnly = {
       ...baseApps[1],

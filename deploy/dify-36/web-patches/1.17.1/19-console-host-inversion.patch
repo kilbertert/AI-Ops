@@ -1,5 +1,5 @@
 diff --git a/web/app/components/app/configuration/configuration-view/index.tsx b/web/app/components/app/configuration/configuration-view/index.tsx
-index 5138469b..e768896e 100644
+index 5138469b..fe407e48 100644
 --- a/web/app/components/app/configuration/configuration-view/index.tsx
 +++ b/web/app/components/app/configuration/configuration-view/index.tsx
 @@ -39,10 +39,11 @@ import ModelParameterModal from '@/app/components/header/account-setting/model-p
@@ -15,13 +15,13 @@ index 5138469b..e768896e 100644
    appPublisherProps,
    contextValue,
    featuresData,
-@@ -296,4 +297,68 @@ const ConfigurationView: FC<ConfigurationViewModel> = ({
+@@ -296,4 +297,69 @@ const ConfigurationView: FC<ConfigurationViewModel> = ({
    )
  }
  
 +const ConfigurationView: FC<ConfigurationViewModel> = (props) => {
 +  const appId = props.contextValue.appId
-+  const { operatorAppIds, ready: studioReady, studioError, emergencyLoopback } = useConsoleAccess()
++  const { isPlatformSuperAdmin, operatorAppIds, ready: studioReady, studioError, emergencyLoopback } = useConsoleAccess()
 +  const inStudioCatalogue = Boolean(appId && operatorAppIds.includes(appId))
 +  const hasOperatorTools = (props.modelConfig.agentConfig?.tools || []).some(
 +    (tool) => 'provider_name' in tool && tool.provider_name === 'cpms-node',
@@ -55,7 +55,7 @@ index 5138469b..e768896e 100644
 +            ? '管家端已统一迁入智能体工作台，在此修改提示词、调试或发布不会生效至生产路由'
 +            : '该历史或未登记的管家副本不在当前智能体工作台受管目录中，在此修改或发布不会生效至生产路由'}
 +        </p>
-+        <div className="flex gap-4 text-text-accent underline">
++        <div className="flex flex-wrap gap-4 text-text-accent underline">
 +          {inStudioCatalogue ? (
 +            <>
 +              <a href={targetStudioUrl}>前往智能体工作台管理此管家</a>
@@ -64,6 +64,7 @@ index 5138469b..e768896e 100644
 +          ) : (
 +            <a href="/aiops/studio">前往智能体工作台查看生效管家</a>
 +          )}
++          {isPlatformSuperAdmin && <a href="/apps?raw=1">返回底层容器列表</a>}
 +        </div>
 +      </main>
 +    )
@@ -85,10 +86,10 @@ index 5138469b..e768896e 100644
 +
  export default React.memo(ConfigurationView)
 diff --git a/web/app/components/apps/index.tsx b/web/app/components/apps/index.tsx
-index 00ae6eb7..583825ca 100644
+index 00ae6eb7..6464ef5f 100644
 --- a/web/app/components/apps/index.tsx
 +++ b/web/app/components/apps/index.tsx
-@@ -4,7 +4,7 @@ import type { App } from '@/models/explore'
+@@ -4,14 +4,16 @@ import type { App } from '@/models/explore'
  import type { TryAppSelection } from '@/types/try-app'
  import type { TrackCreateAppParams } from '@/utils/create-app-tracking'
  import { useAtomValue } from 'jotai'
@@ -97,7 +98,8 @@ index 00ae6eb7..583825ca 100644
  import { EducationExpireNotice } from '@/app/education/expire-notice'
  import AppListContext from '@/context/app-list-context'
  import { workspacePermissionKeysAtom } from '@/context/permission-state'
-@@ -12,6 +12,7 @@ import { useImportDSL } from '@/hooks/use-import-dsl'
++import { currentWorkspaceAtom } from '@/context/workspace-state'
+ import { useImportDSL } from '@/hooks/use-import-dsl'
  import { DSLImportMode } from '@/models/app'
  import dynamic from '@/next/dynamic'
  import { useRouter, useSearchParams } from '@/next/navigation'
@@ -105,11 +107,13 @@ index 00ae6eb7..583825ca 100644
  import { fetchAppDetail } from '@/service/explore'
  import { trackCreateApp } from '@/utils/create-app-tracking'
  import { hasPermission } from '@/utils/permission'
-@@ -227,5 +228,35 @@ const AppsContent = () => {
+@@ -227,5 +229,42 @@ const AppsContent = () => {
  }
  
  export function Apps() {
 -  return <AppsContent />
++  const currentWorkspace = useAtomValue(currentWorkspaceAtom)
++  const workspaceText = currentWorkspace.name?.trim() ? ` · 当前工作区：${currentWorkspace.name.trim()}` : ''
 +  const raw = useSearchParams().get('raw') === '1'
 +  const { isPlatformSuperAdmin, ready, emergencyLoopback } = useConsoleAccess()
 +  useEffect(() => {
@@ -132,9 +136,14 @@ index 00ae6eb7..583825ca 100644
 +    )
 +  return (
 +    <>
-+      <aside className="bg-amber-100 px-4 py-2 text-amber-950">
-+        底层 Dify 容器排障视图（仅平台超管可见）
-+        <a className="ml-3 underline" href="/aiops/studio">
++      <aside
++        data-aiops-raw-debug-banner="true"
++        className="flex flex-wrap items-center justify-between gap-2 border-b border-divider-accent/30 bg-state-accent-hover px-6 py-2.5 system-xs-medium text-text-primary"
++      >
++        <span>
++          {`已进入底层 Dify 容器排障模式（平台超管已核验${workspaceText}）— 左上角可切换工作区；管家编排与发版已收口至智能体工作台（点击管家卡片将自动跳转工作台）`}
++        </span>
++        <a className="shrink-0 font-semibold text-text-accent underline" href="/aiops/studio">
 +          返回智能体工作台
 +        </a>
 +      </aside>
@@ -142,3 +151,19 @@ index 00ae6eb7..583825ca 100644
 +    </>
 +  )
  }
+diff --git a/web/app/components/main-nav/components/workspace-card.tsx b/web/app/components/main-nav/components/workspace-card.tsx
+--- a/web/app/components/main-nav/components/workspace-card.tsx
++++ b/web/app/components/main-nav/components/workspace-card.tsx
+@@ -311,5 +311,11 @@
+       await switchWorkspaceMutation.mutateAsync({ body: { tenant_id } })
+       toast.success(t(($) => $['actionMsg.modifiedSuccessfully'], { ns: 'common' }))
+-      location.assign(`${location.origin}${basePath}`)
++      const prefix = basePath.replace(/\/$/, '')
++      const isRawApps =
++        (location.pathname === `${prefix}/apps` || location.pathname === `${prefix}/apps/`) &&
++        new URLSearchParams(location.search).get('raw') === '1'
++      location.assign(
++        isRawApps ? `${location.origin}${prefix}/apps?raw=1` : `${location.origin}${basePath}`,
++      )
+     } catch {
+       toast.error(t(($) => $['actionMsg.modifiedUnsuccessfully'], { ns: 'common' }))
