@@ -20,8 +20,11 @@ import json
 import re
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
 from aiops_diagnostics.common.private_files import write_private_text
 from aiops_diagnostics.common.scalar_rules import REFERENCE_PATTERN
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
@@ -41,12 +44,22 @@ from aiops_diagnostics.execution.chat_route_bindings import (
 )
 from aiops_diagnostics.execution.operator_run_logs import read_tenant_runs
 from aiops_diagnostics.gateway import gateway_db, gateway_schema
+from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
 from aiops_diagnostics.publication.agent_lifecycle import (
+    SAFE_ID,
     Agent,
     AgentConfig,
     AgentConflict,
     AgentNotFound,
     AgentStore,
+)
+from aiops_diagnostics.publication.shortcut_lifecycle import (
+    ShortcutConflict,
+    ShortcutError,
+    ShortcutForbidden,
+    ShortcutManager,
+    ShortcutStore,
+    ShortcutValidationError,
 )
 
 APP_BUNDLE_SCHEMA = "aiops-app-bundle/1"
@@ -54,6 +67,7 @@ MAX_BUNDLE_BYTES = 512 * 1024
 
 SUPPORTED_SUBCMDS = frozenset(
     {
+        "app-shortcuts",
         "app-state",
         "app-publish",
         "app-versions",
@@ -584,6 +598,129 @@ def _handle_app_change_version(payload: dict[str, Any], *, etc_root: Path, var_r
         return exc.response
 
 
+ShortcutId = Annotated[str, Field(max_length=128, pattern=SAFE_ID.pattern)]
+ShortcutCode = Annotated[str, Field(max_length=64, pattern=SAFE_ID.pattern)]
+Revision = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+
+
+class ShortcutSave(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    shortcut_id: ShortcutId | None = None
+    expected_revision: Revision | None = None
+    code: ShortcutCode | None = None
+    kind: Literal["button", "banner"] = "button"
+    intent: str = Field(min_length=1, max_length=32)
+    requires_order: bool = False
+    jump_path: str | None = Field(None, max_length=512, pattern=r"^/(?:[^/\\\s][^\\\s]*)?$")
+    image_url: str | None = Field(None, max_length=512)
+    sort_order: int = Field(default=100, ge=0, le=9999)
+    labels: dict[str, str]
+    descriptions: dict[str, str] = Field(default_factory=dict)
+    question_templates: dict[str, str] = Field(default_factory=dict)
+
+
+class ShortcutAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["publish", "fork_draft", "disable", "delete", "rollback", "suppress", "restore"]
+    shortcut_id: ShortcutId | None = None
+    expected_revision: Revision | None = None
+    code: ShortcutCode | None = None
+    version_no: Revision | None = None
+
+
+def manage_shortcuts(manager, tenant_id, entry, actor, operation, fields):
+    """本机和客户机共用同一租户、入口与版本检查。"""
+    if entry not in ("consumer", "operator"):
+        raise ShortcutValidationError("invalid business_entry")
+    subject = SubjectRecord(b_user_id=actor, tenant_id=tenant_id)
+    ctx = ScopeContext.build(
+        caller=subject,
+        subject=subject,
+        delegated=False,
+        effective_tenant_id=tenant_id,
+        data_scope=DataScope(type="self"),
+        roles=frozenset({"ROLE_AGENT_ADMIN"}),
+        permissions=frozenset(),
+    )
+    if operation == "list" and not fields:
+        return {"shortcuts": [item.to_dict() for item in manager.list(ctx, business_entry=entry)]}
+    try:
+        if operation == "save":
+            req = ShortcutSave.model_validate(fields)
+        elif operation == "action":
+            req = ShortcutAction.model_validate(fields)
+        else:
+            raise ShortcutValidationError("invalid operation")
+    except ValidationError as exc:
+        raise ShortcutValidationError("invalid shortcut fields") from exc
+
+    if isinstance(req, ShortcutAction) and req.action in ("suppress", "restore"):
+        if set(fields) != {"action", "code"} or not req.code:
+            raise ShortcutValidationError("code required")
+        result = getattr(manager, req.action)(ctx, business_entry=entry, code=req.code)
+        return {"shortcut": result.to_dict()}
+    if isinstance(req, ShortcutSave) and req.shortcut_id is None:
+        if not req.code or req.expected_revision is not None:
+            raise ShortcutValidationError("new shortcut requires code without revision")
+        return {"shortcut": manager.create(ctx, {**fields, "business_entry": entry}).to_dict()}
+    if not req.shortcut_id or req.expected_revision is None:
+        raise ShortcutValidationError("shortcut_id and expected_revision required")
+    current = manager.get(ctx, req.shortcut_id)
+    if current.business_entry != entry:
+        raise ShortcutForbidden("shortcut belongs to a different entry")
+    if isinstance(req, ShortcutSave):
+        if (req.code and req.code != current.code) or ("kind" in fields and req.kind != current.kind):
+            raise ShortcutValidationError("code and kind cannot change")
+        changes = {**current.to_dict(), **fields}
+        # 生命周期管理器以空白字符串清除可选地址，以缺省值保留；HTTP 用显式 null 表达清除。
+        for key in ("jump_path", "image_url"):
+            if key in fields and fields[key] is None:
+                changes[key] = " "
+        result = manager.update(ctx, req.shortcut_id, changes)
+        return {"shortcut": result.to_dict()}
+    required = {"action", "shortcut_id", "expected_revision"}
+    if set(fields) != (required | {"version_no"} if req.action == "rollback" else required):
+        raise ShortcutValidationError("invalid action fields")
+    args = {"expected_revision": req.expected_revision}
+    if req.action == "rollback":
+        if req.version_no is None:
+            raise ShortcutValidationError("version_no required")
+        args["version_no"] = req.version_no
+    result = getattr(manager, req.action)(ctx, req.shortcut_id, **args)
+    if req.action == "delete":
+        return {"shortcut": None}
+    key = "version" if req.action in ("publish", "rollback") else "shortcut"
+    return {key: result.to_dict()}
+
+
+def _handle_app_shortcuts(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
+    env = validate_environment(payload.get("environment"))
+    db = _resolve_gateway_db(var_root, env)
+    row = SelfServiceStore(db).app(validate_app_id(payload.get("app_id")))
+    if (
+        not row
+        or row["tenant_id"] != payload.get("tenant_id")
+        or row["entry"] != payload.get("business_entry")
+        or row.get("environment") not in ("", env)
+    ):
+        return {"ok": False, "refused": ShortcutForbidden.code}
+    actor = _require_str(payload, "actor", error_code="INVALID_SHORTCUT_ACTOR")
+    envelope = {"environment", "app_id", "tenant_id", "business_entry", "actor", "operation"}
+    fields = {k: v for k, v in payload.items() if k not in envelope}
+    try:
+        body = manage_shortcuts(
+            ShortcutManager(ShortcutStore(db)),
+            row["tenant_id"],
+            row["entry"],
+            actor,
+            payload.get("operation"),
+            fields,
+        )
+    except ShortcutError as exc:
+        return {"ok": False, ("conflict" if isinstance(exc, ShortcutConflict) else "refused"): exc.code}
+    return {"ok": True, "supported_languages": list(SUPPORTED_LANGUAGES), **body}
+
+
 def _handle_app_knowledge_grant(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
     _ = etc_root
     env = validate_environment(payload.get("environment"))
@@ -666,6 +803,7 @@ def _handle_app_run_logs(payload: dict[str, Any], *, etc_root: Path, var_root: P
 
 
 _HANDLERS = {
+    "app-shortcuts": _handle_app_shortcuts,
     "app-state": _handle_app_state,
     "app-publish": _handle_app_publish,
     "app-versions": _handle_app_versions,

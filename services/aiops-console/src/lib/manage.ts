@@ -120,6 +120,10 @@ export const messages: Record<string, string> = {
   SETUP_BUSY: '有任务正在执行，请稍后重试',
   SETUP_CHANNEL_DECLARATION_INVALID: '渠道接入声明无效，请联系平台管理员核对清单',
   SETUP_CREDENTIAL_REQUIRED: '发布服务凭据未配置，请联系平台管理员',
+  SHORTCUT_REVISION_CONFLICT: '快捷指令的修订或状态已变化，请刷新列表后重新编辑或操作',
+  SHORTCUT_VALIDATION_FAILED: '快捷指令字段无效，请核对编码、行为和翻译',
+  SHORTCUT_NOT_FOUND: '未找到该快捷指令，请刷新列表',
+  SHORTCUT_FORBIDDEN: '当前账号无权管理该快捷指令',
   SETUP_DISABLED: '自助管理未启用，请联系平台管理员',
   SETUP_ENTRY_UNKNOWN: '应用入口类型无法识别，请联系平台管理员',
   SETUP_SCOPE_UNKNOWN: '开通范围无法识别，请联系平台管理员',
@@ -238,6 +242,56 @@ export async function logoutConsole(): Promise<void> {
   }
 }
 
+type Copy = Record<string, string>
+type Revision = { shortcut_id: string; expected_revision: number }
+type ShortcutFields = {
+  kind: 'button' | 'banner'
+  intent: string
+  requires_order: boolean
+  jump_path: string | null
+  image_url: string | null
+  sort_order: number
+  labels: Copy
+  descriptions: Copy
+  question_templates: Copy
+}
+export type Shortcut = ShortcutFields & {
+  shortcut_id: string
+  code: string
+  status: 'draft' | 'published' | 'disabled'
+  revision: number
+  published_version: number | null
+}
+export type ShortcutList = {
+  app_id: string
+  environment: string
+  tenant_id: string
+  business_entry: EntryKey
+  remote_managed: boolean
+  shortcuts: Shortcut[]
+  supported_languages: string[]
+}
+export type ShortcutDraftPayload = Pick<ShortcutFields, 'labels' | 'intent'> &
+  Partial<ShortcutFields> &
+  ({ code: string; shortcut_id?: never; expected_revision?: never } | Revision)
+type ShortcutAction = { app_id: string } & (
+  | (Revision & { shortcut_action: 'publish' | 'fork_draft' | 'disable' | 'delete' })
+  | (Revision & { shortcut_action: 'rollback'; version_no: number })
+  | { shortcut_action: 'suppress' | 'restore'; code: string }
+)
+export function manage(action: 'shortcuts', payload: { app_id: string }): Promise<ShortcutList>
+export function manage(
+  action: 'shortcut-save',
+  payload: ShortcutDraftPayload & { app_id: string },
+): Promise<{ shortcut: Shortcut }>
+export function manage(
+  action: 'shortcut-action',
+  payload: ShortcutAction,
+): Promise<{ shortcut: Shortcut | null } | { version: { shortcut_id: string; version_no: number } }>
+export function manage<A extends string>(
+  action: A extends 'shortcuts' | 'shortcut-save' | 'shortcut-action' ? never : A,
+  payload?: Record<string, unknown>,
+): Promise<any>
 export async function manage(action: string, payload: Record<string, unknown> = {}) {
   let response: Response
   try {
