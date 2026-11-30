@@ -152,7 +152,7 @@ function formatEpoch(sec: number | null | undefined): string {
   }
 }
 
-function hasUnconfirmedPostSwitchState(job: ReleaseJob | undefined): boolean {
+function hasUnconfirmedPostSwitchState(job: ReleaseJob | null | undefined): boolean {
   return job?.state === 'failed'
     && job.failed_step === 'public_smoke'
     && job.steps?.some(step => step.step === 'switch_and_verify' && step.state === 'passed') === true
