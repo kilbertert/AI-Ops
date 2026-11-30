@@ -27,9 +27,9 @@ status: active
      - `V1`（`verifier`）：架构适应度门禁、黑盒验证工具、契约规格与实网验收回执。
    - 同步声明 `serial_paths`（`VERSION`、`RELEASE-NOTES.md`、`pyproject.toml`、`uv.lock`、`package.json`、`docs/adr-index.md`、`docs/doc-lifecycle.json`），明确这些串行热点禁止在并行功能分支中并发修改。
    - `Workflow policy`（`kilbertert/fleet-kit/actions/policy-gate@v1`）在每次 PR 自动执行 fail-closed `--self-check`（锁死 0 孤儿 / 0 重叠）并输出非阻断 `--classify` 域路由摘要。
-2. **薄指针 + 按需派单手册（遵循渐进披露）**：
-   - 在 [`AGENTS.md`](../../AGENTS.md) 仅新增约 8 行分流指针：单域常规需求走单会话闭环（含同域 `tests/<职责>/` 单测），跨端大特性、触及 `L0` 契约或多智能体并行按需加载 [`docs/agents/domain-dispatch-playbook.md`](../agents/domain-dispatch-playbook.md) 执行 `Wave 0 (L0 契约) → Wave 1 (写集硬锁并行) → Wave 2 (V1 上下文隔离对抗验证) → Wave 3 (P1 串行收口定版)` 四波次。
-   - 并行 Worker 交付前须通过 `fleet-domain-topology --enforce --base origin/main --allow <DOMAIN_ID>` 校验写集边界。
+2. **薄指针 + 按需派单手册 + 无感自动分流（遵循渐进披露与零用户心智税）**：
+   - 依托 `fleet-kit@v1`（`v1.3.1`）提供的 `SessionStart` Hook 适配器 `fleet-domain-topology-hook`（跨 `agy` / `Claude Code` / `Codex` 启动期自动注入脱敏域拓扑）与 [`AGENTS.md`](../../AGENTS.md) 约 8 行薄路由指针，实现**默认静默自治**：智能体定位候选文件后静默执行 `fleet-domain-topology --classify --paths ... --json`，单域需求走单会话闭环（含同域 `tests/<职责>/` 单测），跨端或触及 `L0` 契约的需求按需加载 [`docs/agents/domain-dispatch-playbook.md`](../agents/domain-dispatch-playbook.md) 自动在后台用 `hey-my-buddy`（独立 `worktree`）与原生子智能体执行四波次，无需用户手动触发 `/swarm` 或运行 CLI。
+   - 并行 Worker 交付前由协调者/Worker 静默通过 `fleet-domain-topology --enforce --base origin/main --allow <DOMAIN_ID>` 校验写集边界。
 3. **对齐现役冲突面台账**：
    - 清理 [`tools/verification/conflict-surface.mjs`](../../tools/verification/conflict-surface.mjs) 中 `#1833` 已退役的 `.sandcastle/implement*.md` 与 `.afk-bootstrap.json` 残留条目，保留仍生效的 `ADR-0033` 串行提示，并纳入 `.fleet-kit.json`、`VERSION`、`docs/adr-index.md` 与 `docs/doc-lifecycle.json`。
 
