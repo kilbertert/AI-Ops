@@ -383,6 +383,8 @@ GET R02轮询同一analysis_id（常见前缀为an_，必须从返回值复制�
 
 `period_type` 可选 `daily`、`weekly`、`monthly`；两端必须带时区，窗口为正且不超过 93 天。不传站点时使用当前授权范围。202 只表示受理：复制 `report_id`，按 `retry_after_ms` 轮询 R04，遇终态停止。成功时 `result` 保持向后兼容的顶层枪口时间可用率与真实无故障订单率（分母为零时对应比率为 null），并附带 `sections`（四段式结构化报告：全局概览、六大标准根因分布、分场站未恢复故障与无阈值持续失联盘点、亚健康预警与固件/型号稳定性洞察）、`ai_diagnosis_status`（`completed` / `skipped_no_anomalies` / `skipped_customer_edge` / `degraded_model_unavailable` / `degraded_timeout_or_budget`）、`ai_diagnosis_trace` 与确定性 `report_markdown`。模型降级或边缘节点无外联模型凭据时仍完整保留 Stage-1 客观指标与四段报告。
 
+使用批量验证工具的周期报告 HTTP 模式时，JSON 回执的每个样本会保留已受理的 `report_id` 和已完成报告的 `ai_diagnosis_status`（不可用时为 `null`），不复制报告正文。样本的 `poll_timeout` 表示客户端未在等待预算内看到终态，不代表服务端任务失败；应使用原 `report_id` 和同一授权范围继续轮询，不要重复提交。
+
 ## 9. 建议测试用例与通过标准
 
 | 用例 | 步骤 | 判定 |
