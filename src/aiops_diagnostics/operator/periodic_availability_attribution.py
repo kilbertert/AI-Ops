@@ -290,7 +290,8 @@ def _extract_json_object(content: str) -> dict:
     s = content.strip()
     if not s or "<｜｜DSML｜｜" in s:
         raise ValueError
-    if "```" in s:
+    # 裸 JSON 字符串里的反引号是正文，不是外层围栏。
+    if not (s.startswith("{") and s.endswith("}")) and "```" in s:
         open_idx = s.find("```")
         after_open = s.find("\n", open_idx)
         close_idx = s.rfind("```")

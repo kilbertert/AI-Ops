@@ -405,3 +405,14 @@ def test_evidence_required_offline_attribution_carryover_and_tool_deadline(monke
         max_rounds=1,
     )
     assert out_unclosed.status == "degraded_timeout_or_budget"
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_attribution_accepts_backticks_in_json_string(fenced):
+    summary = "采集日志使用三个反引号（```）作为分隔符"
+    payload = json.dumps({"global_summary": summary}, ensure_ascii=False)
+    if fenced:
+        payload = f"分析完成：\n```json\n{payload}\n```"
+    _, out = run(lambda **kw: ModelTurnResult(payload), max_rounds=1)
+    assert out.status == "completed"
+    assert out.global_summary == summary
