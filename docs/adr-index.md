@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 147 份核心架构决策**（其中 146 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 148 份核心架构决策**（其中 147 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -48,7 +48,7 @@
 | [ADR-0320](adr/0320-registry-entry-dispatches-caller-chains.md) | 登记表按申报入口分派本环境凭据链，operator 令牌走本环境 UPMS | 已采纳 |
 | [ADR-0332](adr/0332-platform-and-manager-admission-under-environment-registry.md) | 启用运行目录后的平台账号与目录管理员登录准入边界 | 已采纳 |
 
-## 二、Dify @ 36 架构与边缘侧边车（37 份，含 1 份墓碑冷静期）
+## 二、Dify @ 36 架构与边缘侧边车（38 份，含 1 份墓碑冷静期）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -89,6 +89,7 @@
 | [ADR-0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md) | 将 `dify/` 收口为单向外部协议适配器与三大深模块门面（`DifyWorkspacePort`/`DifyStudioPort`/`DifyChatRuntimePort`），迁出平台控制面并新增 AST 接缝回归锁 | 已采纳 |
 | [ADR-0377](adr/0377-invert-console-host-and-move-operator-studio-to-aiops-console.md) | 反转控制台主客关系：`/__aiops/manage` 会话鉴权解耦 Dify 容器，管家编排/直连发布/原生预览/运行日志迁入 `aiops-console` 双端工作台，瘦身 Web 补丁并退役假 SSE 桥与旧 `/v1/dify/trial*` | 已采纳 |
 | [ADR-0389](adr/0389-complete-console-host-inversion-and-unify-studio-entry.md) | 完成前端主入口彻底反转：登录与 `/aiops` 默认归流 `/aiops/studio`（每租户固定双槽位 + 跨租户下钻前置切工作区），拆分服务端 `platform_account` 与 `environments` 双能力门禁，精简 Dify 侧栏、封堵 `/app/<id>/configuration` 管家假发布并保留超管 `/apps?raw=1` 与 `:10009` 应急回环 | 已采纳 |
+| [ADR-0394](adr/0394-managed-publish-shortcuts-and-remote-sync.md) | 在 `aiops-console` Studio 与 Dify Web「受管发布」抽屉双端补齐快捷指令（选单/导航/预设提示词 + 11 语国际化 + 草稿/发布/停用/恢复）编辑，本机直调 `ShortcutManager`、远端客户节点经 ADR-0380 钉扎 SSH + `app-shortcuts` 单点写入并 Fail-Closed 拦截旧节点 | 已采纳 |
 
 ## 三、Gateway、Schema、执行节点与电池健康（22 份）
 
@@ -214,7 +215,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0393`**。新增 ADR **必须从 `0394` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0394`**。新增 ADR **必须从 `0395` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

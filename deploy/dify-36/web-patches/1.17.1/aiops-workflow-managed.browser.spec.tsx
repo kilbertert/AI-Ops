@@ -1,3 +1,4 @@
+import type { Shortcut } from '@/service/aiops-management'
 import type { ComponentProps } from 'react'
 import { useState } from 'react'
 import { render } from 'vitest-browser-react'
@@ -6,6 +7,8 @@ import { VarKindType } from '@/app/components/workflow/nodes/_base/types'
 import { BlockEnum } from '@/app/components/workflow/types'
 import { publishManagedWorkflow } from '@/service/aiops-management'
 
+const languages = ['zh', 'zh-Hant', 'en', 'de', 'fr', 'es', 'pt', 'vi', 'mn', 'th', 'km']
+const emptyShortcuts = { shortcuts: [], supported_languages: languages }
 const draft = vi.hoisted(() => ({ hash: 'saved-hash', graph: { nodes: [] as unknown[] } }))
 vi.mock('@/service/workflow', () => ({ fetchWorkflowDraft: async () => draft }))
 const status = {
@@ -57,7 +60,7 @@ beforeEach(() => {
   editing.nodes = fixtureNodes()
   editing.updateNode = vi.fn()
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 function Panel(props: Partial<ComponentProps<typeof WorkflowManagedStrip>>) {
   const [nodes, setNodes] = useState(fixtureNodes)
@@ -94,6 +97,7 @@ it('publishes the newly saved digest instead of the initial page digest', async 
     'fetch',
     vi.fn(async (_url, options) => {
       const body = JSON.parse(options.body)
+      if (body.action === 'shortcuts') return Response.json(emptyShortcuts)
       if (body.action === 'knowledge')
         return Response.json({ libraries: [{ id: 'kb-1', name: '原资料', allowed: true }] })
       calls.push(body)
@@ -136,6 +140,7 @@ it('does not publish after another tab changes the saved graph', async () => {
     'fetch',
     vi.fn(async (_url, options) => {
       const body = JSON.parse(options.body)
+      if (body.action === 'shortcuts') return Response.json(emptyShortcuts)
       if (body.action === 'knowledge')
         return Response.json({ libraries: [{ id: 'kb-1', name: '原资料', allowed: true }] })
       calls.push(body)
@@ -176,6 +181,7 @@ it('saves before preview and stops the same trial', async () => {
     'fetch',
     vi.fn(async (_url, options) => {
       const body = JSON.parse(options.body)
+      if (body.action === 'shortcuts') return Response.json(emptyShortcuts)
       if (body.action === 'knowledge')
         return Response.json({ libraries: [{ id: 'kb-1', name: '原资料', allowed: true }] })
       events.push(body.action)
@@ -213,7 +219,7 @@ it('keeps nested version popover usable inside the drawer', async () => {
   vi.stubGlobal(
     'fetch',
     vi.fn(async () =>
-      Response.json({ ...status, libraries: [{ id: 'kb-1', name: '原资料', allowed: true }] }),
+      Response.json({ ...emptyShortcuts, ...status, libraries: [{ id: 'kb-1', name: '原资料', allowed: true }] }),
     ),
   )
   const screen = await render(
@@ -237,6 +243,7 @@ it('manages customer knowledge access without technical identifiers', async () =
     'fetch',
     vi.fn(async (_url, options) => {
       const body = JSON.parse(options.body)
+      if (body.action === 'shortcuts') return Response.json(emptyShortcuts)
       if (body.action === 'knowledge')
         return Response.json({
           libraries: [{ id: 'own-kb', name: '客户操作手册', allowed: false }],
@@ -267,7 +274,7 @@ it('edits actual application selection separately from customer permission and p
   vi.stubGlobal(
     'fetch',
     vi.fn(async () =>
-      Response.json({ libraries: [{ id: 'kb-new', name: '新资料', allowed: true }] }),
+      Response.json({ ...emptyShortcuts, libraries: [{ id: 'kb-new', name: '新资料', allowed: true }] }),
     ),
   )
   const saved: string[] = []
@@ -297,6 +304,7 @@ it('blocks publication after selection save failure and allows explicit retry', 
     'fetch',
     vi.fn(async () =>
       Response.json({
+        ...emptyShortcuts,
         libraries: [
           { id: 'kb-1', name: '原资料', allowed: true },
           { id: 'kb-new', name: '新资料', allowed: true },
@@ -327,6 +335,7 @@ it('does not claim selection saved when the server retains the old graph', async
     'fetch',
     vi.fn(async () =>
       Response.json({
+        ...emptyShortcuts,
         libraries: [
           { id: 'kb-1', name: '原资料', allowed: true },
           { id: 'kb-new', name: '新资料', allowed: true },
@@ -346,4 +355,118 @@ it('does not claim selection saved when the server retains the old graph', async
   await screen.getByRole('checkbox', { name: '本应用选用：新资料' }).click()
   await expect.element(screen.getByText('选库未保存或已被其他操作修改，请刷新确认')).toBeVisible()
   await expect.element(screen.getByRole('button', { name: '发布到客户端客服' })).toBeDisabled()
+})
+
+it('saves translated navigation and publishes and disables it in the remote app', async () => {
+  const app_id = 'app-remote'
+  const calls: Record<string, unknown>[] = []
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  let shortcuts: Shortcut[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body)
+      calls.push(body)
+      if (body.action === 'shortcuts')
+        return Response.json({
+          shortcuts,
+          supported_languages: languages,
+          remote_managed: true,
+          environment: 'edge-a',
+          tenant_id: '2001',
+        })
+      if (body.action === 'shortcut-save') {
+        shortcuts = [
+          { ...body, shortcut_id: 'sc_remote', status: 'draft', revision: 1, published_version: null },
+        ]
+        return Response.json({ shortcut: shortcuts[0] })
+      }
+      if (body.action === 'shortcut-action') {
+        if (!shortcuts[0]) throw new Error('快捷指令尚未创建')
+        shortcuts[0].status = body.shortcut_action === 'disable' ? 'disabled' : 'published'
+        shortcuts[0].revision += 1
+      }
+      return Response.json({ libraries: [] })
+    }),
+  )
+  const screen = await render(
+    <Panel status={{ ...status, app_id, remote_managed: true, environment_name: '测试客户环境' }} />,
+  )
+  await openStrip(screen)
+  const click = (name: string) => screen.getByRole('button', { name, exact: true }).click()
+  await click('新增指令')
+  await screen.getByLabelText('编码').fill('report')
+  await click('选择订单')
+  await expect.element(screen.getByLabelText('提示词（必填）')).toBeVisible()
+  await click('页面导航')
+  await screen.getByLabelText('页面路径').fill('//outside')
+  await screen.getByLabelText('名称（必填）').fill('查看报告')
+  await click('保存草稿')
+  await expect.element(screen.getByText(/页面路径须以单个/)).toBeVisible()
+  expect(calls.some((c) => c.action === 'shortcut-save')).toBe(false)
+  await screen.getByLabelText('页面路径').fill('/report')
+  await screen.getByRole('tab', { name: 'English' }).click()
+  await screen.getByLabelText('名称', { exact: true }).fill('Report')
+  await click('保存草稿')
+  await expect.element(screen.getByText(/已配 2\/11 语/)).toBeVisible()
+  expect(calls.find((c) => c.action === 'shortcut-save')).toEqual({
+    action: 'shortcut-save',
+    app_id,
+    code: 'report',
+    kind: 'button',
+    intent: 'knowledge',
+    sort_order: 100,
+    requires_order: false,
+    jump_path: '/report',
+    image_url: null,
+    labels: { zh: '查看报告', en: 'Report' },
+    descriptions: {},
+    question_templates: {},
+  })
+  await click('发布生效')
+  await click('停用')
+  await expect.element(screen.getByText('已停用', { exact: true })).toBeVisible()
+  await click('恢复启用')
+  await expect.element(screen.getByText('已发布', { exact: true })).toBeVisible()
+  expect(confirm).toHaveBeenCalledWith('确认在 edge-a · 租户 2001 发布「report」？')
+  expect(confirm).toHaveBeenCalledWith('确认在 edge-a · 租户 2001 恢复启用「report」？')
+  expect(calls.filter((c) => c.action === 'shortcut-action')).toEqual([
+    {
+      action: 'shortcut-action',
+      app_id,
+      shortcut_action: 'publish',
+      shortcut_id: 'sc_remote',
+      expected_revision: 1,
+    },
+    {
+      action: 'shortcut-action',
+      app_id,
+      shortcut_action: 'disable',
+      shortcut_id: 'sc_remote',
+      expected_revision: 2,
+    },
+    {
+      action: 'shortcut-action',
+      app_id,
+      shortcut_action: 'restore',
+      code: 'report',
+    },
+  ])
+})
+
+it('explains the remote upgrade requirement without offering local writes', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url, init) =>
+      JSON.parse(init.body).action === 'shortcuts'
+        ? Response.json({ error: { code: 'ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE' } }, { status: 409 })
+        : Response.json({ libraries: [] }),
+    ),
+  )
+  const screen = await render(
+    <Panel status={{ ...status, remote_managed: true, environment_name: '测试客户环境' }} />,
+  )
+  await openStrip(screen)
+  await expect.element(screen.getByText(/请先升级该客户环境/)).toBeVisible()
+  await expect.element(screen.getByRole('button', { name: '新增指令' })).toBeDisabled()
 })

@@ -42,6 +42,9 @@
 | 本客户知识库目录 | `/v1/dify/management/knowledge` | POST | 发布服务key＋正常公司Dify会话＋app归属 | 仅本客户库名与对客授权状态，不返回正文 |
 | 知识对客授权 | `/v1/dify/management/knowledge/access` | POST | 同上，另核对库归属 | 显式允许或关闭消费者访问，默认内部，不改公司业务数据 |
 | 发布当前管家 | `/v1/dify/management/publish` | POST | 同上，app归属与草稿摘要/revision | 冻结当前保存草稿；原子推进路由与来源登记 |
+| 快捷指令清单 | `/v1/dify/management/shortcuts` | POST | 桥凭据、公司会话与应用归属 | 列出应用所属租户和入口的所有状态与多语文案 |
+| 快捷指令草稿 | `/v1/dify/management/shortcuts/save` | POST | 桥凭据、公司会话与应用归属 | 在所属环境新建或按修订编辑草稿 |
+| 快捷指令发布管理 | `/v1/dify/management/shortcuts/action` | POST | 桥凭据、公司会话与应用归属 | 执行租户快捷指令生命周期动作，不修改平台记录 |
 | 管家历史版本 | `/v1/dify/management/versions` | POST | 同上，app归属 | 只列当前应用的版本 |
 | 撤回或恢复管家 | `/v1/dify/management/version` | POST | 同上，版本归属与revision | 显式变更当前正式指针，保留历史与审计 |
 | 管理工作区授权 | `/v1/dify/management/workspace` | POST | 发布服务key＋正常公司Dify会话 | 本租户或平台授权客户范围 |
@@ -53,7 +56,7 @@
 | 原生管家试运行（轮询回读） | `/v1/dify/management/operator/preview/result` | POST | 同上＋核对本人主体、范围与 `app_id` | 轮询读取本次原生管家试运行状态、诊断摘要、证据与拒绝提示，不读取正式业务结果（ADR-0377） |
 | 原生管家试运行（取消） | `/v1/dify/management/operator/preview/cancel` | POST | 同上＋核对本人主体、范围与 `app_id` | 撤销本次原生管家试运行取数授权并落取消终态，不可取消正式任务、不写业务数据（ADR-0377） |
 
-**以上为现役适配面和受控管理面（共 31 条）。** PRD #577 说集合"至少包含知识检索适配路由，以及智能体运行所需的只读工具
+**以上为现役适配面和受控管理面（共 34 条）。** PRD #577 说集合"至少包含知识检索适配路由，以及智能体运行所需的只读工具
 端点"。第二类**今天一个都还没有**：智能体的运行在我们侧（那是 PRD 的核心边界），Dify 侧
 只负责编排与调试预览；预览要打公司数据需要一条**专门的调试身份**（#586），而那条身份还不
 存在。所以给 Dify 的只有这几跳。
@@ -67,7 +70,7 @@
 
 - **它们改的不是生产业务数据，而是 AI-Ops 自身的智能体配置与运行目录。** 不碰充电库、不碰任何订单/
   用户/TDengine 数据，也不执行任何公司侧业务写操作。发布与回滚写的是受管环境 `gateway.db` 里的
-  `agent_versions` 与 `chat_route_bindings`（带 `revision` 乐观锁），走同一道发布门与审计账本；原生管家直连发布不经过 Dify `export_dsl`。
+  `agent_versions` 与 `chat_route_bindings`（带 `revision` 乐观锁），走同一道发布门与审计账本；原生管家直连发布不经过 Dify `export_dsl`。快捷指令的草稿和发布历史由所属环境的快捷指令存储维护，按租户和业务入口隔离（[ADR-0394](../docs/adr/0394-managed-publish-shortcuts-and-remote-sync.md)）。
 - **双重身份与最小作用域强校验，且会话核验解耦 Dify 容器。** 全部 `/v1/dify/management/*`
   均要求「独立发布/试用服务密钥（`AIOPS_GATEWAY_DIFY_PUBLISH_API_KEY` / `TRIAL_API_KEY`，启动期强制与知识库/调试/控制台凭据互不相同）＋ 服务端校验的活动公司会话（边缘桥改经 `login-proxy` 核验，与 Dify API 容器故障域隔离）＋ 租户/应用/环境显式授权」，按人记账（ADR-0024 / ADR-0028 / ADR-0373 / ADR-0377）。
 - **人工显式触发，不做定时覆盖。** 管家与客服草稿均须由运营显式触发发布并校验白名单/摘要与 `revision`；重复发布内容未变时收敛为 no-op，撤回仅标 `retracted` 永不删行（ADR-0127）。

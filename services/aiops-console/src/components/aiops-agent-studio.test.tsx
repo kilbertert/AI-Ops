@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Shortcut } from '../lib/manage'
 import AgentStudio from './aiops-agent-studio'
 
 const baseApps = [
@@ -155,6 +156,97 @@ describe('AgentStudio', () => {
   afterEach(() => {
     cleanup()
     vi.unstubAllGlobals()
+  })
+
+  it('edits localized shortcuts and uses the listed revision for publish and disable', async () => {
+    const app_id = baseOperatorStudio.app_id
+    const languages = ['zh', 'zh-Hant', 'en', 'de', 'fr', 'es', 'pt', 'vi', 'mn', 'th', 'km']
+    let row: Shortcut = {
+      shortcut_id: 'sc_1', code: 'diagnose', revision: 3, status: 'draft', published_version: null,
+      intent: 'knowledge', kind: 'button', sort_order: 20, requires_order: false, jump_path: '/old',
+      image_url: null, labels: { zh: '诊断' }, descriptions: {}, question_templates: {},
+    }
+    const writes: Record<string, unknown>[] = []
+    const reads: Record<string, unknown>[] = []
+    let conflict = true
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body)
+      switch (body.action) {
+        case 'studio-apps': return Response.json({ apps: baseApps })
+        case 'operator-studio': return Response.json(baseOperatorStudio)
+        case 'shortcuts':
+          reads.push(body)
+          return Response.json({ shortcuts: [row], supported_languages: languages })
+        case 'shortcut-save':
+          writes.push(body)
+          if (conflict) {
+            conflict = false
+            return Response.json({ error: { code: 'SHORTCUT_REVISION_CONFLICT' } }, { status: 409 })
+          }
+          row = { ...row, ...body, revision: 7 }
+          return Response.json({ shortcut: row })
+        case 'shortcut-action':
+          writes.push(body)
+          row = {
+            ...row,
+            status: body.shortcut_action === 'disable' ? 'disabled' : 'published',
+            revision: row.revision + 1,
+          }
+          return Response.json({})
+        default: return Response.json({})
+      }
+    }))
+    render(<AgentStudio />)
+    fireEvent.click(await screen.findByRole('tab', { name: '快捷指令' }))
+    const click = async (name: string) => fireEvent.click(await screen.findByRole('button', { name }))
+    await click('编辑')
+    expect(reads[0]).toEqual({ action: 'shortcuts', app_id })
+    expect(screen.getByLabelText('页面路径')).toBeTruthy()
+    await click('预设提示词')
+    expect(screen.queryByLabelText('页面路径')).toBeNull()
+    await click('选择订单')
+    expect(screen.getByRole('tablist', { name: '文案语言' }).querySelectorAll('[role="tab"]')).toHaveLength(11)
+    fireEvent.change(screen.getByLabelText('提示词（必填）'), { target: { value: '诊断订单' } })
+    fireEvent.click(screen.getByRole('tab', { name: 'English' }))
+    fireEvent.change(screen.getByLabelText('名称', { exact: true }), { target: { value: ' Diagnose ' } })
+    fireEvent.change(screen.getByLabelText('提示词', { exact: true }), { target: { value: 'Check order' } })
+    fireEvent.change(screen.getByLabelText('说明'), { target: { value: '   ' } })
+    expect(screen.getByText(/已配 2\/11 语.*待补/)).toBeTruthy()
+    await click('保存草稿')
+    expect(await screen.findByText(/快捷指令的修订或状态已变化/)).toBeTruthy()
+    expect(writes[0]).toEqual({
+      action: 'shortcut-save', app_id, shortcut_id: 'sc_1', expected_revision: 3, sort_order: 20,
+      intent: 'knowledge', kind: 'button', requires_order: true, jump_path: null, image_url: null,
+      labels: { zh: '诊断', en: 'Diagnose' }, descriptions: {}, question_templates: { zh: '诊断订单', en: 'Check order' },
+    })
+    row = { ...row, revision: 6 }
+    await click('返回列表')
+    await click('编辑')
+    await click('预设提示词')
+    const tabs = Array.from(screen.getByRole('tablist', { name: '文案语言' }).querySelectorAll('button'))
+    const names: Record<string, string> = {}
+    const prompts: Record<string, string> = {}
+    for (const [index, tab] of tabs.entries()) {
+      fireEvent.click(tab)
+      const tag = languages[index]
+      names[tag] = tag === 'zh' ? '诊断入口' : `label-${tag}`
+      prompts[tag] = tag === 'zh' ? '诊断订单' : `question-${tag}`
+      fireEvent.change(screen.getByLabelText(/^名称/), { target: { value: names[tag] } })
+      fireEvent.change(screen.getByLabelText(/^提示词/), { target: { value: prompts[tag] } })
+    }
+    expect(screen.getByText('已配 11/11 语')).toBeTruthy()
+    await click('保存草稿')
+    expect(writes[1]).toMatchObject({ expected_revision: 6, requires_order: false, jump_path: null, labels: names, question_templates: prompts })
+    await click('发布生效')
+    await click('停用')
+    expect(await screen.findByText('已停用', { exact: true })).toBeTruthy()
+    await click('恢复启用')
+    expect(await screen.findByText('已发布', { exact: true })).toBeTruthy()
+    expect(writes.slice(2)).toEqual([
+      { action: 'shortcut-action', app_id, shortcut_action: 'publish', shortcut_id: 'sc_1', expected_revision: 7 },
+      { action: 'shortcut-action', app_id, shortcut_action: 'disable', shortcut_id: 'sc_1', expected_revision: 8 },
+      { action: 'shortcut-action', app_id, shortcut_action: 'restore', code: 'diagnose' },
+    ])
   })
 
   it('renders dual-entry directory, edits operator SOP/tools, publishes, and manages versions', async () => {

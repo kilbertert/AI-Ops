@@ -2,6 +2,7 @@ import type { EntryKey } from '../lib/manage'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { entryLabels, manage } from '../lib/manage'
 import OperatorRunLogs, { operatorReasonLabel, operatorToolName } from './aiops-operator-run-logs'
+import { ShortcutsEditor } from './aiops-shortcuts-editor'
 import { LiquidGlassSurface } from './liquid-glass'
 import {
   AlertDialog,
@@ -942,7 +943,7 @@ function OperatorStudioWorkspace({
   const [loadError, setLoadError] = useState('')
   const [draftPrompt, setDraftPrompt] = useState('')
   const [draftTools, setDraftTools] = useState<string[]>([])
-  const [subTab, setSubTab] = useState<'studio' | 'logs'>('studio')
+  const [subTab, setSubTab] = useState<'studio' | 'logs' | 'shortcuts'>('studio')
   const [busy, setBusy] = useState(false)
   const [statusMessage, setStatusMessage] = useState('')
 
@@ -1322,32 +1323,22 @@ function OperatorStudioWorkspace({
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-divider-subtle pt-3">
           <div role="tablist" aria-label="管家工作台视图" className="flex items-center gap-1.5">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subTab === 'studio'}
-              onClick={() => setSubTab('studio')}
-              className={`cursor-pointer rounded-full px-3.5 py-1.5 system-xs-semibold transition-colors ${
-                subTab === 'studio'
-                  ? 'bg-state-accent-hover text-text-accent'
-                  : 'text-text-secondary hover:bg-components-panel-on-panel-item-bg-hover hover:text-text-primary'
-              }`}
-            >
-              编排与预览
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subTab === 'logs'}
-              onClick={() => setSubTab('logs')}
-              className={`cursor-pointer rounded-full px-3.5 py-1.5 system-xs-semibold transition-colors ${
-                subTab === 'logs'
-                  ? 'bg-state-accent-hover text-text-accent'
-                  : 'text-text-secondary hover:bg-components-panel-on-panel-item-bg-hover hover:text-text-primary'
-              }`}
-            >
-              运行日志与步骤追踪
-            </button>
+            {([['studio', '编排与预览'], ['logs', '运行日志与步骤追踪'], ['shortcuts', '快捷指令']] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={subTab === key}
+                onClick={() => setSubTab(key)}
+                className={`cursor-pointer rounded-full px-3.5 py-1.5 system-xs-semibold transition-colors ${
+                  subTab === key
+                    ? 'bg-state-accent-hover text-text-accent'
+                    : 'text-text-secondary hover:bg-components-panel-on-panel-item-bg-hover hover:text-text-primary'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
           {statusMessage && (
             <span role="status" className="system-xs-medium text-text-secondary">
@@ -1357,7 +1348,11 @@ function OperatorStudioWorkspace({
         </div>
       </LiquidGlassSurface>
 
-      {subTab === 'logs' ? (
+      {subTab === 'shortcuts' ? (
+        <LiquidGlassSurface className="rounded-2xl p-5">
+          <ShortcutsEditor key={studio.app_id} appId={studio.app_id} disabled={busy} />
+        </LiquidGlassSurface>
+      ) : subTab === 'logs' ? (
         <OperatorRunLogs
           appId={studio.app_id}
           embedded
@@ -1909,66 +1904,71 @@ function ConsumerStudioWorkspace({
       </LiquidGlassSurface>
 
       <div className="grid gap-4 xl:grid-cols-2 xl:items-start">
-        <LiquidGlassSurface variant="card" className="flex flex-col gap-3 rounded-2xl p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="system-md-semibold text-text-primary">租户知识库对客授权</h3>
-              <p className="system-xs-regular text-text-tertiary">
-                关闭会立即停止客户端检索该库；如需调整客服提示词或应用选库，请点击上方「打开工作流画布」。
+        <div className="grid min-w-0 gap-4">
+          <LiquidGlassSurface variant="card" className="flex flex-col gap-3 rounded-2xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="system-md-semibold text-text-primary">租户知识库对客授权</h3>
+                <p className="system-xs-regular text-text-tertiary">
+                  关闭会立即停止客户端检索该库；如需调整客服提示词或应用选库，请点击上方「打开工作流画布」。
+                </p>
+              </div>
+              <Button
+                variant="secondary"
+                size="small"
+                disabled={loadingKb || kbBusy}
+                onClick={() => void loadConsumerState()}
+              >
+                刷新列表
+              </Button>
+            </div>
+
+            {loadingKb ? (
+              <p role="status" className="system-sm-regular text-text-tertiary">
+                正在读取知识库授权…
               </p>
-            </div>
-            <Button
-              variant="secondary"
-              size="small"
-              disabled={loadingKb || kbBusy}
-              onClick={() => void loadConsumerState()}
-            >
-              刷新列表
-            </Button>
-          </div>
-
-          {loadingKb ? (
-            <p role="status" className="system-sm-regular text-text-tertiary">
-              正在读取知识库授权…
-            </p>
-          ) : !libraries.length ? (
-            <p className="system-sm-regular text-text-tertiary">当前客户暂无知识库</p>
-          ) : (
-            <div className="flex flex-col gap-2">
-              {libraries.map((row) => (
-                <label
-                  key={row.id}
-                  className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-divider-regular bg-components-panel-bg/80 px-3.5 py-2.5 transition-colors hover:border-divider-deep"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Checkbox
-                      aria-label={`允许对客：${row.name}`}
-                      checked={row.allowed}
-                      disabled={kbBusy}
-                      onCheckedChange={(checked) => void toggleKnowledgeAccess(row.id, checked)}
-                    />
-                    <span className="system-sm-medium text-text-primary">{row.name}</span>
-                  </span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                      row.allowed
-                        ? 'bg-components-badge-bg-green-soft text-text-success'
-                        : 'bg-components-badge-bg-gray-soft text-text-tertiary'
-                    }`}
+            ) : !libraries.length ? (
+              <p className="system-sm-regular text-text-tertiary">当前客户暂无知识库</p>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {libraries.map((row) => (
+                  <label
+                    key={row.id}
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-divider-regular bg-components-panel-bg/80 px-3.5 py-2.5 transition-colors hover:border-divider-deep"
                   >
-                    {row.allowed ? '已允许对客' : '未授权'}
-                  </span>
-                </label>
-              ))}
-            </div>
-          )}
+                    <span className="flex items-center gap-2.5">
+                      <Checkbox
+                        aria-label={`允许对客：${row.name}`}
+                        checked={row.allowed}
+                        disabled={kbBusy}
+                        onCheckedChange={(checked) => void toggleKnowledgeAccess(row.id, checked)}
+                      />
+                      <span className="system-sm-medium text-text-primary">{row.name}</span>
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                        row.allowed
+                          ? 'bg-components-badge-bg-green-soft text-text-success'
+                          : 'bg-components-badge-bg-gray-soft text-text-tertiary'
+                      }`}
+                    >
+                      {row.allowed ? '已允许对客' : '未授权'}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
 
-          {kbMessage && (
-            <p role="status" aria-label="知识授权结果" className="system-xs-medium text-text-secondary">
-              {kbMessage}
-            </p>
-          )}
-        </LiquidGlassSurface>
+            {kbMessage && (
+              <p role="status" aria-label="知识授权结果" className="system-xs-medium text-text-secondary">
+                {kbMessage}
+              </p>
+            )}
+          </LiquidGlassSurface>
+          <LiquidGlassSurface className="rounded-2xl p-5">
+            <ShortcutsEditor key={app.app_id} appId={app.app_id} />
+          </LiquidGlassSurface>
+        </div>
 
         <LiquidGlassSurface variant="elevated" className="flex flex-col gap-3 rounded-2xl p-5">
           <div>

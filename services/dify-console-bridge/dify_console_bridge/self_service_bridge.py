@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 
 from . import bridge
@@ -67,6 +68,24 @@ _ENV_TASK_ONLY_KEYS = frozenset(
     }
 )
 
+_SHORTCUT_FIELDS = frozenset(
+    {
+        "code",
+        "kind",
+        "intent",
+        "requires_order",
+        "sort_order",
+        "jump_path",
+        "image_url",
+        "labels",
+        "descriptions",
+        "question_templates",
+        "expected_revision",
+        "shortcut_id",
+    }
+)
+_SHORTCUT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_SHORTCUT_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 _ALLOWED_PAYLOAD_KEYS = (
     frozenset(
         {
@@ -101,6 +120,8 @@ _ALLOWED_PAYLOAD_KEYS = (
             "conversation_id",
         }
     )
+    | _SHORTCUT_FIELDS
+    | {"shortcut_action"}
     | _ENV_TASK_ONLY_KEYS
 )
 
@@ -136,6 +157,9 @@ _ACTION_ROUTES: dict[str, tuple[str, str]] = {
     "environment-task": ("POST", "/environment-tasks"),
     "environment-wizard": ("POST", "/environment-wizard"),
     "environment-draft-save": ("POST", "/environment-drafts"),
+    "shortcuts": ("POST", "/shortcuts"),
+    "shortcut-save": ("POST", "/shortcuts/save"),
+    "shortcut-action": ("POST", "/shortcuts/action"),
     "status": ("POST", "/status"),
     "readiness": ("POST", "/readiness"),
     "publish": ("POST", "/publish"),
@@ -173,6 +197,9 @@ _DIRECTORY_ACTIONS = frozenset(
 _APP_SCOPED_ACTIONS = frozenset(
     {
         "status",
+        "shortcuts",
+        "shortcut-save",
+        "shortcut-action",
         "readiness",
         "publish",
         "versions",
@@ -433,6 +460,62 @@ def _validate_environment_update(payload: dict, rejected) -> None:
         raise rejected(400, "无效环境管理参数")
 
 
+def _valid_shortcut(action: str, payload: dict) -> bool:
+    if not _matches(_APP_ID, payload.get("app_id")):
+        return False
+    keys = set(payload) - {"app_id"}
+    if action == "shortcuts":
+        return not keys
+    if "shortcut_id" in keys and not _matches(_SHORTCUT_ID, payload["shortcut_id"]):
+        return False
+    if "code" in keys and not _matches(_SHORTCUT_CODE, payload["code"]):
+        return False
+    for key in ("expected_revision", "version_no"):
+        if key in keys and (not _pos_int(payload[key]) or payload[key] > 2**63 - 1):
+            return False
+    if action == "shortcut-action":
+        verb = payload.get("shortcut_action")
+        if verb in ("suppress", "restore"):
+            return keys == {"shortcut_action", "code"}
+        required = {"shortcut_action", "shortcut_id", "expected_revision"}
+        if verb == "rollback":
+            return keys == required | {"version_no"}
+        return verb in ("publish", "fork_draft", "disable", "delete") and keys == required
+    if keys - _SHORTCUT_FIELDS or not {"intent", "labels"} <= keys:
+        return False
+    if ("shortcut_id" in keys) != ("expected_revision" in keys) or ("code" in keys) == (
+        "shortcut_id" in keys
+    ):
+        return False
+    if not isinstance(payload["intent"], str) or not 1 <= len(payload["intent"]) <= 32:
+        return False
+    if (
+        payload.get("kind", "button") not in ("button", "banner")
+        or type(payload.get("requires_order", False)) is not bool
+    ):
+        return False
+    sort = payload.get("sort_order", 100)
+    if type(sort) is not int or not 0 <= sort <= 9999:
+        return False
+    for key in ("jump_path", "image_url"):
+        value = payload.get(key)
+        if value is not None and (not isinstance(value, str) or len(value) > 512):
+            return False
+    for key in ("labels", "descriptions", "question_templates"):
+        values = payload.get(key, {})
+        if not isinstance(values, dict) or (key == "labels" and "zh" not in values):
+            return False
+        if any(
+            lang not in SUPPORTED_LANGUAGES
+            or not isinstance(text, str)
+            or not text.strip()
+            or len(text) > 500
+            for lang, text in values.items()
+        ):
+            return False
+    return True
+
+
 def _validate_run_logs(action: str, payload: dict, rejected) -> None:
     expected = {"app_id", "page", "limit"} if action == "run-logs" else {"app_id", "run_id"}
     if set(payload) - expected:
@@ -542,6 +625,12 @@ def _validate_operator_preview(action: str, payload: dict, rejected) -> None:
 
 def _validate_payload(action: str, payload: dict, settings, rejected) -> None:
     """按固定动作契约逐字段校验形状，并拦截不属于本动作的跨动作字段。"""
+    if action in ("shortcuts", "shortcut-save", "shortcut-action"):
+        if not _valid_shortcut(action, payload):
+            raise rejected(400, "无效快捷指令参数")
+        return
+    if set(payload) & (_SHORTCUT_FIELDS | {"shortcut_action"}):
+        raise rejected(400, "无效参数")
     if action == "environment-task":
         if not _is_valid_environment_task(payload):
             raise rejected(400, "无效环境任务")
@@ -696,6 +785,9 @@ def handle(handler):
         _verify_app_access(handler, session, payload.get("app_id", ""))
     elif action == "operator-studio" and payload.get("app_id"):
         _verify_app_access(handler, session, payload["app_id"])
+
+    if action == "shortcut-action":
+        payload["action"] = payload.pop("shortcut_action")
 
     key = handler.settings.trial_key if action.startswith("trial") else handler.settings.publish_key
     req_timeout = 180 if path == "/environment-wizard" else 30

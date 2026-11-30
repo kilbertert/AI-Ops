@@ -1175,3 +1175,49 @@ def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
         SimpleNamespace(), d["env"], "app-run-logs", {"environment": d["env"]}
     )
     assert decoded == unicode_payload
+
+
+def test_shortcut_bundle_rechecks_registered_app_and_entry(tmp_path):
+    d = _prepare_target_host(tmp_path)
+    SelfServiceStore(d["db_path"]).register(
+        app_id=d["op_uuid"],
+        tenant_id=d["tenant_id"],
+        workspace_id=d["workspace_id"],
+        agent_name="op",
+        profile_id="p",
+        actor="fixture",
+        environment=d["env"],
+        entry="operator",
+    )
+    scope = {
+        "environment": d["env"],
+        "tenant_id": d["tenant_id"],
+        "business_entry": "operator",
+        "app_id": d["op_uuid"],
+        "actor": "editor",
+    }
+
+    def call(op, **fields):
+        return _call(d, "app-shortcuts", {**scope, "operation": op, **fields})
+
+    draft = call("save", code="test", intent="knowledge", labels={"zh": "帮助"})["shortcut"]
+    assert draft in call("list")["shortcuts"]
+    for bad in (
+        {"business_entry": "consumer"},
+        {"tenant_id": "other"},
+        {"tenant_id": "__platform__"},
+        {"app_id": d["con_uuid"]},
+    ):
+        assert call(
+            "action", action="delete", shortcut_id=draft["shortcut_id"], expected_revision=1, **bad
+        ) == {"ok": False, "refused": "SHORTCUT_FORBIDDEN"}
+    assert call("action", action="publish", shortcut_id=draft["shortcut_id"], expected_revision=2) == {
+        "ok": False,
+        "conflict": "SHORTCUT_REVISION_CONFLICT",
+    }
+    assert (
+        call("action", action="publish", shortcut_id=draft["shortcut_id"], expected_revision=1)["version"][
+            "published_by"
+        ]
+        == "editor"
+    )

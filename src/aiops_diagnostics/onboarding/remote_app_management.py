@@ -41,6 +41,11 @@ from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
 from aiops_diagnostics.onboarding import app_bundle, host_enrollment
 from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.publication.shortcut_models import (
+    ShortcutForbidden,
+    ShortcutNotFound,
+    ShortcutValidationError,
+)
 
 
 def _is_upgrade_required_error(stderr: str, stdout: str = "") -> bool:
@@ -894,3 +899,36 @@ def remote_operator_run_logs(
         "page": int(outcome.get("page", page)),
         "has_more": bool(outcome.get("has_more", False)),
     }
+
+
+def _remote_shortcuts(service, caller, row, operation, payload):
+    env = row["environment"]
+    request = {
+        **payload,
+        "operation": operation,
+        "app_id": row["app_id"],
+        "environment": env,
+        "tenant_id": row["tenant_id"],
+        "business_entry": row["entry"],
+        "actor": caller.user_id,
+    }
+    outcome = run_remote_app_command(service.context, env, "app-shortcuts", request)
+    for error in (ShortcutValidationError, ShortcutNotFound, ShortcutForbidden):
+        if outcome.get("refused") == error.code:
+            raise error(error.code)
+    result = _check_remote_outcome(outcome)
+    return {
+        k: v for k, v in result.items() if k in {"shortcuts", "shortcut", "version", "supported_languages"}
+    }
+
+
+def remote_shortcuts_list(service, caller, row):
+    return _remote_shortcuts(service, caller, row, "list", {})
+
+
+def remote_shortcuts_save(service, caller, row, payload):
+    return _remote_shortcuts(service, caller, row, "save", payload)
+
+
+def remote_shortcuts_action(service, caller, row, payload):
+    return _remote_shortcuts(service, caller, row, "action", payload)

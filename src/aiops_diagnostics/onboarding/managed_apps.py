@@ -19,6 +19,7 @@ from pathlib import Path
 
 import yaml
 
+from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
 from aiops_diagnostics.dify import (
     DIFY_WORKSPACE_UNRESOLVED,
     SCENARIO_CONSUMER,
@@ -47,7 +48,7 @@ from aiops_diagnostics.dify import (
 from aiops_diagnostics.execution import execution_manifest, node_publication
 from aiops_diagnostics.execution.agent_runs import AgentRunStore
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-from aiops_diagnostics.onboarding import operator_prep, remote_app_management
+from aiops_diagnostics.onboarding import app_bundle, operator_prep, remote_app_management
 from aiops_diagnostics.onboarding import self_service_config as config
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding import self_service_prepare as prepare
@@ -732,6 +733,44 @@ class SelfService:
             return False
 
     # ── 知识库授权 ────────────────────────────────────────────────────
+
+    def _shortcuts(self, caller, app_id, operation, *args):
+        row = self.authorize_app(caller, app_id)
+        remote = self.is_remote_app(row)
+        if remote:
+            command = {
+                "list": remote_app_management.remote_shortcuts_list,
+                "save": remote_app_management.remote_shortcuts_save,
+                "action": remote_app_management.remote_shortcuts_action,
+            }[operation]
+            result = command(self, caller, row, *args)
+        else:
+            result = app_bundle.manage_shortcuts(
+                self.context.shortcut_manager,
+                row["tenant_id"],
+                row["entry"],
+                caller.user_id,
+                operation,
+                args[0] if args else {},
+            )
+            result["supported_languages"] = list(SUPPORTED_LANGUAGES)
+        return {
+            **result,
+            "app_id": app_id,
+            "environment": row["environment"] or self.settings.execution_environment,
+            "tenant_id": row["tenant_id"],
+            "business_entry": row["entry"],
+            "remote_managed": remote,
+        }
+
+    def shortcuts_list(self, caller, app_id):
+        return self._shortcuts(caller, app_id, "list")
+
+    def shortcuts_save(self, caller, app_id, payload):
+        return self._shortcuts(caller, app_id, "save", payload)
+
+    def shortcuts_action(self, caller, app_id, payload):
+        return self._shortcuts(caller, app_id, "action", payload)
 
     def knowledge(self, caller, app_id: str):
         row = self.authorize_app(caller, app_id)

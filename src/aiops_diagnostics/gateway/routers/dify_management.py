@@ -30,13 +30,37 @@ from aiops_diagnostics.gateway.schemas import (
     StudioAppsRequest,
 )
 from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.onboarding.app_bundle import ShortcutAction, ShortcutSave
 from aiops_diagnostics.onboarding.managed_apps import SelfService
 from aiops_diagnostics.operator import operator_cpms
+from aiops_diagnostics.publication.shortcut_models import (
+    ShortcutConflict,
+    ShortcutError,
+    ShortcutForbidden,
+    ShortcutNotFound,
+)
 
 
 class AppRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
+
+
+def _shortcut_error_response(exc: ShortcutError) -> JSONResponse:
+    status = {ShortcutNotFound: 404, ShortcutForbidden: 403, ShortcutConflict: 409}.get(type(exc), 422)
+    return JSONResponse(
+        {"error": {"code": exc.code, "message": str(exc)}},
+        status_code=status,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+class ShortcutSaveRequest(AppRequest, ShortcutSave):
+    pass
+
+
+class ShortcutActionRequest(AppRequest, ShortcutAction):
+    pass
 
 
 class WorkspaceRequest(BaseModel):
@@ -264,6 +288,42 @@ def register(app, context, api=None):
                 }
             return {"can_diagnose": False, "reason": "公司登录或场站权限暂时无法核验，请重新登录"}
         return {"can_diagnose": True, "reason": ""}
+
+    @app.middleware("http")
+    async def no_store_shortcuts(request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/v1/dify/management/shortcuts"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.post("/v1/dify/management/shortcuts")
+    def shortcuts(payload: AppRequest, session=Depends(session)):  # noqa: B008
+        try:
+            return service.shortcuts_list(auth.identity(context, session), payload.app_id)
+        except ShortcutError as exc:
+            return _shortcut_error_response(exc)
+
+    @app.post("/v1/dify/management/shortcuts/save")
+    def shortcuts_save(payload: ShortcutSaveRequest, session=Depends(session)):  # noqa: B008
+        try:
+            return service.shortcuts_save(
+                auth.identity(context, session),
+                payload.app_id,
+                payload.model_dump(exclude={"app_id"}, exclude_unset=True),
+            )
+        except ShortcutError as exc:
+            return _shortcut_error_response(exc)
+
+    @app.post("/v1/dify/management/shortcuts/action")
+    def shortcuts_action(payload: ShortcutActionRequest, session=Depends(session)):  # noqa: B008
+        try:
+            return service.shortcuts_action(
+                auth.identity(context, session),
+                payload.app_id,
+                payload.model_dump(exclude={"app_id"}, exclude_unset=True),
+            )
+        except ShortcutError as exc:
+            return _shortcut_error_response(exc)
 
     @app.post("/v1/dify/management/knowledge")
     def knowledge(payload: AppRequest, session=Depends(session)):  # noqa: B008
