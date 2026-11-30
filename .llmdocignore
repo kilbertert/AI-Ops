@@ -21,6 +21,7 @@ VERSION
 pyproject.toml
 
 # 过程/规划自含记录（文件本身就是记录，同 docs/adr/ 类）
+.agents/
 .spec/
 docs/architecture/
 docs/system-strategy-audit.md

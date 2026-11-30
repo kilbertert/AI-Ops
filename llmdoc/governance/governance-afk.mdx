@@ -16,6 +16,8 @@ code:
     - docs/README.md
     - docs/agents/current-delivery-state.md
     - tools/verification/doc_impact.py
+    - tools/verification/sdlc_pilot_check.py
+    - docs/agents/sdlc-pilot-workflow.md
     - .github/pull_request_template.md
     - .fleet-kit.json
     - tools/verification/conflict-surface.mjs
@@ -35,7 +37,7 @@ code:
 
 ## 当前门禁接线
 
-- [`afk-policy.yml`](../../.github/workflows/afk-policy.yml) 通过 `kilbertert/fleet-kit/actions/policy-gate@v1` 保持必需检查名 `Workflow policy`；[`.fleet-kit.json`](../../.fleet-kit.json) 启用 ADR 检查及 [本仓冲突面脚本](../../tools/verification/conflict-surface.mjs)。
+- [`afk-policy.yml`](../../.github/workflows/afk-policy.yml) 通过 `kilbertert/fleet-kit/actions/policy-gate@v1` 保持必需检查名 `Workflow policy`；[`.fleet-kit.json`](../../.fleet-kit.json) 启用 ADR 检查、[本仓冲突面脚本](../../tools/verification/conflict-surface.mjs)与[多智能体 SDLC 试点校验器](../../tools/verification/sdlc_pilot_check.py)（ADR-0391，含 `.agents/` 跨宿主技能发现与 `.sdlc-run/` 零跟踪检查）。
 - `verify` 来自 [CI](../../.github/workflows/ci.yml)，和 `Workflow policy` 一样不得用顶层 `paths` 跳过。规格树 lint 只作提示；Sync Open PRs 不负责合并。
 - [#1833](https://github.com/kilbertert/AI-Ops/pull/1833) 后，旧 `.sandcastle/`、旧宿主 planner 命令及 agent 实现工作流不再随本仓提供。定位门禁先看失败步骤，勿恢复旧脚本或把历史沙箱文档当作当下接线。Runner 标签仍只用于调度，见 [Runner 队列](../../docs/agents/runner-queue.md)。
 

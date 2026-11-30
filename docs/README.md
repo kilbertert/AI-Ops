@@ -11,7 +11,7 @@
 | 产品、测试：交付什么、怎样反馈缺陷 | [测试交接](testing-handoff.md) |
 | 系统方向、M1–M4剩余范围 | [系统策略复核](system-strategy-audit.md) |
 | 工程：一页现态全景、真实调用链与职责 | [业务模块现态全景](architecture/business-modules-overview.md)、[系统架构](system-architecture.md)、[README职责入口](../README.md#三系统模块与依赖关系) |
-| 多智能体协作、正交五域归属与四波次派单 | [正交五域派单手册](agents/domain-dispatch-playbook.md)、[`.fleet-kit.json`](../.fleet-kit.json)（`fleet-domain-topology --summary`） |
+| 多智能体协作、正交五域归属与四波次派单 | [正交五域派单手册](agents/domain-dispatch-playbook.md)、[SDLC 试点手册](agents/sdlc-pilot-workflow.md)、[`.fleet-kit.json`](../.fleet-kit.json)（`fleet-domain-topology --summary`） |
 | 多环境与租户管理、后续一键开通 | [新规划](architecture/2026-11-16-manual-environment-onboarding.md)、[Snail-AI研究](agents/snail-manual-onboarding-research.md)；范围与依赖以规划为准，实际交付读状态索引 |
 | 仓库目录、旧执行器清理与迁移顺序 | [现行目录规则](architecture/repository-layout.md#现行目录规则)；迁移已完成，旧调查仅解释历史 |
 | 运行版本、启用状态和证据 | [当前交付状态](agents/current-delivery-state.md)；按证据区分已合并、已部署和已验收 |

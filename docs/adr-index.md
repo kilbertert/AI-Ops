@@ -206,12 +206,13 @@
 | [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) | 本索引与 231 份历史/局部 ADR 归档迁出规则与编号水位线声明 | 已采纳 |
 | [ADR-0371](adr/0371-automated-doc-lifecycle-and-compaction.md) | 文档自动减债闭环（Doc-GC）：写入控制、失鲜检测、定时 Autovacuum 与一键迁冷 | 已采纳 |
 | [ADR-0388](adr/0388-adopt-fleet-domain-topology-and-four-wave-dispatch.md) | 接入 `fleet-kit@v1` 正交五域写集门禁（`.fleet-kit.json` 零孤儿/零重叠）与四波次多智能体派单规约 | 已采纳 |
+| [ADR-0391](adr/0391-enable-multi-agent-sdlc-pilot-and-workspace-skills.md) | 启用多智能体 SDLC 试点门禁（`sdlc_pilot_check.py`）与 `.agents/` 跨宿主项目验证技能发现 | 已采纳 |
 
 ---
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0390`**。新增 ADR **必须从 `0391` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0391`**。新增 ADR **必须从 `0392` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。
