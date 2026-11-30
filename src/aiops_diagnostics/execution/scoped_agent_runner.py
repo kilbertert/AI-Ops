@@ -39,6 +39,12 @@ from aiops_diagnostics.common.bounded_http import (
     json_body,
     request_json,
 )
+from aiops_diagnostics.common.caller_location import (
+    CALLER_LOCATION_HEADER,
+    STATUS_PERMISSION_NOT_GRANTED,
+    CallerLocation,
+    encode_caller_location_envelope,
+)
 from aiops_diagnostics.common.config import ProviderConfig
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.http_auth import build_internal_token_headers
@@ -137,6 +143,7 @@ _CONSUMER_TOOL_TITLES: dict[str, dict[str, str]] = {
         "status": "查询本人订单实时充电状态",
         "billing": "查询本人订单实时账务明细",
         "support": "读取官方人工客服指引",
+        "nearby_sites": "查询附近充电站",
     },
     "zh-Hant": {
         "knowledge": "檢索已授權客服知識庫",
@@ -144,6 +151,7 @@ _CONSUMER_TOOL_TITLES: dict[str, dict[str, str]] = {
         "status": "查詢本人訂單即時充電狀態",
         "billing": "查詢本人訂單即時帳務明細",
         "support": "讀取官方人工客服指引",
+        "nearby_sites": "查詢附近充電站",
     },
     "en": {
         "knowledge": "Search authorized knowledge base",
@@ -151,6 +159,7 @@ _CONSUMER_TOOL_TITLES: dict[str, dict[str, str]] = {
         "status": "Read live order charging status",
         "billing": "Read live order billing record",
         "support": "Read official support guidance",
+        "nearby_sites": "Find nearby charging sites",
     },
 }
 
@@ -302,6 +311,7 @@ class ToolExecutionContext:
     guard: TurnGuard
     attachments: tuple[dict[str, Any], ...] = ()
     run: AgentRun | None = None
+    caller_location: CallerLocation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,22 +482,26 @@ def build_remote_tool_payload_signature(
     tool_name: str,
     arguments: Mapping[str, Any],
     scope_envelope: str = "",
+    caller_location_envelope: str = "",
 ) -> str:
     """对跨主机单跳只读工具请求完整载荷（含时间窗、身份绑定与工具参数）计算 HMAC-SHA256。"""
+    payload = {
+        "v": 1,
+        "timestamp": str(int(timestamp)),
+        "expire_seconds": int(expire_seconds),
+        "environment": str(environment),
+        "tenant_id": str(tenant_id),
+        "scope_fingerprint": str(scope_fingerprint),
+        "run_id": str(run_id),
+        "entry": str(entry),
+        "tool_name": str(tool_name),
+        "arguments": dict(arguments),
+        "scope_envelope": str(scope_envelope),
+    }
+    if caller_location_envelope:
+        payload["caller_location_envelope"] = str(caller_location_envelope)
     canonical = json.dumps(
-        {
-            "v": 1,
-            "timestamp": str(int(timestamp)),
-            "expire_seconds": int(expire_seconds),
-            "environment": str(environment),
-            "tenant_id": str(tenant_id),
-            "scope_fingerprint": str(scope_fingerprint),
-            "run_id": str(run_id),
-            "entry": str(entry),
-            "tool_name": str(tool_name),
-            "arguments": dict(arguments),
-            "scope_envelope": str(scope_envelope),
-        },
+        payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -509,6 +523,7 @@ def verify_remote_tool_payload_signature(
     tool_name: str,
     arguments: Mapping[str, Any],
     scope_envelope: str = "",
+    caller_location_envelope: str = "",
 ) -> bool:
     """常量时间验签跨主机单跳只读工具载荷 HMAC-SHA256，支持轮换多密钥列表。"""
     candidates = _coerce_hmac_secrets(secrets)
@@ -534,6 +549,7 @@ def verify_remote_tool_payload_signature(
             tool_name=tool_name,
             arguments=arguments,
             scope_envelope=scope_envelope,
+            caller_location_envelope=caller_location_envelope,
         )
         if hmac.compare_digest(signature, expected):
             return True
@@ -574,6 +590,11 @@ class SignedRemoteToolExecutor:
         timestamp = int(time.time())
         clean_args = dict(arguments)
         scope_envelope = encode_scope_envelope(context.caller)
+        caller_location_envelope = (
+            encode_caller_location_envelope(context.caller_location)
+            if tool_name in {"nearby_sites", "support"} and context.caller_location is not None
+            else ""
+        )
         payload_signature = build_remote_tool_payload_signature(
             self._signing_secret,
             timestamp=timestamp,
@@ -586,6 +607,7 @@ class SignedRemoteToolExecutor:
             tool_name=tool_name,
             arguments=clean_args,
             scope_envelope=scope_envelope,
+            caller_location_envelope=caller_location_envelope,
         )
         headers = {
             **build_internal_token_headers(
@@ -601,6 +623,8 @@ class SignedRemoteToolExecutor:
             "X-AI-Ops-Run-Id": context.run_id,
             "X-AI-Ops-Entry": context.spec.entry,
         }
+        if caller_location_envelope:
+            headers[CALLER_LOCATION_HEADER] = caller_location_envelope
         response = self._client.invoke_signed(
             tool_name=tool_name,
             arguments=clean_args,
@@ -851,6 +875,36 @@ class ScopedAgentRunner:
                     }
                 self.guard.authorize_order(exec_ctx.runtime, order_no)
                 return {"order_no": order_no}, None
+            if tool_name == "nearby_sites":
+                if arguments.keys() - {"limit", "radius_km", "name", "address"}:
+                    raise ChatRunUnavailable("SITES_INVALID_QUERY", "含不支持的站场查询条件", http_status=400)
+                if "limit" in arguments:
+                    limit = arguments["limit"]
+                    if type(limit) is not int or not 1 <= limit <= 10:
+                        raise ChatRunUnavailable(
+                            "SITES_LIMIT_REJECTED", "站场数量须为 1 至 10", http_status=400
+                        )
+                if "radius_km" in arguments:
+                    radius = arguments["radius_km"]
+                    if type(radius) not in (int, float) or not 0 < radius <= 200:
+                        raise ChatRunUnavailable("SITES_INVALID_QUERY", "查询半径无效", http_status=400)
+                for key in ("name", "address"):
+                    if key in arguments:
+                        value = arguments[key]
+                        if (
+                            not isinstance(value, str)
+                            or len(value) > 80
+                            or any(ch in value for ch in _ARGUMENT_FORBIDDEN_CHARS)
+                        ):
+                            raise ChatRunUnavailable(
+                                "SITES_INVALID_QUERY", "站场筛选条件无效", http_status=400
+                            )
+                location = exec_ctx.caller_location
+                if location is None or location.status == STATUS_PERMISSION_NOT_GRANTED:
+                    raise ChatRunUnavailable("LOCATION_PERMISSION_REQUIRED", "请先授权定位", http_status=400)
+                if not location.granted:
+                    raise ChatRunUnavailable("INVALID_LOCATION", "当前位置无效", http_status=400)
+                return arguments, None
             if tool_name in {"orders", "support"}:
                 return {}, None
             return arguments, None
@@ -903,6 +957,7 @@ class ScopedAgentRunner:
         started_at_iso: str = "",
         history_runs: Sequence[str] = (),
         observed_orders: Sequence[str] = (),
+        caller_location: CallerLocation | None = None,
     ) -> RunnerResult:
         """执行完整受控工具循环，实时落轨迹与 SSE 事件，并在交付前做全量权限复核。"""
         started_monotonic = time.monotonic()
@@ -1249,6 +1304,7 @@ class ScopedAgentRunner:
                         guard=self.guard,
                         attachments=tuple(dict(item) for item in attachments),
                         run=current_run,
+                        caller_location=caller_location,
                     )
 
                     # 工具调用前守卫（含 TurnGuard + ADR-0176 校验）
@@ -1262,6 +1318,10 @@ class ScopedAgentRunner:
                         )
                     except ChatRunUnavailable as exc:
                         if exc.code in {
+                            "LOCATION_PERMISSION_REQUIRED",
+                            "INVALID_LOCATION",
+                            "SITES_INVALID_QUERY",
+                            "SITES_LIMIT_REJECTED",
                             "ORDER_NOT_VISIBLE",
                             "CHATFLOW_LIVE_DISABLED",
                             "CONSUMER_ORDER_REQUIRED",
@@ -1489,6 +1549,7 @@ class ScopedAgentRunner:
                 guard=self.guard,
                 attachments=tuple(dict(item) for item in attachments),
                 run=current_run,
+                caller_location=caller_location,
             )
             if self._deterministic_verifier is not None:
                 self._deterministic_verifier(raw_answer, evidence_context, final_ctx)

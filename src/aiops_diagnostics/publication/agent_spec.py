@@ -5,7 +5,7 @@
 
 - 持久化载体：既有 ``agent_versions.snapshot_json["agent_spec"]``（零 DDL 改动）；
 - 工具白名单唯一真源：
-  - C 端严格限定在 5 项受控只读资源（``knowledge`` / ``orders`` / ``status`` / ``billing`` / ``support``）；
+  - C 端仅允许 CONSUMER_TOOL_NAMES 登记的受控只读资源；
   - 管家端直接复用 ``operator/operator_tools.py``（``operator_tools.json``）唯一声明，零重复声明；
   - 按 ``entry`` 强制隔离双端工具边界，C 端绝不可声明或触达任何管家工具。
 - 严格有界预算：C 端 ``1 <= max_steps <= 8``，管家端 ``1 <= max_steps <= 12``。
@@ -27,8 +27,8 @@ ENTRY_CONSUMER = "consumer"
 ENTRY_OPERATOR = "operator"
 ENTRIES: tuple[str, ...] = (ENTRY_CONSUMER, ENTRY_OPERATOR)
 
-#: C 端 5 项受控只读工具，与 ``consumer/consumer_agent.py:RESOURCES`` 对齐。
-CONSUMER_TOOL_NAMES: tuple[str, ...] = ("knowledge", "orders", "status", "billing", "support")
+#: C 端 6 项受控只读工具。
+CONSUMER_TOOL_NAMES: tuple[str, ...] = ("knowledge", "orders", "status", "billing", "support", "nearby_sites")
 
 MAX_CONSUMER_STEPS = 8
 MAX_OPERATOR_STEPS = 12
@@ -102,7 +102,7 @@ def _validate_model_options(options: Mapping[str, Any]) -> dict[str, Any]:
 
 def default_consumer_tools(*, live_order_status: bool, live_billing_record: bool) -> tuple[str, ...]:
     """按 C 端已启用实时能力推导默认受控只读工具集（保持规范顺序）。"""
-    enabled = {"knowledge", "support"}
+    enabled = {"knowledge", "support", "nearby_sites"}
     if live_order_status or live_billing_record:
         enabled.add("orders")
     if live_order_status:

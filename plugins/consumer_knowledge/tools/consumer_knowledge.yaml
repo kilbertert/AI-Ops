@@ -6,7 +6,7 @@ identity:
     en_US: Consumer knowledge retrieval
 description:
   human: *id001
-  llm: 按需要查询本人订单、状态、账务、知识或人工联系指引，可以多次组合查询。orders返回本人最近5单，latest_order_no是最新订单；status与billing必须给出已确认的order_no；knowledge用query检索操作或政策。账务记录不证明支付渠道扣款/到账，状态记录不能诊断故障原因。
+  llm: 按需要查询本人订单、状态、账务、知识或人工联系指引，可以多次组合查询。orders返回本人最近5单，latest_order_no是最新订单；status与billing必须给出已确认的order_no；knowledge用query检索操作或政策。nearby_sites按本轮已授权定位查询附近充电场站，距离为直线距离；support提供联系指引，有定位时附附近场站客服。账务记录不证明支付渠道扣款/到账，状态记录不能诊断故障原因。
 parameters:
 - name: knowledge_base_ids
   type: dynamic-select
@@ -74,6 +74,10 @@ parameters:
     label:
       en_US: support
       zh_Hans: support
+  - value: nearby_sites
+    label:
+      en_US: Nearby charging stations
+      zh_Hans: 附近充电场站
 - name: query
   type: string
   form: llm

@@ -28,6 +28,11 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from aiops_diagnostics.common.caller_location import (
+    CALLER_LOCATION_HEADER,
+    CallerLocation,
+    decode_caller_location_envelope,
+)
 from aiops_diagnostics.common.http_auth import (
     INTERNAL_TOKEN_HEADER,
     TIMESTAMP_HEADER,
@@ -35,7 +40,7 @@ from aiops_diagnostics.common.http_auth import (
 )
 from aiops_diagnostics.common.redaction import contains_secret, redact_text, redact_url_credentials
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
-from aiops_diagnostics.consumer import consumer_agent
+from aiops_diagnostics.consumer import consumer_agent, consumer_sites
 from aiops_diagnostics.data import offline_source
 from aiops_diagnostics.data.sources import SourceError, scoped_mysql_source
 from aiops_diagnostics.execution import chat_execution
@@ -100,6 +105,11 @@ _CONSUMER_BUSINESS_REFUSALS = frozenset(
         "CONSUMER_ORDER_REQUIRED",
         "KNOWLEDGE_SELECTION_UNAVAILABLE",
         "INVALID_QUERY",
+        "LOCATION_PERMISSION_REQUIRED",
+        "INVALID_LOCATION",
+        "SITES_INVALID_QUERY",
+        "SITES_LIMIT_REJECTED",
+        "SITES_SCOPE_MISMATCH",
     }
 )
 
@@ -265,6 +275,23 @@ def _serialize_tool_result(
             if isinstance(item, str) and item
         )
     )
+    if result.tool_name in {"nearby_sites", "support"} and result.status == "found":
+        approved = []
+        for key in ("sites", "nearby_station_support"):
+            for site in result.payload.get(key) or ():
+                if not isinstance(site, Mapping):
+                    continue
+                contact = site.get("customer_service")
+                contact = contact if isinstance(contact, Mapping) else {}
+                values = (
+                    site.get("site_id"),
+                    site.get("id"),
+                    site.get("shop_id"),
+                    contact.get("service_phone"),
+                    contact.get("contact_phone"),
+                )
+                approved.extend(value.strip() for value in values if isinstance(value, str) and value.strip())
+        preserve = (*preserve, *approved)
     raw_encoded = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
     if len(raw_encoded) > MAX_REMOTE_TOOL_RESPONSE_BYTES:
         raise StandardAPIError(
@@ -309,6 +336,7 @@ def _execute_consumer_remote_tool(
     payload: RemoteToolExecuteRequest,
     *,
     local_run: Any,
+    caller_location: CallerLocation | None = None,
 ) -> ToolExecutionResult:
     runtime = context.runtime
     try:
@@ -356,6 +384,22 @@ def _execute_consumer_remote_tool(
             guard.authorize_order(runtime, order_no)
             selected_order = order_no
             cleaned_args = {"order_no": order_no}
+        elif tool_name == "nearby_sites":
+            if arguments.keys() - {"limit", "radius_km", "name", "address"}:
+                return _refusal_result(tool_name, "SITES_INVALID_QUERY", "含不支持的站点查询条件")
+            if "limit" in arguments:
+                limit = arguments["limit"]
+                if type(limit) is not int or not 1 <= limit <= consumer_sites.MAX_SHOWN:
+                    return _refusal_result(tool_name, "SITES_LIMIT_REJECTED", "站点数量须为 1 至 10")
+            if "radius_km" in arguments:
+                radius = arguments["radius_km"]
+                if type(radius) not in (int, float) or not 0 < radius <= 200:
+                    return _refusal_result(tool_name, "SITES_INVALID_QUERY", "查询半径无效")
+            try:
+                consumer_sites.parse_keywords(arguments.get("name", ""), arguments.get("address", ""))
+            except consumer_sites.ConsumerSitesRefused as exc:
+                return _refusal_result(tool_name, exc.code, str(exc))
+            cleaned_args = arguments
         elif tool_name in {"orders", "support"}:
             if arguments:
                 return _refusal_result(tool_name, "TOOL_ARGUMENTS_INVALID", "该工具不接受额外参数")
@@ -382,6 +426,7 @@ def _execute_consumer_remote_tool(
     )
     exec_ctx = ToolExecutionContext(
         caller=caller,
+        caller_location=caller_location,
         spec=spec,
         run_id=payload.run_id,
         qa_id=getattr(local_run, "qa_id", "") or payload.run_id,
@@ -634,6 +679,7 @@ def execute_remote_tool_sync(
         raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "remote tool authentication refused")
 
     scope_envelope = (headers.get(SCOPE_ENVELOPE_HEADER) or "").strip()
+    caller_location_envelope = (headers.get(CALLER_LOCATION_HEADER) or "").strip()
     payload_signature = (headers.get(PAYLOAD_SIGNATURE_HEADER) or "").strip()
     if not verify_remote_tool_payload_signature(
         payload_signature,
@@ -648,8 +694,18 @@ def execute_remote_tool_sync(
         tool_name=payload.tool_name,
         arguments=payload.arguments,
         scope_envelope=scope_envelope,
+        caller_location_envelope=caller_location_envelope,
     ):
         raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "remote tool authentication refused")
+
+    try:
+        caller_location = (
+            decode_caller_location_envelope(caller_location_envelope) if caller_location_envelope else None
+        )
+    except (ValueError, TypeError) as exc:
+        raise StandardAPIError(
+            400, "REMOTE_TOOL_PAYLOAD_INVALID", "invalid caller location envelope"
+        ) from exc
 
     # 门禁 3：核对本机执行环境、还原并交叉校验不可变 ScopeContext 与已登记租户准入。
     expected_env = str(
@@ -711,7 +767,9 @@ def execute_remote_tool_sync(
         raise StandardAPIError(403, "TOOL_NOT_ALLOWED", "tool not allowed")
 
     if payload.entry == ENTRY_CONSUMER:
-        result = _execute_consumer_remote_tool(context, caller, payload, local_run=local_run)
+        result = _execute_consumer_remote_tool(
+            context, caller, payload, local_run=local_run, caller_location=caller_location
+        )
     else:
         result = _execute_operator_remote_tool(context, caller, payload, local_run=local_run)
 
@@ -747,6 +805,7 @@ async def handle_remote_tool_execute(context: Any, request: Request) -> JSONResp
         INTERNAL_TOKEN_HEADER: request.headers.get(INTERNAL_TOKEN_HEADER, ""),
         TIMESTAMP_HEADER: request.headers.get(TIMESTAMP_HEADER, ""),
         PAYLOAD_SIGNATURE_HEADER: request.headers.get(PAYLOAD_SIGNATURE_HEADER, ""),
+        CALLER_LOCATION_HEADER: request.headers.get(CALLER_LOCATION_HEADER, ""),
         SCOPE_ENVELOPE_HEADER: request.headers.get(SCOPE_ENVELOPE_HEADER, ""),
         "X-AI-Ops-Environment": request.headers.get("X-AI-Ops-Environment", ""),
         "X-AI-Ops-Tenant-Id": request.headers.get("X-AI-Ops-Tenant-Id", ""),

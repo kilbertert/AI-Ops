@@ -1,7 +1,7 @@
 """双端统一原生 ``ScopedAgentRunner``、工具目录、跨主机边界与网关热切回滚测试（ADR-0385）。
 
 按 ADR-0030 Bitter-Double 纪律覆盖：
-1. 工具目录真源与双端隔离（C 端 5 工具 + 管家 13 工具动态取自 ``operator_tools.json``）；
+1. 工具目录真源与双端隔离（C 端 6 工具 + 管家 13 工具动态取自 ``operator_tools.json``）；
 2. ``AgentRunStore.issue_native`` 零 DDL 与 ``operator_run_logs`` 透明回读；
 3. C 端 5 工具多轮循环、同构 ``blocks``、SSE ``qa_events`` 与回读守卫；
 4. 管家端 13 工具 + 确定性核算（``order_billing.verify`` / ``order_settlement.verify`` / ``order_analysis``）
@@ -20,9 +20,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
+from aiops_diagnostics.common.caller_location import (
+    CALLER_LOCATION_HEADER,
+    decode_caller_location_envelope,
+    parse_caller_location_headers,
+)
 from aiops_diagnostics.common.config import ProviderConfig
 from aiops_diagnostics.common.http_auth import (
     INTERNAL_TOKEN_HEADER,
@@ -49,10 +55,14 @@ from aiops_diagnostics.execution.chat_execution import (
 )
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.execution.scoped_agent_runner import (
+    PAYLOAD_SIGNATURE_HEADER,
+    SCOPE_ENVELOPE_HEADER,
     ScopedAgentRunner,
     SignedRemoteToolExecutor,
     ToolExecutionContext,
     ToolExecutionResult,
+    build_remote_tool_payload_signature,
+    verify_remote_tool_payload_signature,
 )
 from aiops_diagnostics.execution.tool_catalog import (
     CONSUMER_TOOL_DEFINITIONS,
@@ -396,6 +406,7 @@ def test_tool_catalog_exact_dual_entry_declarations_and_openai_schemas() -> None
         "status",
         "billing",
         "support",
+        "nearby_sites",
     )
 
     op_catalog = operator_tool_definitions()
@@ -403,7 +414,7 @@ def test_tool_catalog_exact_dual_entry_declarations_and_openai_schemas() -> None
     assert len(op_catalog) == 13
     assert {d.name for d in CONSUMER_TOOL_DEFINITIONS}.isdisjoint({d.name for d in op_catalog})
 
-    assert set(catalog_for_entry(ENTRY_CONSUMER)) == {"knowledge", "orders", "status", "billing", "support"}
+    assert set(catalog_for_entry(ENTRY_CONSUMER)) == {d.name for d in CONSUMER_TOOL_DEFINITIONS}
     assert set(catalog_for_entry(ENTRY_OPERATOR)) == set(operator_tools.names())
 
     c_spec = _consumer_spec(live_status=True, live_billing=False)
@@ -579,7 +590,7 @@ def test_consumer_native_runner_all_five_tools_sse_and_readback(tmp_path: Path) 
             ),
         )
 
-        # 多轮依次调用全部 5 项 C 端受控工具：knowledge -> orders -> status -> billing -> support -> 回答
+        # 多轮依次调用既有 5 项 C 端受控工具：knowledge -> orders -> status -> billing -> support -> 回答
         scripted_turns = iter(
             [
                 ModelTurnResult(
@@ -1294,7 +1305,84 @@ def test_bitter_double_cancellation_toctou_cross_tenant_and_secret_guard(tmp_pat
 # ---------------------------------------------------------------------------
 
 
-def test_remote_signed_tool_executor_preserves_key_and_db_boundary() -> None:
+def test_optional_location_preserves_v1_signature_and_binds_present_header() -> None:
+    payload = dict(
+        timestamp=123,
+        environment="test",
+        tenant_id="t1",
+        scope_fingerprint="scope",
+        run_id="run",
+        entry="consumer",
+        tool_name="support",
+        arguments={},
+        scope_envelope="scope-v1",
+    )
+    legacy = build_remote_tool_payload_signature("test-key", **payload)
+    assert legacy == "1f5dfb5d36238d7bf12c88c5cd60710c1277235a911454bc45c78a306d532343"
+    signed = build_remote_tool_payload_signature("test-key", **payload, caller_location_envelope="loc")
+    assert verify_remote_tool_payload_signature(signed, "test-key", **payload, caller_location_envelope="loc")
+    assert not verify_remote_tool_payload_signature(signed, "test-key", **payload)
+    assert not verify_remote_tool_payload_signature(
+        legacy, "test-key", **payload, caller_location_envelope="loc"
+    )
+
+
+@pytest.mark.parametrize(
+    ("coords", "args", "refusal"),
+    [
+        (None, {}, "LOCATION_PERMISSION_REQUIRED"),
+        (("", ""), {}, "LOCATION_PERMISSION_REQUIRED"),
+        (("0", "0"), {}, "INVALID_LOCATION"),
+        (("1", "2"), {"longitude": 1}, "SITES_INVALID_QUERY"),
+        (("1", "2"), {"limit": True}, "SITES_LIMIT_REJECTED"),
+        (("1", "2"), {"limit": 11}, "SITES_LIMIT_REJECTED"),
+        (("1", "2"), {"radius_km": float("nan")}, "SITES_INVALID_QUERY"),
+        (("1", "2"), {"radius_km": False}, "SITES_INVALID_QUERY"),
+        (("1", "2"), {"address": "a" * 81}, "SITES_INVALID_QUERY"),
+        (("1", "2"), {"name": "%"}, "SITES_INVALID_QUERY"),
+        (("1", "2"), {"name": "西站", "limit": 10, "radius_km": 200}, None),
+    ],
+)
+def test_nearby_sites_checks_location_and_query_before_execution(coords, args, refusal) -> None:
+    location = parse_caller_location_headers(*coords) if coords else None
+    executor = Mock()
+    executor.execute.return_value = ToolExecutionResult("nearby_sites", "found", {})
+    verifier = Mock()
+    runner = ScopedAgentRunner(
+        spec=_consumer_spec(),
+        provider=_provider(),
+        api_key="test-key",
+        guard=Mock(is_trial=False),
+        tool_executor=executor,
+        deterministic_verifier=verifier,
+        model_step=Mock(
+            side_effect=[
+                ModelTurnResult("", (ToolCall("sites", "nearby_sites", json.dumps(args)),)),
+                ModelTurnResult("查询结束"),
+            ]
+        ),
+    )
+    result = runner.run(
+        runtime=SimpleNamespace(),
+        caller=_consumer_scope(),
+        run=None,
+        qa_id="sites",
+        question="查询附近充电站",
+        caller_location=location,
+    )
+    assert result.status == "completed"
+    assert verifier.call_args.args[-1].caller_location == location
+    if refusal:
+        assert result.tool_records[0]["result"]["code"] == refusal
+        executor.execute.assert_not_called()
+    else:
+        assert executor.execute.call_args.args == ("nearby_sites", args)
+        assert executor.execute.call_args.kwargs["context"].caller_location == location
+
+
+@pytest.mark.parametrize("coords", [None, ("", ""), ("1", "2")])
+def test_remote_signed_tool_executor_preserves_key_and_db_boundary(coords) -> None:
+    location = parse_caller_location_headers(*coords) if coords else None
     signing_secret = "remote-edge-hmac-secret-0123456789"
     central_model_api_key = "sk-center-only-model-key-never-leaves"
     recorded_remote_calls: list[dict[str, Any]] = []
@@ -1321,6 +1409,25 @@ def test_remote_signed_tool_executor_preserves_key_and_db_boundary() -> None:
                     expire_seconds=120,
                 )
                 is True
+            )
+            envelope = headers.get(CALLER_LOCATION_HEADER, "")
+            if tool_name in {"nearby_sites", "support"} and location is not None:
+                assert decode_caller_location_envelope(envelope) == location
+            else:
+                assert CALLER_LOCATION_HEADER not in headers
+            assert verify_remote_tool_payload_signature(
+                headers[PAYLOAD_SIGNATURE_HEADER],
+                signing_secret,
+                timestamp=headers[TIMESTAMP_HEADER],
+                environment=environment,
+                tenant_id=tenant_id,
+                scope_fingerprint=scope_fingerprint,
+                run_id=run_id,
+                entry=entry,
+                tool_name=tool_name,
+                arguments=arguments,
+                scope_envelope=headers[SCOPE_ENVELOPE_HEADER],
+                caller_location_envelope=envelope,
             )
             serialized = json.dumps({"arguments": arguments, "headers": headers}, ensure_ascii=False)
             assert central_model_api_key not in serialized, "模型 API Key 严禁离开中心控制面！"
@@ -1365,9 +1472,10 @@ def test_remote_signed_tool_executor_preserves_key_and_db_boundary() -> None:
         bound_order="",
         runtime=SimpleNamespace(),
         guard=SimpleNamespace(),
+        caller_location=location,
     )
 
-    # 1) 合法 C 端工具通过签名只读接口取证
+    # 1) 合法 C 端非定位工具不附带定位头（保持滚动升级兼容）
     ok = remote_executor.execute("status", {"order_no": "ORD-EDGE-01"}, context=ctx)
     assert ok.status == "found"
     assert ok.order_ids == ("ORD-EDGE-01",)
@@ -1376,11 +1484,16 @@ def test_remote_signed_tool_executor_preserves_key_and_db_boundary() -> None:
     assert recorded_remote_calls[0]["headers"]["X-AI-Ops-Environment"] == "customer-edge-prod"
     assert recorded_remote_calls[0]["headers"]["X-AI-Ops-Entry"] == "consumer"
 
+    # 1b) 定位相关工具（support）在有 caller_location 时必须签名并透传定位信封
+    sup = remote_executor.execute("support", {}, context=ctx)
+    assert sup.status == "found"
+    assert len(recorded_remote_calls) == 2
+
     # 2) 越端调用管家工具在中心侧即被拦截，绝不触达远端客户机
     blocked = remote_executor.execute("cpms_order_detail", {"order_no": "ORD-EDGE-01"}, context=ctx)
     assert blocked.status == "refused"
     assert blocked.refusal_code == "TOOL_NOT_ALLOWED"
-    assert len(recorded_remote_calls) == 1
+    assert len(recorded_remote_calls) == 2
 
 
 # ---------------------------------------------------------------------------

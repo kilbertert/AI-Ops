@@ -34,6 +34,7 @@ from aiops_diagnostics.common.bounded_http import (
     parse_raw_envelope,
     request_json,
 )
+from aiops_diagnostics.common.caller_location import CallerLocation, haversine_distance_km
 from aiops_diagnostics.common.config import Settings
 from aiops_diagnostics.identity.order_visibility import (
     TenantVisibility,
@@ -244,6 +245,159 @@ class MySQLSource:
                 connection.rollback()
             with contextlib.suppress(Exception):
                 connection.close()
+
+    def nearby_sites(
+        self,
+        *,
+        longitude: float,
+        latitude: float,
+        tenant_id: str | None = None,
+        limit: int = 5,
+        max_distance_km: float = 50.0,
+        name: str = "",
+        address: str = "",
+        upms_database: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """查询租户内上架的就近场站；设备数与站场客服独立降级。"""
+        CallerLocation("granted", longitude, latitude)
+        if type(limit) is not int or not 1 <= limit <= 10:
+            raise ValueError("invalid nearby site limit")
+        if type(max_distance_km) not in (int, float) or not 0 < max_distance_km <= 500:
+            raise ValueError("invalid nearby site radius")
+        for term in (name, address):
+            if not isinstance(term, str) or len(term) > 80 or any(c in term for c in "%_\\\r\n"):
+                raise ValueError("invalid nearby site filter")
+
+        if self._scope_blocked():
+            return []
+        if self.scope is None and tenant_id is None:
+            raise ValueError("nearby_sites requires tenant_id or QueryScope")
+        visibility = self._tenant_visibility() if self.scope is not None else caller_visibility(tenant_id)
+        if visibility.empty:
+            return []
+        (expected_tenant,) = visibility.allowed
+        tenant_where, tenant_params = scope_where_sql("tenant_id", visibility, placeholder=_SQL_PARAM)
+        where = tenant_where
+        params = list(tenant_params)
+        if self.scope is not None and self.scope.site_ids is not None:
+            where += f" AND id IN ({_placeholders(len(self.scope.site_ids))})"
+            params.extend(self.scope.site_ids)
+        for column, term in (("name", name), ("address", address)):
+            if term:
+                where += f" AND {column} LIKE %s"
+                params.append(f"%{term}%")
+
+        if upms_database is None:
+            upms_database = getattr(self.settings.mysql, "upms_database", "") or "qumall_upms"
+        upms_db = _safe_identifier(upms_database) if upms_database else ""
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"""
+                SELECT id, tenant_id, shop_id, name, type, address, longitude, latitude,
+                       contact_person, contact_phone, service_phone_number, opening_hours,
+                       stop_car, stop_car_type, price, station_status, enable_status, show_front,
+                       charging_billing_template_id, hlht_id,
+                       2 * 6371.0088 * ASIN(SQRT(LEAST(1, GREATEST(0,
+                           POW(SIN(RADIANS(latitude - %s) / 2), 2) + COS(RADIANS(%s)) *
+                           COS(RADIANS(latitude)) * POW(SIN(RADIANS(longitude - %s) / 2), 2)
+                       )))) AS distance_km
+                FROM `{self.database}`.`ch_site`
+                WHERE {where} AND del_flag='0' AND enable_status=1 AND COALESCE(show_front, 1)=1
+                  AND (charging_billing_template_id IS NOT NULL OR (hlht_id IS NOT NULL AND hlht_id<>''))
+                  AND longitude IS NOT NULL AND latitude IS NOT NULL
+                  AND ABS(latitude)<=90 AND ABS(longitude)<=180 AND NOT (longitude=0 AND latitude=0)
+                ORDER BY distance_km ASC, id ASC LIMIT %s
+                """,
+                [latitude, latitude, longitude, *params, min(max(limit * 3, 20), 50)],
+            )
+            candidates = []
+            for row in cursor.fetchall():
+                if normalize_tenant(row.get("tenant_id")) != expected_tenant:
+                    raise SourceError("nearby site row is outside the tenant", code="mysql.tenant_mismatch")
+                try:
+                    site_lon = float(row.get("longitude"))
+                    site_lat = float(row.get("latitude"))
+                    CallerLocation("granted", site_lon, site_lat)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                distance = haversine_distance_km(longitude, latitude, site_lon, site_lat)
+                if distance <= max_distance_km:
+                    candidates.append((distance, row))
+            candidates.sort(key=lambda hit: (hit[0], str(hit[1]["id"])))
+            hits = candidates[:limit]
+            if not hits:
+                return []
+
+            site_ids = [row["id"] for _, row in hits]
+            try:
+                cursor.execute(
+                    f"SELECT site_id, COUNT(*) AS device_count, "
+                    f"SUM(CASE WHEN online_status=1 THEN 1 ELSE 0 END) AS online_device_count "
+                    f"FROM `{self.database}`.`iot_charging_device` "
+                    f"WHERE {tenant_where} AND site_id IN ({_placeholders(len(site_ids))}) "
+                    "AND (enable_status IS NULL OR enable_status=1) GROUP BY site_id",
+                    [*tenant_params, *site_ids],
+                )
+                devices = {
+                    str(r["site_id"]): (
+                        int(r.get("device_count") or 0),
+                        int(r.get("online_device_count") or 0),
+                    )
+                    for r in cursor.fetchall()
+                }
+            except Exception:
+                devices = None
+
+            staff_keys = list(dict.fromkeys(str(row.get("shop_id") or row["id"]) for _, row in hits))
+            staff: dict[str, list[str]] = {}
+            if upms_db:
+                try:
+                    cursor.execute(
+                        f"SELECT shop_id, nick_name FROM `{upms_db}`.`sys_user` "
+                        f"WHERE {tenant_where} AND shop_id IN ({_placeholders(len(staff_keys))}) "
+                        "AND is_customer=1 AND (del_flag IS NULL OR del_flag='0') "
+                        "AND (lock_flag IS NULL OR lock_flag='0') ORDER BY id ASC LIMIT 50",
+                        [*tenant_params, *staff_keys],
+                    )
+                    for r in cursor.fetchall():
+                        nickname = (r.get("nick_name") or "").strip()
+                        names = staff.setdefault(str(r["shop_id"]), [])
+                        if nickname and nickname not in names:
+                            names.append(nickname)
+                except Exception:
+                    staff.clear()
+
+        result = []
+        for distance, row in hits:
+            site_id = str(row["id"])
+            shop_id = str(row["shop_id"]) if row.get("shop_id") else None
+            names = staff.get(shop_id or site_id, [])
+            counts = devices.get(site_id, (0, 0)) if devices is not None else (None, None)
+            result.append(
+                {
+                    "site_id": site_id,
+                    "id": site_id,
+                    "tenant_id": expected_tenant,
+                    "shop_id": shop_id,
+                    "name": str(row.get("name") or ""),
+                    "address": str(row.get("address") or ""),
+                    "longitude": float(row["longitude"]),
+                    "latitude": float(row["latitude"]),
+                    "distance_km": round(distance, 3),
+                    "opening_hours": str(row.get("opening_hours") or ""),
+                    "station_status": row.get("station_status"),
+                    "device_count": counts[0],
+                    "online_device_count": counts[1],
+                    "customer_service": {
+                        "service_phone": str(row.get("service_phone_number") or "").strip(),
+                        "contact_person": str(row.get("contact_person") or "").strip(),
+                        "contact_phone": str(row.get("contact_phone") or "").strip(),
+                        "online_staff_names": names,
+                        "has_online_staff": bool(names),
+                    },
+                }
+            )
+        return result
 
     def get_orders(self, order_no: str, tenant_id: str | None = None) -> list[dict[str, Any]]:
         if self._scope_blocked():

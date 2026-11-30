@@ -49,6 +49,7 @@
         proxy_set_header X-Request-Timestamp $http_x_request_timestamp;
         proxy_set_header X-AI-Ops-Payload-Signature $http_x_ai_ops_payload_signature;
         proxy_set_header X-AI-Ops-Scope-Envelope $http_x_ai_ops_scope_envelope;
+        proxy_set_header X-AI-Ops-Caller-Location $http_x_ai_ops_caller_location;
         proxy_set_header X-AI-Ops-Scope-Fingerprint $http_x_ai_ops_scope_fingerprint;
         proxy_set_header X-AI-Ops-Tenant-Id $http_x_ai_ops_tenant_id;
         proxy_set_header X-AI-Ops-Environment $http_x_ai_ops_environment;

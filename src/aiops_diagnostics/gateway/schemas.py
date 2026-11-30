@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 from aiops_diagnostics.identity.order_identity import ORDER_ID_ATOM
 from aiops_diagnostics.operator import operator_tools
@@ -42,12 +52,24 @@ class RemoteToolExecuteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tool_name: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]{0,63}$")
-    arguments: dict[str, str | list[str]] = Field(default_factory=dict, max_length=16)
+    arguments: dict[str, StrictStr | StrictInt | StrictFloat | list[StrictStr]] = Field(
+        default_factory=dict, max_length=16
+    )
     scope_fingerprint: str = Field(min_length=1, max_length=128)
     tenant_id: str = Field(min_length=1, max_length=64)
     environment: str = Field(min_length=1, max_length=32)
     run_id: str = Field(min_length=1, max_length=128)
     entry: str = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_tool_arguments(self) -> RemoteToolExecuteRequest:
+        for value in self.arguments.values():
+            if self.tool_name == "nearby_sites":
+                if isinstance(value, list) or (isinstance(value, float) and not math.isfinite(value)):
+                    raise ValueError("nearby_sites expects finite scalar arguments")
+            elif not isinstance(value, (str, list)):
+                raise ValueError("this tool expects text arguments")
+        return self
 
 
 class NodeLoopCompletionRequest(BaseModel):
