@@ -378,10 +378,27 @@ export default function AgentStudio({
     [apps, selectedAppId],
   )
 
+  const activeWorkspaceId = useMemo(() => {
+    if (selectedApp?.workspace_id) return selectedApp.workspace_id
+    if (selectedNativeInit) {
+      const initGroup = groups.find(
+        (group) =>
+          group.environment === selectedNativeInit.environment &&
+          group.tenantId === selectedNativeInit.tenantId,
+      )
+      return (
+        initGroup?.consumers.find((item) => item.workspace_id)?.workspace_id ||
+        initGroup?.operators.find((item) => item.workspace_id)?.workspace_id ||
+        null
+      )
+    }
+    return null
+  }, [selectedApp?.workspace_id, selectedNativeInit, groups])
+
   useLayoutEffect(() => {
-    onActiveWorkspaceChange?.(selectedApp?.workspace_id || null)
+    onActiveWorkspaceChange?.(activeWorkspaceId)
     return () => onActiveWorkspaceChange?.(null)
-  }, [selectedApp?.workspace_id, onActiveWorkspaceChange])
+  }, [activeWorkspaceId, onActiveWorkspaceChange])
 
   useEffect(() => {
     if (appsError.includes('仅允许环境目录管理')) onDirectoryRecovery?.()
@@ -400,9 +417,20 @@ export default function AgentStudio({
 
   const handleAppUpdated = useCallback((patch: Partial<StudioAppItem> & { app_id: string }) => {
     setApps((prev) => {
-      const exists = prev.some((item) => item.app_id === patch.app_id)
-      if (!exists) return prev
-      return prev.map((item) => (item.app_id === patch.app_id ? { ...item, ...patch } : item))
+      const target = prev.find((item) => item.app_id === patch.app_id)
+      if (!target) return prev
+      return prev.map((item) => {
+        if (item.app_id === patch.app_id) return { ...item, ...patch }
+        if (
+          patch.published === true &&
+          item.environment === target.environment &&
+          item.tenant_id === target.tenant_id &&
+          item.entry === target.entry
+        ) {
+          return { ...item, published: false }
+        }
+        return item
+      })
     })
   }, [])
 

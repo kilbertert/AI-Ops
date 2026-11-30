@@ -824,4 +824,49 @@ describe('AgentStudio', () => {
     fireEvent.click(screen.getByRole('button', { name: '清除提示' }))
     expect(onClearTarget).toHaveBeenCalledTimes(1)
   })
+
+  it('preserves tenant workspace from sibling consumer app when selecting an empty native-init operator slot', async () => {
+    const consumerOnly = {
+      ...baseApps[1],
+      app_id: 'consumer-only-41-3003',
+      environment: '41',
+      tenant_id: '3003',
+      tenant_name: '空管家租户',
+      workspace_id: 'ws-tenant-3003',
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        if (body.action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: [consumerOnly] }), { status: 200 })
+        }
+        if (body.action === 'operator-studio') {
+          return new Response(
+            JSON.stringify({
+              ...baseOperatorStudio,
+              app_id: 'native-operator-41-3003',
+              tenant_id: '3003',
+              tenant_name: '空管家租户',
+              published: false,
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    const onActiveWorkspaceChange = vi.fn()
+    render(
+      <AgentStudio
+        initialTarget={{ environment: '41', tenantId: '3003', entry: 'operator' }}
+        onActiveWorkspaceChange={onActiveWorkspaceChange}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(onActiveWorkspaceChange).toHaveBeenLastCalledWith('ws-tenant-3003')
+    })
+  })
 })
