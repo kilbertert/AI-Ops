@@ -189,11 +189,50 @@ export function failureText(body: unknown, fallback = '管理操作未完成，�
   return code ? `${fallback}（${code}）` : fallback
 }
 
-export async function manage(action: string, payload: Record<string, unknown> = {}) {
+function readCsrfCookie(): string {
   const cookie = document.cookie
     .split(';')
     .map((x) => x.trim())
     .find((x) => x.startsWith('__Host-csrf_token=') || x.startsWith('csrf_token='))
+  return cookie ? decodeURIComponent(cookie.slice(cookie.indexOf('=') + 1)) : ''
+}
+
+export async function logoutConsole(): Promise<void> {
+  const csrf = readCsrfCookie()
+  let response: Response
+  try {
+    response = await fetch('/console/api/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': csrf,
+      },
+      body: '{}',
+    })
+  } catch (e) {
+    if (e instanceof TypeError) throw new Error('无法连接登录服务，请检查网络后重试')
+    throw e
+  }
+  if (!response.ok) {
+    let fallback: Response
+    try {
+      fallback = await fetch('/__aiops/login/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+      })
+    } catch (e) {
+      if (e instanceof TypeError) throw new Error('无法连接登录服务，请检查网络后重试')
+      throw e
+    }
+    if (!fallback.ok) throw new Error('退出登录失败，请稍后重试')
+  }
+  if (typeof window !== 'undefined') {
+    window.location.assign('/signin')
+  }
+}
+
+export async function manage(action: string, payload: Record<string, unknown> = {}) {
   let response: Response
   try {
     response = await fetch('/__aiops/manage', {
@@ -201,7 +240,7 @@ export async function manage(action: string, payload: Record<string, unknown> = 
       credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
-        'X-CSRF-Token': cookie ? decodeURIComponent(cookie.slice(cookie.indexOf('=') + 1)) : '',
+        'X-CSRF-Token': readCsrfCookie(),
       },
       body: JSON.stringify({ action, ...payload }),
     })
@@ -211,7 +250,7 @@ export async function manage(action: string, payload: Record<string, unknown> = 
   }
   if (response.status === 401 && typeof window !== 'undefined') {
     const target = `${window.location.pathname}${window.location.search}`
-    window.location.assign(`/signin?redirect=${encodeURIComponent(target || '/aiops/environments')}`)
+    window.location.assign(`/signin?redirect=${encodeURIComponent(target || '/aiops/studio')}`)
   }
   const body = await response.json().catch(() => null)
   if (!response.ok) {

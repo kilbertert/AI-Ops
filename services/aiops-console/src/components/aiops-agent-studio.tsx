@@ -1,5 +1,5 @@
 import type { EntryKey } from '../lib/manage'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { entryLabels, manage } from '../lib/manage'
 import OperatorRunLogs, { operatorReasonLabel, operatorToolName } from './aiops-operator-run-logs'
 import { LiquidGlassSurface } from './liquid-glass'
@@ -230,8 +230,14 @@ function formatPreviewFailure(payload: PreviewPayload): string {
 export default function AgentStudio({
   initialTarget,
   onClearTarget,
+  onActiveWorkspaceChange,
+  onPlatformDetected,
+  onDirectoryRecovery,
 }: {
   initialTarget?: StudioTarget | null
+  onActiveWorkspaceChange?: (workspaceId: string | null) => void
+  onPlatformDetected?: (platform: boolean) => void
+  onDirectoryRecovery?: () => void
   onClearTarget?: () => void
 }) {
   const [apps, setApps] = useState<StudioAppItem[]>([])
@@ -244,16 +250,21 @@ export default function AgentStudio({
     tenantId: string
   } | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmDialogState>(null)
+  const [unmatchedAppId, setUnmatchedAppId] = useState('')
 
   const pickInitialSelection = useCallback(
     (list: StudioAppItem[], target?: StudioTarget | null, currentId?: string) => {
       if (target?.appId) {
         const byId = list.find((item) => item.app_id === target.appId)
         if (byId) {
+          setUnmatchedAppId('')
           setSelectedNativeInit(null)
           setSelectedAppId(byId.app_id)
           return
         }
+        setUnmatchedAppId(target.appId)
+      } else {
+        setUnmatchedAppId('')
       }
       if (target?.tenantId) {
         const tenantEntryMatches = list
@@ -309,7 +320,8 @@ export default function AgentStudio({
       setLoadingApps(true)
       setAppsError('')
       try {
-        const res = (await manage('studio-apps', {})) as { apps?: StudioAppItem[] }
+        const res = (await manage('studio-apps', {})) as { apps?: StudioAppItem[]; platform_account?: boolean }
+        onPlatformDetected?.(res.platform_account === true)
         const list = Array.isArray(res.apps) ? res.apps : []
         setApps(list)
         pickInitialSelection(list, target, keepCurrent ? selectedAppId : undefined)
@@ -319,7 +331,7 @@ export default function AgentStudio({
         setLoadingApps(false)
       }
     },
-    [pickInitialSelection, selectedAppId],
+    [pickInitialSelection, selectedAppId, onPlatformDetected],
   )
 
   useEffect(() => {
@@ -334,12 +346,7 @@ export default function AgentStudio({
 
   const groups = useMemo<TenantGroup[]>(() => {
     const map = new Map<string, TenantGroup>()
-    const q = filterText.trim().toLowerCase()
     for (const app of apps) {
-      if (q) {
-        const hay = `${app.tenant_name} ${app.tenant_id} ${app.environment_name} ${app.environment} ${app.agent_name} ${app.app_id}`.toLowerCase()
-        if (!hay.includes(q)) continue
-      }
       const key = `${app.environment}::${app.tenant_id}`
       let group = map.get(key)
       if (!group) {
@@ -364,12 +371,32 @@ export default function AgentStudio({
       group.consumers.sort(compareEntryApps)
     }
     return Array.from(map.values())
-  }, [apps, filterText])
+  }, [apps])
 
   const selectedApp = useMemo(
     () => apps.find((item) => item.app_id === selectedAppId) ?? null,
     [apps, selectedAppId],
   )
+
+  useLayoutEffect(() => {
+    onActiveWorkspaceChange?.(selectedApp?.workspace_id || null)
+    return () => onActiveWorkspaceChange?.(null)
+  }, [selectedApp?.workspace_id, onActiveWorkspaceChange])
+
+  useEffect(() => {
+    if (appsError.includes('仅允许环境目录管理')) onDirectoryRecovery?.()
+  }, [appsError, onDirectoryRecovery])
+
+  const selectedGroup = groups.find((group) =>
+    group.environment === selectedApp?.environment && group.tenantId === selectedApp.tenant_id)
+  const instances = (selectedApp?.entry === 'operator' ? selectedGroup?.operators : selectedGroup?.consumers) ?? []
+  const instanceSwitchLabel = `切换历史受管实例（共 ${instances.length} 个）`
+  const query = filterText.trim().toLowerCase()
+  const visibleGroups = query ? groups.filter((group) =>
+    [group.environmentName, group.environment, group.tenantName, group.tenantId,
+      ...group.operators.flatMap((app) => [app.agent_name, app.app_id]),
+      ...group.consumers.flatMap((app) => [app.agent_name, app.app_id]),
+    ].some((field) => field?.toLowerCase().includes(query))) : groups
 
   const handleAppUpdated = useCallback((patch: Partial<StudioAppItem> & { app_id: string }) => {
     setApps((prev) => {
@@ -437,6 +464,27 @@ export default function AgentStudio({
         </p>
       )}
 
+      {unmatchedAppId && (
+        <div
+          role="alert"
+          className="aiops-glass-card flex flex-wrap items-center justify-between gap-2 rounded-xl border-state-warning-active/40 bg-components-badge-bg-orange-soft/85 px-4 py-3 system-sm-medium text-text-warning"
+        >
+          <span>
+            请求的智能体实例（{unmatchedAppId}）不在当前受管目录中（可能为未登记或已清理的历史副本），以下为你展示默认受管目录。
+          </span>
+          <Button
+            variant="ghost"
+            size="small"
+            onClick={() => {
+              setUnmatchedAppId('')
+              onClearTarget?.()
+            }}
+          >
+            清除提示
+          </Button>
+        </div>
+      )}
+
       <div className="grid gap-5 lg:grid-cols-[340px_minmax(0,1fr)] lg:items-start">
         <LiquidGlassSurface
           as="aside"
@@ -461,42 +509,44 @@ export default function AgentStudio({
             <p role="status" className="py-6 text-center system-sm-regular text-text-tertiary">
               正在读取受管智能体…
             </p>
-          ) : !groups.length ? (
+          ) : !visibleGroups.length ? (
             <p className="py-6 text-center system-sm-regular text-text-tertiary">
               {apps.length ? '没有匹配的租户或智能体' : '当前登录环境暂无获授权的受管智能体'}
             </p>
           ) : (
             <div className="flex flex-col gap-3">
-              {groups.map((group) => (
-                <div
-                  key={group.key}
-                  className="aiops-glass-card flex flex-col gap-2.5 rounded-xl p-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <div className="min-w-0">
-                      <div className="truncate system-sm-semibold text-text-primary">
-                        {group.tenantName}
+              {visibleGroups.map((group) => {
+                const opApp = group.operators.find((item) => item.app_id === selectedAppId) ?? group.operators[0]
+                const conApp = group.consumers.find((item) => item.app_id === selectedAppId) ?? group.consumers[0]
+                return (
+                  <div
+                    key={group.key}
+                    className="aiops-glass-card flex flex-col gap-2.5 rounded-xl p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <div className="truncate system-sm-semibold text-text-primary">
+                          {group.tenantName}
+                        </div>
+                        <div className="font-mono text-[11px] text-text-tertiary">
+                          租户 {group.tenantId}
+                        </div>
                       </div>
-                      <div className="font-mono text-[11px] text-text-tertiary">
-                        租户 {group.tenantId}
-                      </div>
+                      <span
+                        data-aiops-env-badge="true"
+                        className={
+                          group.remoteManaged
+                            ? 'inline-flex items-center rounded-full border border-state-warning-active/40 bg-components-badge-bg-orange-soft px-2 py-0.5 text-[11px] font-medium text-text-warning'
+                            : 'inline-flex items-center rounded-full border border-divider-subtle bg-background-section-burn px-2 py-0.5 text-[11px] font-medium text-text-secondary'
+                        }
+                      >
+                        {group.remoteManaged ? `远端 · ${group.environmentName}` : group.environmentName}
+                      </span>
                     </div>
-                    <span
-                      data-aiops-env-badge="true"
-                      className={
-                        group.remoteManaged
-                          ? 'inline-flex items-center rounded-full border border-state-warning-active/40 bg-components-badge-bg-orange-soft px-2 py-0.5 text-[11px] font-medium text-text-warning'
-                          : 'inline-flex items-center rounded-full border border-divider-subtle bg-background-section-burn px-2 py-0.5 text-[11px] font-medium text-text-secondary'
-                      }
-                    >
-                      {group.remoteManaged ? `远端 · ${group.environmentName}` : group.environmentName}
-                    </span>
-                  </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <div className="flex flex-col gap-2">
-                      {group.operators.length > 0 ? (
-                        group.operators.map((opApp) => (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="flex flex-col gap-2">
+                        {opApp ? (
                           <AppEntryCard
                             key={opApp.app_id}
                             app={opApp}
@@ -507,33 +557,31 @@ export default function AgentStudio({
                               setSelectedAppId(opApp.app_id)
                             }}
                           />
-                        ))
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedAppId('')
-                            setSelectedNativeInit({
-                              environment: group.environment,
-                              tenantId: group.tenantId,
-                            })
-                          }}
-                          className={`flex h-full cursor-pointer flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
-                            selectedNativeInit?.environment === group.environment &&
-                            selectedNativeInit?.tenantId === group.tenantId
-                              ? 'border-state-accent-solid bg-state-accent-hover/70'
-                              : 'border-dashed border-divider-deep bg-components-panel-bg/60 hover:border-state-accent-solid/60'
-                          }`}
-                        >
-                          <span className="system-xs-semibold text-text-primary">管家端</span>
-                          <span className="text-[11px] text-text-tertiary">点击原生初始化</span>
-                        </button>
-                      )}
-                    </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedAppId('')
+                              setSelectedNativeInit({
+                                environment: group.environment,
+                                tenantId: group.tenantId,
+                              })
+                            }}
+                            className={`flex h-full cursor-pointer flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                              selectedNativeInit?.environment === group.environment &&
+                              selectedNativeInit?.tenantId === group.tenantId
+                                ? 'border-state-accent-solid bg-state-accent-hover/70'
+                                : 'border-dashed border-divider-deep bg-components-panel-bg/60 hover:border-state-accent-solid/60'
+                            }`}
+                          >
+                            <span className="system-xs-semibold text-text-primary">管家端</span>
+                            <span className="text-[11px] text-text-tertiary">点击原生初始化</span>
+                          </button>
+                        )}
+                      </div>
 
-                    <div className="flex flex-col gap-2">
-                      {group.consumers.length > 0 ? (
-                        group.consumers.map((conApp) => (
+                      <div className="flex flex-col gap-2">
+                        {conApp ? (
                           <AppEntryCard
                             key={conApp.app_id}
                             app={conApp}
@@ -544,22 +592,36 @@ export default function AgentStudio({
                               setSelectedAppId(conApp.app_id)
                             }}
                           />
-                        ))
-                      ) : (
-                        <div className="flex h-full flex-col items-start justify-center gap-1 rounded-xl border border-dashed border-divider-regular bg-background-section-burn/50 p-2.5 text-left">
-                          <span className="system-xs-semibold text-text-tertiary">客户端客服</span>
-                          <span className="text-[11px] text-text-quaternary">尚未开通</span>
-                        </div>
-                      )}
+                        ) : (
+                          <div className="flex h-full flex-col items-start justify-center gap-1 rounded-xl border border-dashed border-divider-regular bg-background-section-burn/50 p-2.5 text-left">
+                            <span className="system-xs-semibold text-text-tertiary">客户端客服</span>
+                            <span className="text-[11px] text-text-quaternary">尚未开通</span>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </LiquidGlassSurface>
 
         <div className="min-w-0">
+          {instances.length > 1 && (
+            <div className="mb-2 flex justify-end">
+              <Select value={selectedAppId} onValueChange={setSelectedAppId}>
+                <SelectTrigger size="small" aria-label={instanceSwitchLabel}>{instanceSwitchLabel}</SelectTrigger>
+                <SelectContent className="left-auto right-0 max-w-[min(24rem,85vw)]">
+                  {instances.map((item) => (
+                    <SelectItem key={item.app_id} value={item.app_id}>
+                      {item.agent_name} · {item.app_id}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
           {selectedNativeInit ? (
             <OperatorStudioWorkspace
               key={`native:${selectedNativeInit.environment}:${selectedNativeInit.tenantId}`}
@@ -1552,6 +1614,17 @@ function ConsumerStudioWorkspace({
   const [versionBusy, setVersionBusy] = useState(false)
   const [versionMessage, setVersionMessage] = useState('')
 
+  const [canvasError, setCanvasError] = useState('')
+  async function openWorkflowCanvas() {
+    setCanvasError('')
+    try {
+      if (app.workspace_id) await manage('workspace', { workspace_id: app.workspace_id })
+      window.location.assign('/app/' + encodeURIComponent(app.app_id) + '/workflow')
+    } catch (error) {
+      setCanvasError(error instanceof Error ? error.message : '切换画布工作区失败')
+    }
+  }
+
   // Consumer draft preview state (trial / trial-result / trial-cancel)
   const [question, setQuestion] = useState('')
   const [orderNo, setOrderNo] = useState('')
@@ -1765,13 +1838,15 @@ function ConsumerStudioWorkspace({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <a
-              href={`/app/${encodeURIComponent(app.app_id)}/workflow`}
+            <button
+              type="button"
+              onClick={openWorkflowCanvas}
               className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-full border border-divider-accent bg-state-accent-hover px-3 text-[12px] font-medium text-text-accent transition-opacity hover:opacity-90"
             >
               <span aria-hidden="true" className="i-ri-flow-chart size-3.5" />
               打开工作流画布
-            </a>
+            </button>
+            {canvasError && <span role="alert" className="system-xs-medium text-text-destructive">{canvasError}</span>}
             <VersionActionsMenu
               appId={app.app_id}
               revision={routeRevision}

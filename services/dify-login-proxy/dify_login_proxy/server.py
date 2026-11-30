@@ -92,10 +92,19 @@ def safe_redirect_path(raw: Any) -> str:
         return "/"
     if not text.startswith("/") or text.startswith("//"):
         return "/"
-    # 反斜杠与 CR/LF：前者被部分浏览器当分隔符，后者是响应头注入的形状。
-    if "\\" in text or "\r" in text or "\n" in text:
+    # 反斜杠与全部 ASCII 控制字符（含 \t / \r / \n / NUL / DEL）：
+    # WHATWG URL 标准会在解析前剥离 \t/\r/\n，使 `/\t/evil.com` 变成协议相对外跳。
+    if "\\" in text or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
         return "/"
     return text
+
+
+DEFAULT_CONSOLE_LANDING = "/aiops/studio"
+
+
+def login_redirect_path(raw: Any) -> str:
+    path = safe_redirect_path(raw)
+    return DEFAULT_CONSOLE_LANDING if path in {"/", "/apps", "/apps/"} else path
 
 
 def assert_public_origin_is_https(origin: str) -> str:
@@ -437,7 +446,7 @@ class LoginProxyHandler(BaseHTTPRequestHandler):
         for cookie in session.cookies(secure=True):
             self.send_header("Set-Cookie", cookie)
         body = json.dumps(
-            {"ok": True, "redirect": safe_redirect_path(payload.get("redirect"))},
+            {"ok": True, "redirect": login_redirect_path(payload.get("redirect"))},
             ensure_ascii=False,
         ).encode("utf-8")
         self.send_header("Content-Length", str(len(body)))
