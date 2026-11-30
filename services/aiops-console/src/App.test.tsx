@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 
@@ -1145,10 +1145,27 @@ describe('AI-Ops Standalone Console', () => {
     expect(assign).not.toHaveBeenCalled()
   })
 
-  it('renders platform tenant-admin troubleshooting view and friendly upgrade message in operator run logs (ADR-0390)', async () => {
+  it.each(['tenant_admin', 'self'] as const)('shows operator run logs for %s scope (ADR-0390)', async (scope) => {
     window.history.pushState(null, '', '/aiops/studio')
     const remoteAppId = 'native-operator-jiejia-1990990768688599040'
     const sampleRunId = `run_${'A'.repeat(43)}`
+    const platform = scope === 'tenant_admin'
+    const run = {
+      run_id: sampleRunId,
+      qa_id: 'qa_1',
+      created_at: platform ? '2026-11-27T03:13:34.034832+00:00' : '2026-11-27T03:13:34Z',
+      state: 'succeeded',
+      elapsed_ms: 1200,
+      elapsed_source: 'trace',
+      result_expired: false,
+      trace: [],
+      source: 'native',
+      agent_version: 'v2',
+      gateway_version: '1.47.0',
+      node_build: 'native',
+      question: '捷佳订单为什么扣费异常',
+      order_no: 'ORD-JJ-99',
+    }
     let failWithUpgrade = false
 
     vi.stubGlobal(
@@ -1160,7 +1177,7 @@ describe('AI-Ops Standalone Console', () => {
         }
         if (body.action === 'studio-apps') {
           return Response.json({
-            platform_account: true,
+            platform_account: platform,
             apps: [
               {
                 app_id: remoteAppId,
@@ -1207,6 +1224,7 @@ describe('AI-Ops Standalone Console', () => {
             readiness_reason: '当前智能体运行于独立客户节点',
           })
         }
+        if (body.action === 'run-log' && body.run_id === sampleRunId) return Response.json(run)
         if (body.action === 'run-logs') {
           if (failWithUpgrade) {
             return Response.json(
@@ -1215,27 +1233,10 @@ describe('AI-Ops Standalone Console', () => {
             )
           }
           return Response.json({
-            scope_mode: 'tenant_admin',
+            scope_mode: scope,
             page: 1,
             has_more: false,
-            items: [
-              {
-                run_id: sampleRunId,
-                qa_id: 'qa_1',
-                created_at: '2026-11-30T05:00:00Z',
-                state: 'succeeded',
-                elapsed_ms: 1200,
-                elapsed_source: 'trace',
-                result_expired: false,
-                trace: [],
-                source: 'native',
-                agent_version: 'v2',
-                gateway_version: '1.47.0',
-                node_build: 'native',
-                question: '捷佳订单为什么扣费异常',
-                order_no: 'ORD-JJ-99',
-              },
-            ],
+            items: [run],
           })
         }
         return Response.json({ ok: true })
@@ -1244,9 +1245,36 @@ describe('AI-Ops Standalone Console', () => {
 
     render(<App />)
     fireEvent.click(await screen.findByText('运行日志与步骤追踪'))
-    await screen.findByText('管家运行日志')
-    expect(document.body.textContent).toContain('平台排障视图：只读展示当前授权租户在此智能体下的脱敏运行轨迹')
-    expect(document.body.textContent).toContain('捷佳订单为什么扣费异常')
+    const logs = within(await screen.findByRole('region', { name: '管家运行日志' }))
+    const viewRun = await logs.findByRole('button', { name: '查看运行' })
+    const attribution = '捷佳四轮国内充电 · 捷佳（1990990768688599040）'
+    const badge = `归属租户：${attribution}`
+    const cells = within(logs.getByRole('row', { name: /捷佳订单为什么扣费异常/ }))
+    expect(cells.getByRole('cell', { name: '2026-11-27 03:13:34' }).title).toBe(run.created_at)
+    if (platform) {
+      expect(logs.getByText(badge)).toBeTruthy()
+      expect(logs.getByText(/平台排障视图：仅只读展示 捷佳（1990990768688599040） 在此智能体下/)).toBeTruthy()
+      expect(logs.getByRole('columnheader', { name: '所属租户' })).toBeTruthy()
+      expect(cells.getByRole('cell', { name: '捷佳 1990990768688599040' })).toBeTruthy()
+    } else {
+      expect(logs.getByText('仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段。')).toBeTruthy()
+      expect(logs.queryByText(/^归属租户：/)).toBeNull()
+      expect(logs.queryByRole('columnheader', { name: '所属租户' })).toBeNull()
+      expect(cells.queryByText('1990990768688599040')).toBeNull()
+    }
+
+    fireEvent.click(viewRun)
+    await logs.findByRole('heading', { name: '运行详情' })
+    expect(logs.getByText(`开始时间（UTC）：${run.created_at}`)).toBeTruthy()
+    if (!platform) {
+      expect(logs.queryByText(/^归属租户：/)).toBeNull()
+      expect(logs.queryByText(/^所属租户：/)).toBeNull()
+      return
+    }
+    expect(logs.getAllByText(badge)).toHaveLength(2)
+    expect(logs.getByText(`所属租户：${attribution}`)).toBeTruthy()
+    fireEvent.click(logs.getByRole('button', { name: '返回列表' }))
+    await logs.findByRole('button', { name: '查看运行' })
 
     failWithUpgrade = true
     fireEvent.click(screen.getByRole('button', { name: '刷新日志' }))

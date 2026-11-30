@@ -229,6 +229,9 @@ const stateLabel = (run: OperatorRunRecord) =>
 const brief = (text: string | null | undefined, limit = 24) =>
   text ? (text.length > limit ? `${text.slice(0, limit)}…` : text) : '—'
 
+const formatCompactUtc = (iso?: string | null) =>
+  iso?.replace(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)$/, '$1 $2') || '—'
+
 const stamp = (name: string, value: string | null | undefined) =>
   value ? (
     <p>
@@ -241,11 +244,17 @@ export function OperatorRunLogs({
   embedded = false,
   toolTitles,
   platformView = false,
+  tenantId,
+  tenantName,
+  environmentName,
 }: {
   appId: string
   embedded?: boolean
   toolTitles?: Record<string, string>
   platformView?: boolean
+  tenantId?: string | null
+  tenantName?: string | null
+  environmentName?: string | null
 }) {
   const [query, setQuery] = useState({ page: 1, run: '', refresh: 0 })
   const [result, setResult] = useState<{
@@ -313,6 +322,23 @@ export function OperatorRunLogs({
     result?.scope_mode === 'tenant_admin' ||
     resolvedScopeMode === 'tenant_admin' ||
     (resolvedScopeMode === null && platformView)
+  const normalizedTenantName = tenantName?.trim() || ''
+  const normalizedTenantId = tenantId?.trim() || ''
+  const normalizedEnv = environmentName?.trim() || ''
+  const distinctTenantId = normalizedTenantName && normalizedTenantId && normalizedTenantName !== normalizedTenantId
+  const tenantDisplay = distinctTenantId
+    ? `${normalizedTenantName}（${normalizedTenantId}）`
+    : normalizedTenantName || normalizedTenantId
+  const showTenantAttribution = Boolean(isTenantAdminView && tenantDisplay)
+  const attribution = normalizedEnv ? `${normalizedEnv} · ${tenantDisplay}` : tenantDisplay
+  const tenantBadge = showTenantAttribution && (
+    <span
+      data-aiops-run-logs-tenant-badge="true"
+      className="aiops-glass-pill inline-flex items-center rounded-full px-2.5 py-0.5 system-xs-medium text-text-accent"
+    >
+      归属租户：{attribution}
+    </span>
+  )
 
   return (
     <section
@@ -333,10 +359,13 @@ export function OperatorRunLogs({
             <span className="i-ri-terminal-box-line size-4" />
           </span>
           <div>
-            <h2 className="system-lg-semibold text-text-primary">管家运行日志</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="system-lg-semibold text-text-primary">管家运行日志</h2>
+              {tenantBadge}
+            </div>
             <p className="mt-0.5 system-xs-regular text-text-secondary">
               {isTenantAdminView
-                ? '平台排障视图：只读展示当前授权租户在此智能体下的脱敏运行轨迹（不含模型答复原文与业务证据明文）。耗时截至最后已采集阶段。'
+                ? `平台排障视图：${tenantDisplay ? `仅只读展示 ${tenantDisplay} ` : '只读展示当前授权租户'}在此智能体下的脱敏运行轨迹（不含模型答复原文与业务证据明文）。耗时截至最后已采集阶段。`
                 : '仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段。'}
             </p>
           </div>
@@ -388,32 +417,39 @@ export function OperatorRunLogs({
               <table className="w-full text-left text-sm">
                 <thead className="border-b border-divider-subtle bg-background-section-burn/55 text-xs font-medium text-text-tertiary">
                   <tr>
-                    <th className="px-4 py-3">开始时间（UTC）</th>
-                    <th className="px-4 py-3">问题</th>
-                    <th className="px-4 py-3">订单号</th>
-                    <th className="px-4 py-3">状态</th>
-                    <th className="px-4 py-3">耗时</th>
-                    <th className="px-4 py-3 text-right">详情</th>
+                    {showTenantAttribution && <th className="px-3 py-2.5 whitespace-nowrap">所属租户</th>}
+                    <th className="px-3 py-2.5">开始时间（UTC）</th>
+                    <th className="px-3 py-2.5">问题</th>
+                    <th className="px-3 py-2.5">订单号</th>
+                    <th className="px-3 py-2.5">状态</th>
+                    <th className="px-3 py-2.5">耗时</th>
+                    <th className="px-3 py-2.5 text-right">详情</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-divider-subtle/70">
                   {result.items.map((run) => (
                     <tr key={run.run_id} className="transition-colors hover:bg-state-base-hover/60">
-                      <td className="px-4 py-3 font-mono text-xs whitespace-nowrap text-text-secondary tabular-nums">
-                        {run.created_at}
+                      {showTenantAttribution && (
+                        <td className="px-3 py-2.5">
+                          <div className="text-xs font-medium text-text-primary">{normalizedTenantName || normalizedTenantId}</div>
+                          {distinctTenantId && <div className="font-mono text-[11px] text-text-tertiary">{normalizedTenantId}</div>}
+                        </td>
+                      )}
+                      <td title={run.created_at} className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-text-secondary tabular-nums">
+                        {formatCompactUtc(run.created_at)}
                       </td>
                       <td
-                        className="max-w-xs truncate px-4 py-3 text-text-primary"
+                        className="w-[220px] max-w-[220px] truncate px-3 py-2.5 text-text-primary"
                         title={run.question || ''}
                       >
-                        {brief(run.question)}
+                        <span className="block truncate [contain:inline-size]">{brief(run.question, 22)}</span>
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
+                      <td className="px-3 py-2.5 whitespace-nowrap">
                         <span className="inline-flex rounded-md bg-background-section-burn/75 px-2 py-0.5 font-mono text-xs text-text-secondary">
                           {run.order_no || '未绑定'}
                         </span>
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
+                      <td className="px-3 py-2.5 whitespace-nowrap">
                         <span
                           className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
                             run.state === 'succeeded'
@@ -427,10 +463,10 @@ export function OperatorRunLogs({
                           {run.result_expired && '（结果已过期）'}
                         </span>
                       </td>
-                      <td className="px-4 py-3 font-mono text-xs whitespace-nowrap text-text-tertiary tabular-nums">
+                      <td className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-text-tertiary tabular-nums">
                         {elapsed(run.elapsed_ms)}
                       </td>
-                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
                         <Button
                           variant="secondary"
                           size="small"
@@ -447,7 +483,7 @@ export function OperatorRunLogs({
             </div>
             {!result.items.length && (
               <p className="px-4 py-8 text-center system-sm-regular text-text-tertiary">
-                {isTenantAdminView ? '当前租户在此智能体下暂无运行记录。' : '当前没有可见运行记录'}
+                {isTenantAdminView ? `${tenantDisplay || '当前租户'}在此智能体下暂无运行记录。` : '当前没有可见运行记录'}
               </p>
             )}
           </LiquidGlassSurface>
@@ -488,13 +524,15 @@ export function OperatorRunLogs({
               className="flex flex-col gap-4 rounded-2xl p-5 sm:p-6"
             >
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-divider-subtle pb-3">
-                <h3 className="text-base font-semibold text-text-primary">运行详情</h3>
+                <h3 className="me-auto text-base font-semibold text-text-primary">运行详情</h3>
                 <span className="aiops-glass-pill rounded-full px-2.5 py-0.5 font-mono text-[11px] text-text-secondary">
                   {run.run_id}
                 </span>
+                {tenantBadge}
               </div>
 
               <div className="aiops-glass-card space-y-1.5 rounded-xl p-4 text-sm">
+                {showTenantAttribution && <p className="system-xs-medium text-text-accent">所属租户：{attribution}</p>}
                 <p className="font-medium text-text-primary">问题：{run.question || '未关联'}</p>
                 <p className="system-xs-regular text-text-secondary">
                   QA 引用：{run.qa_id || '未关联'} · 订单号：{run.order_no || '未绑定'} ·{' '}

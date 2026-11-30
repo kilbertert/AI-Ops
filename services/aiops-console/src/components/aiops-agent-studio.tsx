@@ -1363,6 +1363,9 @@ function OperatorStudioWorkspace({
           embedded
           toolTitles={toolTitleMap}
           platformView={platformView}
+          tenantId={studio.tenant_id || app?.tenant_id}
+          tenantName={studio.tenant_name || app?.tenant_name}
+          environmentName={studio.environment_name || app?.environment_name || studio.environment || app?.environment}
         />
       ) : (
         <div className="grid gap-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] xl:items-start">
