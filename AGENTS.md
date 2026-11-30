@@ -50,8 +50,8 @@
 
 - 全仓按 `{L0, S1a, S1b, S2, P1, V1}` 正交代码主权域与串行热点（`serial_paths`）划分，唯一机器真源在 [`.fleet-kit.json`](.fleet-kit.json) 并由 `fleet-kit@v1` 自动校验零孤儿与零重叠；**分类与调度对用户保持无感**——严禁要求用户手动跑 `fleet-domain-topology`、指定域代号或输入 `/swarm`。
 - 接到任何编码/修复/重构需求后，智能体定位候选目标文件并**静默执行** `fleet-domain-topology --classify --paths "<csv>" --json` 自动分流：
-  - **单域常规需求**（`dispatch_mode=single-session` 且不改下游 `L0` 契约）：**1 个会话 + 1 个 `dev-worktree` 直接闭环**（同分支交付源码与 `tests/<职责>/` 单测）；触及 Gateway 对外行为或高风险边界时，合并前静默派上下文隔离的 **V1 子智能体**跑黑盒验证。
-  - **跨端大特性 / 触及 `L0` 下游契约 / 季度重构**（`dispatch_mode=four-wave`）：按需加载[正交五域派单手册](docs/agents/domain-dispatch-playbook.md)，自动在后台用 `hey-my-buddy`（独立 `worktree`）与原生子智能体执行 `L0 契约先行 → S1a/S1b/S2 写集隔离并行（--enforce）→ V1 独立黑盒挑刺 → P1 串行收口定版`（用户显式输入 `/swarm` 时复用 Swarm 面板，未输入时静默自治）；日常功能分支严禁修改 `VERSION` 与 `RELEASE-NOTES.md`。
+  - **单域常规需求**（`dispatch_mode=single-session` 且 `kernel_contract_advisory=false`，或仅改 `L0` 内部实现不破下游契约）：**1 个会话 + 1 个 `dev-worktree` 直接闭环**（同分支交付源码与 `tests/<职责>/` 单测）；触及 Gateway 对外行为或高风险边界时，合并前静默派上下文隔离的 **V1 子智能体**跑黑盒验证。
+  - **跨端大特性 / 触及 `L0` 下游契约 / 季度重构**（`dispatch_mode=four-wave`，或 `kernel_contract_advisory=true` 且确认改变下游契约）：按需加载[正交五域派单手册](docs/agents/domain-dispatch-playbook.md)，自动在后台用 `hey-my-buddy`（独立 `worktree`）与原生子智能体执行 `L0 契约先行 → S1a/S1b/S2 写集隔离并行（--enforce）→ V1 独立黑盒挑刺 → P1 串行收口定版`（用户显式输入 `/swarm` 时复用 Swarm 面板，未输入时静默自治）；日常功能分支严禁修改 `VERSION` 与 `RELEASE-NOTES.md`。
 
 ## 验证与交付
 
