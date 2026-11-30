@@ -251,6 +251,7 @@ export default function AgentStudio({
   } | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmDialogState>(null)
   const [unmatchedAppId, setUnmatchedAppId] = useState('')
+  const [isPlatformAccount, setIsPlatformAccount] = useState(false)
 
   const pickInitialSelection = useCallback(
     (list: StudioAppItem[], target?: StudioTarget | null, currentId?: string) => {
@@ -321,7 +322,9 @@ export default function AgentStudio({
       setAppsError('')
       try {
         const res = (await manage('studio-apps', {})) as { apps?: StudioAppItem[]; platform_account?: boolean }
-        onPlatformDetected?.(res.platform_account === true)
+        const platform = res.platform_account === true
+        setIsPlatformAccount(platform)
+        onPlatformDetected?.(platform)
         const list = Array.isArray(res.apps) ? res.apps : []
         setApps(list)
         pickInitialSelection(list, target, keepCurrent ? selectedAppId : undefined)
@@ -655,6 +658,7 @@ export default function AgentStudio({
               key={`native:${selectedNativeInit.environment}:${selectedNativeInit.tenantId}`}
               initEnvironment={selectedNativeInit.environment}
               initTenantId={selectedNativeInit.tenantId}
+              platformView={isPlatformAccount}
               onRequestConfirm={setConfirmState}
               onAppUpdated={(patch) => {
                 handleAppUpdated(patch)
@@ -665,6 +669,7 @@ export default function AgentStudio({
             <OperatorStudioWorkspace
               key={selectedApp.app_id}
               app={selectedApp}
+              platformView={isPlatformAccount}
               onRequestConfirm={setConfirmState}
               onAppUpdated={handleAppUpdated}
             />
@@ -925,12 +930,14 @@ function OperatorStudioWorkspace({
   app,
   initEnvironment,
   initTenantId,
+  platformView = false,
   onRequestConfirm,
   onAppUpdated,
 }: {
   app?: StudioAppItem
   initEnvironment?: string
   initTenantId?: string
+  platformView?: boolean
   onRequestConfirm: (state: ConfirmDialogState) => void
   onAppUpdated: (patch: Partial<StudioAppItem> & { app_id: string }) => void
 }) {
@@ -1355,7 +1362,12 @@ function OperatorStudioWorkspace({
       </LiquidGlassSurface>
 
       {subTab === 'logs' ? (
-        <OperatorRunLogs appId={studio.app_id} embedded toolTitles={toolTitleMap} />
+        <OperatorRunLogs
+          appId={studio.app_id}
+          embedded
+          toolTitles={toolTitleMap}
+          platformView={platformView}
+        />
       ) : (
         <div className="grid gap-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] xl:items-start">
           <div className="flex flex-col gap-4">
