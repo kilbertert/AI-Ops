@@ -1,17 +1,20 @@
 """周期可用报告：在已授权资产集合上核算枪秒、订单和未恢复事件。"""
 
 from collections import Counter, defaultdict
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 
+from aiops_diagnostics.common.redaction import sanitize_data
 from aiops_diagnostics.common.scalar_rules import as_integer, format_stored_time
+from aiops_diagnostics.data.periodic_availability_source import TEXT_CHARS
 from aiops_diagnostics.operator.device_offline import instant, merged
+from aiops_diagnostics.operator.periodic_availability_evidence import _sanitize_payload_text
 
 RULE_VERSION = "periodic-availability-v1"
 _BUSINESS_STOPS = (
     "余额不足",
     "用户手动停止",
     "用户主动停止",
-    "APP 远程停止",
+    "APP远程停止",
     "充满自停",
     "充满自动停止",
     "正常停止",
@@ -68,7 +71,45 @@ def _rates(guns, seconds, unavailable, orders, abnormal):
     }
 
 
-def _site(site_id, inputs, start, end):
+_DIMS = ("firmware_version", "protocol", "device_type_name", "pile_brand")
+_MODEL = ("device_type_name", "pile_brand", "pile_type", "child_device_num")
+_SAMPLE = (
+    "order_no",
+    "site_id",
+    "device_id",
+    "child_device_id",
+    "status",
+    "created_time",
+    "stopped_reason_code",
+    "stopped_reason_content",
+    "error_info",
+)
+
+
+def _sample_key(row):
+    reason = str(row.get("stopped_reason_content") or "").strip()
+    return (reason not in ("", "未知", "其他", "异常", "未知原因"), str(row.get("order_no")))
+
+
+def _sample(row):
+    preserve = tuple(
+        str(row[k])
+        for k in ("order_no", "site_id", "device_id", "child_device_id")
+        if row.get(k) not in (None, "")
+    )
+    result = {}
+    for key in _SAMPLE:
+        value = row.get(key)
+        if isinstance(value, datetime):
+            value = format_stored_time(value)
+        if key in ("error_info", "stopped_reason_content") and isinstance(value, str):
+            value = _sanitize_payload_text(value, preserve=preserve, json_payload=False)
+        result[key] = value
+    clean = sanitize_data(result, preserve=preserve, max_string_length=TEXT_CHARS)
+    return {k: v[:TEXT_CHARS] if isinstance(v, str) else v for k, v in clean.items()}
+
+
+def _site(site_id, inputs, start, end, historical_cutoff):
     assets, orders, faults, offline = inputs
     name = next((r["site_name"] for rows in inputs for r in rows if r.get("site_name")), None)
     guns = defaultdict(set)
@@ -82,21 +123,34 @@ def _site(site_id, inputs, start, end):
     order_types = Counter()
     breakdown = Counter({"2": 0, "3": 0, "5": 0})
     stripped = 0
+    samples = []
+    by_device = Counter()
     for row in orders:
+        if row.get("created_time") and not start <= instant(row["created_time"], UTC) < end:
+            continue
         n = int(row.get("order_count", 1))
         order_types[_ORDER_TYPE.get(as_integer(row.get("type")), "unknown")] += n
         status = as_integer(row.get("status"))
         if status in (2, 3, 5):
             breakdown[str(status)] += n
+            reason = "".join((row.get("stopped_reason_content") or "").split())
             if as_integer(row.get("balance_insufficient_stop")) == 1 or any(
-                stop in (row.get("stopped_reason_content") or "") for stop in _BUSINESS_STOPS
+                stop in reason for stop in _BUSINESS_STOPS
             ):
                 stripped += n
+            else:
+                by_device[str(row.get("device_id") or "")] += n
+                samples.append(row)
 
     intervals = defaultdict(list)
     open_devices = {}
     open_faults = []
     triggers = []
+    offline_starts = []
+    stats = defaultdict(Counter)
+    gun_triggers = defaultdict(Counter)
+    codes = defaultdict(Counter)
+    device_codes = {}
     for is_fault, rows in ((True, faults), (False, offline)):
         for row in rows:
             device = str(row["device_id"])
@@ -104,9 +158,26 @@ def _site(site_id, inputs, start, end):
             recovered = instant(row["recover_time"], UTC)
             if began is None:
                 raise ValueError("缺少故障或离线起始时间")
-            if began > end or (recovered is not None and recovered <= start):
+            if (began >= end if historical_cutoff else began > end) or (
+                recovered is not None and recovered <= start
+            ):
                 continue
             low, high = max(start, began), min(end, recovered or end)
+            closed = recovered is not None and recovered <= end
+            if began < end:
+                st = stats[device]
+                st["fault" if is_fault else "offline"] += 1
+                st["open_fault" if is_fault else "open_offline"] += int(not closed)
+                if row.get("device_code") or device not in device_codes:
+                    device_codes[device] = row.get("device_code")
+                if is_fault and began >= start:
+                    st["fault_triggers"] += 1
+                    if row.get("child_device_id") is not None:
+                        gun_triggers[device][str(row["child_device_id"])] += 1
+                    if row.get("error_code"):
+                        codes[device][str(row["error_code"])] += 1
+                if not is_fault and closed:
+                    st["reconnect"] += 1
             if low < high:
                 child = str(row.get("child_device_id"))
                 affected = ({child} & guns[device]) if is_fault else guns[device]
@@ -115,20 +186,75 @@ def _site(site_id, inputs, start, end):
             if is_fault:
                 if start <= began < end:
                     triggers.append((row, began, recovered is not None and recovered <= end))
-                if recovered is None:
+                if recovered is None or (historical_cutoff and not closed):
                     open_faults.append(
                         {
                             **{k: row.get(k) for k in _FAULT_FIELDS},
                             "fault_time": format_stored_time(began),
                         }
                     )
-            elif recovered is None:
-                # 同桩多条未闭合记录共享截止时刻，累计失联从最早起点计算。
-                if device not in open_devices or began < open_devices[device][0]:
-                    open_devices[device] = (began, row.get("device_code"))
+            else:
+                if start <= began < end:
+                    offline_starts.append(
+                        {
+                            "device_id": device,
+                            "device_code": row.get("device_code"),
+                            "site_id": site_id,
+                            "spec": row.get("spec"),
+                            "protocol": row.get("protocol"),
+                            "offline_time": format_stored_time(began),
+                            "recover_time": format_stored_time(recovered) if recovered is not None else None,
+                            "all_recovered": closed,
+                        }
+                    )
+                if (recovered is None or (historical_cutoff and not closed)) and (
+                    device not in open_devices or began < open_devices[device][0]
+                ):
+                    # 同桩多条未闭合记录共享截止时刻，累计失联从最早起点计算。
+                    open_devices[device] = (began, row)
     unavailable = sum((b - a).total_seconds() for spans in intervals.values() for a, b in merged(spans))
     raw = sum(breakdown.values())
+    devices = {str(r["device_id"]): r for r in assets}
+    models = Counter(tuple(r.get(k) for k in _MODEL) for r in devices.values())
+    candidates = []
+    for dev, st in stats.items():
+        jitter = max(gun_triggers[dev].values(), default=0) >= 3
+        reconnect = st["reconnect"] >= 3
+        if st["open_fault"] or st["open_offline"] or not (jitter or reconnect):
+            continue
+        ft = st["fault_triggers"]
+        candidates.append(
+            dict(
+                device_id=dev,
+                device_code=device_codes[dev],
+                site_id=site_id,
+                site_name=name,
+                risk_pattern="both"
+                if jitter and reconnect
+                else "high_frequency_self_healing_jitter"
+                if jitter
+                else "frequent_offline_reconnect",
+                fault_trigger_count=ft,
+                offline_reconnect_count=st["reconnect"],
+                trigger_count=ft + st["reconnect"],
+                top_error_codes=[
+                    code for code, _ in sorted(codes[dev].items(), key=lambda x: (-x[1], x[0]))[:5]
+                ],
+            )
+        )
     return {
+        "_candidates": candidates,
+        "_stats": stats,
+        "_devices": devices,
+        "_samples": sorted(samples, key=_sample_key)[:30],
+        "abnormal_orders_by_device": dict(by_device),
+        "total_operational_devices": len(devices),
+        "device_models": [
+            dict(zip(_MODEL, key, strict=True), device_count=count)
+            for key, count in sorted(models.items(), key=lambda x: (-x[1], str(x[0])))
+        ],
+        "raw_fault_records": sum(st["fault"] for st in stats.values()),
+        "raw_offline_records": sum(st["offline"] for st in stats.values()),
         "site_id": site_id,
         "site_name": name,
         **_rates(
@@ -146,24 +272,34 @@ def _site(site_id, inputs, start, end):
         "orders_by_vehicle_type": dict(order_types),
         "guns_by_vehicle_type": dict(Counter(asset_types.values())),
         "fault_clusters": _clusters(triggers),
+        "offline_events": sorted(offline_starts, key=lambda r: (r["offline_time"], str(r["device_id"]))),
         "unrecovered_hardware_faults": sorted(
             open_faults, key=lambda r: (str(r["device_id"]), r["fault_time"], str(r["error_code"]))
         ),
         "continuously_offline_devices": [
             {
                 "device_id": device,
-                "device_code": code,
+                "device_code": record.get("device_code"),
+                "spec": record.get("spec"),
+                "protocol": record.get("protocol"),
                 "offline_time": format_stored_time(began),
                 "offline_seconds": (end - began).total_seconds(),
             }
-            for device, (began, code) in sorted(open_devices.items())
+            for device, (began, record) in sorted(open_devices.items())
         ],
     }
 
 
-def build_report(*, assets, orders, faults, offline, window_start, window_end, period_type):
+def build_report(
+    *, assets, orders, faults, offline, window_start, window_end, period_type, as_of: datetime | None = None
+):
     """订单由读面按半开窗选取；跨窗故障和离线可计枪秒，但不冒充本期新触发。"""
     start, end = window_start.astimezone(UTC), window_end.astimezone(UTC)
+    requested_end = end
+    if as_of is not None:
+        if start >= as_of.astimezone(UTC):
+            raise ValueError("报告时间窗尚未开始")
+        end = min(end, as_of.astimezone(UTC))
     seconds = (end - start).total_seconds()
     if seconds <= 0:
         raise ValueError("时间窗必须为正")
@@ -171,7 +307,7 @@ def build_report(*, assets, orders, faults, offline, window_start, window_end, p
     for index, rows in enumerate((assets, orders, faults, offline)):
         for row in rows:
             grouped[str(row["site_id"])][index].append(row)
-    sites = [_site(site_id, inputs, start, end) for site_id, inputs in grouped.items()]
+    sites = [_site(site_id, inputs, start, end, as_of is not None) for site_id, inputs in grouped.items()]
     sites.sort(key=lambda s: (-s["effective_abnormal_orders"], s["site_id"]))
     totals = Counter()
     breakdown = Counter({"2": 0, "3": 0, "5": 0})
@@ -185,6 +321,52 @@ def build_report(*, assets, orders, faults, offline, window_start, window_end, p
             totals[k] += site[k]
         breakdown.update(site["noise_funnel"]["status_breakdown"])
     raw = sum(breakdown.values())
+    slices = {dim: defaultdict(Counter) for dim in _DIMS}
+    samples, candidates, devices = [], [], set()
+    for site in sites:
+        samples.extend(site.pop("_samples"))
+        candidates.extend(site.pop("_candidates"))
+        stats = site.pop("_stats")
+        for dev, row in site.pop("_devices").items():
+            devices.add(dev)
+            st = stats[dev]
+            for dim in _DIMS:
+                raw_dim = row.get(dim)
+                if dim == "pile_brand" and not raw_dim:
+                    raw_dim = row.get("brand")
+                bucket = slices[dim][str(raw_dim or "未知")]
+                bucket.update(
+                    total_operational_devices=1,
+                    affected_fault_devices=int(st["fault"] > 0),
+                    affected_offline_devices=int(st["offline"] > 0),
+                    fault_event_count=st["fault"],
+                    unrecovered_fault_count=st["open_fault"],
+                    offline_event_count=st["offline"],
+                    affected_devices=int(bool(st["offline"] or st["fault"])),
+                )
+    stability = {
+        dim: [
+            dict(
+                attribute_value=value,
+                **bucket,
+                fault_device_ratio=round(
+                    bucket["affected_fault_devices"] / bucket["total_operational_devices"], 6
+                ),
+            )
+            for value, bucket in sorted(
+                groups.items(),
+                key=lambda x: (
+                    -x[1]["affected_devices"],
+                    -x[1]["fault_event_count"] - x[1]["offline_event_count"],
+                    x[0],
+                ),
+            )[:20]
+        ]
+        for dim, groups in slices.items()
+    }
+    folded = sum(len(s["fault_clusters"]) for s in sites)
+    raw_offline = sum(s["raw_offline_records"] for s in sites)
+    in_window_offline = sum(len(s["offline_events"]) for s in sites)
     return {
         "phase": "phase1a_deterministic_baseline",
         "ai_diagnosis_status": "pending_phase1b",
@@ -192,7 +374,19 @@ def build_report(*, assets, orders, faults, offline, window_start, window_end, p
         "period_type": period_type,
         "window_seconds": seconds,
         "window_start": format_stored_time(start),
-        "window_end": format_stored_time(end),
+        "window_end": format_stored_time(requested_end),
+        "effective_end": format_stored_time(end),
+        "total_operational_devices": len(devices),
+        "raw_fault_records": sum(s["raw_fault_records"] for s in sites),
+        "raw_offline_records": raw_offline,
+        "folded_fault_clusters": folded,
+        "in_window_offline_events": in_window_offline,
+        "effective_abnormal_events": folded + in_window_offline,
+        "sub_health_candidates": sorted(
+            candidates, key=lambda r: (-r["trigger_count"], r["site_id"], r["device_id"])
+        )[:30],
+        "stability_slices": stability,
+        "abnormal_order_samples": [_sample(r) for r in sorted(samples, key=_sample_key)[:30]],
         **_rates(
             totals["total_operational_guns"],
             seconds,

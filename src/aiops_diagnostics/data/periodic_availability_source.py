@@ -79,13 +79,15 @@ def read_baseline(source, site_ids, window_start, window_end):
                 "AND t.operation_type = 1",
                 "c.id AS child_device_id,c.device_code AS child_device_code,c.tenant_id AS child_tenant_id,"
                 "m.id AS device_id,m.device_code,m.device_type_id,m.protocol,m.brand,m.spec,"
-                "m.fireware_version AS firmware_version,t.type",
+                "m.fireware_version AS firmware_version,t.type,t.name AS device_type_name,"
+                "t.pile_brand,t.pile_type,t.child_device_num",
                 OPERATING_DEVICE + " AND c.enable_status = 1 AND c.tenant_id = %s",
                 [source.scope.tenant_id],
             ),
             (
                 "orders",
                 "ch_order_info m",
+                "m.order_no,m.device_id,m.child_device_id,m.created_time,m.stopped_reason_code,m.error_info,"
                 "m.status,m.type,m.balance_insufficient_stop,m.stopped_reason_content",
                 "m.is_test = 0 AND m.created_time >= %s AND m.created_time < %s",
                 [start, end],
@@ -102,7 +104,7 @@ def read_baseline(source, site_ids, window_start, window_end):
             (
                 "offline",
                 "iot_device_offline_monitor m",
-                "m.device_id,m.device_code,m.offline_time,m.recover_time",
+                "m.device_id,m.device_code,m.spec,m.protocol,m.offline_time,m.recover_time",
                 "m.operation_type = 1 AND m.offline_time <= %s "
                 "AND (m.recover_time IS NULL OR m.recover_time > %s)",
                 [end, start],
@@ -123,7 +125,7 @@ def read_baseline(source, site_ids, window_start, window_end):
                 ):
                     raise SourceError("周期报告数据超出授权范围", code="mysql.scope_mismatch")
                 row["site_name"] = site_names.get(str(row["site_id"]), "")
-                for field in ("fault_time", "offline_time", "recover_time"):
+                for field in ("created_time", "fault_time", "offline_time", "recover_time"):
                     if isinstance(row.get(field), datetime) and row[field].tzinfo is None:
                         row[field] = row[field].replace(tzinfo=zone)
             result[key] = rows

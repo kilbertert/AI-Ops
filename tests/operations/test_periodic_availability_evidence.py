@@ -23,6 +23,8 @@ class SQL:
         self.db = db
 
     def execute(self, stmt, args):
+        if "iot_device_failure_records" in stmt:
+            assert "UNION" not in stmt.upper() and "JOIN" not in stmt.upper()
         self.cur = self.db.execute(stmt.replace("%s", "?").replace("LEFT(", "TEXTLEFT("), args)
 
     def fetchall(self):
@@ -43,7 +45,8 @@ def mysql():
     CREATE TABLE iot_charging_device(id,tenant_id,site_id,device_type_id,protocol,enable_status,
       device_code,operation_type,fireware_version,spec,brand);
     CREATE TABLE iot_charging_child_device(id,tenant_id,parent_device_id,device_code,enable_status);
-    CREATE TABLE ch_device_type(id,tenant_id,operation_type,type,spec,brand);
+    CREATE TABLE ch_device_type(id,tenant_id,operation_type,type,name,pile_brand,pile_type,child_device_num,
+       pile_power,gun_voltage_upper,gun_voltage_floor,gun_rated_current,gun_power);
     CREATE TABLE ch_order_info(id,order_no,tenant_id,site_id,device_id,device_type_id,is_test,
       created_time,stop_time,status,type,balance_insufficient_stop,stopped_reason_content,
       transaction_id,total_amount,tx_data,last_report_message,child_device_id);
@@ -62,7 +65,8 @@ def mysql():
       ('g','t','d','G',1), ('idle','t','d','G2',1), ('disabled','t','d','G3',0),
       ('outside','other','d','XX',1), ('wrong-parent','t','other','XX',1),
       ('hidden-g','t','hidden','XX',1), ('test-g','t','test','XX',1), ('off-g','t','off','XX',1);
-    INSERT INTO ch_device_type VALUES('model','t',1,1,'dc','b'),('model','other',1,1,'secret','bad');
+    INSERT INTO ch_device_type VALUES('model','t',1,1,'dc','b',1,2,80,600,200,125,40),
+      ('model','other',1,1,'secret','bad',1,1,1,1,1,1,1);
     INSERT INTO iot_device_offline_monitor VALUES(2,'t','s','d',1,'2026-01-15 09:00',NULL,'dc-off','D');
     INSERT INTO iot_device_failure_records VALUES
       (3,'t','s','d',1,'D','g','G','e','r','v','2026-01-15 10:00',NULL),
@@ -75,6 +79,20 @@ def mysql():
         "NULL,5,0,0,'err','x',2,?,?,'g')",
         ["a" * 700, "b" * 700],
     )
+    for field in (
+        "error_time",
+        "error_info",
+        "stopped_reason_code",
+        "is_receive_tx_data",
+        "meter_start",
+        "meter_end",
+        "electricity",
+        "voltage",
+        "device_protocol",
+    ):
+        db.execute(f"ALTER TABLE ch_order_info ADD {field}")
+    for field in ("protocol", "status"):
+        db.execute(f"ALTER TABLE iot_device_offline_monitor ADD {field}")
     source = MySQLSource(
         SimpleNamespace(mysql=SimpleNamespace(database="diag", timezone="UTC")), QueryScope("t", ("s",), None)
     )
@@ -93,11 +111,38 @@ def test_timeline_spatial_and_snapshot(mysql):
     source, _ = mysql
     timeline = ev.evidence_individual_timeline(source, "d", LO, HI)
     assert [r["event_kind"] for r in timeline] == ["order", "fault", "offline"]
-    assert ev.evidence_site_spatial(source, "s", NOW, limit=1) == {
-        "device_count": 1,
-        "devices": [{"device_id": "d", "fault": 1, "offline": 1}],
-    }
+    spatial = ev.evidence_site_spatial(source, "s", NOW, limit=1)
+    assert (
+        spatial["device_count"]
+        == spatial["concurrent_fault_devices"]
+        == spatial["concurrent_offline_devices"]
+        == 1
+    )
+    assert spatial["devices"] == [{"device_id": "d", "device_code": "D", "fault": True, "offline": True}]
+    assert [
+        r["event_kind"]
+        for r in ev.evidence_site_spatial(source, "s", window_start=LO, window_end=HI)["events"]
+    ] == ["offline", "fault"]
+    assert [
+        r["event_kind"] for r in ev.evidence_individual_timeline(source, "d", LO, HI, ascending=True)
+    ] == ["offline", "fault", "order"]
+    assert [
+        r["event_kind"] for r in ev.evidence_individual_timeline(source, "d", LO, HI, child_device_id="x")
+    ] == ["offline"]
+    assert all(set(ev._EVENT_FIELDS) <= r.keys() for r in timeline)
     (row,) = ev.evidence_raw_order_snapshot(source, "o")
+    assert {
+        "error_time",
+        "error_info",
+        "electricity",
+        "voltage",
+        "is_receive_tx_data",
+        "stopped_reason_code",
+        "meter_start",
+        "meter_end",
+        "device_protocol",
+        "device_type_id",
+    } <= row.keys()
     assert row["tx_data"] == "a" * TEXT_CHARS and row["last_report_message"] == "b" * TEXT_CHARS
     assert ev.evidence_raw_order_snapshot(source, "o' OR 1=1 --") == []
     with pytest.raises(ValueError):
@@ -166,3 +211,114 @@ def test_asset_scope_drift_rejects_entire_report(mysql, monkeypatch, field):
     monkeypatch.setattr(SQL, "fetchall", drift)
     with pytest.raises(SourceError, match="超出授权范围"):
         read_baseline(source, ("s",), LO, HI)
+
+
+def test_batch_events_and_physical_and_sensitive_fields(mysql):
+    source, db = mysql
+    for target in ("fault", "offline"):
+        (r,) = ev.evidence_batch_attributes(source, "spec", target=target, window_start=LO, window_end=HI)
+        assert r == dict(
+            attribute_value="dc",
+            total_operational_devices=1,
+            affected_devices=1,
+            event_count=1,
+            unrecovered_count=1,
+            top_error_codes=["e"] if target == "fault" else [],
+        )
+    (model,) = ev.evidence_physical_specs(source, spec="dc")
+    assert (model["vehicle_type"], model["gun_voltage_floor"], model["gun_rated_current"]) == (
+        "four_wheel",
+        200,
+        125,
+    )
+    assert ev.evidence_physical_specs(source, spec="secret") == []
+    db.execute(
+        "UPDATE ch_order_info SET tx_data=?,error_info=?",
+        (
+            '{"password":"internal-value","note":"' + ("x" * 700) + '","status":"ok"}',
+            "[E001] 枪头过温 token=internal-value",
+        ),
+    )
+    (snapshot,) = ev.evidence_raw_order_snapshot(source, "o")
+    assert "internal-value" not in str(snapshot)
+    assert snapshot["tx_data"] != "[报文不完整，已隐藏]" and len(snapshot["tx_data"]) == TEXT_CHARS
+    assert snapshot["error_info"].startswith("[E001] 枪头过温")
+
+
+def test_snowflake_ids_and_aware_recover_time_preserved(mysql):
+    source, db = mysql
+    sid = "1900000000000000101"
+    did = "1823456789012345678"
+    cid = "1823456789012345679"
+    dcode = "20260611010121"
+    ono = "2026113012345678901"
+    tid = "1700000000000000099"
+    source.scope = QueryScope("t", (sid,), None)
+    db.execute("INSERT INTO ch_site VALUES(?,'南站','t')", (sid,))
+    db.execute(
+        "INSERT INTO iot_charging_device VALUES(?,'t',?,?,'ocpp',1,?,1,'v2','dc','br')",
+        (did, sid, tid, dcode),
+    )
+    db.execute("INSERT INTO ch_device_type VALUES(?,'t',1,1,'br','FastDC',2,1,120,1000,200,250,60)", (tid,))
+    db.execute(
+        "INSERT INTO iot_device_failure_records VALUES(1823456789012345601,'t',?,?,1,?,?, 'G1','E1',"
+        "'[OCPP] GroundFault','v2','2026-01-15 10:00:00','2026-01-15T10:30:00+00:00')",
+        (sid, did, dcode, cid),
+    )
+    db.execute(
+        "INSERT INTO ch_order_info VALUES(1823456789012345602,?,'t',?,?,?,0,'2026-01-15 11:00:00',"
+        "NULL,5,0,0,'[E9] 停止','1823456789012345603',12.5,'{}','{}',?,NULL,"
+        "'[E9] 过流','E9',1,0,1,1,400,'ocpp')",
+        (ono, sid, did, tid, cid),
+    )
+    timeline = ev.evidence_individual_timeline(source, did, LO, HI, ascending=True)
+    assert timeline[0]["device_id"] == did and timeline[0]["site_id"] == sid
+    assert timeline[0]["error_reason"] == "[OCPP] GroundFault"
+    assert timeline[1]["order_no"] == ono and timeline[1]["error_info"] == "[E9] 过流"
+    (snap,) = ev.evidence_raw_order_snapshot(source, ono)
+    assert (snap["order_no"], snap["site_id"], snap["device_id"], snap["device_type_id"]) == (
+        ono,
+        sid,
+        did,
+        tid,
+    )
+    (batch,) = ev.evidence_batch_attributes(source, "spec", target="fault", window_start=LO, window_end=HI)
+    assert batch["affected_devices"] == 1 and batch["unrecovered_count"] == 0
+
+    # 窗口空间并发：两台桩非重叠离线时 concurrent_offline_devices 为 1，重叠时为 2。
+    d2 = "1823456789012345680"
+    db.execute(
+        "INSERT INTO iot_device_offline_monitor VALUES"
+        "(1001,'t',?,?,1,'2026-01-15 01:00:00','2026-01-15 01:05:00','dc','D1','ocpp',1),"
+        "(1002,'t',?,?,1,'2026-01-15 02:00:00','2026-01-15 02:05:00','dc','D2','ocpp',1)",
+        (sid, did, sid, d2),
+    )
+    non_overlap = ev.evidence_site_spatial(
+        source,
+        sid,
+        window_start=datetime(2026, 1, 15, 0, tzinfo=UTC),
+        window_end=datetime(2026, 1, 15, 3, tzinfo=UTC),
+    )
+    assert non_overlap["device_count"] == 2 and non_overlap["concurrent_offline_devices"] == 1
+    db.execute(
+        "INSERT INTO iot_device_offline_monitor VALUES"
+        "(1003,'t',?,?,1,'2026-01-15 02:02:00','2026-01-15 02:04:00','dc','D1','ocpp',1)",
+        (sid, did),
+    )
+    overlap = ev.evidence_site_spatial(
+        source,
+        sid,
+        window_start=datetime(2026, 1, 15, 0, tzinfo=UTC),
+        window_end=datetime(2026, 1, 15, 3, tzinfo=UTC),
+    )
+    assert overlap["concurrent_offline_devices"] == 2
+
+    # 故障固件批次按事件发生时 firmware_version 分组，设备后续升级不改写历史告警版本归属。
+    db.execute("UPDATE iot_charging_device SET fireware_version='v3' WHERE id=?", (did,))
+    fw_rows = {
+        r["attribute_value"]: r
+        for r in ev.evidence_batch_attributes(
+            source, "firmware_version", target="fault", window_start=LO, window_end=HI
+        )
+    }
+    assert fw_rows["v2"]["event_count"] == 1 and fw_rows["v3"]["event_count"] == 0
