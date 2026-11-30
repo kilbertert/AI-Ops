@@ -1,0 +1,244 @@
+"""MySQL 只读就近场站查询与站场客服聚合单测（ZT-66892）。"""
+
+from __future__ import annotations
+
+import pytest
+
+from aiops_diagnostics.common.config import Settings
+from aiops_diagnostics.data.sources import MySQLSource, SourceError
+from aiops_diagnostics.identity.query_scope import QueryScope
+
+
+class _ScriptedCursor:
+    def __init__(
+        self,
+        *,
+        site_rows: list[dict],
+        device_rows: list[dict] | None = None,
+        staff_rows: list[dict] | None = None,
+        device_error: Exception | None = None,
+        staff_error: Exception | None = None,
+    ) -> None:
+        self.calls: list[tuple[str, object]] = []
+        self.site_rows = site_rows
+        self.device_rows = device_rows or []
+        self.staff_rows = staff_rows or []
+        self.device_error = device_error
+        self.staff_error = staff_error
+        self._last_result: list[dict] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql: str, params=None) -> None:
+        self.calls.append((sql, params))
+        if "`ch_site`" in sql:
+            self._last_result = list(self.site_rows)
+        elif "`iot_charging_device`" in sql:
+            if self.device_error is not None:
+                raise self.device_error
+            self._last_result = list(self.device_rows)
+        elif "`sys_user`" in sql:
+            if self.staff_error is not None:
+                raise self.staff_error
+            self._last_result = list(self.staff_rows)
+        else:
+            self._last_result = []
+
+    def fetchall(self) -> list[dict]:
+        return list(self._last_result)
+
+
+class _ScriptedConnection:
+    def __init__(self, cursor: _ScriptedCursor) -> None:
+        self.fake_cursor = cursor
+        self.rolled_back = False
+        self.closed = False
+
+    def cursor(self) -> _ScriptedCursor:
+        return self.fake_cursor
+
+    def rollback(self) -> None:
+        self.rolled_back = True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _settings() -> Settings:
+    settings = Settings.from_env()
+    settings.mysql.user = "aiops_ro"
+    settings.mysql.password = "readonly-secret"
+    return settings
+
+
+def test_nearby_sites_enforces_tenant_filters_sorting_devices_and_station_staff(monkeypatch) -> None:
+    """按租户、上架/有效坐标过滤并按距离升序返回，附带设备在线数与仅脱敏昵称的站场客服。"""
+    cursor = _ScriptedCursor(
+        site_rows=[
+            {
+                "id": "1900000000000000002",
+                "tenant_id": "T-1",
+                "shop_id": "2900000000000000002",
+                "name": "较远场站",
+                "type": "1",
+                "address": "广州市海珠区较远路 2 号",
+                "longitude": 113.380000,
+                "latitude": 23.150000,
+                "contact_person": "张站长",
+                "contact_phone": "13800138002",
+                "service_phone_number": "400-800-0002",
+                "opening_hours": "00:00-24:00",
+                "station_status": 50,
+            },
+            {
+                "id": "1900000000000000001",
+                "tenant_id": "T-1",
+                "shop_id": "2900000000000000001",
+                "name": "最近场站",
+                "type": "1",
+                "address": "广州市天河区最近路 1 号",
+                "longitude": 113.325000,
+                "latitude": 23.107000,
+                "contact_person": "李站长",
+                "contact_phone": "13800138001",
+                "service_phone_number": "400-800-0001",
+                "opening_hours": "08:00-22:00",
+                "station_status": 50,
+            },
+        ],
+        device_rows=[
+            {"site_id": "1900000000000000001", "device_count": 8, "online_device_count": 6},
+            {"site_id": "1900000000000000002", "device_count": 4, "online_device_count": 4},
+        ],
+        staff_rows=[
+            {
+                "shop_id": "2900000000000000001",
+                "nick_name": "小李客服",
+                "phone": "13911112222",
+                "username": "staff_li",
+            },
+        ],
+    )
+    conn = _ScriptedConnection(cursor)
+    monkeypatch.setattr("aiops_diagnostics.data.sources.pymysql.connect", lambda **kwargs: conn)
+
+    scope = QueryScope(tenant_id="T-1", site_ids=None, user_id="C-1")
+    sites = MySQLSource(_settings(), scope=scope).nearby_sites(
+        longitude=113.324520,
+        latitude=23.106414,
+        limit=5,
+        max_distance_km=50.0,
+    )
+
+    assert [s["site_id"] for s in sites] == ["1900000000000000001", "1900000000000000002"]
+    assert sites[0]["distance_km"] < sites[1]["distance_km"]
+    assert sites[0]["device_count"] == 8
+    assert sites[0]["online_device_count"] == 6
+    cs = sites[0]["customer_service"]
+    assert cs["service_phone"] == "400-800-0001"
+    assert cs["contact_person"] == "李站长"
+    assert cs["contact_phone"] == "13800138001"
+    assert cs["online_staff_names"] == ["小李客服"]
+    assert cs["has_online_staff"] is True
+    # 严禁暴露员工个人手机号或登录账号
+    serialized = str(sites)
+    assert "13911112222" not in serialized
+    assert "staff_li" not in serialized
+
+    # 验证 SQL 合同：不使用 ST_Distance_Sphere；过滤 del_flag/enable_status/COALESCE(show_front,1)；
+    # iot_charging_device 不引用不存在的 del_flag；sys_user 仅查 shop_id, nick_name。
+    site_sql = next(sql for sql, _ in cursor.calls if "`ch_site`" in sql)
+    assert "ST_Distance_Sphere" not in site_sql
+    assert "del_flag='0'" in site_sql or "del_flag = '0'" in site_sql
+    assert "enable_status=1" in site_sql or "enable_status = 1" in site_sql
+    assert "COALESCE(show_front, 1)" in site_sql
+    assert "ABS(latitude)" in site_sql and "ABS(longitude)" in site_sql
+    assert "tenant_id=%s" in site_sql
+
+    device_sql = next(sql for sql, _ in cursor.calls if "`iot_charging_device`" in sql)
+    assert "del_flag" not in device_sql
+    assert "tenant_id=%s" in device_sql
+
+    staff_sql = next(sql for sql, _ in cursor.calls if "`sys_user`" in sql)
+    assert "is_customer=1" in staff_sql or "is_customer = 1" in staff_sql
+    assert "phone" not in staff_sql.lower()
+    assert "username" not in staff_sql.lower()
+    assert "password" not in staff_sql.lower()
+    assert conn.rolled_back and conn.closed
+
+
+def test_nearby_sites_rejects_cross_tenant_row_and_requires_tenant(monkeypatch) -> None:
+    """返回行 tenant_id 漂移必须 fail-closed 抛 SourceError；缺失租户禁止发 SQL。"""
+    cursor = _ScriptedCursor(
+        site_rows=[
+            {
+                "id": "SITE-LEAK",
+                "tenant_id": "OTHER-TENANT",
+                "shop_id": "SHOP-1",
+                "name": "跨租户场站",
+                "address": "越界地址",
+                "longitude": 113.325,
+                "latitude": 23.107,
+            }
+        ]
+    )
+    conn = _ScriptedConnection(cursor)
+    monkeypatch.setattr("aiops_diagnostics.data.sources.pymysql.connect", lambda **kwargs: conn)
+
+    with pytest.raises(SourceError) as exc_info:
+        source = MySQLSource(_settings(), scope=QueryScope(tenant_id="T-1", site_ids=None, user_id="C-1"))
+        source.nearby_sites(
+            longitude=113.324520,
+            latitude=23.106414,
+        )
+    assert exc_info.value.code == "mysql.tenant_mismatch"
+
+    # 无 scope 且无 tenant_id 时拒绝查询，零 SQL
+    called = []
+    monkeypatch.setattr(
+        "aiops_diagnostics.data.sources.pymysql.connect", lambda **kwargs: called.append(kwargs)
+    )
+    with pytest.raises(ValueError):
+        MySQLSource(_settings()).nearby_sites(longitude=113.324520, latitude=23.106414)
+    assert called == []
+
+
+def test_nearby_sites_degrades_gracefully_when_device_or_upms_query_unavailable(monkeypatch) -> None:
+    """环境缺少 qumall_upms.sys_user 权限或设备汇总失败时降级为空客服/空设备数，不阻塞场站返回。"""
+    cursor = _ScriptedCursor(
+        site_rows=[
+            {
+                "id": "SITE-1",
+                "tenant_id": "T-1",
+                "shop_id": "SHOP-1",
+                "name": "可用场站",
+                "address": "测试路 1 号",
+                "longitude": 113.325,
+                "latitude": 23.107,
+                "service_phone_number": "400-800-1111",
+                "contact_person": "王站长",
+                "contact_phone": "",
+            }
+        ],
+        device_error=RuntimeError("permission denied on iot_charging_device"),
+        staff_error=RuntimeError("SELECT command denied for table sys_user"),
+    )
+    conn = _ScriptedConnection(cursor)
+    monkeypatch.setattr("aiops_diagnostics.data.sources.pymysql.connect", lambda **kwargs: conn)
+
+    source = MySQLSource(_settings(), scope=QueryScope(tenant_id="T-1", site_ids=None, user_id="C-1"))
+    sites = source.nearby_sites(
+        longitude=113.324520,
+        latitude=23.106414,
+    )
+    assert len(sites) == 1
+    assert sites[0]["site_id"] == "SITE-1"
+    assert sites[0]["device_count"] is None
+    assert sites[0]["online_device_count"] is None
+    assert sites[0]["customer_service"]["service_phone"] == "400-800-1111"
+    assert sites[0]["customer_service"]["online_staff_names"] == []
+    assert sites[0]["customer_service"]["has_online_staff"] is False

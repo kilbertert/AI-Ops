@@ -47,7 +47,7 @@ code:
 
 ## 工具面与预算
 
-- 固定 5 类资源 `{"knowledge","orders","status","billing","support"}`；每轮运行上限 **8** 次工具调用——每次预留在 `dify_run_store.py` 同一事务原子追加扣减，超顶拒 `CONSUMER_TOOL_BUDGET`。
+- 固定 6 类资源 `{"knowledge","orders","status","billing","support","nearby_sites"}`（既有冻结 5 工具 `AgentSpec` 指纹保持兼容）；每轮运行上限 **8** 次工具调用——每次预留在 `dify_run_store.py` 同一事务原子追加扣减，超顶拒 `CONSUMER_TOOL_BUDGET`。
 - `status`/`billing` 还要求按绑定的 `live_order_status`/`live_billing_record` 开关。
 - grant = 能力令牌绑六元组 `(grant_id, scope_fingerprint, order_no, tenant_id, environment, workflow_id)`；`callback()` 重匹配全部六个，并统一经 `execution/turn_guard.py` 的 `TurnGuard`（ADR-0384）在取数**前和后**调用 `verify_callback_active`（180s TTL）：线上（`LiveTurnGuard`）与管理台预览（`StudioTrialTurnGuard`）均先跑 `common/environment_registry.require_registered` 登记准入（环境/租户被禁 → `TENANT_ENVIRONMENT_NOT_ENABLED` 403，登记器缺失 → `ENVIRONMENT_REGISTRY_UNAVAILABLE`），停用候选由 `onboarding/consumer_trial.py` 注入 `CandidateTurnGuard`（跳过本机登记闸并由候选租约远程/本地复核）。`kind=service` 另要求 `CONSUMER_SCOPE_REQUIRED`——consumer 范围只有 self。
 - 试用/预览（`service_trial`）只许查明确选中的订单，orders 列表整体拒绝。`ConsumerTrial` 统一经 `TurnGuard` 驱动三种形态：Studio 草稿/路由预览（默认 `StudioTrialTurnGuard`）、停用候选（`onboarding` 注入 `CandidateTurnGuard`：app_id 在创建前由 `uuid5(IMPORT_NAMESPACE, workspace_id:request_id)` 确定性选好——丢响应仍能定点回收；导入后 `site-enable` 保持 disabled；`finally` 无条件 `guard.close()`）、`published`（复用已发布的 `(app_id, workflow_id, key)` 三元组——不建临时 app 不做删除）。`ect_` 目标租约由 `onboarding/trial.py` 经 `register_consumer_callback_dispatcher` 注册到 `POST /v1/internal/consumer-data/{capability}` 且 capability 必须 `agent`（否则 `GRANT_CAPABILITY_MISMATCH`）；候选路径 `read`/`knowledge` 仍过同一 `live_*` 开关（`CHATFLOW_LIVE_DISABLED`），并要求 `context.calls` 证据或 `CHATFLOW_EVIDENCE_UNAVAILABLE`。`ect_` 租约的铸造/吊销机制归 [environment-onboarding](../gateway/environment-onboarding.mdx)。
@@ -59,7 +59,7 @@ code:
 - 身份四元组 `(workflow_run_id, task_id, conversation_id, message_id)` 在 `workflow_started` 绑死后每个事件必须匹配；`workflow_id` 必须等于请求的；`message_end` 与 `workflow_finished` 都要到齐（`dify_chatflow.py`）。任一漂移 → `DIFY_WORKFLOW_*`/`DIFY_CHATFLOW_INVALID`，半截正文绝不交付。
 - 最终回答抽取：最后一个 `agent_final_node` 参数指定节点（v6 恒传 `"answer"`）且 `parent_id is None`、`status=="success"`、`tool_responses==[]`、`llm_response` 非空的 `agent_log` 事件；同节点 `status=="start"` 的 `agent_log` 会重置候选。答案 ≤32,000 字符。
 - consumer `final_answer` 交付 Agent 自然正文+程序附加来源/媒体（ADR-0250，回 ADR-0232 形态）：任一工具记录未完成 → `CHATFLOW_EVIDENCE_UNAVAILABLE`；`SAFETY` 正则（作用于 question）仍回落 `fallback("safety")`；`raw` 非 str/空/>8,000 → `CHATFLOW_ANSWER_INVALID`；`retrieval_status`：有来源=`found`、任一知识调用 `unavailable/limited/refused`=`unavailable`、否则 `not_found`。
-- 块=脱敏正文+每来源 `reference` 块+媒体块（按 url 去重 ≤4，仅 `status=="found"` 调用、按 `retrieved_reference_id` 去重的来源）+support 文本行（`final_answer` 追加）。`render_sources_answer`（`consumer_documents.py`）：正文经 `redact_text(preserve=订单号)`；URL 闸——正文每个 http(s)/www. 链接必须逐字见于所引来源 content 或 `support_urls`、仅 https、无 userinfo，紧邻配对括号剥外层，否则 `CHATFLOW_ANSWER_INVALID`。
+- 块=脱敏正文+每来源 `reference` 块+媒体块（按 url 去重 ≤4，仅 `status=="found"` 调用、按 `retrieved_reference_id` 去重的来源）+support 文本行（`final_answer` 追加）。`render_sources_answer`（`consumer_documents.py`）：正文经 `redact_text(preserve=订单号 | 已核验站号与场站电话)`；URL 闸——正文每个 http(s)/www. 链接必须逐字见于所引来源 content 或 `support_urls`、仅 https、无 userinfo，紧邻配对括号剥外层，否则 `CHATFLOW_ANSWER_INVALID`。
 - Dify `user` = `sha256(scope_fingerprint:binding.key:workflow_id)`；`bind_workflow`/`bind_message` 拒绝身份漂移。多轮续聊用 **Gateway 自己的 `conversation_id`**，不是 Dify 的（旧链才用 `upstream_conversation_id`+绑定指纹相等）。
 
 ## 发布顺序与失败语义

@@ -69,8 +69,7 @@ OPERATIONS = {
     ("get", "/v1/banner"): ("FAQ与入口", "读取入口横幅", "Banners"),
     ("get", "/v1/media/{signed_id}"): ("媒体", "读取签名图片或视频", "Media"),
     ("get", "/v1/orders/{order_no}/access"): ("订单", "检查当前主体的订单权限", "OrderAccess"),
-    # 站点列表由 C 端会话身份推导范围（本人订单里出现过的站点），不接受任何范围参数。
-    ("get", "/v1/sites"): ("站点", "查询本人订单关联的站点", "Sites"),
+    ("get", "/v1/sites"): ("站点", "查询本人订单关联站点，或按定位查询附近站点", "Sites"),
     ("post", "/v1/health-report-jobs"): ("健康报告", "创建充电健康报告", "Health"),
     ("get", "/v1/health-report-jobs/{job_id}"): ("健康报告", "查询健康报告", "Health"),
     ("post", "/v1/standard/analyses"): ("管家分析", "创建站点时间窗分析", "Analysis"),
@@ -314,14 +313,15 @@ def _schemas() -> dict[str, Any]:
         "Sites": _object(
             sites={
                 "type": "array",
-                "items": _object(id=string, name=string, address=string),
+                "items": {**_object(id=string, name=string, address=string), "additionalProperties": True},
             },
             shown={"type": "integer"},
             total={"type": ["integer", "null"]},
-            scope={"type": "string", "const": "own_orders"},
+            scope={"type": "string", "enum": ["own_orders", "nearby"]},
             scope_truncated={"type": "boolean"},
             limited={"type": "boolean"},
-            empty={"type": ["string", "null"], "enum": ["none_visible", "no_match", None]},
+            empty={"type": ["string", "null"], "enum": ["none_visible", "no_match", "none_nearby", None]},
+            location={"type": "object", "additionalProperties": True},
             source=string,
             observed_at=string,
         ),
@@ -474,6 +474,20 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
         if path.startswith("/v1/standard/analyses") or path in OPERATOR_ONLY_PATHS:
             operation["security"] = [{"OperatorBearer": []}]
             operation["parameters"][-2]["schema"]["enum"] = ["operator"]
+        if (method, path) in {("get", "/v1/sites"), ("post", "/v1/assistant/questions")}:
+            operation["parameters"].extend(
+                {
+                    "name": header,
+                    "in": "header",
+                    "required": False,
+                    "schema": {"type": "string"},
+                    "description": description,
+                }
+                for header, description in (
+                    ("longitude", "调用方 WGS84 经度"),
+                    ("latitude", "调用方 WGS84 纬度"),
+                )
+            )
     # FastAPI附带默认422模型；本服务统一错误信封不用它，避免导入器显示错误形状。
     schemas.pop("HTTPValidationError", None)
     schemas.pop("ValidationError", None)

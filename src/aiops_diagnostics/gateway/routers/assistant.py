@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
+from aiops_diagnostics.common.caller_location import extract_caller_location
 from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
 from aiops_diagnostics.consumer import consumer_chat_service
 from aiops_diagnostics.consumer.presentation import (
@@ -246,6 +247,7 @@ def _try_consumer_chatflow_route(
         if service_binding is None:
             return None
 
+        caller_location = extract_caller_location(request.headers)
         is_native = service_binding.engine == chat_execution.ENGINE_NATIVE
         if payload.photo_id and is_native:
             raise StandardAPIError(
@@ -294,6 +296,7 @@ def _try_consumer_chatflow_route(
                     caller,
                     payload.question,
                     binding=service_binding,
+                    caller_location=caller_location,
                     language=language,
                     order_no=live_order,
                     conversation_turn=(
@@ -309,6 +312,7 @@ def _try_consumer_chatflow_route(
                     caller,
                     payload.question,
                     binding=service_binding,
+                    caller_location=caller_location,
                     conversation=conversation,
                     conversation_turn_no=turn_no,
                     language=language,

@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, Protocol, runtime_checkable
 
+from aiops_diagnostics.common.caller_location import CallerLocation
 from aiops_diagnostics.common.config import Settings
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
@@ -577,6 +578,7 @@ class GatewayRuntime:
         order_no="",
         data_kind="status",
         photo_id="",
+        caller_location: CallerLocation | None = None,
         uses_context=True,
         expected_previous_qa_id=None,
     ):
@@ -589,6 +591,7 @@ class GatewayRuntime:
             order_no=order_no,
             data_kind=data_kind,
             photo_id=photo_id,
+            caller_location=caller_location,
             uses_context=uses_context,
             expected_previous_qa_id=expected_previous_qa_id,
             registration=JobRegistration(
@@ -654,6 +657,7 @@ class GatewayRuntime:
         language: str = DEFAULT_LANGUAGE,
         order_no: str = "",
         conversation_turn: tuple[str, str, int] | None = None,
+        caller_location: CallerLocation | None = None,
         conversation_context: dict[str, Any] | None = None,
         operator_service: Any = None,
         bearer: str = "",
@@ -703,6 +707,7 @@ class GatewayRuntime:
             binding,
             gateway_version=package_version(),
             order_no=order_no,
+            caller_location=caller_location,
             conversation_context=conversation_context,
             operator_service=operator_service,
             bearer=bearer,

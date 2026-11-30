@@ -1,8 +1,7 @@
 """双端统一受控只读工具目录与 OpenAI Function Calling Schema 生成器（ADR-0385）。
 
 严格遵守「唯一声明」原则：
-- C 端 5 项只读工具（``knowledge`` / ``orders`` / ``status`` / ``billing`` / ``support``）与
-  ``consumer/consumer_agent.py:RESOURCES`` 对齐；
+- C 端工具按冻结 AgentSpec 的授权列表解析，声明顺序与 CONSUMER_TOOL_NAMES 对齐；
 - 管家端 13 项只读工具直接从 ``operator/operator_tools.py``（``operator_tools.json``）动态构建，
   零重复声明；
 - 按 ``entry`` 与 ``applies_to`` 严格隔离双端边界：C 端绝不可触达任何管家工具，
@@ -52,7 +51,7 @@ class ScopedToolDefinition:
         }
 
 
-#: C 端 5 项受控只读工具定义（严格对应 consumer_agent.RESOURCES）。
+#: C 端 6 项受控只读工具定义。
 CONSUMER_TOOL_DEFINITIONS: tuple[ScopedToolDefinition, ...] = (
     ScopedToolDefinition(
         name="knowledge",
@@ -148,6 +147,7 @@ CONSUMER_TOOL_DEFINITIONS: tuple[ScopedToolDefinition, ...] = (
         entry=ENTRY_CONSUMER,
         description=(
             "Return the official reviewed human customer support contact routes. "
+            "Includes nearby site support contacts when the caller has granted location access. "
             "Provides guidance only and does not claim live handoff."
         ),
         parameters_schema={
@@ -158,6 +158,25 @@ CONSUMER_TOOL_DEFINITIONS: tuple[ScopedToolDefinition, ...] = (
         },
         applies_to=("consumer", "conversation"),
         source="consumer.support",
+        requires_order=False,
+    ),
+    ScopedToolDefinition(
+        name="nearby_sites",
+        entry=ENTRY_CONSUMER,
+        description="Find charging sites near the caller’s authorized location.",
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+                "radius_km": {"type": "number", "exclusiveMinimum": 0, "maximum": 200},
+                "name": {"type": "string", "maxLength": 80},
+                "address": {"type": "string", "maxLength": 80},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+        applies_to=("consumer", "conversation"),
+        source="mysql.ch_site",
         requires_order=False,
     ),
 )

@@ -1,4 +1,4 @@
-"""C 端站点：可见范围来自**本人订单**，不是整个租户（ADR-0177）。
+"""C 端站点：默认查本人订单站点（ADR-0177）；附近场站另按租户和授权定位查询。
 
 ## 为什么不能直接复用管家那条路
 
@@ -29,9 +29,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlencode
 
 from aiops_diagnostics.common.bounded_http import ErrorMapping, RequestSpec, request_json
+from aiops_diagnostics.common.caller_location import STATUS_PERMISSION_NOT_GRANTED, CallerLocation
+from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
+from aiops_diagnostics.data.sources import SourceError, scoped_mysql_source
+from aiops_diagnostics.identity.query_scope import resolve_query_scope
 from aiops_diagnostics.operator import operator_cpms
 
 #: 订单分页：一页 50 条、最多 4 页。与站点查询的预算同源，一起防「列举变成导出」。
@@ -192,6 +197,8 @@ def parse_limit(limit: str | int | None) -> int:
     """调用方要更多就**拒绝**，不静默截到上限 —— 静默会让它以为拿到了全部。"""
     if limit in (None, ""):
         return MAX_SHOWN
+    if type(limit) not in (int, str) or (isinstance(limit, str) and "_" in limit):
+        raise ConsumerSitesRefused("SITES_INVALID_QUERY", "limit is not a number")
     try:
         value = int(limit)
     except (TypeError, ValueError) as exc:
@@ -237,4 +244,75 @@ def sites_for_consumer(caller, base_url: str, *, name: str = "", address: str = 
         "scope_truncated": own.truncated,
         "limited": result["limited"] or own.truncated,
         "empty": empty,
+    }
+
+
+def parse_scope(scope: str | None) -> str:
+    if scope in (None, "", "own_orders"):
+        return "own_orders"
+    if scope == "nearby":
+        return "nearby"
+    raise ConsumerSitesRefused("SITES_INVALID_QUERY", "unsupported sites scope")
+
+
+def parse_radius_km(radius_km: str | float | int | None) -> float:
+    if radius_km in (None, ""):
+        return 50.0
+    if type(radius_km) not in (int, float, str) or isinstance(radius_km, str) and "_" in radius_km:
+        raise ConsumerSitesRefused("SITES_INVALID_QUERY", "invalid radius_km")
+    try:
+        radius = float(radius_km)
+    except (ValueError, OverflowError) as exc:
+        raise ConsumerSitesRefused("SITES_INVALID_QUERY", "invalid radius_km") from exc
+    if not 0 < radius <= 200.0:
+        raise ConsumerSitesRefused("SITES_INVALID_QUERY", "invalid radius_km")
+    return radius
+
+
+def nearby_sites_for_consumer(
+    caller,
+    diagnostic_settings,
+    location: CallerLocation,
+    *,
+    name: str = "",
+    address: str = "",
+    limit: int = MAX_SHOWN,
+    radius_km: float = 50.0,
+) -> dict[str, Any]:
+    if not caller.effective_tenant_id or not (caller.subject.c_user_id or ""):
+        raise ConsumerSitesRefused("CONSUMER_SCOPE_REQUIRED", "consumer identity required")
+    if location.status == STATUS_PERMISSION_NOT_GRANTED:
+        raise ConsumerSitesRefused("LOCATION_PERMISSION_REQUIRED", "location permission is not granted")
+    if not location.granted:
+        raise ConsumerSitesRefused(
+            "INVALID_LOCATION", f"invalid caller location: {location.reason or 'malformed'}"
+        )
+    parse_keywords(name, address)
+    parsed_limit = parse_limit(limit)
+    parsed_radius = parse_radius_km(radius_km)
+    try:
+        with scoped_mysql_source(diagnostic_settings, resolve_query_scope(caller)) as source:
+            sites = source.nearby_sites(
+                longitude=location.longitude,
+                latitude=location.latitude,
+                limit=parsed_limit,
+                max_distance_km=parsed_radius,
+                name=name,
+                address=address,
+            )
+    except SourceError as exc:
+        if exc.code == "mysql.tenant_mismatch":
+            raise ConsumerSitesRefused("SITES_SCOPE_MISMATCH", "site row is outside the tenant") from exc
+        raise ConsumerSitesRefused("SITES_UNAVAILABLE", "site lookup unavailable") from exc
+    return {
+        "source": "mysql.ch_site",
+        "observed_at": format_stored_time(now_utc()),
+        "sites": sites,
+        "shown": len(sites),
+        "total": None,
+        "scope": "nearby",
+        "scope_truncated": False,
+        "limited": len(sites) >= parsed_limit,
+        "empty": None if sites else ("no_match" if name or address else "none_nearby"),
+        "location": location.to_dict(),
     }

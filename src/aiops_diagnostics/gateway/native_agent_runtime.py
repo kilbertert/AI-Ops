@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from aiops_diagnostics.common.caller_location import CallerLocation
 from aiops_diagnostics.common.config import ProviderConfig, Settings
 from aiops_diagnostics.common.i18n import localized_pack
 from aiops_diagnostics.common.model_request import (
@@ -142,7 +143,7 @@ def _default_consumer_list_orders(settings: Any, caller: ScopeContext) -> list[d
 
 
 class ConsumerNativeToolExecutor:
-    """C 端 5 项受控只读工具进程内直调执行器（复用 ``consumer_agent._query``）。"""
+    """C 端 6 项受控只读工具进程内直调执行器（复用 ``consumer_agent._query``）。"""
 
     def __init__(
         self,
@@ -191,6 +192,8 @@ class ConsumerNativeToolExecutor:
                 read_fn,
                 list_fn,
                 guard=context.guard,
+                caller_location=context.caller_location,
+                nearby_args=arguments,
             )
         except ChargingStatusError:
             payload = {
@@ -200,6 +203,11 @@ class ConsumerNativeToolExecutor:
             }
         except ChatRunUnavailable as exc:
             if exc.code not in {
+                "LOCATION_PERMISSION_REQUIRED",
+                "INVALID_LOCATION",
+                "SITES_INVALID_QUERY",
+                "SITES_LIMIT_REJECTED",
+                "SITES_SCOPE_MISMATCH",
                 "ORDER_NOT_VISIBLE",
                 "CHATFLOW_LIVE_DISABLED",
                 "CONSUMER_ORDER_REQUIRED",
@@ -209,6 +217,12 @@ class ConsumerNativeToolExecutor:
             payload = {"status": "refused", "code": exc.code, "message": str(exc)}
 
         status = str(payload.get("status") or "unavailable")
+        station_ids = [str(item) for item in (payload.get("site_ids") or ()) if item]
+        station_ids.extend(
+            str(site["site_id"])
+            for site in (payload.get("nearby_station_support") or ())
+            if site.get("site_id")
+        )
         order_ids = tuple(str(item) for item in (payload.get("order_ids") or ()) if item)
         sources = tuple(dict(item) for item in (payload.get("sources") or ()) if isinstance(item, Mapping))
         summary: dict[str, Any] = {"状态": status}
@@ -223,6 +237,7 @@ class ConsumerNativeToolExecutor:
             status=status,
             payload=payload,
             order_ids=order_ids,
+            station_ids=tuple(dict.fromkeys(station_ids)),
             summary_fields=summary,
             sources=sources,
             refusal_code=str(payload.get("code") or ""),
@@ -512,6 +527,7 @@ def run_consumer_native_turn(
     question: str,
     language: str,
     selected_order: str = "",
+    caller_location: CallerLocation | None = None,
     conversation_context: Mapping[str, Any] | None = None,
     guard: TurnGuard | None = None,
     tool_executor: ScopedToolExecutor | None = None,
@@ -548,6 +564,7 @@ def run_consumer_native_turn(
         question=question,
         language=language,
         selected_order=selected_order,
+        caller_location=caller_location,
         conversation_context=conversation_context,
         qa_events=qa_events,
         agent_run_store=runtime.agent_run_store,

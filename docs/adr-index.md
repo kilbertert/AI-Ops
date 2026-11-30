@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 144 份核心架构决策**（其中 143 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 147 份核心架构决策**（其中 146 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -117,7 +117,7 @@
 | [ADR-0386](adr/0386-gateway-dual-role-configuration-profiles.md) | 引入 Gateway 双角色配置 Profile（`AIOPS_GATEWAY_ROLE`：`compat`/`control-plane`/`customer-edge`）与只读 `GatewayRoleProfile` 启动期 fail-closed 边界（默认 `compat` 100% 兼容现役，`customer-edge` 强制零中心管理凭据与零模型 API Key），完成四阶段运行时简化与全仓文档/规格树终态收口 | 已采纳 |
 | [ADR-0387](adr/0387-customer-edge-signed-remote-tool-endpoint-and-managed-role-units.md) | 上线客户边缘单跳签名只读工具服务端点 `POST /v1/internal/remote-tools/execute`（四道门禁、全载荷 HMAC-SHA256、`ScopeContext` 信封、出口脱敏与 `aiops-tool-ingress.conf` 自动白名单），并在受管 OCI/本机 `systemd` 单元显式固化 `AIOPS_GATEWAY_ROLE`（`customer-edge` / `control-plane`） | 已采纳 |
 
-## 四、C 端客服 (WF01) 与知识库（18 份）
+## 四、C 端客服 (WF01) 与知识库（19 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -139,6 +139,7 @@
 | [ADR-0261](adr/0261-knowledge-environment-namespace.md) | 共享 RAGFlow 知识服务的命名空间身份包含所属业务环境 | Accepted |
 | [ADR-0302](adr/0302-scoped-knowledge-delegation.md) | 跨环境知识能力按应用与既有授权世代委派 | Accepted |
 | [ADR-0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md) | 确立「保留 Dify 受控管理面 + P1–P4 运行时简化」总纲，重构认知入口与三份 SOP 对齐，设立 `MIN_SERVICEABLE_CALLBACK_VERSION=6` 并退役 `legacy_callbacks.py` 与 `consumer_intent.py` | 已采纳 |
+| [ADR-0393](adr/0393-consumer-caller-location-nearby-sites-and-station-support.md) | 接入 C 端 `longitude`/`latitude` 请求头三态 fail-closed 解析，提供 `GET /v1/sites?scope=nearby` 与 C 端 `nearby_sites` / `support` 就近场站及站场客服聚合（兼容既有 `own_orders`、冻结 5 工具指纹、Schema v4 与跨主机单跳签名端点及边缘 Nginx 白名单转发，仅保真已核验场站标识与公开电话） | 已采纳 |
 
 ## 五、管家端 (Operator / CPMS) 与运行追踪（14 份）
 
@@ -186,7 +187,7 @@
 | [ADR-0381](adr/0381-automate-tool-ingress-sync-and-declare-tool-schema-probes.md) | 回调 Nginx 通过 `include .../lua-*.conf;` 物理隔离宿主私有 Lua，Day-2 升级自动同步并原子回滚逐工具精确白名单 `aiops-tool-ingress.conf`，并在零改动 `operator_tools.json` 字节下声明全量 13 工具 `TOOL_SCHEMA_PROBES` 与只读 `toolpack_preflight` 动作 | 已采纳 |
 | [ADR-0382](adr/0382-in-flight-graceful-drain-control-plane-oci-mode-and-release-prep.md) | 客户机升级与 `41` 部署默认增加只读在飞任务优雅排空门（超时 fail-closed 不中断旧容器，支持显式 `force_drain` 与紧急回滚直通），新增 `41` 控制面受控 OCI 容器同构单元与 `deploy-41.sh --oci-image`（永久禁止网页自升级），并收口单命令版本准备工具 `prepare_release.py` | 已采纳 |
 
-## 七、仓库治理、测试分层、CI 与归档规则（16 份）
+## 七、仓库治理、测试分层、CI 与归档规则（17 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -213,7 +214,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0392`**。新增 ADR **必须从 `0393` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0393`**。新增 ADR **必须从 `0394` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。
