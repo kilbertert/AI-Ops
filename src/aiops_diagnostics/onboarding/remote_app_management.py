@@ -45,7 +45,7 @@ from aiops_diagnostics.onboarding import self_service_identity as auth
 
 def _is_upgrade_required_error(stderr: str, stdout: str = "") -> bool:
     combined = f"{stderr}\n{stdout}"
-    if "UNSUPPORTED_BUNDLE_SCHEMA" in combined:
+    if "UNSUPPORTED_BUNDLE_SCHEMA" in combined or "UNSUPPORTED_BUNDLE_SUBCMD" in combined:
         return True
     lower = stderr.lower()
     if "no such command" in lower:
@@ -116,7 +116,10 @@ def run_remote_app_command(
     if not stdout:
         raise auth.SetupRefused("SETUP_UNAVAILABLE")
     try:
-        parsed = json.loads(stdout.splitlines()[-1])
+        # 严禁使用 str.splitlines()：用户提问若含 Unicode 行分隔符（U+2028/U+2029），
+        # ensure_ascii=False 的单行 JSON 会被 splitlines() 截断导致解析失败。
+        last_line = stdout.split("\n")[-1].rstrip("\r")
+        parsed = json.loads(last_line)
     except ValueError as exc:
         raise auth.SetupRefused("SETUP_UNAVAILABLE") from exc
     if not isinstance(parsed, dict):
@@ -850,3 +853,44 @@ def remote_set_knowledge_access(
     else:
         grants.revoke(tenant_id, env, knowledge_base_id)
     return {"id": knowledge_base_id, "allowed": bool(outcome["allowed"])}
+
+
+def remote_operator_run_logs(
+    service: Any,
+    caller: Any,
+    row: dict[str, Any],
+    *,
+    page: int = 1,
+    limit: int = 20,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """经已钉扎容器只读 bundle 通道代理读取远端客户节点管家运行日志元数据（ADR-0390）。"""
+    if not getattr(caller, "platform", False):
+        raise auth.SetupRefused("SETUP_PLATFORM_PERMISSION_REQUIRED")
+    env = str(row["environment"])
+    tenant_id = str(row["tenant_id"])
+    app_id = str(row["app_id"])
+    req_payload: dict[str, Any] = {
+        "environment": env,
+        "tenant_id": tenant_id,
+        "app_id": app_id,
+    }
+    if run_id is not None:
+        req_payload["run_id"] = run_id
+    else:
+        req_payload["page"] = page
+        req_payload["limit"] = limit
+    outcome = _check_remote_outcome(run_remote_app_command(service.context, env, "app-run-logs", req_payload))
+    if run_id is not None:
+        item = outcome.get("item")
+        if not isinstance(item, dict):
+            raise auth.SetupRefused("SETUP_UNAVAILABLE")
+        return item
+    raw_items = outcome.get("items")
+    if not isinstance(raw_items, list):
+        raise auth.SetupRefused("SETUP_UNAVAILABLE")
+    return {
+        "items": raw_items,
+        "page": int(outcome.get("page", page)),
+        "has_more": bool(outcome.get("has_more", False)),
+    }
