@@ -15,6 +15,11 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.48.1] - 2026-11-30
+
+### Fixed
+- **修复周期可用报告在 MySQL 8.0 现网库下因 `iot_device_failure_records`（`utf8mb4_general_ci`）与 `ch_site`（`utf8mb4_0900_ai_ci`）跨表 JOIN 触发 Error 1267 排序规则冲突的问题（#1903）**：改为在同一 `REPEATABLE READ` 只读事务快照内独立查询 `ch_site` 名称映射再按 `site_id` 装配，同时修正 `tools/verification/batch_customer_eval.py` 本地只读游标调用。
+
 ## [1.48.0] - 2026-11-30
 
 ### Added
