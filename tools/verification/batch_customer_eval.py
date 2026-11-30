@@ -481,7 +481,7 @@ def run_local_readonly_batch(
     discovery_scope = QueryScope(tenant_id=cleaned_tenant, site_ids=None, user_id=None)
     if mode in ("problem-orders", "all"):
         with scoped_mysql_source(ds, discovery_scope) as scoped:
-            with scoped._mysql._cursor() as cur:
+            with scoped._cursor() as cur:
                 cur.execute(
                     "SELECT order_no, status, site_id, device_code, child_device_code, device_protocol, "
                     "stopped_reason_code, stopped_reason_content, balance_insufficient_stop, is_test, "
@@ -568,7 +568,7 @@ def run_local_readonly_batch(
         }
 
     if mode in ("site-ops", "all"):
-        with scoped_mysql_source(ds, discovery_scope) as scoped_sites, scoped_sites._mysql._cursor() as cur:
+        with scoped_mysql_source(ds, discovery_scope) as scoped_sites, scoped_sites._cursor() as cur:
             cur.execute(
                 "SELECT id FROM ch_site WHERE tenant_id = %s ORDER BY id ASC LIMIT %s",
                 (cleaned_tenant, max_sites),

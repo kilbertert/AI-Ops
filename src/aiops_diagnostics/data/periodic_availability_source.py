@@ -12,7 +12,6 @@ REPORT_ROWS = 100_000
 EVIDENCE_ROWS = 50
 TEXT_CHARS = 512
 OPERATING_DEVICE = "m.operation_type = 1 AND m.enable_status = 1"
-SITE_JOIN = " LEFT JOIN ch_site s ON s.tenant_id=m.tenant_id AND s.id=m.site_id "
 
 
 @contextmanager
@@ -56,6 +55,22 @@ def read_baseline(source, site_ids, window_start, window_end):
         start, end = db_time(window_start, zone), db_time(window_end, zone)
         sites = source._bounded_sites(site_ids)
         allowed = None if sites is None else set(sites)
+        # 单独读取同快照 ch_site 名称映射，避免 MySQL 8.0 下 iot_device_failure_records
+        # (utf8mb4_general_ci) 与 ch_site (utf8mb4_0900_ai_ci) 跨表 JOIN 触发 1267 排序规则冲突。
+        site_where = "tenant_id = %s"
+        site_params: list[object] = [source.scope.tenant_id]
+        if sites is not None:
+            site_where += f" AND id IN ({_placeholders(len(sites))})"
+            site_params.extend(sites)
+        cur.execute(
+            f"SELECT id, name FROM ch_site WHERE {site_where} LIMIT %s",
+            [*site_params, REPORT_ROWS + 1],
+        )
+        site_names: dict[str, str] = {}
+        for srow in cur.fetchall():
+            sid = str(srow.get("id") or "")
+            if sid and (allowed is None or sid in allowed):
+                site_names[sid] = str(srow.get("name") or "")
         for key, relation, columns, cond, bounds in (
             (
                 "assets",
@@ -94,12 +109,10 @@ def read_baseline(source, site_ids, window_start, window_end):
             ),
         ):
             cur.execute(
-                f"SELECT m.tenant_id,m.site_id,s.name AS site_name,{columns} FROM {relation} "
-                + SITE_JOIN
-                + f" WHERE {where} AND {cond} LIMIT %s",
+                f"SELECT m.tenant_id,m.site_id,{columns} FROM {relation} WHERE {where} AND {cond} LIMIT %s",
                 [*params, *bounds, REPORT_ROWS + 1],
             )
-            rows = cur.fetchall()
+            rows = [dict(row) for row in cur.fetchall()]
             if len(rows) > REPORT_ROWS:
                 raise SourceError("周期报告超过单次上限，请缩小时间窗或站点范围")
             for row in rows:
@@ -109,8 +122,9 @@ def read_baseline(source, site_ids, window_start, window_end):
                     or (allowed is not None and str(row["site_id"]) not in allowed)
                 ):
                     raise SourceError("周期报告数据超出授权范围", code="mysql.scope_mismatch")
+                row["site_name"] = site_names.get(str(row["site_id"]), "")
                 for field in ("fault_time", "offline_time", "recover_time"):
                     if isinstance(row.get(field), datetime) and row[field].tzinfo is None:
                         row[field] = row[field].replace(tzinfo=zone)
-            result[key] = list(rows)
+            result[key] = rows
     return result
