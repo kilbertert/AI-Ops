@@ -8,5 +8,248 @@
       "node tools/verification/conflict-surface.mjs --self-check",
       "node tools/verification/conflict-surface.mjs --check"
     ]
+  },
+  "domain_topology": {
+    "require_full_coverage": true,
+    "kernel_domains": [
+      "L0"
+    ],
+    "verifier_domains": [
+      "V1"
+    ],
+    "serial_paths": [
+      "VERSION",
+      "RELEASE-NOTES.md",
+      "pyproject.toml",
+      "uv.lock",
+      "package.json",
+      "docs/adr-index.md",
+      "docs/doc-lifecycle.json"
+    ],
+    "domains": {
+      "L0": {
+        "role": "kernel",
+        "summary": "核心安全内核、运行引擎与存储契约底座 (Design Rules)",
+        "globs": [
+          "src/aiops_diagnostics/common/**",
+          "src/aiops_diagnostics/identity/**",
+          "src/aiops_diagnostics/execution/**",
+          "src/aiops_diagnostics/publication/**",
+          "src/aiops_diagnostics/gateway/**",
+          "src/aiops_diagnostics/gateway_server.py",
+          "services/execution-node/**",
+          "services/model-proxy/**",
+          "tests/common/**",
+          "tests/identity/**",
+          "tests/execution/**",
+          "tests/publication/**",
+          "tests/gateway/**",
+          "llmdoc/common/**",
+          "llmdoc/identity/**",
+          "llmdoc/execution/**",
+          "llmdoc/execution-model.mdx",
+          "llmdoc/publication/**",
+          "llmdoc/gateway/**"
+        ],
+        "exclude": [
+          "src/aiops_diagnostics/gateway/dify_publish_ops.py",
+          "src/aiops_diagnostics/gateway/routers/dify_console.py",
+          "src/aiops_diagnostics/gateway/routers/dify_management.py",
+          "src/aiops_diagnostics/gateway/routers/operator_run_logs.py",
+          "tests/execution/test_domain_layer_isolation.py",
+          "llmdoc/gateway/environment-onboarding.mdx"
+        ],
+        "verify": [
+          "uv run pytest tests/common tests/identity tests/execution tests/publication tests/gateway"
+        ]
+      },
+      "S1a": {
+        "role": "stream",
+        "summary": "C端客服问答、会话与知识检索价值流",
+        "globs": [
+          "src/aiops_diagnostics/consumer/**",
+          "src/aiops_diagnostics/conversation/**",
+          "src/aiops_diagnostics/knowledge/**",
+          "plugins/consumer_knowledge/**",
+          "deploy/kb-service/**",
+          "tests/consumer/**",
+          "tests/conversation/**",
+          "tests/knowledge/**",
+          "docs/agents/consumer-order-chat/**",
+          "docs/agents/consumer-wf01/**",
+          "docs/agents/kb-ingestion-recovery/**",
+          "docs/EV_Charging_FAQ_Multilingual_Wide_Table.xlsx",
+          "docs/faq-api.md",
+          "llmdoc/consumer/**",
+          "llmdoc/conversation/**",
+          "llmdoc/knowledge/**"
+        ],
+        "verify": [
+          "uv run pytest tests/consumer tests/conversation tests/knowledge"
+        ]
+      },
+      "S1b": {
+        "role": "stream",
+        "summary": "B端管家排障、清分核验与电池健康遥测价值流",
+        "globs": [
+          "src/aiops_diagnostics/operator/**",
+          "src/aiops_diagnostics/health/**",
+          "src/aiops_diagnostics/data/**",
+          "src/aiops_diagnostics/tdengine_proxy.py",
+          "integrations/cpms-java/**",
+          "ops/aiops-tdengine-readonly-proxy.service",
+          "SOP.md",
+          "充电桩问题排查SOP.md",
+          "tests/operations/**",
+          "tests/health/**",
+          "tests/data/**",
+          "tests/integrations/**",
+          "tests/operator_support.py",
+          "tests/test_tdengine_proxy.py",
+          "docs/agents/operator-cpms/**",
+          "llmdoc/operator/**",
+          "llmdoc/analytics/**"
+        ],
+        "exclude": [
+          "tests/operations/test_container_registry_distribution.py",
+          "tests/operations/test_environment_release_governance.py",
+          "tests/operations/test_environment_wizard_api.py",
+          "tests/operations/test_onboarding_v21_wizard_worker.py"
+        ],
+        "verify": [
+          "uv run pytest tests/operations tests/health tests/data tests/integrations tests/test_tdengine_proxy.py"
+        ]
+      },
+      "S2": {
+        "role": "stream",
+        "summary": "统一管理台前端体验与 Dify 31 路由编排防腐层",
+        "globs": [
+          "services/aiops-console/**",
+          "services/dify-console-bridge/**",
+          "services/dify-login-proxy/**",
+          "src/aiops_diagnostics/dify/**",
+          "src/aiops_diagnostics/gateway/dify_publish_ops.py",
+          "src/aiops_diagnostics/gateway/routers/dify_console.py",
+          "src/aiops_diagnostics/gateway/routers/dify_management.py",
+          "src/aiops_diagnostics/gateway/routers/operator_run_logs.py",
+          "ops/dify-console-bridge/**",
+          "ops/dify-exposure-registry.md",
+          "ops/dify-inner-api/**",
+          "ops/dify-login-proxy/**",
+          "ops/knowledge-console/**",
+          "deploy/dify-36/**",
+          "deploy/dify-chat/**",
+          "tests/dify/**",
+          "tests/test_bridge_knowledge_open.py",
+          "tests/test_console_bridge_deployment.py",
+          "tests/test_inner_api_forwarder.py",
+          "docs/agents/dify-ops-first-slice/**",
+          "llmdoc/dify/**"
+        ],
+        "exclude": [
+          "tests/dify/test_dify_adapter_seam.py"
+        ],
+        "verify": [
+          "uv run pytest tests/dify tests/test_bridge_knowledge_open.py tests/test_console_bridge_deployment.py tests/test_inner_api_forwarder.py"
+        ]
+      },
+      "P1": {
+        "role": "platform",
+        "summary": "环境开通治理、OCI 分发、CI/CD 与版本定版平台",
+        "globs": [
+          "src/aiops_diagnostics/__init__.py",
+          "src/aiops_diagnostics/onboarding/**",
+          "src/aiops_diagnostics/admin/**",
+          "src/aiops_diagnostics/admin_cli.py",
+          "deploy/**",
+          "ops/**",
+          ".github/**",
+          ".dev-host.toml",
+          ".env.example",
+          "VERSION",
+          "RELEASE-NOTES.md",
+          "package.json",
+          "pyproject.toml",
+          "uv.lock",
+          "tools/content/**",
+          "tests/tooling/**",
+          "tests/operations/test_container_registry_distribution.py",
+          "tests/operations/test_environment_release_governance.py",
+          "tests/operations/test_environment_wizard_api.py",
+          "tests/operations/test_onboarding_v21_wizard_worker.py",
+          "tests/test_cd_deploy_scripts.py",
+          "tests/test_env_41_editable_guard.py",
+          "tests/test_env_example.py",
+          "tests/test_h5_assistant_routes.py",
+          "tests/test_node_runtime_deploy.py",
+          "tests/test_parallel_setup.py",
+          "tests/test_release_version.py",
+          "llmdoc/deployment/**",
+          "llmdoc/gateway/environment-onboarding.mdx"
+        ],
+        "exclude": [
+          "deploy/kb-service/**",
+          "deploy/dify-36/**",
+          "deploy/dify-chat/**",
+          "ops/aiops-tdengine-readonly-proxy.service",
+          "ops/dify-console-bridge/**",
+          "ops/dify-exposure-registry.md",
+          "ops/dify-inner-api/**",
+          "ops/dify-login-proxy/**",
+          "ops/knowledge-console/**"
+        ],
+        "verify": [
+          "uv run pytest tests/tooling tests/test_cd_deploy_scripts.py tests/test_release_version.py tests/test_node_runtime_deploy.py"
+        ]
+      },
+      "V1": {
+        "role": "verifier",
+        "summary": "独立对抗验证、架构门禁、契约规格与实网评测回执 (IV&V)",
+        "globs": [
+          ".claude/**",
+          ".fleet-kit.json",
+          ".gitignore",
+          ".llmdocignore",
+          ".spec/**",
+          "AGENTS.md",
+          "CLAUDE.md",
+          "GLOSSARY.md",
+          "README.md",
+          "acceptance.feature",
+          "qa-plan.md",
+          "examples/**",
+          "tools/README.md",
+          "tools/test.sh",
+          "tools/verification/**",
+          "tools/experiments/**",
+          "tools/inventory/**",
+          "tests/conftest.py",
+          "tests/fixtures/**",
+          "tests/execution/test_domain_layer_isolation.py",
+          "tests/dify/test_dify_adapter_seam.py",
+          "tests/test_ci_test_tier.py",
+          "tests/test_readme_architecture.py",
+          "tests/test_repository_layout.py",
+          "tests/test_result_deliverability_convergence.py",
+          "tests/test_runtime_retirement.py",
+          "tests/test_transport_convergence.py",
+          "docs/**",
+          "llmdoc/governance/**",
+          "llmdoc/meta.json"
+        ],
+        "exclude": [
+          "docs/agents/consumer-order-chat/**",
+          "docs/agents/consumer-wf01/**",
+          "docs/agents/kb-ingestion-recovery/**",
+          "docs/EV_Charging_FAQ_Multilingual_Wide_Table.xlsx",
+          "docs/faq-api.md",
+          "docs/agents/operator-cpms/**",
+          "docs/agents/dify-ops-first-slice/**"
+        ],
+        "verify": [
+          "uv run pytest tests/test_repository_layout.py tests/test_readme_architecture.py tests/execution/test_domain_layer_isolation.py tests/dify/test_dify_adapter_seam.py tests/test_runtime_retirement.py"
+        ]
+      }
+    }
   }
 }

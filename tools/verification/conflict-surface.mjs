@@ -53,11 +53,19 @@ const STRUCTURAL = new Map([
     },
   ],
   [
-    ".afk-bootstrap.json",
+    ".fleet-kit.json",
     {
       disposition: "exclusive",
-      why: "one template version per repository; a bump is a single deliberate act, and two queued bumps must not race",
-      since: "2026-10-23",
+      why: "fleet-kit governance & domain_topology contract; updated deliberately in dedicated governance PRs",
+      since: "2026-11-30",
+    },
+  ],
+  [
+    "VERSION",
+    {
+      disposition: "exclusive",
+      why: "bumped only in serial release-prep PRs, never in parallel feature branches",
+      since: "2026-11-30",
     },
   ],
   [
@@ -97,38 +105,15 @@ const EXPLAINED_SHARED = new Map([
     },
   ],
   [
-    ".sandcastle/implement.md",
+    "docs/adr-index.md",
     {
-      why: "written only by an AFK scaffold upgrade, which is version-anchored and applied one version at a time",
-      serial: "afk-upgrade",
+      why: "ADR index updated when merging ADR-bearing PRs; rebase before merge to avoid line collisions",
     },
   ],
   [
-    ".sandcastle/implement-prompt.md",
+    "docs/doc-lifecycle.json",
     {
-      why: "written only by an AFK scaffold upgrade, which is version-anchored and applied one version at a time",
-      serial: "afk-upgrade",
-    },
-  ],
-  [
-    ".sandcastle/implement/prompt.md",
-    {
-      why: "written only by an AFK scaffold upgrade, which is version-anchored and applied one version at a time",
-      serial: "afk-upgrade",
-    },
-  ],
-  [
-    ".sandcastle/implement-prd/prompt.md",
-    {
-      why: "written only by an AFK scaffold upgrade, which is version-anchored and applied one version at a time",
-      serial: "afk-upgrade",
-    },
-  ],
-  [
-    ".sandcastle/implement-pr/prompt.md",
-    {
-      why: "written only by an AFK scaffold upgrade, which is version-anchored and applied one version at a time",
-      serial: "afk-upgrade",
+      why: "ADR high-water-mark ledger updated when merging ADR-bearing PRs; rebase before merge",
     },
   ],
   ["README.md", { why: "a milestone that changes a user entry point, config or deployment must update it" }],
@@ -189,13 +174,6 @@ const IN_PLACE_DOCS = new Map([
     {
       why: "one component's operator README; one commit in the last seven days, so the conflicts are finished branches, not live contention",
       serial: "component-readme",
-    },
-  ],
-  [
-    "docs/adr/0033-consumer-charging-status.md",
-    {
-      why: "its 落地情况 sections append at the same point, so it conflicts exactly like the two evidence logs did — the fix is to move further 落地 into new evidence records, not to keep appending here",
-      serial: "adr",
     },
   ],
 ]);
