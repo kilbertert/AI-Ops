@@ -5,7 +5,11 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from aiops_diagnostics.common.config import SafetySettings
-from aiops_diagnostics.health.health_report import HealthReportError, build_minimal_health_report
+from aiops_diagnostics.health.health_report import (
+    HealthReportError,
+    build_minimal_health_report,
+    parse_order_timestamp,
+)
 
 
 class _Sources:
@@ -109,3 +113,34 @@ def test_the_job_row_and_the_report_body_agree_on_the_rule_version() -> None:
 
     report = build_minimal_health_report(_Sources([_order()]), "O-1", SafetySettings())
     assert report["rule_version"] == RULE_VERSION
+
+
+@pytest.mark.parametrize("value", [datetime(2026, 11, 28, 6, 50, 38), "2026-11-28 06:50:38"])
+def test_order_window_interprets_only_naive_values_in_mysql_timezone(value) -> None:
+    parsed = parse_order_timestamp(value, "Asia/Shanghai")
+    assert parsed is not None and parsed.isoformat() == "2026-11-28T06:50:38+08:00"
+    stop = "2026-11-28T01:07:00+00:00"
+    report = build_minimal_health_report(
+        _Sources([_order(created_time=value, stop_time=stop)]),
+        "O-1",
+        SafetySettings(),
+        timezone_name="Asia/Shanghai",
+    )
+    assert report["order_window"] == {"started_at": "2026-11-27T22:50:38+00:00", "stopped_at": stop}
+
+
+def test_parse_order_timestamp_without_usable_timezone() -> None:
+    assert parse_order_timestamp("invalid", "Asia/Shanghai") is None
+    assert parse_order_timestamp("2026-11-28 06:50:38", "Unknown/Zone") is None
+    assert parse_order_timestamp("2026-11-28 06:50:38", " ") == datetime(2026, 11, 28, 6, 50, 38, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "local_time",
+    [
+        "2026-03-08 02:30:00",  # America/New_York spring-forward gap (non-existent)
+        "2026-11-01 01:30:00",  # America/New_York fall-back overlap (ambiguous)
+    ],
+)
+def test_parse_order_timestamp_fails_closed_on_dst_gap_or_overlap(local_time: str) -> None:
+    assert parse_order_timestamp(local_time, "America/New_York") is None
