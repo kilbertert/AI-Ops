@@ -36,6 +36,7 @@ LAYOUT = {
         ),
         frozenset(
             [
+                ".agents",
                 ".claude",
                 ".github",
                 ".spec",
