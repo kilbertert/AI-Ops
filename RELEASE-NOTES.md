@@ -15,6 +15,15 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.47.0] - 2026-11-30
+
+### Added
+- **平台超管跨租户与远端客户节点管家运行日志只读排障打通（ADR-0390，#1881/#1882/#1884）**：在零新增 HTTP 暴露路由、零 SQLite Schema DDL 变更前提下，经实时核验的平台超管（`type == "-1"`）完成环境匹配与目标租户授权后，可在 `/aiops/studio`「管家运行日志」以脱敏排障模式（`scope_mode = "tenant_admin"`）只读查看本机与远端边缘节点（经已钉扎 SSH 容器内 `?mode=ro` 物理只读子命令 `app-run-logs`）下该租户的全部 `java` 与 `native` 管家运行轨迹（严格复用既有 31 字段白名单，不投影模型答复、证据原文、员工身份与权限指纹，零 SQLite 写入，全程 `Cache-Control: no-store`）；普通租户 B 端人员严格保持既有本人场站范围隔离不变（对远端边缘节点 fail-closed 返回 `403 SETUP_PLATFORM_PERMISSION_REQUIRED`）。
+- **完成控制台前端主入口反转与智能体工作台统一收口（ADR-0389，#1879）**：登录与 `/aiops` 默认归流独立管理台 `/aiops/studio`（每租户固定双槽位 + 跨租户下钻前置切工作区），拆清服务端 `platform_account` 与环境目录管理双能力门禁，精简 Dify 侧栏并封堵 `/app/<id>/configuration` 管家假发布现场，同时为平台超管保留 `/apps?raw=1` 与宿主机回环 `:10009` 应急入口。
+
+### Fixed
+- **修复远端容器受管命令 JSON 解码遇 Unicode 行分隔符（`U+2028`/`U+2029`）被截断及旧客户机升级指引不明确的问题**：`run_remote_app_command` 改为仅按 LF 切分输出末行并将远端旧容器返回的 `UNSUPPORTED_BUNDLE_SUBCMD` 映射为 `ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE`，独立管理台补齐对应中文错误提示。
+
 ## [1.46.3] - 2026-11-29
 
 ### Fixed
