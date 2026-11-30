@@ -38,7 +38,8 @@ from aiops_diagnostics.execution.chat_route_bindings import (
     ChatRouteBindingStore,
     RouteBindingError,
 )
-from aiops_diagnostics.gateway import gateway_schema
+from aiops_diagnostics.execution.operator_run_logs import read_tenant_runs
+from aiops_diagnostics.gateway import gateway_db, gateway_schema
 from aiops_diagnostics.publication.agent_lifecycle import (
     Agent,
     AgentConfig,
@@ -57,15 +58,28 @@ SUPPORTED_SUBCMDS = frozenset(
         "app-versions",
         "app-change-version",
         "app-knowledge-grant",
+        "app-run-logs",
     }
 )
 
 _ENV_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?$")
 _APP_ID_RE = re.compile(r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$")
+_RUN_ID_RE = re.compile(r"^run_[A-Za-z0-9_-]{43}$")
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SCENARIO_BY_ENTRY: dict[str, str] = {
     "operator": SCENARIO_OPERATOR,
     "consumer": SCENARIO_CONSUMER,
 }
+
+
+class _ReadonlyRunStore:
+    """面向 `app-run-logs` 的物理只读 SQLite 句柄（`?mode=ro`，绝不触发 schema 写检查）。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def _connection(self):
+        return gateway_db.connection(self.path, readonly=True)
 
 
 class AppBundleError(ValueError):
@@ -592,12 +606,64 @@ def _handle_app_knowledge_grant(payload: dict[str, Any], *, etc_root: Path, var_
     return {"ok": True, "id": kb_id, "allowed": allowed_raw}
 
 
+def _handle_app_run_logs(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
+    _ = etc_root
+    env = validate_environment(payload.get("environment"))
+    tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_RUN_LOGS")
+    if tenant_id == "-1" or not _TENANT_ID_RE.fullmatch(tenant_id):
+        raise AppBundleError("INVALID_APP_RUN_LOGS")
+    app_id = validate_app_id(payload.get("app_id"), error_code="INVALID_APP_RUN_LOGS")
+    run_id = payload.get("run_id")
+    if run_id is not None and (not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id)):
+        raise AppBundleError("INVALID_APP_RUN_LOGS")
+    page = _require_int(payload.get("page", 1), error_code="INVALID_APP_RUN_LOGS")
+    limit = _require_int(payload.get("limit", 20), error_code="INVALID_APP_RUN_LOGS")
+    if not (1 <= page <= 1000 and 1 <= limit <= 50):
+        raise AppBundleError("INVALID_APP_RUN_LOGS")
+
+    db_path = var_root / f"aiops-access-{env}" / "gateway" / "gateway.db"
+    if not db_path.is_file():
+        raise AppBundleError("GATEWAY_DB_MISSING")
+
+    # 物理只读连接（?mode=ro）：严禁调用 _resolve_gateway_db / gateway_schema.ensure。
+    with gateway_db.connection(db_path, readonly=True) as conn:
+        app_rows = conn.execute(
+            "SELECT tenant_id, entry FROM operator_apps WHERE app_id = ?",
+            (app_id,),
+        ).fetchall()
+        for row in app_rows:
+            if row["tenant_id"] != tenant_id or row["entry"] != "operator":
+                return {"ok": False, "refused": "SETUP_APP_FORBIDDEN"}
+        route_rows = conn.execute(
+            "SELECT tenant_id, entry FROM chat_route_bindings WHERE app_id = ?",
+            (app_id,),
+        ).fetchall()
+        for row in route_rows:
+            if row["tenant_id"] != tenant_id or row["entry"] != "operator":
+                return {"ok": False, "refused": "SETUP_APP_FORBIDDEN"}
+
+    items, has_more = read_tenant_runs(
+        _ReadonlyRunStore(db_path),
+        tenant_id,
+        app_id,
+        page=page,
+        limit=limit,
+        run_id=run_id,
+    )
+    if run_id is not None:
+        if not items:
+            return {"ok": False, "refused": "OPERATOR_RUN_NOT_FOUND"}
+        return {"ok": True, "item": items[0]}
+    return {"ok": True, "items": items, "page": page, "has_more": has_more}
+
+
 _HANDLERS = {
     "app-state": _handle_app_state,
     "app-publish": _handle_app_publish,
     "app-versions": _handle_app_versions,
     "app-change-version": _handle_app_change_version,
     "app-knowledge-grant": _handle_app_knowledge_grant,
+    "app-run-logs": _handle_app_run_logs,
 }
 
 

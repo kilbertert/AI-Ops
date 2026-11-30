@@ -893,3 +893,263 @@ def test_app_publish_rolls_back_agent_version_on_route_or_register_conflict(
             "entry": "consumer",
         },
     ) == {"ok": True, "versions": []}
+
+
+def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0390：`app-run-logs` 使用 `?mode=ro` 物理只读查询、强制归属隔离并兼容旧节点升级提示。"""
+    import sqlite3
+    import subprocess
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from aiops_diagnostics.gateway import gateway_db
+    from aiops_diagnostics.gateway.gateway_store import GatewayStore
+    from aiops_diagnostics.onboarding import host_enrollment, remote_app_management
+    from aiops_diagnostics.onboarding import self_service_identity as auth
+
+    d = _prepare_target_host(tmp_path, env="jiejia")
+    # 发布一个 operator 应用和一个 consumer 应用，用于检验归属拒绝
+    pub_op = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["native_op"],
+            "workspace_id": d["workspace_id"],
+            "entry": "operator",
+            "agent_name": "operator-jiejia",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"node_manifest": "{}"},
+        },
+    )
+    assert pub_op["ok"] is True
+    pub_con = _call(
+        d,
+        "app-publish",
+        {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["con_uuid"],
+            "workspace_id": d["workspace_id"],
+            "entry": "consumer",
+            "agent_name": f"consumer-{d['con_uuid']}",
+            "expected_revision": 0,
+            "actor": "mgr-1",
+            "snapshot": {"consumer_service": {"callback_version": 6}},
+            "workflow_id": "wf-con-1",
+            "key_content": "secret-con-key",
+        },
+    )
+    assert pub_con["ok"] is True
+
+    gw_store = GatewayStore(d["db_path"])
+    run_store = AgentRunStore(d["db_path"])
+    subject_a = SubjectRecord(b_user_id="emp-jiejia-1", c_user_id="", tenant_id=d["tenant_id"])
+    scope_a = ScopeContext.build(
+        caller=subject_a,
+        subject=subject_a,
+        delegated=False,
+        effective_tenant_id=d["tenant_id"],
+        data_scope=DataScope(type="organ", site_ids=("SITE-1",)),
+        roles=frozenset({"operator"}),
+        permissions=frozenset(),
+        resolved_at=datetime(2026, 11, 30, tzinfo=UTC),
+    )
+    subject_b = SubjectRecord(b_user_id="emp-other", c_user_id="", tenant_id="other-tenant")
+    scope_b = ScopeContext.build(
+        caller=subject_b,
+        subject=subject_b,
+        delegated=False,
+        effective_tenant_id="other-tenant",
+        data_scope=DataScope(type="organ", site_ids=("SITE-9",)),
+        roles=frozenset({"operator"}),
+        permissions=frozenset(),
+        resolved_at=datetime(2026, 11, 30, tzinfo=UTC),
+    )
+
+    run_ok = run_store.issue_native(
+        scope=scope_a,
+        order_no="ORD-JJ-001",
+        environment=d["env"],
+        app_id=d["native_op"],
+        agent_id="operator_main",
+        gateway_version="1.47.0",
+        expected_agent_version="spec-1",
+        chat_binding=f"jiejia:{d['tenant_id']}:operator:operator_order_diagnosis",
+        execution_manifest="{}",
+        route_revision=1,
+        publication_app_id=d["native_op"],
+        operation="operator_agent",
+        language="zh",
+    )
+    qa_ok = gw_store.create_assistant_question(
+        scope_a.scope_fingerprint, "排查捷佳订单异常", tenant_id=d["tenant_id"]
+    )
+    run_store.bind_qa(run_ok.run_id, qa_ok["qa_id"])
+    with run_store._connection(write=True) as conn:
+        conn.execute(
+            "UPDATE agent_runs SET state='succeeded', snapshot_json=? WHERE run_id=?",
+            (json.dumps({"answer": "PRIVATE-EDGE-ANSWER", "delivery_mode": "diagnosis"}), run_ok.run_id),
+        )
+    run_foreign = run_store.issue_native(
+        scope=scope_b,
+        order_no="ORD-FOREIGN",
+        environment=d["env"],
+        app_id=d["native_op"],
+        agent_id="operator_main",
+        gateway_version="1.47.0",
+        expected_agent_version="spec-1",
+        chat_binding="jiejia:other-tenant:operator:operator_order_diagnosis",
+        execution_manifest="{}",
+        route_revision=1,
+        publication_app_id=d["native_op"],
+        operation="operator_agent",
+        language="zh",
+    )
+
+    # 1. 物理只读（0444 权限 + SQLite authorizer 拒绝写 SQL + 禁止调用 gateway_schema.ensure）
+    monkeypatch.setattr(
+        app_bundle.gateway_schema,
+        "ensure",
+        lambda *_args, **_kwargs: pytest.fail("app-run-logs must never run gateway_schema.ensure"),
+    )
+    orig_conn = gateway_db.connection
+    forbidden: list[tuple[int, str | None]] = []
+
+    def _ro_authorizer(action, arg1, _arg2, _db, _trigger):
+        if action in {
+            sqlite3.SQLITE_SELECT,
+            sqlite3.SQLITE_READ,
+            sqlite3.SQLITE_FUNCTION,
+            sqlite3.SQLITE_TRANSACTION,
+        }:
+            return sqlite3.SQLITE_OK
+        forbidden.append((action, arg1))
+        return sqlite3.SQLITE_DENY
+
+    @contextmanager
+    def _observed_ro_conn(*args, **kwargs):
+        assert kwargs.get("readonly") is True
+        with orig_conn(*args, **kwargs) as conn:
+            conn.set_authorizer(_ro_authorizer)
+            yield conn
+
+    monkeypatch.setattr(gateway_db, "connection", _observed_ro_conn)
+    d["db_path"].chmod(0o444)
+    try:
+        listed = _call(
+            d,
+            "app-run-logs",
+            {
+                "environment": d["env"],
+                "tenant_id": d["tenant_id"],
+                "app_id": d["native_op"],
+                "page": 1,
+                "limit": 20,
+            },
+        )
+        assert listed["ok"] is True
+        assert listed["page"] == 1
+        assert listed["has_more"] is False
+        assert [item["run_id"] for item in listed["items"]] == [run_ok.run_id]
+        assert listed["items"][0]["question"] == "排查捷佳订单异常"
+        assert "PRIVATE" not in json.dumps(listed, ensure_ascii=False)
+        assert "emp-jiejia-1" not in json.dumps(listed, ensure_ascii=False)
+        assert forbidden == []
+
+        detail = _call(
+            d,
+            "app-run-logs",
+            {
+                "environment": d["env"],
+                "tenant_id": d["tenant_id"],
+                "app_id": d["native_op"],
+                "run_id": run_ok.run_id,
+            },
+        )
+        assert detail["ok"] is True
+        assert detail["item"] == listed["items"][0]
+
+        # 2. 跨租户 run_id 不可查，返回 OPERATOR_RUN_NOT_FOUND
+        missing = _call(
+            d,
+            "app-run-logs",
+            {
+                "environment": d["env"],
+                "tenant_id": d["tenant_id"],
+                "app_id": d["native_op"],
+                "run_id": run_foreign.run_id,
+            },
+        )
+        assert missing == {"ok": False, "refused": "OPERATOR_RUN_NOT_FOUND"}
+
+        # 3. 纵深归属拒绝：传入 consumer app 或错误租户的已登记 operator app -> SETUP_APP_FORBIDDEN
+        assert _call(
+            d,
+            "app-run-logs",
+            {"environment": d["env"], "tenant_id": d["tenant_id"], "app_id": d["con_uuid"]},
+        ) == {"ok": False, "refused": "SETUP_APP_FORBIDDEN"}
+        assert _call(
+            d,
+            "app-run-logs",
+            {"environment": d["env"], "tenant_id": "other-tenant", "app_id": d["native_op"]},
+        ) == {"ok": False, "refused": "SETUP_APP_FORBIDDEN"}
+
+        # 4. 非法参数 fail-closed
+        for bad_payload in (
+            {"environment": d["env"], "tenant_id": "-1", "app_id": d["native_op"]},
+            {"environment": d["env"], "tenant_id": d["tenant_id"], "app_id": d["native_op"], "page": 0},
+            {"environment": d["env"], "tenant_id": d["tenant_id"], "app_id": d["native_op"], "limit": 51},
+            {
+                "environment": d["env"],
+                "tenant_id": d["tenant_id"],
+                "app_id": d["native_op"],
+                "run_id": "bad-run-id",
+            },
+        ):
+            with pytest.raises(app_bundle.AppBundleError, match="INVALID_APP_RUN_LOGS"):
+                _call(d, "app-run-logs", bad_payload)
+    finally:
+        d["db_path"].chmod(0o600)
+
+    # 5. remote_operator_run_logs 拒绝非平台账号，且旧容器返回 UNSUPPORTED_BUNDLE_SUBCMD 映射升级码
+    monkeypatch.undo()
+    fake_service = SimpleNamespace(
+        context=SimpleNamespace(
+            remote_app_runner=lambda env, subcmd, payload: {
+                "ok": True,
+                "items": [{"run_id": run_ok.run_id}],
+                "page": payload.get("page", 1),
+                "has_more": False,
+            }
+        )
+    )
+    row = {"environment": d["env"], "tenant_id": d["tenant_id"], "app_id": d["native_op"]}
+    with pytest.raises(auth.SetupRefused, match="SETUP_PLATFORM_PERMISSION_REQUIRED"):
+        remote_app_management.remote_operator_run_logs(fake_service, SimpleNamespace(platform=False), row)
+    ok_res = remote_app_management.remote_operator_run_logs(
+        fake_service, SimpleNamespace(platform=True), row, page=2, limit=10
+    )
+    assert ok_res == {"items": [{"run_id": run_ok.run_id}], "page": 2, "has_more": False}
+
+    # 模拟旧客户机容器（v1.46.0）不认识 app-run-logs 子命令
+    monkeypatch.setattr(auth, "management_registry_path", lambda _ctx: "/tmp/reg.json")
+    monkeypatch.setattr(host_enrollment, "load_enrolled_host_connection", lambda *_a: SimpleNamespace())
+    monkeypatch.setattr(
+        host_enrollment,
+        "run_pinned_ssh",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            args=["ssh"],
+            returncode=1,
+            stdout="",
+            stderr='{"ok": false, "error": "UNSUPPORTED_BUNDLE_SUBCMD"}\n',
+        ),
+    )
+    with pytest.raises(auth.SetupRefused, match="ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"):
+        remote_app_management.run_remote_app_command(
+            SimpleNamespace(), d["env"], "app-run-logs", {"environment": d["env"]}
+        )
