@@ -152,6 +152,41 @@ function formatEpoch(sec: number | null | undefined): string {
   }
 }
 
+function hasUnconfirmedPostSwitchState(job: ReleaseJob | null | undefined): boolean {
+  return job?.state === 'failed'
+    && job.failed_step === 'public_smoke'
+    && job.steps?.some(step => step.step === 'switch_and_verify' && step.state === 'passed') === true
+}
+
+const POST_SWITCH_REFRESH_HINT = '公网冒烟验证或状态回写未完成，页面版本与回滚目标可能仍是旧记录。请先点击「刷新实时版本」核实，再决定下一步。'
+
+function postSwitchWarning(job: ReleaseJob | undefined): string {
+  if (!hasUnconfirmedPostSwitchState(job)) return ''
+  if (job?.action === 'environment_upgrade') {
+    return `目标机已完成版本切换，但升级尚未确认：${POST_SWITCH_REFRESH_HINT}`
+  }
+  if (job?.action === 'environment_rollback') {
+    return `目标机已切换至回滚版本，但回滚尚未确认：${POST_SWITCH_REFRESH_HINT}`
+  }
+  return ''
+}
+
+function latestPostSwitchWarning(history: ReleaseJob[], activeJob: ReleaseJob | null): string {
+  const decisive = (job: ReleaseJob) => {
+    const change = job.action === 'environment_upgrade' || job.action === 'environment_rollback'
+    return (change && hasUnconfirmedPostSwitchState(job))
+      || ((change || job.action === 'release_probe') && job.state === 'completed' && job.passed)
+  }
+  // History uses the control plane's job ordering. Use a newer polled result while the
+  // overview catches up, without comparing the worker's probe clock to job timestamps.
+  const latest = history.find(decisive)
+  const activeIsNewer = activeJob
+    && decisive(activeJob)
+    && (!latest || (activeJob.updated_at != null && latest.updated_at != null
+      && activeJob.updated_at > latest.updated_at))
+  return postSwitchWarning(activeJob && activeIsNewer ? activeJob : latest)
+}
+
 function shortSemver(versionText: string | null | undefined): string {
   const raw = String(versionText || '').trim()
   if (!raw) return ''
@@ -630,6 +665,8 @@ export default function EnvironmentReleasesPanel({
         setError(
           `升级已安全中止：目标机仍有在飞诊断任务未结束（${done.error_code}），旧容器零中断；请稍后重试或勾选「强制立即切换」`,
         )
+      } else if (hasUnconfirmedPostSwitchState(done)) {
+        setError(postSwitchWarning(done || undefined))
       } else {
         const rbTip = done?.rolled_back_automatically ? '；系统已自动切回原版本兜底' : ''
         setError(`升级阻断（${done?.failed_step || done?.error_code || '未知错误'}）${rbTip}`)
@@ -663,6 +700,8 @@ export default function EnvironmentReleasesPanel({
         setNotice(`已安全回滚至上一版本 ${done.to_version || ''} 并完成健康与公网冒烟校验`)
       } else if (done?.state === 'running' || done?.state === 'queued') {
         setNotice('回退任务仍在后台执行中，请稍候查看实时进度')
+      } else if (hasUnconfirmedPostSwitchState(done)) {
+        setError(postSwitchWarning(done || undefined))
       } else {
         setError(`回滚失败：${done?.failed_step || done?.error_code || '请检查主机状态'}`)
       }
@@ -709,6 +748,10 @@ export default function EnvironmentReleasesPanel({
       : []
 
   const allHistory = overview?.history || []
+  const recoveryWarning = latestPostSwitchWarning(
+    overview?.environment === environment ? allHistory : [],
+    activeJob?.environment === environment ? activeJob : null,
+  )
   const changeHistory = allHistory.filter((item) => CHANGE_ACTIONS.has(item.action || ''))
   const displayedHistory = historyFilter === 'changes' ? changeHistory : allHistory
   const rollbackTarget = overview?.rollback_target || null
@@ -734,6 +777,15 @@ export default function EnvironmentReleasesPanel({
         >
           <span aria-hidden="true" className="i-ri-error-warning-fill size-4 shrink-0" />
           <span>{error}</span>
+        </div>
+      )}
+      {recoveryWarning && recoveryWarning !== error && (
+        <div
+          role="alert"
+          className="flex items-center gap-2.5 rounded-xl border border-state-destructive-border bg-state-destructive-hover px-4 py-3 system-xs-medium text-text-destructive"
+        >
+          <span aria-hidden="true" className="i-ri-error-warning-fill size-4 shrink-0" />
+          <span>{recoveryWarning}</span>
         </div>
       )}
       {notice && (
