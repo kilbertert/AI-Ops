@@ -15,6 +15,17 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.49.0] - 2026-11-30
+
+### Added
+- **充电桩场地运维周期可用报告 Phase-1b 完整闭环（ADR-0396，#1905）**：在 Phase-1a（ADR-0395）异步接口与确定性枪秒核算基础上，完整落地三阶段流水线：
+  - **Stage-1 基线补全**：新增有效运营设备数、分站主型号聚合、无阈值持续失联设备 `spec`/`protocol`、全自愈高频亚健康设备预警名单、固件/协议/型号/品牌 4 维稳定性切片、异常订单脱敏样本、空白归一化停机词匹配及未来窗尾 `as_of` 截断保护；分离跨窗离线时长与窗内新发离线事件（`OE-xxx`）统计口径。
+  - **Stage-2 受控多轮 AI 自主取证归因闭环**：复用中心受控 `chat_tool_step`（兼容 `responses` `max_output_tokens >= 8192` 与 `chat` 双协议），以 5 轮 / 18 次工具 / 90 秒墙钟预算调用五大只读原子取证工具（支持单轮并发与严格截止时间控制），强制循证将异常故障簇（`FC-xxx`）、窗内离线事件（`OE-xxx`）与跨窗未恢复故障（`UF-xxx`）收敛至 6 大标准归因分类；提供 5 态诚实降级（`completed` / `skipped_no_anomalies` / `skipped_customer_edge` / `degraded_model_unavailable` / `degraded_timeout_or_budget`），严格遵循 `customer-edge` 零外联模型凭据红线，模型不可用时完整保留 Stage-1 客观指标。
+  - **Stage-3 四段式标准报告与确定性 `report_markdown`**：在保持既有顶层 KPI 向后兼容的前提下，输出四段结构化 `sections`（全局概览、六大标准根因分布、分场站未恢复故障与无阈值持续失联盘点、亚健康预警与固件/型号稳定性洞察）与确定性渲染的 `report_markdown`（所有数值与百分比由后端确定性计算，模型绝不可篡改），并透传请求语言及映射 `PERIODIC_REPORT_FAILED` 错误文案。
+
+### Fixed
+- **修复五维原子取证工具在 MySQL 8.0 实库下的表结构与排序规则兼容问题（#1905）**：`evidence_physical_specs` 与 `evidence_batch_attributes` 对齐 `ch_device_type` 真实物理列（`pile_brand`/`name`/`pile_type`/`child_device_num`/`pile_power`/`gun_voltage_upper`/`gun_voltage_floor`/`gun_rated_current`/`gun_power`）并按事件发生时刻固件版本分组；`evidence_individual_timeline` 与 `evidence_site_spatial` 在单一 `REPEATABLE READ` 快照内分表有界查询并在 Python 侧归并（窗口并发采用区间扫描真实并发），彻底消除 `iot_device_failure_records`（`utf8mb4_general_ci`）跨表 `UNION ALL` 触发 Error 1267；保留 12–20 位业务雪花标识不被长数字脱敏误抹，同时维持 PII/凭据脱敏与 JSON 报文 4096 字节预读脱敏。
+
 ## [1.48.1] - 2026-11-30
 
 ### Fixed
