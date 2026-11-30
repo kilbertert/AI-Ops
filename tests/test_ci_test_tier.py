@@ -162,7 +162,7 @@ def test_documentation_only_changes_take_the_docs_tier(changed: list[str]) -> No
 def test_anything_off_the_whitelist_takes_the_full_tier(changed: list[str]) -> None:
     plan = _decide_outputs(changed)
     assert plan["tier"] == "full"
-    assert plan["shards"] == [1, 2, 3]
+    assert plan["shards"] == [1, 2, 3, 4, 5, 6]
 
 
 def test_an_empty_diff_falls_back_to_full() -> None:
@@ -288,7 +288,7 @@ def test_ci_workflow_delegates_to_fleet_kit_actions_and_preserves_verify_gate() 
 
 
 def test_sharding_weights_exist_and_shards_partition_disjointly() -> None:
-    """所有静态权重路径必须存在，且 LPT 3 分片并集等于全量测试文件、两两零重叠。"""
+    """所有静态权重路径必须存在，且 LPT 全量分片并集等于全量测试文件、两两零重叠。"""
     cfg = _ci_gate_config()["sharding"]
     for rel_path in cfg["weights"]:
         assert (REPO_ROOT / rel_path).is_file(), f"ci_gate.sharding.weights 中声明的文件不存在：{rel_path}"

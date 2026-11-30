@@ -20,7 +20,7 @@ Date: 2026-11-30
 1. **在 `.fleet-kit.json` 声明 `ci_gate` 机器真源**：
    - `docs_globs` 纳入 `docs/**/*.md`、`*.md`、`llmdoc/**/*.mdx`、`.spec/**`，并同步扩展 `docs_test_pattern` 覆盖 `llmdoc/` 与 `.spec/` 读取单测；
    - `routes` 收紧 `docker` 仅覆盖 Dify 部署/补丁与 3 个 `docker` 标记测试文件本身，新增 `console` 路由守护 `services/aiops-console/**` 与 `deploy/dify-36/edge/**`；
-   - `sharding` 配置 3 分片（`3 × 4 vCPU = 12 核并发`，叠加并发 PR 仍低于 Public 仓 20 并发上限）与 Top 慢测静态权重，`junit_gate` 保持 `full_floor=4000`、`docs_floor=400`、`max_skipped=10`。
+   - `sharding` 配置 6 分片（结合按实测 JUnit 缩放的 Top 40 慢测权重，`6 × 4 vCPU` 测试分片 + 1 路构建检查，兼顾单 PR 极速反馈与 2–3 PR 并发不撞 Public 仓 20 并发上限），`junit_gate` 保持 `full_floor=4000`、`docs_floor=400`、`max_skipped=10`。
 2. **将 `.github/workflows/ci.yml` 重构为 4 作业薄壳 DAG（并令 `ci.yml` 与 `afk-policy.yml` 兼容 `merge_group`）**：
    - `plan`：调用 `kilbertert/fleet-kit/actions/ci-plan@v1`（三点 merge-base diff + `--no-renames` + fail-closed 回退）；
    - `test`（Matrix `[1, 2, 3]`，文档档仅 `[1]`）：调用 `actions/ci-shard@v1` 做 LPT 均分，执行 `uv run pytest -rs -n 4 --dist loadfile`；
@@ -36,7 +36,7 @@ Date: 2026-11-30
 
 ### 1. 按 `.fleet-kit.json` 五域在 PR 上仅跑改动域单测并直接合入 `main`
 - **最强论点**：单域 PR 可直接削减 70% 以上测试算力。
-- **否决原因**：AST 导入分析已证伪“写集互斥 = 运行期无跨域依赖”；在无分层合并队列前置兜底时直接删减跨域单测会让回归静默进入 `main`。采用 3 分片水平并发可在保留 100% 覆盖的前提下达到近似墙钟提速。
+- **否决原因**：AST 导入分析已证伪“写集互斥 = 运行期无跨域依赖”；在无分层合并队列前置兜底时直接删减跨域单测会让回归静默进入 `main`。采用 6 分片水平并发可在保留 100% 覆盖的前提下达到近似墙钟提速。
 
 ### 2. 在本仓 `tools/verification/` 编写专属分片脚本而非提炼到 `fleet-kit@v1`
 - **最强论点**：改动集中在单仓内，无需发版上游套件。
