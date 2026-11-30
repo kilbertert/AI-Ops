@@ -9,7 +9,7 @@
   - 客户边缘机 **`jiejia`**（`jiejia-gw`，租户 `1990990768688599040`）：经标准受管升级 `wizjob_035f4e9b8b3ec103a8118b55` 从 `1.46.0+d79968d08a8d` 滚动升级至 **`1.47.0+6a0325bbd8d8`**（`aiops-gateway@sha256:5f3d20a1c6d2a7b821e1186762cdca3edc06402db4c5cddd9b6694bd6be81e9b`），显式维持 `AIOPS_GATEWAY_ROLE=customer-edge`、`AIOPS_CODEX_KEY_DIR=None` 与 `/etc/aiops-access-jiejia/production.env` 零改动。
 - **只读与验收边界声明**：
   - 全程零新增公开/管理 HTTP 路由（`ops/dify-exposure-registry.md` 维持 31 条）、零 SQLite Schema DDL 变更（`VERSION = 4`）、零业务写操作（`business_mutations="disabled"`）；
-  - 本回执证明三端不可变制品上线、旧客户节点升级前优雅降级提示（`ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE`）、`jiejia` 受管无损升级、`41 → jiejia` `?mode=ro` 跨主机只读运行日志往返（8 条真实记录，精确 31 键白名单，零写库、零凭据/答复/证据明文泄露）及越权拒止成立；**`business_accuracy="unconfirmed"`**，未执行真实大模型诊断推理问答、未在真机浏览器以公司账号交互点击验证。
+  - 本回执证明三端不可变制品上线、旧客户节点升级前优雅降级提示（`ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE`）、`jiejia` 受管无损升级、`41 → jiejia` `?mode=ro` 跨主机只读运行日志往返（8 条真实记录，精确 31 键白名单，零写库、零凭据/答复/证据明文泄露）、Python 直调 `remote_operator_run_logs` 的越权拒止与匿名 HTTP `403` 成立；**`business_accuracy="unconfirmed"`**，未携带真实公司登录态调用线上 `POST /v1/dify/management/run-logs`（`resolve_access` 路由层）、未执行真实大模型诊断推理问答、未在真机浏览器以公司账号交互点击验证。
 
 ## 一、三端标准发布与受管升级清单（UTC `2026-11-30T05:56Z–06:06Z`）
 
@@ -25,7 +25,7 @@
 |---|---|---|---|
 | 旧客户节点升级前优雅降级 | `jiejia` 升级前（`1.46.0`），在 `41` 以 `aiops41` 经 `run_remote_app_command` 调用 `app-run-logs` | 精确触发 `SetupRefused("ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE")`，与前端中文升级指引闭环 | 通过 |
 | `41 → jiejia` 平台超管远端只读读取 | `jiejia` 升级至 `1.47.0` 后，经 `remote_operator_run_logs` 读取 `operator-jiejia`（`71a466cc-7298-58ef-bad2-7f6031239e8e`，租户 `1990990768688599040`）列表与首条详情（`run_X7d7WGDDnh7Is3H0E8GTAnB21AmZ8jELt3gWL3acUT4`） | 返回全部 `8` 条运行记录（`sources=['java']`，`states=['failed', 'succeeded']`，`has_more=False`），每条与详情均精确符合 31 字段白名单，详情与列表项完全一致，零写库、零凭据/明文泄露 | 通过 |
-| 远端越权与类型隔离负向探针 | 同实网路径下分别以非平台账号、同租户 `consumer` 应用（`47e64e25-1588-5f4f-b350-97e37963fcc1`）及错租户（`1941847786056323072`）调用 `remote_operator_run_logs` | 分别硬拒 `SETUP_PLATFORM_PERMISSION_REQUIRED`、`SETUP_APP_FORBIDDEN`、`SETUP_APP_FORBIDDEN` | 通过 |
+| 远端越权与类型隔离负向探针（Python 直调） | 在 `41` 直接调用 `remote_operator_run_logs(...)`（未经过 HTTP `resolve_access` 路由层），分别传入非平台账号、同租户 `consumer` 应用（`47e64e25-1588-5f4f-b350-97e37963fcc1`）及错租户（`1941847786056323072`） | 均触发 `SetupRefused` 硬拒，错误码依次为 `SETUP_PLATFORM_PERMISSION_REQUIRED`、`SETUP_APP_FORBIDDEN`、`SETUP_APP_FORBIDDEN` | 通过 |
 | `41` 本机路由匿名拒止与双来源聚合 | `POST http://172.18.0.1:8788/v1/dify/management/run-logs` 匿名探针 + 本机只读 `?mode=ro` `read_tenant_runs` 校验试点租户优链充现役管家（`a000898b-fbef-58b6-853e-6b71c46c9a39`） | 匿名请求返回 `HTTP 403` + `Cache-Control: no-store`；本机只读聚合返回 `18` 条记录，完整覆盖 `sources=['java', 'native']` 与 `states=['failed', 'succeeded']` | 通过 |
 
 ## 三、一键回滚路径与未宣称范围
@@ -35,5 +35,5 @@
   - `jiejia` 客户边缘节点：经受管向导 `environment_rollback` 恢复至 `1.46.0+d79968d08a8d`（`@sha256:0a9e385d6a9b…`）；
   - `41` 控制面：经 `cd.yml` 或主机回滚恢复至 `1.46.3+8e047731049f`。
 - **未宣称范围（`business_accuracy="unconfirmed"`）**：
-  - 未在本次发布窗口内使用真实公司账号在浏览器登录 `https://dify.ranlei.work` 点击 `/aiops/studio` → `operator-jiejia` →「运行日志与步骤追踪」验证端到端浏览器渲染（前端渲染、副标题与错误翻译已由 `services/aiops-console` 34 项 Vitest 覆盖，后端/跨主机链路已由本回执实网验证）；
+  - 未在本次发布窗口内携带真实公司登录态向线上 `41`/`36` 发起经 `resolve_access` 鉴权路由的登录态 HTTP 请求（`POST /v1/dify/management/run-logs` → `HTTP 200`/`403`），也未在真机浏览器登录 `https://dify.ranlei.work` 点击 `/aiops/studio` → `operator-jiejia` →「运行日志与步骤追踪」验证端到端渲染（`resolve_access` 权限判定与 HTTP 状态码映射已由 `tests/dify/test_operator_run_logs.py` 及独立 `V1` 临时数据根 `verify-aiops-gateway` HTTP 探针覆盖，前端渲染、副标题与错误翻译已由 `services/aiops-console` 34 项 Vitest 覆盖，跨主机只读通道与脱敏投影已由本回执实网验证）；
   - 未执行真实大模型诊断问答回放，不宣称业务准确率变更。
