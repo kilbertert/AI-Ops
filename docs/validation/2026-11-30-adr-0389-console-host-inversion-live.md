@@ -37,7 +37,7 @@
 | `https://dify.ranlei.work` 新默认入口反转（ADR-0389） | 未登录 `GET /aiops` 与 `GET /aiops/` | 均返回 **`HTTP/2 307`**，`location: /signin?redirect=%2Faiops%2Fstudio`、`cache-control: no-store`、单枚 `x-request-id` | 通过 |
 | `https://dify.ranlei.work` 工作台与环境目录鉴权重定向 | 未登录 `GET /aiops/studio` 与 `GET /aiops/environments` | `/aiops/studio` → **`HTTP/2 307`** `location: /signin?redirect=%2Faiops%2Fstudio`；`/aiops/environments` → **`HTTP/2 307`** `location: /signin?redirect=%2Faiops%2Fenvironments`（均含 `no-store` 与单枚 `x-request-id`） | 通过 |
 | `https://dify.ranlei.work` 管理桥匿名拒止 | 未登录 `POST /__aiops/manage`（`application/json`，`{}`） | **`HTTP/2 403`** JSON `{"published": false, "reason": "请从Dify控制台操作", "action": ""}`，携带 `cache-control: no-store` 与单枚 `x-request-id` | 通过 |
-| `41` 控制面零扰动 | `GET http://172.18.0.1:8788/health` | `HTTP 200`，`{"ok":true,"service":"aiops-gateway","version":"1.46.3+8e047731049f","api_version":"v1","platform":"linux","business_mutations":"disabled"}` | 通过 |
+| `41` 控制面零扰动与零重启 | `GET http://172.18.0.1:8788/health` & `systemctl show -p MainPID,ActiveEnterTimestamp aiops-gateway-41.service` | `HTTP 200`，`{"ok":true,"service":"aiops-gateway","version":"1.46.3+8e047731049f","api_version":"v1","platform":"linux","business_mutations":"disabled"}`；`MainPID=2498970`、`ActiveEnterTimestamp=Mon 2026-11-30 02:12:03 CST`（`2026-11-29T18:12:03Z`，早于本次发布窗口 10 小时起持续运行，零重启） | 通过 |
 
 ## 四、一键回滚与未宣称范围
 
