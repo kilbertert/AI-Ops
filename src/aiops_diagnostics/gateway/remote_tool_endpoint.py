@@ -153,6 +153,7 @@ def _sanitize_remote_payload(
     value: Any,
     *,
     preserve: tuple[str, ...],
+    preserve_phones: tuple[str, ...] = (),
     preserved_urls: frozenset[str] = frozenset(),
 ) -> Any:
     """对只读返回体脱敏凭据字段与自由文本 PII，同时保留授权单号/站号与已核验客服 URL。"""
@@ -189,17 +190,24 @@ def _sanitize_remote_payload(
             cleaned[text_key] = _sanitize_remote_payload(
                 item,
                 preserve=child_preserve,
+                preserve_phones=preserve_phones,
                 preserved_urls=preserved_urls,
             )
         return cleaned
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return [
-            _sanitize_remote_payload(item, preserve=preserve, preserved_urls=preserved_urls) for item in value
+            _sanitize_remote_payload(
+                item,
+                preserve=preserve,
+                preserve_phones=preserve_phones,
+                preserved_urls=preserved_urls,
+            )
+            for item in value
         ]
     if isinstance(value, (bytes, bytearray)):
         value = bytes(value).decode("utf-8", errors="replace")
     if isinstance(value, str):
-        return redact_text(value, preserve=preserve)
+        return redact_text(value, preserve=preserve, preserve_phones=preserve_phones)
     return value
 
 
@@ -275,23 +283,24 @@ def _serialize_tool_result(
             if isinstance(item, str) and item
         )
     )
+    preserve_phones: tuple[str, ...] = ()
     if result.tool_name in {"nearby_sites", "support"} and result.status == "found":
-        approved = []
+        approved_ids: list[str] = []
+        approved_phones: list[str] = []
         for key in ("sites", "nearby_station_support"):
             for site in result.payload.get(key) or ():
                 if not isinstance(site, Mapping):
                     continue
                 contact = site.get("customer_service")
                 contact = contact if isinstance(contact, Mapping) else {}
-                values = (
-                    site.get("site_id"),
-                    site.get("id"),
-                    site.get("shop_id"),
-                    contact.get("service_phone"),
-                    contact.get("contact_phone"),
-                )
-                approved.extend(value.strip() for value in values if isinstance(value, str) and value.strip())
-        preserve = (*preserve, *approved)
+                for value in (site.get("site_id"), site.get("id"), site.get("shop_id")):
+                    if isinstance(value, str) and value.strip():
+                        approved_ids.append(value.strip())
+                for value in (contact.get("service_phone"), contact.get("contact_phone")):
+                    if isinstance(value, str) and value.strip():
+                        approved_phones.append(value.strip())
+        preserve = (*preserve, *approved_ids)
+        preserve_phones = tuple(dict.fromkeys(approved_phones))
     raw_encoded = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
     if len(raw_encoded) > MAX_REMOTE_TOOL_RESPONSE_BYTES:
         raise StandardAPIError(
@@ -302,6 +311,7 @@ def _serialize_tool_result(
     sanitized = _sanitize_remote_payload(
         raw_body,
         preserve=preserve,
+        preserve_phones=preserve_phones,
         preserved_urls=_approved_tool_urls(result),
     )
     encoded = json.dumps(sanitized, ensure_ascii=False).encode("utf-8")

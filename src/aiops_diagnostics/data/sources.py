@@ -53,6 +53,8 @@ from aiops_diagnostics.identity.scope_context import ScopeError
 from aiops_diagnostics.operator.ops_analysis import ABNORMAL_STATUS, NORMAL_STATUS
 
 SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+#: 与 onboarding.data_preflight._SAFE_IDENT 对齐的 MySQL 反引号库名白名单（允许数字开头，如 2026_upms）。
+SAFE_SCHEMA_IDENTIFIER = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 #: 传输层注入白名单（SQL 字面量等）：它防护的是「值能不能安全插进查询」,
 #: 不定义订单号长什么样 —— 订单标识的语法只有 `identity.order_identity` 一处（#606）。
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
@@ -302,7 +304,7 @@ class MySQLSource:
 
         if upms_database is None:
             upms_database = self.settings.mysql.upms_database
-        upms_db = _safe_identifier(upms_database) if upms_database else ""
+        raw_upms_database = str(upms_database or "").strip()
         with self._cursor() as cursor:
             cursor.execute(
                 f"""
@@ -364,10 +366,12 @@ class MySQLSource:
 
             staff_keys = list(dict.fromkeys(str(row.get("shop_id") or row["id"]) for _, row in hits))
             staff: dict[str, list[str]] = {}
-            if upms_db:
+            if raw_upms_database:
                 try:
+                    if not SAFE_SCHEMA_IDENTIFIER.fullmatch(raw_upms_database):
+                        raise ValueError(f"Unsafe UPMS schema identifier: {raw_upms_database}")
                     cursor.execute(
-                        f"SELECT shop_id, nick_name FROM `{upms_db}`.`sys_user` "
+                        f"SELECT shop_id, nick_name FROM `{raw_upms_database}`.`sys_user` "
                         f"WHERE {tenant_where} AND shop_id IN ({_placeholders(len(staff_keys))}) "
                         "AND is_customer=1 AND (del_flag IS NULL OR del_flag='0') "
                         "AND (lock_flag IS NULL OR lock_flag='0') ORDER BY id ASC LIMIT 50",

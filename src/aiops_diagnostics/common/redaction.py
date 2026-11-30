@@ -114,33 +114,42 @@ def _span_is_preserved(start: int, end: int, spans: tuple[tuple[int, int], ...])
     return any(s <= start and end <= e for s, e in spans)
 
 
-def redact_text(value: str, *, preserve: Iterable[str] = ()) -> str:
+def redact_text(
+    value: str,
+    *,
+    preserve: Iterable[str] = (),
+    preserve_phones: Iterable[str] = (),
+) -> str:
     preserved = {item for item in preserve if item}
+    preserved_phones = {item for item in preserve_phones if item}
     text = _redact_url_userinfo_in_text(value)
     text = BEARER_TOKEN.sub("Bearer REDACTED", text)
     text = OPENAI_STYLE_KEY.sub("REDACTED", text)
     text = CREDENTIAL_ASSIGNMENT.sub(lambda match: f"{match.group(1)}=REDACTED", text)
 
-    labeled_spans = _preserved_spans(text, preserved)
+    labeled_phone_spans = _preserved_spans(text, preserved_phones)
 
     def replace_labeled(match: re.Match[str]) -> str:
         candidate = match.group(2)
-        if candidate in preserved or _span_is_preserved(match.start(2), match.end(2), labeled_spans):
+        if candidate in preserved or _span_is_preserved(match.start(2), match.end(2), labeled_phone_spans):
             return match.group(0)
         return f"{match.group(1)}=REDACTED"
 
     text = LABELED_PII.sub(replace_labeled, text)
 
-    for pattern in (PHONE_NUMBER, VIN_VALUE, LONG_ACCOUNT, PLATE_VALUE):
-        unlabeled_spans = _preserved_spans(text, preserved)
+    phone_spans = _preserved_spans(text, preserved_phones)
 
-        def replace_unlabeled(
-            match: re.Match[str], spans: tuple[tuple[int, int], ...] = unlabeled_spans
-        ) -> str:
-            if match.group(0) in preserved or _span_is_preserved(match.start(), match.end(), spans):
-                return match.group(0)
-            return "REDACTED"
+    def replace_phone(match: re.Match[str]) -> str:
+        if match.group(0) in preserved or _span_is_preserved(match.start(), match.end(), phone_spans):
+            return match.group(0)
+        return "REDACTED"
 
+    text = PHONE_NUMBER.sub(replace_phone, text)
+
+    def replace_unlabeled(match: re.Match[str]) -> str:
+        return match.group(0) if match.group(0) in preserved else "REDACTED"
+
+    for pattern in (VIN_VALUE, LONG_ACCOUNT, PLATE_VALUE):
         text = pattern.sub(replace_unlabeled, text)
     return text
 

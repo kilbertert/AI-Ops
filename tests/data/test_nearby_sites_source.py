@@ -289,3 +289,49 @@ def test_nearby_sites_honors_configured_upms_database_from_env(monkeypatch) -> N
     assert sites[0]["customer_service"]["staff_names"] == ["专属客服"]
     assert sites[0]["customer_service"]["has_configured_staff"] is True
     assert sites[0]["customer_service"]["online_status"] == "unknown"
+
+
+def test_nearby_sites_supports_numeric_leading_upms_schema_and_degrades_malformed_schema(monkeypatch) -> None:
+    """数字开头的合法库名（如 2026_upms）可正常查询；非法身份库名在降级块内安全跳过而不中断主查询。"""
+    site_row = {
+        "id": "SITE-NUM",
+        "tenant_id": "T-1",
+        "shop_id": "SHOP-NUM",
+        "name": "数字库名场站",
+        "address": "测试路 10 号",
+        "longitude": 113.325,
+        "latitude": 23.107,
+        "service_phone_number": "400-800-2026",
+    }
+    numeric_cursor = _ScriptedCursor(
+        site_rows=[site_row],
+        staff_rows=[{"shop_id": "SHOP-NUM", "nick_name": "2026客服"}],
+    )
+    monkeypatch.setattr(
+        "aiops_diagnostics.data.sources.pymysql.connect",
+        lambda **kwargs: _ScriptedConnection(numeric_cursor),
+    )
+    monkeypatch.setenv("AIOPS_MYSQL_USER", "aiops_ro")
+    monkeypatch.setenv("AIOPS_MYSQL_PASSWORD", "readonly-secret")
+    monkeypatch.setenv("AIOPS_MYSQL_UPMS_DATABASE", "2026_upms")
+    settings = Settings.from_env()
+    scope = QueryScope(tenant_id="T-1", site_ids=None, user_id="C-1")
+    sites = MySQLSource(settings, scope=scope).nearby_sites(longitude=113.324520, latitude=23.106414)
+    staff_sql, _ = next((sql, params) for sql, params in numeric_cursor.calls if "`sys_user`" in sql)
+    assert "FROM `2026_upms`.`sys_user`" in staff_sql
+    assert sites[0]["customer_service"]["staff_names"] == ["2026客服"]
+
+    # 非法库名不得阻断主站场查询，且绝不向数据库下发 sys_user SQL
+    bad_cursor = _ScriptedCursor(site_rows=[site_row])
+    monkeypatch.setattr(
+        "aiops_diagnostics.data.sources.pymysql.connect",
+        lambda **kwargs: _ScriptedConnection(bad_cursor),
+    )
+    monkeypatch.setenv("AIOPS_MYSQL_UPMS_DATABASE", "bad-schema; DROP")
+    bad_settings = Settings.from_env()
+    degraded = MySQLSource(bad_settings, scope=scope).nearby_sites(longitude=113.324520, latitude=23.106414)
+    assert len(degraded) == 1
+    assert degraded[0]["site_id"] == "SITE-NUM"
+    assert degraded[0]["customer_service"]["service_phone"] == "400-800-2026"
+    assert degraded[0]["customer_service"]["staff_names"] == []
+    assert not any("`sys_user`" in sql for sql, _ in bad_cursor.calls)

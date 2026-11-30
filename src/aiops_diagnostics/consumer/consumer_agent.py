@@ -76,17 +76,26 @@ def station_preserved_tokens(context) -> set[str]:
             for site in result.get(key) or ():
                 if not isinstance(site, Mapping):
                     continue
-                contact = site.get("customer_service")
-                contact = contact if isinstance(contact, Mapping) else {}
-                values = (
-                    site.get("site_id"),
-                    site.get("id"),
-                    site.get("shop_id"),
-                    contact.get("service_phone"),
-                    contact.get("contact_phone"),
-                )
+                values = (site.get("site_id"), site.get("id"), site.get("shop_id"))
                 tokens.update(v.strip() for v in values if isinstance(v, str) and v.strip())
     return tokens
+
+
+def station_preserved_phones(context) -> set[str]:
+    phones = set()
+    for call in (context or {}).get("calls", []):
+        result = call.get("result") or {}
+        if call.get("tool") not in {"nearby_sites", "support"} or result.get("status") != "found":
+            continue
+        for key in ("sites", "nearby_station_support"):
+            for site in result.get(key) or ():
+                if not isinstance(site, Mapping):
+                    continue
+                contact = site.get("customer_service")
+                contact = contact if isinstance(contact, Mapping) else {}
+                values = (contact.get("service_phone"), contact.get("contact_phone"))
+                phones.update(v.strip() for v in values if isinstance(v, str) and v.strip())
+    return phones
 
 
 def used_knowledge(context):
@@ -451,6 +460,7 @@ def final_answer(raw, context, *, language="zh", question=""):
         raw,
         sources,
         preserve=order_ids(context) | station_preserved_tokens(context),
+        preserve_phones=station_preserved_phones(context),
         support_urls=support_urls,
     )
     answer["retrieval_status"] = (
