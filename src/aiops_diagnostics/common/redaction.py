@@ -80,25 +80,76 @@ def _redact_url_userinfo_in_text(text: str) -> str:
     return URL_CREDENTIALS.sub(lambda match: redact_url_credentials(match.group(0)), text)
 
 
-def redact_text(value: str, *, preserve: Iterable[str] = ()) -> str:
+def _is_ascii_alnum(char: str) -> bool:
+    return char.isascii() and char.isalnum()
+
+
+def _preserved_spans(text: str, preserved: set[str]) -> tuple[tuple[int, int], ...]:
+    """定位文本中带明确 ASCII 字母数字边界的已核验保真片段。
+
+    用于避免带区号的已核验场站电话（如 ``+86 13800138111``）被局部手机号正则误伤，
+    同时确保多出前后数字/字母的未核验号码不会被放行。
+    """
+    if not preserved:
+        return ()
+    spans: list[tuple[int, int]] = []
+    text_len = len(text)
+    for token in preserved:
+        start = 0
+        token_len = len(token)
+        while True:
+            idx = text.find(token, start)
+            if idx < 0:
+                break
+            end = idx + token_len
+            left_ok = idx == 0 or not _is_ascii_alnum(text[idx - 1])
+            right_ok = end == text_len or not _is_ascii_alnum(text[end])
+            if left_ok and right_ok:
+                spans.append((idx, end))
+            start = idx + 1
+    return tuple(spans)
+
+
+def _span_is_preserved(start: int, end: int, spans: tuple[tuple[int, int], ...]) -> bool:
+    return any(s <= start and end <= e for s, e in spans)
+
+
+def redact_text(
+    value: str,
+    *,
+    preserve: Iterable[str] = (),
+    preserve_phones: Iterable[str] = (),
+) -> str:
     preserved = {item for item in preserve if item}
+    preserved_phones = {item for item in preserve_phones if item}
     text = _redact_url_userinfo_in_text(value)
     text = BEARER_TOKEN.sub("Bearer REDACTED", text)
     text = OPENAI_STYLE_KEY.sub("REDACTED", text)
     text = CREDENTIAL_ASSIGNMENT.sub(lambda match: f"{match.group(1)}=REDACTED", text)
 
+    labeled_phone_spans = _preserved_spans(text, preserved_phones)
+
     def replace_labeled(match: re.Match[str]) -> str:
         candidate = match.group(2)
-        if candidate in preserved:
+        if candidate in preserved or _span_is_preserved(match.start(2), match.end(2), labeled_phone_spans):
             return match.group(0)
         return f"{match.group(1)}=REDACTED"
 
     text = LABELED_PII.sub(replace_labeled, text)
 
+    phone_spans = _preserved_spans(text, preserved_phones)
+
+    def replace_phone(match: re.Match[str]) -> str:
+        if match.group(0) in preserved or _span_is_preserved(match.start(), match.end(), phone_spans):
+            return match.group(0)
+        return "REDACTED"
+
+    text = PHONE_NUMBER.sub(replace_phone, text)
+
     def replace_unlabeled(match: re.Match[str]) -> str:
         return match.group(0) if match.group(0) in preserved else "REDACTED"
 
-    for pattern in (PHONE_NUMBER, VIN_VALUE, LONG_ACCOUNT, PLATE_VALUE):
+    for pattern in (VIN_VALUE, LONG_ACCOUNT, PLATE_VALUE):
         text = pattern.sub(replace_unlabeled, text)
     return text
 

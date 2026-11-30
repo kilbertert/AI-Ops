@@ -418,6 +418,19 @@ def test_agent_spec_enforces_strict_dual_entry_isolation_and_budgets() -> None:
         )
 
 
+def test_frozen_five_tool_consumer_spec_keeps_its_fingerprint() -> None:
+    spec = AgentSpec.from_dict(
+        {
+            "schema": AGENT_SPEC_SCHEMA,
+            "entry": ENTRY_CONSUMER,
+            "model": "m",
+            "system_prompt": "客服",
+            "allowed_tools": ["knowledge", "orders", "status", "billing", "support"],
+        }
+    )
+    assert spec.fingerprint() == "aa081497b9dceac534fd5f96700ff8e2dc09bf2711669b29f3c75f212c96661c"
+
+
 def test_default_consumer_tools_tracks_live_switches() -> None:
     assert set(default_consumer_tools(live_order_status=True, live_billing_record=True)) == set(
         CONSUMER_TOOL_NAMES
@@ -425,6 +438,7 @@ def test_default_consumer_tools_tracks_live_switches() -> None:
     assert default_consumer_tools(live_order_status=False, live_billing_record=False) == (
         "knowledge",
         "support",
+        "nearby_sites",
     )
     status_only = default_consumer_tools(live_order_status=True, live_billing_record=False)
     assert "orders" in status_only and "status" in status_only and "billing" not in status_only

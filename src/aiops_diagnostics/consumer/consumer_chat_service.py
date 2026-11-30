@@ -75,6 +75,7 @@ def start(
     photo_id="",
     uses_context=True,
     expected_previous_qa_id=None,
+    caller_location=None,
 ):
     del data_kind, uses_context, expected_previous_qa_id
     from aiops_diagnostics.consumer import consumer_knowledge
@@ -141,7 +142,7 @@ def start(
             )
         )
         if agent_context is not None:
-            consumer_agent.initialize(runtime, run_id, agent_context)
+            consumer_agent.initialize(runtime, run_id, agent_context, caller_location=caller_location)
         runtime._qa_registrations[qa["qa_id"]] = registration
         future = runtime._executor.submit(
             execute, runtime, caller, qa, question, binding, upstream, registration, language, token, image

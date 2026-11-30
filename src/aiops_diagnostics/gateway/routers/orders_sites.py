@@ -8,6 +8,11 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Header, Response, status
 
 from aiops_diagnostics import __version__
+from aiops_diagnostics.common.caller_location import (
+    STATUS_PERMISSION_NOT_GRANTED,
+    parse_caller_location_headers,
+)
+from aiops_diagnostics.common.config import Settings
 from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.execution.agent_runs import (
     SUCCEEDED,
@@ -81,22 +86,51 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         name: str = "",
         address: str = "",
         limit: str = "",
+        scope: str = "",
+        radius_km: str = "",
+        longitude: Annotated[str | None, Header()] = None,
+        latitude: Annotated[str | None, Header()] = None,
         caller: ScopeContext = Depends(deps.authenticated_caller),  # noqa: B008
         business_entry: Annotated[str | None, Header(alias="X-Business-Entry")] = None,
     ) -> dict[str, Any]:
-        """C 端只读站点列表：范围只含本人订单里出现过的站点。"""
+        """C 端只读站点列表：默认返回本人订单关联站点，nearby 返回定位附近的站点。"""
         from aiops_diagnostics.consumer import consumer_sites as consumer_sites_module
         from aiops_diagnostics.consumer.knowledge_access import consumer_endpoint
 
         response.headers["Cache-Control"] = "no-store"
         api._require_consumer_self(caller, business_entry)
         try:
-            base_url = consumer_endpoint(selected_settings, caller.effective_tenant_id)
-        except ValueError as exc:
-            raise StandardAPIError(
-                404, "TENANT_ENDPOINT_UNRESOLVED", "business endpoint is not registered"
-            ) from exc
-        try:
+            if consumer_sites_module.parse_scope(scope) == "nearby":
+                location = parse_caller_location_headers(longitude, latitude)
+                if location.status == STATUS_PERMISSION_NOT_GRANTED:
+                    raise consumer_sites_module.ConsumerSitesRefused(
+                        "LOCATION_PERMISSION_REQUIRED", "location permission is not granted"
+                    )
+                if not location.granted:
+                    raise consumer_sites_module.ConsumerSitesRefused(
+                        "INVALID_LOCATION", f"invalid caller location: {location.reason or 'malformed'}"
+                    )
+                consumer_sites_module.parse_keywords(name, address)
+                parsed_limit = consumer_sites_module.parse_limit(limit)
+                parsed_radius = consumer_sites_module.parse_radius_km(radius_km)
+                diag_settings = getattr(context.runtime, "diagnostic_settings", None) or Settings.from_config(
+                    selected_settings.server_config_file
+                )
+                return consumer_sites_module.nearby_sites_for_consumer(
+                    caller,
+                    diag_settings,
+                    location,
+                    name=name,
+                    address=address,
+                    limit=parsed_limit,
+                    radius_km=parsed_radius,
+                )
+            try:
+                base_url = consumer_endpoint(selected_settings, caller.effective_tenant_id)
+            except ValueError as exc:
+                raise StandardAPIError(
+                    404, "TENANT_ENDPOINT_UNRESOLVED", "business endpoint is not registered"
+                ) from exc
             return consumer_sites_module.sites_for_consumer(
                 caller,
                 base_url,

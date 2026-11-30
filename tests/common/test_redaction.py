@@ -98,3 +98,26 @@ def test_a_preserved_order_number_survives_redaction() -> None:
     assert "2096164064667852801" in redact_text(
         "订单 2096164064667852801 充电异常", preserve={"2096164064667852801"}
     )
+
+
+def test_preserved_station_phone_with_country_code_keeps_exact_boundaries_and_redacts_secrets() -> None:
+    """带区号的已核验场站电话仅经 preserve_phones 保留；普通 preserve 不放行内嵌手机号。"""
+    text = (
+        "场站客服+86 13800138111，未核验私号 13900139999，"
+        "伪造超长 +86 138001381119，凭据 Bearer secret-token-123456。"
+    )
+    redacted = redact_text(
+        text,
+        preserve={"secret-token-123456"},
+        preserve_phones={"+86 13800138111"},
+    )
+    assert "+86 13800138111" in redacted
+    assert "13900139999" not in redacted
+    assert "138001381119" not in redacted
+    assert "secret-token-123456" not in redacted
+    assert "Bearer REDACTED" in redacted
+
+    # 普通 preserve（例如附件候选订单号）绝不放行被连字符包裹的私人手机号
+    attachment_redacted = redact_text("联系 86-13800138111", preserve={"86-13800138111"})
+    assert "13800138111" not in attachment_redacted
+    assert "86-REDACTED" in attachment_redacted

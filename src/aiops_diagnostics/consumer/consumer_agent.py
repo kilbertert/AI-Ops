@@ -8,10 +8,18 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import date, datetime
+from typing import Any
 
+from aiops_diagnostics.common.caller_location import (
+    STATUS_INVALID,
+    STATUS_PERMISSION_NOT_GRANTED,
+    CallerLocation,
+)
+from aiops_diagnostics.common.config import Settings
 from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
-from aiops_diagnostics.consumer import consumer_knowledge
+from aiops_diagnostics.consumer import consumer_knowledge, consumer_sites
 from aiops_diagnostics.consumer.consumer_binding import deliverable_binding, identity, require_pinned
 from aiops_diagnostics.consumer.consumer_knowledge import require_available
 from aiops_diagnostics.dify import DifyRunError
@@ -21,7 +29,7 @@ from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.run_deliverability import deliverable
 from aiops_diagnostics.execution.turn_guard import LiveTurnGuard, TurnGuard
 
-RESOURCES = {"knowledge", "orders", "status", "billing", "support"}
+RESOURCES = {"knowledge", "orders", "status", "billing", "support", "nearby_sites"}
 
 
 def live_turn_guard(caller, binding) -> LiveTurnGuard:
@@ -56,6 +64,38 @@ def order_ids(context):
             for order in (call.get("result") or {}).get("order_ids", [])
         }
     )
+
+
+def station_preserved_tokens(context) -> set[str]:
+    tokens = set()
+    for call in (context or {}).get("calls", []):
+        result = call.get("result") or {}
+        if call.get("tool") not in {"nearby_sites", "support"} or result.get("status") != "found":
+            continue
+        for key in ("sites", "nearby_station_support"):
+            for site in result.get(key) or ():
+                if not isinstance(site, Mapping):
+                    continue
+                values = (site.get("site_id"), site.get("id"), site.get("shop_id"))
+                tokens.update(v.strip() for v in values if isinstance(v, str) and v.strip())
+    return tokens
+
+
+def station_preserved_phones(context) -> set[str]:
+    phones = set()
+    for call in (context or {}).get("calls", []):
+        result = call.get("result") or {}
+        if call.get("tool") not in {"nearby_sites", "support"} or result.get("status") != "found":
+            continue
+        for key in ("sites", "nearby_station_support"):
+            for site in result.get(key) or ():
+                if not isinstance(site, Mapping):
+                    continue
+                contact = site.get("customer_service")
+                contact = contact if isinstance(contact, Mapping) else {}
+                values = (contact.get("service_phone"), contact.get("contact_phone"))
+                phones.update(v.strip() for v in values if isinstance(v, str) and v.strip())
+    return phones
 
 
 def used_knowledge(context):
@@ -114,14 +154,24 @@ def conversation_context(runtime, caller, conversation, before, selected_order="
     return {"history": history, "selected_order": selected_order, "historical_results_are_not_current": True}
 
 
-def initialize(runtime, run_id, context):
-    if not runtime.dify_run_store.store_context(
-        run_id, {"mode": "agent", "conversation": context, "calls": []}
-    ):
+def initialize(runtime, run_id, context, *, caller_location: CallerLocation | None = None):
+    evidence = {"mode": "agent", "conversation": context, "calls": []}
+    if caller_location is not None:
+        evidence["caller_location"] = caller_location.to_dict()
+    if not runtime.dify_run_store.store_context(run_id, evidence):
         raise ChatRunUnavailable("CHATFLOW_NOT_ACTIVE", "客服执行已结束")
 
 
-def callback(runtime, token, body, *, read_snapshot, list_orders):
+def _stored_location(context) -> CallerLocation:
+    if "caller_location" not in (context or {}):
+        return CallerLocation(STATUS_PERMISSION_NOT_GRANTED)
+    try:
+        return CallerLocation.from_dict(context["caller_location"])
+    except (ValueError, TypeError):
+        return CallerLocation(STATUS_INVALID, reason="malformed")
+
+
+def callback(runtime, token, body, *, read_snapshot, list_orders, read_nearby_sites=None):
     grants = DataGrantStore(runtime.store.path)
     grant = usable(grants.by_token(token))
     runs = runtime.dify_run_store
@@ -165,7 +215,16 @@ def callback(runtime, token, body, *, read_snapshot, list_orders):
 
     guard = _resolve_guard(caller, binding, trial=trial)
     guard.verify_callback_active(runtime, run=run, grant=grant, grants=grants, binding_identity=identity)
-    if not isinstance(body, dict) or set(body) - {"resource", "query", "order_no", "knowledge_base_ids"}:
+    if not isinstance(body, dict) or set(body) - {
+        "resource",
+        "query",
+        "order_no",
+        "knowledge_base_ids",
+        "limit",
+        "radius_km",
+        "name",
+        "address",
+    }:
         raise ValueError("invalid consumer tool arguments")
     resource = body.get("resource")
     query, order = body.get("query", ""), body.get("order_no", "")
@@ -199,6 +258,11 @@ def callback(runtime, token, body, *, read_snapshot, list_orders):
             read_snapshot,
             list_orders,
             guard=guard,
+            caller_location=_stored_location(runs.context(run.run_id))
+            if resource in {"nearby_sites", "support"}
+            else None,
+            nearby_args=body,
+            read_nearby_sites=read_nearby_sites,
         )
     except ChargingStatusError:
         result = {
@@ -212,6 +276,7 @@ def callback(runtime, token, body, *, read_snapshot, list_orders):
             "CHATFLOW_LIVE_DISABLED",
             "CONSUMER_ORDER_REQUIRED",
             "KNOWLEDGE_SELECTION_UNAVAILABLE",
+            "SITES_SCOPE_MISMATCH",
         }:
             raise
         result = {"status": "refused", "code": exc.code, "message": str(exc)}
@@ -223,6 +288,13 @@ def callback(runtime, token, body, *, read_snapshot, list_orders):
     if not runs.finish_consumer_tool(run.run_id, index, result):
         raise ChatRunUnavailable("CHATFLOW_NOT_ACTIVE", "客服执行已结束", http_status=403)
     return result
+
+
+def _nearby_sites(runtime, caller, location, reader, **kwargs):
+    settings = getattr(runtime, "diagnostic_settings", None)
+    if settings is None:
+        settings = Settings.from_config(runtime.gateway_settings.server_config_file)
+    return (reader or consumer_sites.nearby_sites_for_consumer)(caller, settings, location, **kwargs)
 
 
 def _query(
@@ -239,6 +311,9 @@ def _query(
     trial=None,
     *,
     guard: TurnGuard | None = None,
+    caller_location: CallerLocation | None = None,
+    nearby_args: Mapping[str, Any] | None = None,
+    read_nearby_sites=None,
 ):
     resolved_guard = _resolve_guard(caller, binding, trial=trial, guard=guard)
     if resource == "knowledge":
@@ -248,10 +323,77 @@ def _query(
         if not query.strip():
             return {"status": "refused", "message": "请提供需要检索的具体问题"}
         return resolved_guard.read_knowledge(runtime, query, run.qa_id, run.language)
+    if resource == "nearby_sites":
+        if caller_location is None or caller_location.status == STATUS_PERMISSION_NOT_GRANTED:
+            return {
+                "status": "refused",
+                "code": "LOCATION_PERMISSION_REQUIRED",
+                "message": (
+                    "未获取定位权限，无法定位附近充电场站；请先开启定位权限，或直接告知您所在场站名称。"
+                ),
+            }
+        if not caller_location.granted:
+            return {
+                "status": "refused",
+                "code": "INVALID_LOCATION",
+                "message": "定位坐标无效，无法定位附近充电场站；请重新定位后重试，或告知您所在场站名称。",
+            }
+        args = nearby_args or {}
+        raw_limit = args.get("limit")
+        try:
+            result = _nearby_sites(
+                runtime,
+                caller,
+                caller_location,
+                read_nearby_sites,
+                name=args.get("name", ""),
+                address=args.get("address", ""),
+                limit=consumer_sites.parse_limit(5 if raw_limit in (None, "") else raw_limit),
+                radius_km=consumer_sites.parse_radius_km(args.get("radius_km", 50.0)),
+            )
+        except consumer_sites.ConsumerSitesRefused as exc:
+            return {
+                "status": "unavailable" if exc.code == "SITES_UNAVAILABLE" else "refused",
+                "code": exc.code,
+                "message": str(exc),
+            }
+        sites = result["sites"]
+        return {
+            "status": "found" if sites else "not_found",
+            "source": result["source"],
+            "observed_at": result["observed_at"],
+            "location_status": caller_location.status,
+            "sites": sites,
+            "site_ids": [s["site_id"] for s in sites if s.get("site_id")],
+            "nearest_site": sites[0] if sites else None,
+            "empty": result["empty"],
+            "limitation": (
+                "按当前定位WGS84坐标计算直线距离，仅供参考；若未授权定位或定位偏差，请核对场站名称。"
+            ),
+        }
     if resource == "support":
         content = consumer_knowledge.binding_content(binding, caller)
+        nearby = []
+        if caller_location is not None and caller_location.granted:
+            try:
+                result = _nearby_sites(runtime, caller, caller_location, read_nearby_sites, limit=3)
+                keys = ("site_id", "shop_id", "name", "address", "distance_km", "customer_service")
+                nearby = [{key: site.get(key) for key in keys} for site in result["sites"][:3]]
+            except consumer_sites.ConsumerSitesRefused as exc:
+                if exc.code in {"SITES_SCOPE_MISMATCH", "CONSUMER_SCOPE_REQUIRED"}:
+                    raise ChatRunUnavailable(
+                        exc.code,
+                        str(exc),
+                        http_status=403 if exc.code == "CONSUMER_SCOPE_REQUIRED" else 400,
+                    ) from exc
+            except (consumer_sites.SourceError, OSError, ValueError):
+                pass  # 场站数据不可用或本地未配置时仍交付原有联系指引。
         return {
             "status": "found",
+            "location_status": caller_location.status
+            if caller_location is not None
+            else STATUS_PERMISSION_NOT_GRANTED,
+            "nearby_station_support": nearby,
             "support": content.get("support", {}),
             "limitation": "仅提供联系指引，不代表已转接人工",
         }
@@ -314,7 +456,13 @@ def final_answer(raw, context, *, language="zh", question=""):
                 support.append(line)
             for route in result.get("support", {}).values():
                 support_urls.append(route["url"])
-    answer = render_sources_answer(raw, sources, preserve=order_ids(context), support_urls=support_urls)
+    answer = render_sources_answer(
+        raw,
+        sources,
+        preserve=order_ids(context) | station_preserved_tokens(context),
+        preserve_phones=station_preserved_phones(context),
+        support_urls=support_urls,
+    )
     answer["retrieval_status"] = (
         "found"
         if sources

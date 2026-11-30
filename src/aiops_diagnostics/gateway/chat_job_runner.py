@@ -13,6 +13,7 @@ import secrets
 import threading
 from typing import Any
 
+from aiops_diagnostics.common.caller_location import CallerLocation
 from aiops_diagnostics.conversation.conversation_store import TurnCompletionMetadata
 from aiops_diagnostics.dify import (
     DifyRunSpec,
@@ -459,6 +460,7 @@ def execute_native_agent_qa(
     *,
     gateway_version: str,
     order_no: str = "",
+    caller_location: CallerLocation | None = None,
     conversation_context: dict[str, Any] | None = None,
     operator_service: Any = None,
     bearer: str = "",
@@ -586,6 +588,7 @@ def execute_native_agent_qa(
                 question=question,
                 language=language,
                 selected_order=order_no,
+                caller_location=caller_location,
                 conversation_context=conversation_context,
                 qa_events=resolved_qa_events,
                 cancel_check=_cancelled,
