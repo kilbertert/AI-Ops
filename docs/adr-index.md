@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 141 份核心架构决策**（其中 140 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 142 份核心架构决策**（其中 141 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 

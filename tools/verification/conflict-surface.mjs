@@ -176,6 +176,13 @@ const IN_PLACE_DOCS = new Map([
       serial: "component-readme",
     },
   ],
+  [
+    "docs/adr/0033-consumer-charging-status.md",
+    {
+      why: "its 落地情况 sections append at the same point, so it conflicts exactly like the two evidence logs did — the fix is to move further 落地 into new evidence records, not to keep appending here",
+      serial: "adr",
+    },
+  ],
 ]);
 
 // ── Self-check ───────────────────────────────────────────────────────────────

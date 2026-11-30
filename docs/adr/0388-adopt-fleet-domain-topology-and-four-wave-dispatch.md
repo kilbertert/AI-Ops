@@ -31,7 +31,7 @@ status: active
    - 在 [`AGENTS.md`](../../AGENTS.md) 仅新增约 8 行分流指针：单域常规需求走单会话闭环（含同域 `tests/<职责>/` 单测），跨端大特性、触及 `L0` 契约或多智能体并行按需加载 [`docs/agents/domain-dispatch-playbook.md`](../agents/domain-dispatch-playbook.md) 执行 `Wave 0 (L0 契约) → Wave 1 (写集硬锁并行) → Wave 2 (V1 上下文隔离对抗验证) → Wave 3 (P1 串行收口定版)` 四波次。
    - 并行 Worker 交付前须通过 `fleet-domain-topology --enforce --base origin/main --allow <DOMAIN_ID>` 校验写集边界。
 3. **对齐现役冲突面台账**：
-   - 清理 [`tools/verification/conflict-surface.mjs`](../../tools/verification/conflict-surface.mjs) 中 `#1833` 已退役的 `.sandcastle/implement*.md`、`.afk-bootstrap.json` 与已归档 `ADR-0033` 残留条目，纳入 `.fleet-kit.json`、`VERSION`、`docs/adr-index.md` 与 `docs/doc-lifecycle.json`。
+   - 清理 [`tools/verification/conflict-surface.mjs`](../../tools/verification/conflict-surface.mjs) 中 `#1833` 已退役的 `.sandcastle/implement*.md` 与 `.afk-bootstrap.json` 残留条目，保留仍生效的 `ADR-0033` 串行提示，并纳入 `.fleet-kit.json`、`VERSION`、`docs/adr-index.md` 与 `docs/doc-lifecycle.json`。
 
 ## 备选方案与否决理由
 

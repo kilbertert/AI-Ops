@@ -1,7 +1,7 @@
 # 正交五域与四波次多智能体派单手册
 
 > **触发条件**：仅在规划跨端大特性、改动 `L0` 核心底座契约，或启动 `/swarm` / `hey-my-buddy` 多工作树并行开发时阅读本手册。日常单域需求走单会话闭环，不拆多工作树。
-> **机器真源**：精确路径边界、串行热点与默认验证命令以根层 [`.fleet-kit.json`](../../.fleet-kit.json) 为唯一权威（由 `kilbertert/fleet-kit@v1` 自动校验），不在此手抄目录清单；随时运行下方命令查看实时汇总：
+> **机器真源**：精确路径边界、串行热点与默认验证命令以根层 [`.fleet-kit.json`](../../.fleet-kit.json) 为唯一权威（由 `kilbertert/fleet-kit@v1` 自动校验），不在此手抄目录清单。开发机已将 `fleet-domain-topology` 挂载到 `PATH`（未挂载环境可直接运行 `node <fleet-kit>/packages/policy-gate/domain-topology.mjs`）；随时运行下方命令查看实时汇总：
 > ```bash
 > fleet-domain-topology --summary
 > fleet-domain-topology --classify --base origin/main
@@ -31,16 +31,17 @@
    - 做法：1 个会话 + 1 个 `dev-worktree` 写完源码与同域单测；若触及 Gateway 对外路由、鉴权或高风险边界，提交前按下方第三节拉起独立 **V1 子智能体**跑黑盒验证。
 2. **跨端大特性 / 触及 `L0` 契约 / 季度重构（`dispatch_mode = four-wave`）**
    - **Wave 0 — 契约先行（单点串行，消除耦合串扰）**
-     - 先由主控会话完成 Doc-first 设计；若涉及 `L0` 公共契约（`AgentSpec`、`TurnGuard`、Schema、内部签名端点），先单独提交并合并 `L0` 小 PR 至 `main`。
-     - 若多条并行分支都要新增 ADR，在 Wave 0 提前为每条分支预分配独立编号（例如分支 A 用 `N`，分支 B 用 `N+1`），并把 `docs/adr-index.md` 与 `docs/doc-lifecycle.json` 的更新留到各自合并前最后一次 rebase。
-     - **完成判据**：`L0` PR 已合入 `origin/main` 且本地主检出已快进同步。
+     - 先由主控会话完成 Doc-first 设计并划定各并行业务域的写集与预分配 ADR 编号（例如分支 A 用 `N`，分支 B 用 `N+1`）。
+     - 若涉及 `L0` 公共契约（`AgentSpec`、`TurnGuard`、Schema、内部签名端点），先单独提交并合并 `L0` 小 PR 至 `main`；若不改 `L0` 契约，则无需伪造 `L0` PR。
+     - **完成判据**：无 `L0` 改动时为「各域写集与 ADR 编号已锁定」；有 `L0` 改动时为「`L0` PR 已合入 `origin/main` 且本地主检出已快进同步」。
    - **Wave 1 — 写集隔离并行（多 `dev-worktree` 并发）**
      - 为互不重叠的 `S1a` / `S1b` / `S2` / `P1` 各自创建 `dev-worktree`（或经 `hey-my-buddy` 派发 `codex-main`，强制 `"checkout": "worktree"` 与窄 `writeScope`）。
      - 业务分支**严禁**修改 `serial_paths`（`VERSION`、`RELEASE-NOTES.md`、`pyproject.toml`、`uv.lock` 等）。
-     - 每个 Worker 提交前及协调者 `accept` 前必须跑通写集硬锁与本域单测：
+     - 每个 Worker 聚焦交付本域源码与同域 `tests/` 单测，提交前及协调者 `accept` 前必须跑通写集硬锁与本域 `verify` 测试：
        ```bash
        fleet-domain-topology --enforce --base origin/main --allow <DOMAIN_ID>
        ```
+     - **含 ADR 变更的并行分支衔接**：`docs/adr/**` 归属 `V1`，`docs/adr-index.md` 与 `docs/doc-lifecycle.json` 属 `serial_paths`。Wave 1 Worker 先对纯本域实现跑通 `--allow <DOMAIN_ID>`；若该 PR 按 [architecture-decisions.md](architecture-decisions.md) 须同 PR 交付 ADR，在最终合并前 rebase 收口阶段由协调者（或经授权的 Worker）补入预留编号的 `docs/adr/NNNN-*.md` 及索引/水位线，并用 `--enforce --base origin/main --allow <DOMAIN_ID>,V1 --allow-serial` 复验整条分支后再推送。
      - **完成判据**：`--enforce` 退出码 `0` 且本域 `verify` 测试全绿。
    - **Wave 2 — 上下文隔离对抗验证（`V1` IV&V）**
      - 使用下方第三节模板启动全新上下文的 `V1` 验证智能体；修复-复验循环上限 **2 轮**，超限即停手回架构复盘。

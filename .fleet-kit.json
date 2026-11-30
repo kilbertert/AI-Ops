@@ -111,10 +111,10 @@
           "llmdoc/analytics/**"
         ],
         "exclude": [
+          "tests/operations/test_app_bundle.py",
           "tests/operations/test_container_registry_distribution.py",
-          "tests/operations/test_environment_release_governance.py",
-          "tests/operations/test_environment_wizard_api.py",
-          "tests/operations/test_onboarding_v21_wizard_worker.py"
+          "tests/operations/test_environment_*.py",
+          "tests/operations/test_onboarding_*.py"
         ],
         "verify": [
           "uv run pytest tests/operations tests/health tests/data tests/integrations tests/test_tdengine_proxy.py"
@@ -150,7 +150,8 @@
           "tests/dify/test_dify_adapter_seam.py"
         ],
         "verify": [
-          "uv run pytest tests/dify tests/test_bridge_knowledge_open.py tests/test_console_bridge_deployment.py tests/test_inner_api_forwarder.py"
+          "uv run pytest tests/dify tests/test_bridge_knowledge_open.py tests/test_console_bridge_deployment.py tests/test_inner_api_forwarder.py",
+          "npm --prefix services/aiops-console ci --ignore-scripts --no-audit --no-fund && npm --prefix services/aiops-console run typecheck && npm --prefix services/aiops-console test"
         ]
       },
       "P1": {
@@ -173,10 +174,10 @@
           "uv.lock",
           "tools/content/**",
           "tests/tooling/**",
+          "tests/operations/test_app_bundle.py",
           "tests/operations/test_container_registry_distribution.py",
-          "tests/operations/test_environment_release_governance.py",
-          "tests/operations/test_environment_wizard_api.py",
-          "tests/operations/test_onboarding_v21_wizard_worker.py",
+          "tests/operations/test_environment_*.py",
+          "tests/operations/test_onboarding_*.py",
           "tests/test_cd_deploy_scripts.py",
           "tests/test_env_41_editable_guard.py",
           "tests/test_env_example.py",
@@ -199,7 +200,7 @@
           "ops/knowledge-console/**"
         ],
         "verify": [
-          "uv run pytest tests/tooling tests/test_cd_deploy_scripts.py tests/test_release_version.py tests/test_node_runtime_deploy.py"
+          "uv run pytest tests/tooling tests/operations/test_app_bundle.py tests/operations/test_container_registry_distribution.py tests/operations/test_environment_*.py tests/operations/test_onboarding_*.py tests/test_cd_deploy_scripts.py tests/test_release_version.py tests/test_node_runtime_deploy.py"
         ]
       },
       "V1": {
