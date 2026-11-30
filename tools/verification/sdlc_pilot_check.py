@@ -221,7 +221,7 @@ def check_workspace_skills(repo: Path) -> list[str]:
     if not isinstance(entries, list) or not entries:
         return [".agents/skills.json must declare a non-empty 'entries' array"]
 
-    manifest_skills: set[str] = set()
+    manifest_skills: dict[str, Path] = {}
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
             errors.append(f".agents/skills.json entries[{idx}] must be an object with string 'path'")
@@ -253,10 +253,19 @@ def check_workspace_skills(repo: Path) -> list[str]:
                         errors.append(err)
                         continue
                     if skill_md.is_file():
-                        manifest_skills.add(child.name)
+                        resolved_skill = child.resolve()
+                        prev = manifest_skills.get(child.name)
+                        if prev is not None and prev != resolved_skill:
+                            errors.append(
+                                f"Duplicate skill name '{child.name}' declared by multiple "
+                                ".agents/skills.json entries"
+                            )
+                        else:
+                            manifest_skills[child.name] = resolved_skill
 
     skills_dir = repo / ".agents" / "skills"
-    linked_skills: set[str] = set()
+    linked_skills: dict[str, Path] = {}
+    seen_link_names: set[str] = set()
     if skills_dir.exists() or skills_dir.is_symlink():
         if err := _validate_in_repo_path(skills_dir, repo_root, ".agents/skills"):
             errors.append(err)
@@ -266,6 +275,7 @@ def check_workspace_skills(repo: Path) -> list[str]:
             for item in sorted(skills_dir.iterdir()):
                 if item.name.startswith("."):
                     continue
+                seen_link_names.add(item.name)
                 label = f".agents/skills/{item.name}"
                 if err := _validate_in_repo_path(item, repo_root, label):
                     errors.append(err)
@@ -280,14 +290,28 @@ def check_workspace_skills(repo: Path) -> list[str]:
                 if not target_skill_md.is_file():
                     errors.append(f"SKILL.md under {label} is not a file")
                     continue
-                linked_skills.add(item.name)
+                resolved_item = item.resolve()
+                canonical_target = manifest_skills.get(item.name)
+                if canonical_target is not None:
+                    if not item.is_symlink():
+                        errors.append(
+                            f"{label} must be a relative symlink to {canonical_target.relative_to(repo_root)}"
+                        )
+                        continue
+                    if resolved_item != canonical_target:
+                        errors.append(
+                            f"{label} points to {resolved_item.relative_to(repo_root)}, "
+                            f"expected {canonical_target.relative_to(repo_root)}"
+                        )
+                        continue
+                linked_skills[item.name] = resolved_item
 
-            missing_links = sorted(manifest_skills - linked_skills)
-            if missing_links:
-                errors.append(
-                    "Skills declared via .agents/skills.json missing relative links in .agents/skills/: "
-                    + ", ".join(missing_links)
-                )
+    missing_links = sorted(manifest_skills.keys() - seen_link_names)
+    if missing_links:
+        errors.append(
+            "Skills declared via .agents/skills.json missing relative links in .agents/skills/: "
+            + ", ".join(missing_links)
+        )
 
     if not manifest_skills and not linked_skills:
         errors.append("No readable SKILL.md discovered via .agents/skills.json or .agents/skills/")
@@ -342,6 +366,7 @@ def check_commit_ledgers(
     base_source: str,
     head: str,
     require_ledger: bool = False,
+    use_external_ledger: bool = False,
 ) -> tuple[list[str], str]:
     """Validate Zentao-tagged commits (or all commits when require_ledger=True)."""
     if not base:
@@ -360,13 +385,13 @@ def check_commit_ledgers(
             ], "commit-ledger: failed (unresolvable base)"
         return [], f"commit-ledger: skipped (base {base!r} unavailable)"
 
-    proc = _run_git(repo, "log", "--no-merges", "--format=%H%x1f%B%x1e", f"{base}..{head}")
+    proc = _run_git(repo, "log", "--format=%H%x1f%B%x1e", f"{base}..{head}")
     if proc.returncode != 0:
         return [
             f"Failed to read git commits for {base}..{head}: {proc.stderr.strip()}"
         ], "commit-ledger: failed"
 
-    tp_ledger_bin = shutil.which("tp-commit-ledger-check")
+    tp_ledger_bin = shutil.which("tp-commit-ledger-check") if use_external_ledger else None
     errors: list[str] = []
     checked = 0
 
@@ -380,7 +405,10 @@ def check_commit_ledgers(
         if not require_ledger and not _commit_has_zentao_marker(message):
             continue
         checked += 1
-        if tp_ledger_bin:
+        builtin_errors = validate_ledger_message(message)
+        for err in builtin_errors:
+            errors.append(f"Commit {sha[:10]}: {err}")
+        if tp_ledger_bin and not builtin_errors:
             res = subprocess.run(
                 [tp_ledger_bin, "--commit", sha, "--repo", str(repo)],
                 capture_output=True,
@@ -390,9 +418,6 @@ def check_commit_ledgers(
             if res.returncode != 0:
                 detail = (res.stdout + "\n" + res.stderr).strip()
                 errors.append(f"Commit {sha[:10]} failed tp-commit-ledger-check: {detail}")
-        else:
-            for err in validate_ledger_message(message):
-                errors.append(f"Commit {sha[:10]}: {err}")
 
     return errors, f"commit-ledger: verified {checked} Zentao-tagged commit(s) (base={base})"
 
@@ -408,7 +433,10 @@ def run_external_sdlc_guards(
     allow_harm_reason: str | None,
     require_sdlc: bool,
 ) -> tuple[list[str], list[str]]:
-    """Run installed host SDLC guards (`fleet-domain-topology`, `tp-look-for-harm`, `tp-stale-tree-guard`)."""
+    """Run installed host SDLC guards independently.
+
+    Executes `fleet-domain-topology`, `tp-look-for-harm`, and `tp-stale-tree-guard`.
+    """
     errors: list[str] = []
     notes: list[str] = []
 
@@ -430,49 +458,46 @@ def run_external_sdlc_guards(
         notes.append("SKIPPED fleet-domain-topology (not installed)")
 
     harm_bin = shutil.which("tp-look-for-harm")
-    stale_bin = shutil.which("tp-stale-tree-guard")
-    missing = [
-        name
-        for name, path in (("tp-look-for-harm", harm_bin), ("tp-stale-tree-guard", stale_bin))
-        if not path
-    ]
-    if missing:
-        msg = f"Host SDLC binaries not installed ({', '.join(missing)})"
-        if require_sdlc:
-            errors.append(f"{msg}; --require-sdlc demands installed trendpower-sdlc CLI binaries")
+    if harm_bin:
+        harm_cmd = [str(harm_bin), "--repo", str(repo), "--base", base, "--head", head]
+        for cat in allow_harm_categories:
+            harm_cmd.extend(["--allow-category", cat])
+        if allow_harm_reason:
+            harm_cmd.extend(["--allow-reason", allow_harm_reason])
+        harm_res = subprocess.run(harm_cmd, capture_output=True, text=True, check=False)
+        if harm_res.returncode != 0:
+            errors.append(f"tp-look-for-harm failed:\n{(harm_res.stdout + harm_res.stderr).strip()}")
         else:
-            notes.append(f"SKIPPED external guards: {msg}")
-        return errors, notes
-
-    harm_cmd = [str(harm_bin), "--repo", str(repo), "--base", base, "--head", head]
-    for cat in allow_harm_categories:
-        harm_cmd.extend(["--allow-category", cat])
-    if allow_harm_reason:
-        harm_cmd.extend(["--allow-reason", allow_harm_reason])
-    harm_res = subprocess.run(harm_cmd, capture_output=True, text=True, check=False)
-    if harm_res.returncode != 0:
-        errors.append(f"tp-look-for-harm failed:\n{(harm_res.stdout + harm_res.stderr).strip()}")
+            notes.append(harm_res.stdout.strip() or "tp-look-for-harm: ok")
+    elif require_sdlc:
+        errors.append("Host binary 'tp-look-for-harm' not installed; required by --require-sdlc")
     else:
-        notes.append(harm_res.stdout.strip() or "tp-look-for-harm: ok")
+        notes.append("SKIPPED tp-look-for-harm (not installed)")
 
-    stale_cmd = [
-        str(stale_bin),
-        "--repo",
-        str(repo),
-        "--base",
-        base,
-        "--head",
-        head,
-        "--max-files",
-        str(max_files),
-    ]
-    if packet is not None:
-        stale_cmd.extend(["--packet", str(packet)])
-    stale_res = subprocess.run(stale_cmd, capture_output=True, text=True, check=False)
-    if stale_res.returncode != 0:
-        errors.append(f"tp-stale-tree-guard failed:\n{(stale_res.stdout + stale_res.stderr).strip()}")
+    stale_bin = shutil.which("tp-stale-tree-guard")
+    if stale_bin:
+        stale_cmd = [
+            str(stale_bin),
+            "--repo",
+            str(repo),
+            "--base",
+            base,
+            "--head",
+            head,
+            "--max-files",
+            str(max_files),
+        ]
+        if packet is not None:
+            stale_cmd.extend(["--packet", str(packet)])
+        stale_res = subprocess.run(stale_cmd, capture_output=True, text=True, check=False)
+        if stale_res.returncode != 0:
+            errors.append(f"tp-stale-tree-guard failed:\n{(stale_res.stdout + stale_res.stderr).strip()}")
+        else:
+            notes.append(stale_res.stdout.strip() or "tp-stale-tree-guard: ok")
+    elif require_sdlc:
+        errors.append("Host binary 'tp-stale-tree-guard' not installed; required by --require-sdlc")
     else:
-        notes.append(stale_res.stdout.strip() or "tp-stale-tree-guard: ok")
+        notes.append("SKIPPED tp-stale-tree-guard (not installed)")
 
     return errors, notes
 
@@ -545,6 +570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_source=base_source,
         head=args.head,
         require_ledger=args.require_ledger,
+        use_external_ledger=not args.policy_gate,
     )
     errors.extend(ledger_errors)
     notes.append(ledger_note)

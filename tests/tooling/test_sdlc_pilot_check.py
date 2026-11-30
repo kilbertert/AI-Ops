@@ -180,6 +180,40 @@ def test_policy_gate_blocks_tracked_transient_paths_and_skill_containment_escape
     assert "SDLC_PILOT_CHECK_FAILED" in res_utf8.stderr
     skills_json.write_bytes(orig_json)
 
+    # Able-to-Fail #7: retargeting alias symlink to a different valid skill directory fails.
+    other_skill = repo / ".claude" / "skills" / "verify-other"
+    other_skill.mkdir()
+    (other_skill / "SKILL.md").write_text("---\nname: verify-other\n---\n", encoding="utf-8")
+    (repo / ".agents" / "skills" / "verify-other").symlink_to("../../.claude/skills/verify-other")
+    sample_link = repo / ".agents" / "skills" / "verify-sample"
+    sample_link.unlink()
+    sample_link.symlink_to("../../.claude/skills/verify-other")
+    res_mismatch = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_mismatch.returncode == 2
+    assert "points to" in res_mismatch.stderr
+    assert "expected" in res_mismatch.stderr
+
+    # Able-to-Fail #8: copying canonical skill directory instead of symlinking fails.
+    sample_link.unlink()
+    sample_link.mkdir()
+    (sample_link / "SKILL.md").write_text("---\nname: verify-sample\n---\n", encoding="utf-8")
+    res_copy = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_copy.returncode == 2
+    assert "must be a relative symlink" in res_copy.stderr
+    (sample_link / "SKILL.md").unlink()
+    sample_link.rmdir()
+
+    # Able-to-Fail #9: removing .agents/skills/ completely still fails parity check.
+    (repo / ".agents" / "skills" / "verify-other").unlink()
+    (repo / ".agents" / "skills").rmdir()
+    res_no_dir = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_no_dir.returncode == 2
+    assert "verify-sample" in res_no_dir.stderr
+    (repo / ".agents" / "skills").mkdir()
+    sample_link.symlink_to("../../.claude/skills/verify-sample")
+    (other_skill / "SKILL.md").unlink()
+    other_skill.rmdir()
+
 
 def test_policy_gate_enforces_base_sha_and_fails_closed_on_bad_base_or_ledger(tmp_path: Path) -> None:
     minimal_path = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
@@ -247,7 +281,78 @@ def test_policy_gate_enforces_base_sha_and_fails_closed_on_bad_base_or_ledger(tm
     assert "One Commit, One Goal" in res_multi.stderr
 
 
-def test_inner_loop_flag_skips_gracefully_without_host_kit_and_fails_with_require_sdlc(
+def test_policy_gate_checks_tagged_merge_commits_and_stays_path_independent(tmp_path: Path) -> None:
+    repo = tmp_path / "merge-and-path"
+    base = _init_fixture_repo(repo)
+
+    # Create a Zentao-tagged merge commit missing required ledger fields.
+    _git(repo, "checkout", "-b", "side")
+    (repo / "side.txt").write_text("side\n", encoding="utf-8")
+    _git(repo, "add", "side.txt")
+    _git(repo, "commit", "-m", "chore(side): side branch commit")
+    _git(repo, "checkout", "main")
+    (repo / "main.txt").write_text("main\n", encoding="utf-8")
+    _git(repo, "add", "main.txt")
+    _git(repo, "commit", "-m", "chore(main): main branch commit")
+    _git(repo, "merge", "--no-ff", "side", "-m", "feat(merge): merge ZT-999 without ledger")
+
+    minimal_path = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
+    res_merge = _run_checker(
+        repo,
+        "--policy-gate",
+        "--base",
+        base,
+        env_override={"PATH": minimal_path},
+    )
+    assert res_merge.returncode == 2
+    assert "Red-before-fix" in res_merge.stderr
+
+    # --policy-gate must ignore a failing external tp-commit-ledger-check on PATH
+    # so local runs exercise the exact same built-in validator used in GitHub Actions.
+    repo_valid = tmp_path / "path-independent"
+    base_valid = _init_fixture_repo(repo_valid)
+    (repo_valid / "README.md").write_text("# Valid\n", encoding="utf-8")
+    _git(repo_valid, "add", "README.md")
+    _git(
+        repo_valid,
+        "commit",
+        "-m",
+        (
+            "feat(governance): valid ledger\n\n"
+            "Zentao: ZT-244-PILOT\n"
+            "Red-before-fix: unit test failed before change\n"
+            "Verified: uv run pytest tests/tooling/test_sdlc_pilot_check.py\n"
+            "Untried: remote runner"
+        ),
+    )
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_ledger = fake_bin / "tp-commit-ledger-check"
+    fake_ledger.write_text("#!/bin/sh\necho 'forced external failure' >&2\nexit 1\n", encoding="utf-8")
+    fake_ledger.chmod(0o755)
+    path_with_stub = f"{fake_bin}:{minimal_path}"
+
+    res_gate = _run_checker(
+        repo_valid,
+        "--policy-gate",
+        "--base",
+        base_valid,
+        env_override={"PATH": path_with_stub},
+    )
+    assert res_gate.returncode == 0, res_gate.stderr
+
+    res_inner = _run_checker(
+        repo_valid,
+        "--inner-loop",
+        "--base",
+        base_valid,
+        env_override={"PATH": path_with_stub},
+    )
+    assert res_inner.returncode == 2
+    assert "forced external failure" in res_inner.stderr
+
+
+def test_inner_loop_flag_runs_partial_guards_independently_and_fails_with_require_sdlc(
     tmp_path: Path,
 ) -> None:
     repo = tmp_path / "no-host-kit"
@@ -262,7 +367,31 @@ def test_inner_loop_flag_skips_gracefully_without_host_kit_and_fails_with_requir
         env_override={"PATH": minimal_path},
     )
     assert res_optional.returncode == 0, res_optional.stderr
-    assert "SKIPPED external guards" in res_optional.stdout
+    assert "SKIPPED tp-look-for-harm (not installed)" in res_optional.stdout
+    assert "SKIPPED tp-stale-tree-guard (not installed)" in res_optional.stdout
+
+    # Partial install: only tp-look-for-harm exists; it must still run even if tp-stale-tree-guard is absent.
+    partial_bin = tmp_path / "partial-bin"
+    partial_bin.mkdir()
+    marker = tmp_path / "harm-ran.txt"
+    harm_stub = partial_bin / "tp-look-for-harm"
+    harm_stub.write_text(
+        f"#!/bin/sh\necho ran > '{marker}'\necho 'tp-look-for-harm: stub ok'\nexit 0\n",
+        encoding="utf-8",
+    )
+    harm_stub.chmod(0o755)
+
+    res_partial = _run_checker(
+        repo,
+        "--inner-loop",
+        "--base",
+        base,
+        env_override={"PATH": f"{partial_bin}:{minimal_path}"},
+    )
+    assert res_partial.returncode == 0, res_partial.stderr
+    assert marker.exists()
+    assert "tp-look-for-harm: stub ok" in res_partial.stdout
+    assert "SKIPPED tp-stale-tree-guard (not installed)" in res_partial.stdout
 
     res_required = _run_checker(
         repo,
