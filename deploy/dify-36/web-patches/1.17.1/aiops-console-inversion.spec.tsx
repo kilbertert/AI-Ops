@@ -91,7 +91,7 @@ it.each([
         <Apps />
       </>,
       {
-        currentWorkspace: { role },
+        currentWorkspace: { role, name: 'aiops-41-Ulink' },
         accountProfile: { name },
         features: { enable_skill: true },
       },
@@ -100,7 +100,10 @@ it.each([
     expect(screen.queryByText('原生列表')).not.toBeInTheDocument()
     if (platform) {
       expect(await screen.findByText('原生列表')).toBeInTheDocument()
-      expect(screen.getByText(/仅平台超管可见/)).toBeVisible()
+      expect(screen.getByText(/已进入底层 Dify 容器排障模式/)).toBeVisible()
+      expect(screen.getByText(/平台超管已核验/)).toBeVisible()
+      expect(screen.getByText(/当前工作区：aiops-41-Ulink/)).toBeVisible()
+      expect(screen.queryByText(/仅平台超管可见/)).not.toBeInTheDocument()
       expect(replace).not.toHaveBeenCalled()
     } else {
       await waitFor(() => expect(replace).toHaveBeenCalledWith('/aiops/studio'))
@@ -213,6 +216,7 @@ it.each([
     const url = '/aiops/studio?app=a%2Fb&entry=operator'
     const link = await screen.findByRole('link', { name: '前往智能体工作台管理此管家' })
     expect(link).toHaveAttribute('href', url)
+    expect(screen.getByRole('link', { name: '返回底层容器列表' })).toHaveAttribute('href', '/apps?raw=1')
     expect(link.closest('[data-aiops-operator-migrated="true"]')).not.toBeNull()
     expect(screen.queryByText(/^原生(发布|配置|调试)$/)).not.toBeInTheDocument()
     expect(actions).not.toContain('status')
@@ -306,6 +310,7 @@ it('retains native editor for ordinary apps under SETUP_DISABLED while still blo
     'href',
     '/aiops/studio',
   )
+  expect(screen.queryByRole('link', { name: '返回底层容器列表' })).not.toBeInTheDocument()
 })
 
 it('exempts 127.0.0.1:10009 emergency loopback from operator configuration blocker', async () => {

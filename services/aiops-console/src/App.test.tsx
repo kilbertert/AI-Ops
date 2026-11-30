@@ -163,8 +163,11 @@ describe('AI-Ops Standalone Console', () => {
     await waitFor(() => expect(window.location.pathname).toBe('/aiops/environments'))
   })
 
-  it('opens knowledge for the deep-linked workspace only after the switch succeeds', async () => {
-    window.history.pushState(null, '', '/aiops?app=other')
+  it.each([
+    ['button', '知识库', '/__aiops/knowledge-open?workspace=ws%2Fother'],
+    ['link', '底层容器排障', '/apps?raw=1'],
+  ])('opens %s %s only after switching to the deep-linked workspace', async (role, name, destination) => {
+    window.history.pushState(null, '', '/aiops/studio?app=other')
     const requests: string[] = []
     let switched = false
     vi.stubGlobal('fetch', vi.fn(async (_, init) => {
@@ -188,14 +191,30 @@ describe('AI-Ops Standalone Console', () => {
     expect(screen.queryByRole('button', { name: '环境与租户' })).toBeNull()
     const assign = vi.fn()
     vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
-    const knowledge = screen.getByRole('button', { name: '知识库' })
-    fireEvent.click(knowledge)
-    await screen.findByText('空间未授权')
+    const control = screen.getByRole(role, { name })
+    if (role === 'link') {
+      // Observe the browser default after React handles the click, without navigating jsdom.
+      const observeDefault = vi.fn((event: MouseEvent) => {
+        const prevented = event.defaultPrevented
+        event.preventDefault()
+        return prevented
+      })
+      document.addEventListener('click', observeDefault, { once: true })
+      fireEvent.click(control, { ctrlKey: true })
+      expect(observeDefault).toHaveReturnedWith(false)
+      expect(requests).toEqual([])
+    }
+    fireEvent.click(control)
+    if (role === 'link') {
+      expect(control.getAttribute('aria-disabled')).toBe('true')
+      fireEvent.click(control)
+    }
+    expect((await screen.findByRole('alert')).textContent).toContain('空间未授权')
     expect(requests).toEqual(['ws/other'])
     expect(assign).not.toHaveBeenCalled()
     switched = true
-    fireEvent.click(knowledge)
-    await waitFor(() => expect(assign).toHaveBeenCalledWith('/__aiops/knowledge-open?workspace=ws%2Fother'))
+    fireEvent.click(control)
+    await waitFor(() => expect(assign).toHaveBeenCalledWith(destination))
     expect(requests).toEqual(['ws/other', 'ws/other'])
   })
 
@@ -315,6 +334,11 @@ describe('AI-Ops Standalone Console', () => {
     await screen.findByRole('button', { name: '底层容器排障' })
     const assign = vi.fn()
     vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }))
+    fireEvent.click(screen.getByRole('link', { name: '底层容器排障' }))
+    expect(assign).toHaveBeenCalledWith('/apps?raw=1')
+    expect(vi.mocked(fetch).mock.calls.some(([, init]) =>
+      JSON.parse(String(init?.body || '{}')).action === 'workspace')).toBe(false)
+    assign.mockClear()
     fireEvent.click(screen.getByRole('button', { name: '底层容器排障' }))
     await waitFor(() => expect(assign).toHaveBeenCalledWith('/apps?raw=1'))
     expect(fetch).toHaveBeenCalledWith('/__aiops/manage', expect.objectContaining({

@@ -381,22 +381,20 @@ export default function AgentStudio({
     [apps, selectedAppId],
   )
 
+  const selectedGroup = groups.find((group) =>
+    group.environment === selectedApp?.environment && group.tenantId === selectedApp.tenant_id)
+
   const activeWorkspaceId = useMemo(() => {
     if (selectedApp?.workspace_id) return selectedApp.workspace_id
-    if (selectedNativeInit) {
-      const initGroup = groups.find(
-        (group) =>
-          group.environment === selectedNativeInit.environment &&
-          group.tenantId === selectedNativeInit.tenantId,
-      )
-      return (
-        initGroup?.consumers.find((item) => item.workspace_id)?.workspace_id ||
-        initGroup?.operators.find((item) => item.workspace_id)?.workspace_id ||
-        null
-      )
-    }
-    return null
-  }, [selectedApp?.workspace_id, selectedNativeInit, groups])
+    const group = selectedApp ? selectedGroup : selectedNativeInit && groups.find(
+      (item) => item.environment === selectedNativeInit.environment && item.tenantId === selectedNativeInit.tenantId,
+    )
+    return (
+      group?.consumers.find((item) => item.workspace_id)?.workspace_id ||
+      group?.operators.find((item) => item.workspace_id)?.workspace_id ||
+      null
+    )
+  }, [selectedApp, selectedGroup, selectedNativeInit, groups])
 
   useLayoutEffect(() => {
     onActiveWorkspaceChange?.(activeWorkspaceId)
@@ -407,8 +405,6 @@ export default function AgentStudio({
     if (appsError.includes('仅允许环境目录管理')) onDirectoryRecovery?.()
   }, [appsError, onDirectoryRecovery])
 
-  const selectedGroup = groups.find((group) =>
-    group.environment === selectedApp?.environment && group.tenantId === selectedApp.tenant_id)
   const instances = (selectedApp?.entry === 'operator' ? selectedGroup?.operators : selectedGroup?.consumers) ?? []
   const instanceSwitchLabel = `切换历史受管实例（共 ${instances.length} 个）`
   const query = filterText.trim().toLowerCase()

@@ -45,6 +45,7 @@ export default function App() {
   const [platformAccount, setPlatformAccount] = useState<boolean | null>(null)
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null)
   const [knowledgeError, setKnowledgeError] = useState('')
+  const [openingRawContainer, setOpeningRawContainer] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
 
   useEffect(() => {
@@ -77,6 +78,21 @@ export default function App() {
       }
     } catch (error) {
       setKnowledgeError(error instanceof Error ? error.message : '切换知识库工作区失败')
+    }
+  }
+
+  async function openRawContainer() {
+    setKnowledgeError('')
+    setOpeningRawContainer(true)
+    try {
+      if (activeWorkspaceId) {
+        await manage('workspace', { workspace_id: activeWorkspaceId })
+      }
+      window.location.assign('/apps?raw=1')
+    } catch (error) {
+      setKnowledgeError(error instanceof Error ? error.message : '切换排障工作区失败')
+    } finally {
+      setOpeningRawContainer(false)
     }
   }
 
@@ -165,7 +181,16 @@ export default function App() {
               知识库
             </button>
             {platformAccount && (
-              <a href="/apps?raw=1" className="system-xs-medium text-text-tertiary hover:text-text-primary">
+              <a
+                href="/apps?raw=1"
+                aria-disabled={openingRawContainer || undefined}
+                onClick={(event) => {
+                  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                  event.preventDefault()
+                  if (!openingRawContainer) void openRawContainer()
+                }}
+                className="system-xs-medium text-text-tertiary hover:text-text-primary aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              >
                 底层容器排障
               </a>
             )}
