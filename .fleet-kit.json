@@ -10,6 +10,87 @@
       "python3 tools/verification/sdlc_pilot_check.py --policy-gate"
     ]
   },
+  "ci_gate": {
+    "docs_globs": [
+      "docs/**/*.md",
+      "*.md",
+      "llmdoc/**/*.mdx",
+      ".spec/**"
+    ],
+    "docs_test_pattern": "docs/|[\"']docs[\"']\\s*/|llmdoc/|[\"']llmdoc[\"']\\s*/|\\.spec/|[\"']\\.spec[\"']\\s*/|README\\.md|RELEASE-NOTES\\.md|qa-plan\\.md|acceptance\\.feature|SOP\\.md|GLOSSARY\\.md",
+    "routes": {
+      "docker": [
+        "deploy/dify**",
+        "ops/dify**",
+        "tools/verification/verify_dify_**",
+        "tests/dify/test_dify_idempotent_import.py",
+        "tests/dify/test_dify_knowledge_editor_role.py",
+        "tests/dify/test_dify36_deploy_assets.py",
+        ".github/workflows/ci.yml",
+        ".fleet-kit.json",
+        "pyproject.toml",
+        "uv.lock",
+        "tests/conftest.py"
+      ],
+      "browser": [
+        "src/aiops_diagnostics/consumer/**",
+        "tools/verification/consumer-status/**",
+        "tests/consumer/**",
+        "static/**",
+        ".github/workflows/ci.yml",
+        ".fleet-kit.json",
+        "pyproject.toml",
+        "uv.lock",
+        "tests/conftest.py"
+      ],
+      "deploy_tooling": [
+        "deploy/**",
+        "ops/**",
+        "services/**",
+        "tools/**",
+        "tests/tooling/**",
+        ".github/workflows/ci.yml",
+        ".fleet-kit.json",
+        "pyproject.toml",
+        "uv.lock",
+        "tests/conftest.py"
+      ],
+      "console": [
+        "services/aiops-console/**",
+        "deploy/dify-36/edge/**",
+        ".github/workflows/ci.yml",
+        ".fleet-kit.json"
+      ]
+    },
+    "sharding": {
+      "shards": 3,
+      "test_roots": [
+        "tests"
+      ],
+      "include": "test_*.py",
+      "weights": {
+        "tests/dify/test_dify_idempotent_import.py": 80,
+        "tests/gateway/test_environment_publication.py": 70,
+        "tests/operations/test_operator_cpms.py": 66,
+        "tests/operations/test_operator_failure.py": 38,
+        "tests/dify/test_dify_knowledge_editor_role.py": 32,
+        "tests/gateway/test_consumer_candidate_observation.py": 29,
+        "tests/execution/test_m2_close_contract.py": 28,
+        "tests/operations/test_site_tool_proxy.py": 27,
+        "tests/test_cd_deploy_scripts.py": 25,
+        "tests/execution/test_app_runtime_node_entry.py": 25,
+        "tests/dify/test_operator_run_logs.py": 24,
+        "tests/gateway/test_environment_registration.py": 23,
+        "tests/operations/test_operator_agent.py": 22,
+        "tests/execution/test_app_runtime_dify_entry.py": 21
+      }
+    },
+    "junit_gate": {
+      "full_floor": 4000,
+      "docs_floor": 400,
+      "max_skipped": 10
+    }
+  },
   "domain_topology": {
     "require_full_coverage": true,
     "kernel_domains": [
