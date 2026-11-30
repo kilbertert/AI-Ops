@@ -15,6 +15,11 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.47.1] - 2026-11-30
+
+### Fixed
+- **修复未配置 `AIOPS_UPMS_INSIDE_TOKEN` 的客户边缘环境下，非租户主账号管家人员（如 `sys_user.type = "5"` 运营商子账号）误报 `401 INVALID_ACCESS_TOKEN` / `403 OPERATOR_SITE_SCOPE_REQUIRED` 的缺陷（#1890）**：`CompanyTokenCallerResolver`、`EntryCallerResolver` 与 `OperatorCpms` 范围刷新链路（`refresh_scope` / `progress` / `authorize_readback` / `verify_live_stream_access`）在缺少服务侧内部凭据且已配置 `AIOPS_UPMS_BASE_URL` 时，改用通过严格字符安全校验的调用者本人 `Bearer` 查询本环境 `/upms/shopuser/getShops` 并映射 `ch_site` 场站范围；UPMS 拒权严格返回 `401`，上游不可用返回可重试 `503`，已配置服务侧目录时保持既有优先级与行为不变。
+
 ## [1.47.0] - 2026-11-30
 
 ### Added
