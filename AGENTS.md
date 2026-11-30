@@ -46,6 +46,12 @@
 - **零明文凭据角色注入与回滚对称（ADR-0386 / 0387）**：控制面 OCI 单元采用 `--env-file .../container.env --env-file .../gateway.env` 顺序让受管环境文件可显式覆盖默认角色（严禁命令行 `-e AIOPS_GATEWAY_ROLE=` 压过 `gateway.env`）；边缘 OCI 单元与边缘非容器 systemd 单元分别经 `-e` 与 `/usr/bin/env` 固定为 `customer-edge`；`host_release_agent` 回滚必须独立恢复 `unit_backup_path`，不得绑在 `nginx_changed` 分支下。
 - **分层上线与推理协议预算对齐（ADR-0188 / 0385 / 0387）**：OpenAI Responses API（`wire_api="responses"`）将 reasoning 与可见输出合并计入 `max_output_tokens`，`ScopedAgentRunner` 在 `responses` 路径维持 `MIN_RESPONSES_MAX_OUTPUT_TOKENS = 8192` 下限（显式更高值与 `wire_api="chat"` 正整数配置原样透传），防止历史 Chat Completions 小 `max_tokens` 触发 `MODEL_OUTPUT_TRUNCATED`；扩面 `engine="native"` 前须在试点租户跑通真实 HTTPS 问答与独立只读 SQL/CPMS 对账并获人工签收，远端客户环境须先完成目标边缘机升级与签名端点实网验证后再另行启用跨主机派发。
 
+## 正交五域与智能体派单路由
+
+- 全仓按 `{L0, S1a, S1b, S2, P1, V1}` 正交代码主权域与串行热点（`serial_paths`）划分，唯一机器真源声明在 [`.fleet-kit.json`](.fleet-kit.json) 并由 `fleet-kit@v1` 的 `Workflow policy` 自动校验零孤儿与零重叠（本地查表 `fleet-domain-topology --summary`，改动定级 `fleet-domain-topology --classify --base origin/main`）。
+- **单域常规需求**（仅命中单一 `S1a` / `S1b` / `S2` / `P1` 且不改 `L0` 公共契约）：**1 个会话闭环**（同分支交付本域源码与 `tests/<职责>/` 单测），触及 Gateway 对外行为或高风险边界时派上下文隔离的 **V1 子智能体**执行黑盒验证，不硬拆多工作树。
+- **跨端大特性 / 触及 `L0` 底座 / 多智能体并行（`/swarm` 或 `hey-my-buddy`）**：按需读取[正交五域派单手册](docs/agents/domain-dispatch-playbook.md)，按 `L0 契约先行 → S1a/S1b/S2 写集隔离并行（fleet-domain-topology --enforce）→ V1 独立黑盒挑刺 → P1 串行收口定版` 四波次编排；日常功能分支严禁修改 `VERSION` 与 `RELEASE-NOTES.md`。
+
 ## 验证与交付
 
 - 拆分大需求、准备阶段 PR 或安排组件上线前，执行[阶段合入条件](docs/agents/actions-delivery.md#阶段合入条件)。
