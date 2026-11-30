@@ -25,8 +25,8 @@ C 端小程序与 App 客户端会在发起 `/v1/*` 请求时统一附带 `longi
    - 提供 `parse_caller_location_headers`、`extract_caller_location`、`haversine_distance_km`（平均地球半径 `6371.0088 km`，夹逼 `[0.0, 1.0]`），以及有界 `<= 512 B` 的 `X-AI-Ops-Caller-Location` base64url 信封编解码（重复键与版本/坐标状态不一致均 fail-closed 抛 `ValueError`）。
 2. **只读 MySQL 就近场站与站场客服聚合（`data/sources.py` `MySQLSource.nearby_sites`）**：
    - 强制要求调用方携带冻结 `QueryScope` 或显式 `tenant_id`（均缺失则抛 `ValueError`，不发 SQL），并在 Python 侧对返回行二次核验 `tenant_id`（漂移抛 `SourceError(..., code="mysql.tenant_mismatch")`）。
-   - 查询 `ch_site` 仅筛有效上架场站（`del_flag='0'`、`enable_status=1`、`COALESCE(show_front, 1)=1`、具备计费模板或互联互通标识、有效非 `(0, 0)` 坐标），使用夹逼 Haversine SQL 排序并在 Python 侧复算精确直线距离，避免 `ST_Distance_Sphere` 单行坏数据引发整句异常。
-   - 同连接内独立查询 `iot_charging_device`（仅用 `enable_status`，绝不引用不存在的 `del_flag`，不触碰未授权子设备表）与 `qumall_upms.sys_user`（仅 `SELECT shop_id, nick_name` 且 `is_customer=1`，绝不读取员工 `phone`/`username`/`password`）；两项辅助查询均独立优雅降级，不阻塞场站主结果交付。
+   - 查询 `ch_site` 仅筛有效上架场站（`del_flag='0'`、`enable_status=1`、`COALESCE(show_front, 1)=1`、具备计费模板或互联互通标识、有效非 `(0, 0)` 坐标），先做保守球面经纬度盒初筛，再使用夹逼 Haversine SQL 排序并在 Python 侧复算精确直线距离，避免 `ST_Distance_Sphere` 单行坏数据引发整句异常。
+   - 同连接内独立查询 `iot_charging_device`（仅用 `enable_status`，绝不引用不存在的 `del_flag`，不触碰未授权子设备表）与由 `MySQLSettings.upms_database`（`AIOPS_MYSQL_UPMS_DATABASE`，默认 `qumall_upms`）指定的 `sys_user`（仅 `SELECT shop_id, nick_name` 且 `is_customer=1`，返回已配置客服名单 `staff_names`、`has_configured_staff` 并将 `online_status` 标为 `"unknown"`，不从账号有效性推导实时在线状态，绝不读取员工 `phone`/`username`/`password`）；两项辅助查询均独立优雅降级，不阻塞场站主结果交付。
 3. **`GET /v1/sites` 显式双口径与 `POST /v1/assistant/questions` 无阻断透传**：
    - `GET /v1/sites` 保持默认 `scope=own_orders` 语义 100% 不变（忽略定位请求头）；仅当显式传入 `scope=nearby` 时解析 `longitude`/`latitude` 并返回就近场站与站场客服，未授权定位返回 `400 LOCATION_PERMISSION_REQUIRED`，脏坐标返回 `400 INVALID_LOCATION`，未通过校验前零 MySQL 查询。
    - `POST /v1/assistant/questions` 在 C 端（`native` 与 Dify `v6`）均解析 `CallerLocation` 并透传至执行上下文（空/脏坐标仍正常受理 `202`），Dify 路线将定位存入既有 `dify_run_store` 运行上下文 JSON，保持 SQLite Schema v4 与 Dify `inputs` 三键集合（`language`/`data_grant`/`conversation_context`）零变动。

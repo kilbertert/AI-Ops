@@ -70,8 +70,9 @@ SAMPLE_NEARBY_SITES = [
             "service_phone": "400-800-8888",
             "contact_person": "陈站长",
             "contact_phone": "13800138111",
-            "online_staff_names": ["天河在线客服"],
-            "has_online_staff": True,
+            "staff_names": ["天河客服"],
+            "has_configured_staff": True,
+            "online_status": "unknown",
         },
     }
 ]
@@ -589,7 +590,7 @@ def test_parse_limit_rejects_bool_float_underscore_and_support_refuses_tenant_mi
             consumer_sites.parse_limit(bad_limit)  # type: ignore[arg-type]
         assert exc_info.value.code == "SITES_INVALID_QUERY"
 
-    # 验证带首尾空白的已核验电话在 final_answer 中仍保留不被脱敏
+    # 验证带首尾空白与带区号(+86)的已核验电话在 final_answer 与远端工具响应中均保留，同段未核验私号脱敏
     padded_ctx = {
         "conversation": {},
         "calls": [
@@ -600,16 +601,49 @@ def test_parse_limit_rejects_bool_float_underscore_and_support_refuses_tenant_mi
                     "sites": [
                         {
                             "site_id": "1900000000000000101",
-                            "customer_service": {"contact_phone": " 13800138111 "},
+                            "customer_service": {
+                                "service_phone": " +86 13800138111 ",
+                                "contact_phone": " 13800138222 ",
+                            },
                         }
                     ],
                 },
             }
         ],
     }
-    rendered = consumer_agent.final_answer("值班电话 13800138111，私号 13999998888。", padded_ctx)
+    rendered = consumer_agent.final_answer(
+        "场站电话 +86 13800138111，值班 13800138222，私号 13999998888。", padded_ctx
+    )
     text = rendered["blocks"][0]["text"]
-    assert "13800138111" in text and "13999998888" not in text
+    assert "+86 13800138111" in text and "13800138222" in text and "13999998888" not in text
+
+    from aiops_diagnostics.execution.scoped_agent_runner import ToolExecutionResult
+    from aiops_diagnostics.gateway.remote_tool_endpoint import _serialize_tool_result
+
+    serialized = _serialize_tool_result(
+        ToolExecutionResult(
+            tool_name="nearby_sites",
+            status="found",
+            payload={
+                "status": "found",
+                "sites": [
+                    {
+                        "site_id": "1900000000000000101",
+                        "customer_service": {
+                            "service_phone": "+86 13800138111",
+                            "note": "客服 +86 13800138111，未核验 13999998888",
+                        },
+                    }
+                ],
+            },
+        ),
+        caller=_consumer_scope(tenant_id="T-EDGE", user_id="c-user-1"),
+        secret_values=(),
+    )
+    serialized_cs = serialized["payload"]["sites"][0]["customer_service"]
+    assert serialized_cs["service_phone"] == "+86 13800138111"
+    assert "+86 13800138111" in serialized_cs["note"]
+    assert "13999998888" not in serialized_cs["note"]
 
     # 验证 support 遇到跨租户异常时 fail-closed（不静默降级返回 found）
     class _MismatchSource:

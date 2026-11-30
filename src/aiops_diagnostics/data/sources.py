@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import math
 import re
 import socket
 import subprocess
@@ -286,8 +287,21 @@ class MySQLSource:
                 where += f" AND {column} LIKE %s"
                 params.append(f"%{term}%")
 
+        # 保守球面盒初筛（外扩 0.05° 避免边界截断），最终仍由 Python Haversine 精确截断 max_distance_km。
+        lat_delta = max_distance_km / 111.0 + 0.05
+        lat_min = max(-90.0, latitude - lat_delta)
+        lat_max = min(90.0, latitude + lat_delta)
+        where += " AND latitude BETWEEN %s AND %s"
+        params.extend([lat_min, lat_max])
+        cos_lat = math.cos(math.radians(latitude))
+        if cos_lat > 0.05:
+            lon_delta = max_distance_km / (111.0 * cos_lat) + 0.05
+            if longitude - lon_delta >= -180.0 and longitude + lon_delta <= 180.0:
+                where += " AND longitude BETWEEN %s AND %s"
+                params.extend([longitude - lon_delta, longitude + lon_delta])
+
         if upms_database is None:
-            upms_database = getattr(self.settings.mysql, "upms_database", "") or "qumall_upms"
+            upms_database = self.settings.mysql.upms_database
         upms_db = _safe_identifier(upms_database) if upms_database else ""
         with self._cursor() as cursor:
             cursor.execute(
@@ -392,8 +406,9 @@ class MySQLSource:
                         "service_phone": str(row.get("service_phone_number") or "").strip(),
                         "contact_person": str(row.get("contact_person") or "").strip(),
                         "contact_phone": str(row.get("contact_phone") or "").strip(),
-                        "online_staff_names": names,
-                        "has_online_staff": bool(names),
+                        "staff_names": names,
+                        "has_configured_staff": bool(names),
+                        "online_status": "unknown",
                     },
                 }
             )

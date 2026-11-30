@@ -142,22 +142,29 @@ def test_nearby_sites_enforces_tenant_filters_sorting_devices_and_station_staff(
     assert cs["service_phone"] == "400-800-0001"
     assert cs["contact_person"] == "李站长"
     assert cs["contact_phone"] == "13800138001"
-    assert cs["online_staff_names"] == ["小李客服"]
-    assert cs["has_online_staff"] is True
+    assert cs["staff_names"] == ["小李客服"]
+    assert cs["has_configured_staff"] is True
+    assert cs["online_status"] == "unknown"
     # 严禁暴露员工个人手机号或登录账号
     serialized = str(sites)
     assert "13911112222" not in serialized
     assert "staff_li" not in serialized
 
-    # 验证 SQL 合同：不使用 ST_Distance_Sphere；过滤 del_flag/enable_status/COALESCE(show_front,1)；
+    # 验证 SQL 合同：不用 ST_Distance_Sphere、含球面盒初筛、过滤 del_flag/enable_status/show_front；
     # iot_charging_device 不引用不存在的 del_flag；sys_user 仅查 shop_id, nick_name。
-    site_sql = next(sql for sql, _ in cursor.calls if "`ch_site`" in sql)
+    site_sql, site_params = next((sql, params) for sql, params in cursor.calls if "`ch_site`" in sql)
     assert "ST_Distance_Sphere" not in site_sql
     assert "del_flag='0'" in site_sql or "del_flag = '0'" in site_sql
     assert "enable_status=1" in site_sql or "enable_status = 1" in site_sql
     assert "COALESCE(show_front, 1)" in site_sql
+    assert "latitude BETWEEN %s AND %s" in site_sql
+    assert "longitude BETWEEN %s AND %s" in site_sql
     assert "ABS(latitude)" in site_sql and "ABS(longitude)" in site_sql
     assert "tenant_id=%s" in site_sql
+    assert site_params[0] == pytest.approx(23.106414)
+    assert site_params[2] == pytest.approx(113.324520)
+    assert "T-1" in site_params
+    assert site_params[-1] == 20
 
     device_sql = next(sql for sql, _ in cursor.calls if "`iot_charging_device`" in sql)
     assert "del_flag" not in device_sql
@@ -240,5 +247,45 @@ def test_nearby_sites_degrades_gracefully_when_device_or_upms_query_unavailable(
     assert sites[0]["device_count"] is None
     assert sites[0]["online_device_count"] is None
     assert sites[0]["customer_service"]["service_phone"] == "400-800-1111"
-    assert sites[0]["customer_service"]["online_staff_names"] == []
-    assert sites[0]["customer_service"]["has_online_staff"] is False
+    assert sites[0]["customer_service"]["staff_names"] == []
+    assert sites[0]["customer_service"]["has_configured_staff"] is False
+    assert sites[0]["customer_service"]["online_status"] == "unknown"
+
+
+def test_nearby_sites_honors_configured_upms_database_from_env(monkeypatch) -> None:
+    """AIOPS_MYSQL_UPMS_DATABASE 从环境配置透传到 sys_user 查询库名。"""
+    cursor = _ScriptedCursor(
+        site_rows=[
+            {
+                "id": "SITE-UPMS",
+                "tenant_id": "T-1",
+                "shop_id": "SHOP-UPMS",
+                "name": "自定义身份库场站",
+                "address": "测试路 9 号",
+                "longitude": 113.325,
+                "latitude": 23.107,
+            }
+        ],
+        staff_rows=[{"shop_id": "SHOP-UPMS", "nick_name": "专属客服"}],
+    )
+    conn = _ScriptedConnection(cursor)
+    monkeypatch.setattr("aiops_diagnostics.data.sources.pymysql.connect", lambda **kwargs: conn)
+
+    monkeypatch.setenv("AIOPS_MYSQL_USER", "aiops_ro")
+    monkeypatch.setenv("AIOPS_MYSQL_PASSWORD", "readonly-secret")
+    monkeypatch.setenv("AIOPS_MYSQL_UPMS_DATABASE", "customer_upms")
+    settings = Settings.from_env()
+    assert settings.mysql.upms_database == "customer_upms"
+
+    sites = MySQLSource(
+        settings, scope=QueryScope(tenant_id="T-1", site_ids=None, user_id="C-1")
+    ).nearby_sites(
+        longitude=113.324520,
+        latitude=23.106414,
+    )
+    staff_sql, staff_params = next((sql, params) for sql, params in cursor.calls if "`sys_user`" in sql)
+    assert "FROM `customer_upms`.`sys_user`" in staff_sql
+    assert staff_params == ["T-1", "SHOP-UPMS"]
+    assert sites[0]["customer_service"]["staff_names"] == ["专属客服"]
+    assert sites[0]["customer_service"]["has_configured_staff"] is True
+    assert sites[0]["customer_service"]["online_status"] == "unknown"
