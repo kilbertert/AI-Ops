@@ -214,6 +214,16 @@ def test_policy_gate_blocks_tracked_transient_paths_and_skill_containment_escape
     (other_skill / "SKILL.md").unlink()
     other_skill.rmdir()
 
+    # Able-to-Fail #10: extra undeclared skill under .agents/skills/ fails bidirectional parity.
+    undeclared = repo / ".agents" / "skills" / "verify-undeclared"
+    undeclared.mkdir()
+    (undeclared / "SKILL.md").write_text("---\nname: verify-undeclared\n---\n", encoding="utf-8")
+    res_extra = _run_checker(repo, "--policy-gate", "--base", base)
+    assert res_extra.returncode == 2
+    assert "not declared via .agents/skills.json" in res_extra.stderr
+    (undeclared / "SKILL.md").unlink()
+    undeclared.rmdir()
+
 
 def test_policy_gate_enforces_base_sha_and_fails_closed_on_bad_base_or_ledger(tmp_path: Path) -> None:
     minimal_path = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
@@ -306,6 +316,29 @@ def test_policy_gate_checks_tagged_merge_commits_and_stays_path_independent(tmp_
     )
     assert res_merge.returncode == 2
     assert "Red-before-fix" in res_merge.stderr
+
+    # Routine Git default merge into a ZT-named branch must NOT fail due to the branch name in subject.
+    repo_sync = tmp_path / "zt-branch-sync"
+    base_sync = _init_fixture_repo(repo_sync)
+    _git(repo_sync, "checkout", "-b", "feat/zt-244-sync")
+    (repo_sync / "feature.txt").write_text("feature\n", encoding="utf-8")
+    _git(repo_sync, "add", "feature.txt")
+    _git(repo_sync, "commit", "-m", "chore(feature): work on branch")
+    _git(repo_sync, "checkout", "main")
+    (repo_sync / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+    _git(repo_sync, "add", "upstream.txt")
+    _git(repo_sync, "commit", "-m", "chore(main): upstream advance")
+    _git(repo_sync, "checkout", "feat/zt-244-sync")
+    _git(repo_sync, "merge", "--no-ff", "--no-edit", "main")
+    res_sync = _run_checker(
+        repo_sync,
+        "--policy-gate",
+        "--base",
+        base_sync,
+        env_override={"PATH": minimal_path},
+    )
+    assert res_sync.returncode == 0, res_sync.stderr
+    assert "verified 0 Zentao-tagged commit(s)" in res_sync.stdout
 
     # --policy-gate must ignore a failing external tp-commit-ledger-check on PATH
     # so local runs exercise the exact same built-in validator used in GitHub Actions.

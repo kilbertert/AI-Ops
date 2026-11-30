@@ -48,6 +48,9 @@ _ZT_CODE_RE = re.compile(r"\bZT-(?P<id>[0-9]+(?:-[A-Za-z0-9]+)*)\b", re.IGNORECA
 _ZT_CN_RE = re.compile(r"禅道\s*#?(?P<id>[0-9]+)")
 _ZT_URL_RE = re.compile(r"\b(?:bug|story|task)-view-(?P<id>[0-9]+)\b", re.IGNORECASE)
 _ALL_ZERO_SHA_RE = re.compile(r"^0{40,64}$")
+_GIT_DEFAULT_MERGE_SUBJECT_RE = re.compile(
+    r"^Merge (?:remote-tracking )?(?:branch|tag|pull request #\d+ from)\s+.+$"
+)
 _PLACEHOLDER_ANGLE_RE = re.compile(r"<[^>\n]+>")
 _PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
     {
@@ -313,6 +316,12 @@ def check_workspace_skills(repo: Path) -> list[str]:
             + ", ".join(missing_links)
         )
 
+    extra_links = sorted(linked_skills.keys() - manifest_skills.keys())
+    if extra_links:
+        errors.append(
+            "Skills in .agents/skills/ not declared via .agents/skills.json: " + ", ".join(extra_links)
+        )
+
     if not manifest_skills and not linked_skills:
         errors.append("No readable SKILL.md discovered via .agents/skills.json or .agents/skills/")
     return errors
@@ -385,7 +394,7 @@ def check_commit_ledgers(
             ], "commit-ledger: failed (unresolvable base)"
         return [], f"commit-ledger: skipped (base {base!r} unavailable)"
 
-    proc = _run_git(repo, "log", "--format=%H%x1f%B%x1e", f"{base}..{head}")
+    proc = _run_git(repo, "log", "--format=%H%x1f%P%x1f%B%x1e", f"{base}..{head}")
     if proc.returncode != 0:
         return [
             f"Failed to read git commits for {base}..{head}: {proc.stderr.strip()}"
@@ -399,11 +408,18 @@ def check_commit_ledgers(
         stripped = record.strip()
         if not stripped or "\x1f" not in stripped:
             continue
-        sha, message = stripped.split("\x1f", 1)
-        sha = sha.strip()
-        message = message.strip()
-        if not require_ledger and not _commit_has_zentao_marker(message):
+        parts = stripped.split("\x1f", 2)
+        if len(parts) != 3:
             continue
+        sha, parents, message = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        is_merge = len(parents.split()) > 1
+        if not require_ledger:
+            subject, _, body = message.partition("\n")
+            if is_merge and _GIT_DEFAULT_MERGE_SUBJECT_RE.match(subject.strip()):
+                if not _commit_has_zentao_marker(body):
+                    continue
+            elif not _commit_has_zentao_marker(message):
+                continue
         checked += 1
         builtin_errors = validate_ledger_message(message)
         for err in builtin_errors:
