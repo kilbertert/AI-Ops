@@ -1,7 +1,7 @@
 # 正交五域与四波次无感自动派单手册
 
 > **无感自治原则**：本手册供智能体在静默判定为 `dispatch_mode=four-wave`（或 `kernel_contract_advisory=true` 且确认改变下游契约）时按需加载，**严禁把分流判断、域代号、`fleet-domain-topology` 命令或 `/swarm` 指令转嫁给用户**。用户只需自然语言提需求；若用户未显式输入 `/swarm`，由主控会话直接在后台经 `hey-my-buddy`（独立 `worktree`）与原生子智能体（`invoke_subagent` / `Task`）完成四波次编排与独立 `V1` 验收。
-> **机器真源**：精确路径边界、串行热点与默认验证命令以根层 [`.fleet-kit.json`](../../.fleet-kit.json) 为唯一权威（由 `kilbertert/fleet-kit@v1` 自动校验；已配置 `SessionStart` Hook `fleet-domain-topology-hook` 的开发机启动即自动注入，未挂载 `PATH` 的环境可直接调用 `node <fleet-kit>/packages/policy-gate/domain-topology.mjs`）；智能体随时静默调用：
+> **机器真源**：精确路径边界、串行热点与默认验证命令以根层 [`.fleet-kit.json`](../../.fleet-kit.json) 为唯一权威（由 `trendpower-sdlc` L0 内核及其只读投影镜像 `kilbertert/fleet-kit@v1` 自动校验；已配置 `SessionStart` Hook `fleet-domain-topology-hook` 的开发机启动即自动注入，未挂载 `PATH` 的环境可直接调用 `tp-domain-topology` / `fleet-domain-topology` 或 `python3 <fleet-kit>/packages/fleet_core/domain_topology.py`）；智能体随时静默调用：
 > ```bash
 > fleet-domain-topology --summary
 > fleet-domain-topology --classify --paths "<候选文件逗号分隔>" --json
