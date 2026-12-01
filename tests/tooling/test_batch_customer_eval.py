@@ -253,7 +253,7 @@ def test_invalid_limits_cards_sites_and_cli_args_fail_closed() -> None:
 
 def test_periodic_poll_timeout_retains_accepted_report_id(monkeypatch: pytest.MonkeyPatch) -> None:
     methods = []
-    ticks = iter((0.0, 30.0))
+    ticks = iter((0.0, 0.0, 30.0))
 
     def http_json(method, url, **kwargs):
         methods.append((method, url))
@@ -283,3 +283,28 @@ def test_periodic_poll_timeout_retains_accepted_report_id(monkeypatch: pytest.Mo
         ("POST", "http://127.0.0.1:1/v1/site-ops/availability-reports"),
         ("GET", "http://127.0.0.1:1/v1/site-ops/availability-reports/pr_pending"),
     ]
+
+
+def test_polling_does_not_start_another_get_after_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    calls = []
+
+    def http_json(method, url, *, headers, timeout):
+        nonlocal now
+        calls.append((now, timeout))
+        now += 0.75
+        return 200, {"status": "running"}
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(runner, "_http_json", http_json)
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    status, body = runner._poll_until_terminal("http://127.0.0.1:1", headers={}, timeout_seconds=1.0)
+
+    assert status == 200
+    assert body == {"status": "poll_timeout"}
+    assert [started for started, _ in calls] == [0.0]
+    assert [timeout for _, timeout in calls] == [1.0]
+    assert now == 1.0
