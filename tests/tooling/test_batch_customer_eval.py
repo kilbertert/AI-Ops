@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -253,7 +254,7 @@ def test_invalid_limits_cards_sites_and_cli_args_fail_closed() -> None:
 
 def test_periodic_poll_timeout_retains_accepted_report_id(monkeypatch: pytest.MonkeyPatch) -> None:
     methods = []
-    ticks = iter((0.0, 30.0))
+    ticks = iter((0.0, 0.0, 30.0))
 
     def http_json(method, url, **kwargs):
         methods.append((method, url))
@@ -283,3 +284,55 @@ def test_periodic_poll_timeout_retains_accepted_report_id(monkeypatch: pytest.Mo
         ("POST", "http://127.0.0.1:1/v1/site-ops/availability-reports"),
         ("GET", "http://127.0.0.1:1/v1/site-ops/availability-reports/pr_pending"),
     ]
+
+
+def test_polling_does_not_start_another_get_after_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    calls = []
+
+    def http_json(method, url, *, headers, timeout):
+        nonlocal now
+        calls.append((now, timeout))
+        now += 0.75
+        return 200, {"status": "running"}
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(runner, "_http_json", http_json)
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    status, body = runner._poll_until_terminal("http://127.0.0.1:1", headers={}, timeout_seconds=1.0)
+
+    assert status == 200
+    assert body == {"status": "poll_timeout"}
+    assert [started for started, _ in calls] == [0.0]
+    assert [timeout for _, timeout in calls] == [1.0]
+    assert now == 1.0
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("elapsed", [0.5, 1.0])
+def test_poll_distinguishes_deadline_from_early_transport_timeout(
+    monkeypatch: pytest.MonkeyPatch, wrapped: bool, elapsed: float
+) -> None:
+    now = 0.0
+
+    def open_request(request, *, timeout):
+        nonlocal now
+        assert timeout == 1.0
+        now += elapsed
+        timeout_error = TimeoutError()
+        if wrapped:
+            raise urllib.error.URLError(timeout_error)
+        raise timeout_error
+
+    monkeypatch.setattr(runner, "_NO_REDIRECT_OPENER", SimpleNamespace(open=open_request))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
+    status, body = runner._poll_until_terminal("http://127.0.0.1:1", headers={}, timeout_seconds=1.0)
+
+    assert status == 0
+    if elapsed == 1.0:
+        assert body == {"status": "poll_timeout"}
+    else:
+        assert body == {"error": {"code": "TRANSPORT_TIMEOUT"}}
