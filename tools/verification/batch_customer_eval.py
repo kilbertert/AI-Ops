@@ -77,7 +77,7 @@ def is_problem_order(row: Mapping[str, Any], *, exclude_business_stops: bool = F
     - 必须存在非空 ``order_no``；
     - 必须显式声明为非测试订单（``is_test`` 严格为 ``0`` / ``"0"`` / ``False``，
       缺失或 ``None`` 一律拒收）；
-    - ``status`` 必须落在 ``PROBLEM_ORDER_STATUSES``（2/3/5）；
+    - ``status`` 必须是 ``PROBLEM_ORDER_STATUSES``（2/3/5）中的整数或其字符串形式；
     - 当 ``exclude_business_stops=True`` 时，额外剔除余额不足与正常业务停机。
     """
     order_no = str(row.get("order_no") or "").strip()
@@ -87,10 +87,10 @@ def is_problem_order(row: Mapping[str, Any], *, exclude_business_stops: bool = F
     if isinstance(is_test_raw, bool):
         if is_test_raw:
             return False
-    elif is_test_raw not in (0, "0"):
+    elif not isinstance(is_test_raw, (int, str)) or is_test_raw not in (0, "0"):
         return False
     status_raw = row.get("status")
-    if isinstance(status_raw, bool) or status_raw is None:
+    if isinstance(status_raw, bool) or not isinstance(status_raw, (int, str)):
         return False
     try:
         status = int(status_raw)
