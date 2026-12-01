@@ -208,8 +208,9 @@ def _http_json(
         return exc.code, parsed if isinstance(parsed, dict) else {"error": {"code": f"HTTP_{exc.code}"}}
     except TimeoutError:
         return 0, {"error": {"code": "TRANSPORT_TIMEOUT"}}
-    except urllib.error.URLError:
-        return 0, {"error": {"code": "TRANSPORT_ERROR"}}
+    except urllib.error.URLError as exc:
+        code = "TRANSPORT_TIMEOUT" if isinstance(exc.reason, TimeoutError) else "TRANSPORT_ERROR"
+        return 0, {"error": {"code": code}}
 
 
 def _poll_until_terminal(
@@ -224,10 +225,12 @@ def _poll_until_terminal(
     last_body: dict[str, Any] = {}
     while (remaining := deadline - time.monotonic()) > 0:
         last_status, last_body = _http_json("GET", poll_url, headers=headers, timeout=min(15.0, remaining))
+        remaining = deadline - time.monotonic()
+        if last_status == 0 and last_body.get("error") == {"code": "TRANSPORT_TIMEOUT"} and remaining <= 0:
+            return last_status, {"status": "poll_timeout"}
         job_status = str(last_body.get("status") or "").lower()
         if last_status != 200 or job_status in TERMINAL_JOB_STATUSES:
             return last_status, last_body
-        remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(max(0.05, poll_interval_seconds), remaining))

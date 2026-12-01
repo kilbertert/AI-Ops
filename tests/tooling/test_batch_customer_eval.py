@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -308,3 +309,30 @@ def test_polling_does_not_start_another_get_after_budget(monkeypatch: pytest.Mon
     assert [started for started, _ in calls] == [0.0]
     assert [timeout for _, timeout in calls] == [1.0]
     assert now == 1.0
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("elapsed", [0.5, 1.0])
+def test_poll_distinguishes_deadline_from_early_transport_timeout(
+    monkeypatch: pytest.MonkeyPatch, wrapped: bool, elapsed: float
+) -> None:
+    now = 0.0
+
+    def open_request(request, *, timeout):
+        nonlocal now
+        assert timeout == 1.0
+        now += elapsed
+        timeout_error = TimeoutError()
+        if wrapped:
+            raise urllib.error.URLError(timeout_error)
+        raise timeout_error
+
+    monkeypatch.setattr(runner, "_NO_REDIRECT_OPENER", SimpleNamespace(open=open_request))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
+    status, body = runner._poll_until_terminal("http://127.0.0.1:1", headers={}, timeout_seconds=1.0)
+
+    assert status == 0
+    if elapsed == 1.0:
+        assert body == {"status": "poll_timeout"}
+    else:
+        assert body == {"error": {"code": "TRANSPORT_TIMEOUT"}}
