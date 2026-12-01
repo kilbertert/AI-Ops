@@ -50,10 +50,10 @@
      - 所有业务 PR 合入后，再由 `P1` 单独开串行定版 PR 同步版本元数据（`fleet-domain-topology --enforce --base origin/main --allow P1 --allow-serial`），随后按分层维护窗口上线并在 `docs/validation/` 留下实网与只读 SQL 对账回执。
      - 完成后通过 `dev-worktree retire` 回收全部工作树，必要时用 `/learn` 沉淀规则至 `AGENTS.md` 或 `Agent-Team-Memory`，不长期保留常驻模块聊天窗口。
 
-- **合并前预检与 2.5m 抢占式评审协同（ADR-0392 / `fleet-kit@v1`）**：
+- **合并前预检与事件优先评审（评审时机见 ADR-0397；CI 分片见 ADR-0392）**：
   - 每次 `git push` 或开 Ready PR 前先跑 <15 秒本地快门（`ruff` + `policy-gate` + `fleet-domain-topology --enforce` + 定向 `-n 0` 单测，高风险改动先完成下方 `V1` 核验）；
-  - PR 标 Ready 后不盲等远端全量 CI 结束才读 Devin Review，在 ~2.5 分钟并发核查评审线程与 `origin/main` 前进状态，若有整改或 base 漂移，一次性合并推送让 `cancel-in-progress: true` 截断在途旧跑；
-  - 严禁以「已划分正交五域」为由在合入 `main` 前关闭全量测试——正交五域隔离的是 Git 写集而非无环运行期导入图，远端 CI 通过 `fleet-kit/actions/ci-{plan,shard,verify}@v1` 的 6 路 LPT 水平分片保住 100% 覆盖与低墙钟耗时。
+  - 标 Ready 后按[交付手册](actions-delivery.md)处理当前修订的评审与 CI 失败事件；通知遗漏才补查。
+  - 严禁以「已划分正交五域」为由在合入 `main` 前关闭全量测试——正交五域隔离的是 Git 写集而非无环运行期导入图，远端 CI 通过 `fleet-kit/actions/ci-{plan,shard,verify}@v1` 的 6 路 LPT 水平分片并发完成本次应跑的测试和构建；以 CI 摘要中的分档与重型路由为准。
 
 ---
 
