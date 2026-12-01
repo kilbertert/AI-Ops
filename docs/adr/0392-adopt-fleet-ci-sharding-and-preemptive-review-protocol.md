@@ -3,6 +3,8 @@
 Status: Accepted
 Date: 2026-11-30
 
+固定等候窗口已由 [ADR-0397](0397-event-first-review.md) 的事件优先规则替代。以下保留当时测量与决策；分片和必需 CI 继续生效。
+
 ## Context
 
 截至 `#1884` 的近 300 次 GitHub Actions 遥测与 JUnit XML 剖析表明，即使在 [ADR-0355](0355-tier-pytest-markers-and-ci-heavy-paths.md) 与 [ADR-0357](0357-converge-p2-test-markers-ci-gating-and-hotspots.md) 之后，PR 合入主干的同步阻塞依然严重制约多智能体并发研发（[ADR-0388](0388-adopt-fleet-domain-topology-and-four-wave-dispatch.md)）：

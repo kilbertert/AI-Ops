@@ -137,7 +137,7 @@ DIRTY 由原作者解决冲突，不自动加标签启动付费修复 agent。
 - wheel/sdist、`ruff`、`compileall`、`uv pip check`、按需前端 `aiops-console` 检查与全量档 Gateway 镜像构建都在与测试分片并行的 `package-and-console` 作业完成，不串行叠加在测试末尾。
 - CI 与 Workflow policy 按 PR/ref 取消过期运行；CD 的整轮发布锁不取消运行中的发布。
   GitHub concurrency 默认只保留一个 pending，不能理解为每个合并提交都会顺序部署。
-- **推送前 10 秒本地预检与 2.5m 抢占式评审协同**：推送前先在本地跑完 `ruff`、`policy-gate`、`sdlc_pilot_check.py` 与受影响模块的 `-n 0` 定向单测（高风险改动在开 Ready PR 前先过独立 `V1` 验证）；PR 标 Ready 后勿盲等 `gh pr checks --watch` 跑完才读评审，应在 ~2.5 分钟同步检查 Devin Review 与 `origin/main` 漂移，有修改时一次性合并推送利用 `cancel-in-progress: true` 截断旧跑。
+- **推送前预检，Ready 后按事件处理**：先跑 `ruff`、`policy-gate`、`sdlc_pilot_check.py` 与定向 `-n 0` 单测，高风险改动先过独立 V1。标 Ready 时读取当前评审与 CI；收到评审就核实，必需检查失败就读失败作业，不互等、不等固定时间。通知不可用或疑似遗漏时才限时补查两者。动作前核对当前 head；确认的修复与必须的基线同步合成一次检查过的推送，无变更不空推。按原有评审处置和最终候选的必需 CI 合入。
 
 ## 先定位失败阶段
 

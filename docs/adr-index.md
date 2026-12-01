@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 150 份核心架构决策**（其中 149 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 151 份核心架构决策**（其中 150 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -211,13 +211,14 @@
 | [ADR-0371](adr/0371-automated-doc-lifecycle-and-compaction.md) | 文档自动减债闭环（Doc-GC）：写入控制、失鲜检测、定时 Autovacuum 与一键迁冷 | 已采纳 |
 | [ADR-0388](adr/0388-adopt-fleet-domain-topology-and-four-wave-dispatch.md) | 接入 `fleet-kit@v1` 正交五域写集门禁（`.fleet-kit.json` 零孤儿/零重叠）与四波次多智能体派单规约 | 已采纳 |
 | [ADR-0391](adr/0391-enable-multi-agent-sdlc-pilot-and-workspace-skills.md) | 启用多智能体 SDLC 试点门禁（`sdlc_pilot_check.py`）与 `.agents/` 跨宿主项目验证技能发现 | 已采纳 |
-| [ADR-0392](adr/0392-adopt-fleet-ci-sharding-and-preemptive-review-protocol.md) | 接入 `fleet-kit@v1` 三分片并发 CI、前端管理台 PR 门禁与 2.5m 抢占式评审协议 | 已采纳 |
+| [ADR-0392](adr/0392-adopt-fleet-ci-sharding-and-preemptive-review-protocol.md) | 接入 `fleet-kit@v1` 三分片并发 CI、前端管理台 PR 门禁与 原抢占式评审协议 | 固定窗口由 ADR-0397 替代；其余继续生效 |
+| [ADR-0397](adr/0397-event-first-review.md) | 评审与 CI 按事件处理 | 已采纳 |
 
 ---
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0395`**。新增 ADR **必须从 `0396` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0397`**。新增 ADR **必须从 `0398` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。
