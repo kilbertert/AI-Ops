@@ -41,6 +41,28 @@ def test_filter_problem_orders_strictly_keeps_only_non_test_abnormal_orders() ->
     assert len(capped) == 1
 
 
+def test_problem_order_json_rejects_non_integer_statuses_and_non_exact_test_flags(tmp_path: Path) -> None:
+    path = tmp_path / "orders.jsonl"
+    path.write_text(
+        "\n".join(
+            [
+                '{"order_no":"FRACTIONAL-STATUS","status":2.9,"is_test":0}',
+                '{"order_no":"FLOAT-STATUS","status":3.0,"is_test":0}',
+                '{"order_no":"FLOAT-TEST-FLAG","status":5,"is_test":0.0}',
+                '{"order_no":"OUT-OF-RANGE-STATUS","status":1e309,"is_test":0}',
+                '{"order_no":"BOOL-STATUS","status":true,"is_test":0}',
+                '{"order_no":"VALID-INT","status":2,"is_test":0}',
+                '{"order_no":"VALID-STRING","status":"3","is_test":"0"}',
+                '{"order_no":"VALID-FALSE","status":5,"is_test":false}',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    selected = runner.filter_problem_orders(runner._load_json_rows(path))
+    assert [row["order_no"] for row in selected] == ["VALID-INT", "VALID-STRING", "VALID-FALSE"]
+
+
 def test_http_batches_use_real_routes_hash_orders_and_handle_inconclusive_and_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
