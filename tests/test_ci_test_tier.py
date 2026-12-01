@@ -3,8 +3,9 @@
 同时验证：
 1. 纯 Python 侧对 `.fleet-kit.json` `ci_gate` 配置与 `.github/workflows/ci.yml` 薄壳委托结构的确定性校验
    （在任意隔离容器或无外仓检出的环境均可运行）；
-2. 当本机或 Actions 缓存存在 `fleet-kit/packages/policy-gate/ci-gate.mjs` 时，直接运行真实 Node CLI
-   复核三点 diff、空 diff 回退与 LPT 均分，防止配置解释漂移。
+2. 当本机或 Actions 缓存存在统一 L0 CLI（`fleet-ci-gate` / `tp-ci-gate` / `packages/fleet_core/ci_gate.py`，
+   或旧版 `packages/policy-gate/ci-gate.mjs`）时，直接运行真实 CLI 复核路径分档、缺失 refs 回退与 LPT 均分，
+   防止配置解释漂移。
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -61,30 +63,44 @@ def _locate_ci_gate_cli() -> Path | None:
     candidates: list[Path] = []
     if env_bin := os.environ.get("FLEET_CI_GATE_BIN"):
         candidates.append(Path(env_bin))
-    if which := shutil.which("fleet-ci-gate"):
-        candidates.append(Path(which))
+    for binary in ("fleet-ci-gate", "tp-ci-gate"):
+        if which := shutil.which(binary):
+            candidates.append(Path(which))
     candidates.extend(
         [
             Path.home() / ".local" / "bin" / "fleet-ci-gate",
+            REPO_ROOT.parent / "trendpower-sdlc" / ".venv" / "bin" / "fleet-ci-gate",
+        ]
+    )
+    if runner_ws := os.environ.get("RUNNER_WORKSPACE"):
+        action_root = Path(runner_ws).parent / "_actions" / "kilbertert" / "fleet-kit" / "v1"
+        candidates.extend(
+            [
+                action_root / "packages" / "fleet_core" / "ci_gate.py",
+                action_root / "packages" / "policy-gate" / "ci-gate.mjs",
+            ]
+        )
+    candidates.extend(
+        [
+            REPO_ROOT.parent / "fleet-kit" / "packages" / "fleet_core" / "ci_gate.py",
             REPO_ROOT.parent / "fleet-kit" / "packages" / "policy-gate" / "ci-gate.mjs",
             Path.home() / "Projects" / "fleet-kit" / "packages" / "policy-gate" / "ci-gate.mjs",
         ]
     )
-    if runner_ws := os.environ.get("RUNNER_WORKSPACE"):
-        candidates.append(
-            Path(runner_ws).parent
-            / "_actions"
-            / "kilbertert"
-            / "fleet-kit"
-            / "v1"
-            / "packages"
-            / "policy-gate"
-            / "ci-gate.mjs"
-        )
     for path in candidates:
         if path.exists():
             return path
     return None
+
+
+def _ci_gate_cmd(cli: Path) -> list[str] | None:
+    if cli.suffix == ".mjs":
+        return ["node", str(cli)] if shutil.which("node") else None
+    if cli.suffix == ".py":
+        return [sys.executable, str(cli)]
+    if os.access(cli, os.X_OK):
+        return [str(cli)]
+    return [sys.executable, str(cli)]
 
 
 def _plan_local(changed: list[str], *, missing_refs: bool = False) -> dict:
@@ -110,8 +126,9 @@ def _plan_local(changed: list[str], *, missing_refs: bool = False) -> dict:
 def _decide_outputs(changed: list[str], *, missing_refs: bool = False) -> dict:
     expected = _plan_local(changed, missing_refs=missing_refs)
     cli = _locate_ci_gate_cli()
-    if cli is not None and shutil.which("node"):
-        args = ["node", str(cli), "--repo", str(REPO_ROOT), "--plan", "--json"]
+    cmd = _ci_gate_cmd(cli) if cli is not None else None
+    if cmd is not None:
+        args = [*cmd, "--repo", str(REPO_ROOT), "--plan", "--json"]
         if not missing_refs:
             args.extend(["--paths", ",".join(changed)])
         result = subprocess.run(args, capture_output=True, text=True, check=False)
@@ -294,7 +311,8 @@ def test_sharding_weights_exist_and_shards_partition_disjointly() -> None:
         assert (REPO_ROOT / rel_path).is_file(), f"ci_gate.sharding.weights 中声明的文件不存在：{rel_path}"
 
     cli = _locate_ci_gate_cli()
-    if cli is None or not shutil.which("node"):
+    cmd = _ci_gate_cmd(cli) if cli is not None else None
+    if cmd is None:
         return
 
     all_disk = sorted(p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests").rglob("test_*.py"))
@@ -303,8 +321,7 @@ def test_sharding_weights_exist_and_shards_partition_disjointly() -> None:
     for idx in range(1, total_shards + 1):
         res = subprocess.run(
             [
-                "node",
-                str(cli),
+                *cmd,
                 "--repo",
                 str(REPO_ROOT),
                 "--shard-files",
