@@ -52,6 +52,7 @@
 - 接到任何编码/修复/重构需求后，智能体定位候选目标文件并**静默执行** `fleet-domain-topology --classify --paths "<csv>" --json` 自动分流：
   - **单域常规需求**（`dispatch_mode=single-session` 且 `kernel_contract_advisory=false`，或仅改 `L0` 内部实现不破下游契约）：**1 个会话 + 1 个 `dev-worktree` 直接闭环**（同分支交付源码与 `tests/<职责>/` 单测）；触及 Gateway 对外行为或高风险边界时，合并前静默派上下文隔离的 **V1 子智能体**跑黑盒验证。
   - **跨端大特性 / 触及 `L0` 下游契约 / 季度重构**（`dispatch_mode=four-wave`，或 `kernel_contract_advisory=true` 且确认改变下游契约）：按需加载[正交五域派单手册](docs/agents/domain-dispatch-playbook.md)，自动在后台用 `hey-my-buddy`（独立 `worktree`）与原生子智能体执行 `L0 契约先行 → S1a/S1b/S2 写集隔离并行（--enforce）→ V1 独立黑盒挑刺 → P1 串行收口定版`（用户显式输入 `/swarm` 时复用 Swarm 面板，未输入时静默自治）；日常功能分支严禁修改 `VERSION` 与 `RELEASE-NOTES.md`。
+- 派单影子试点：每个新工程需求由主控在派工前按[试点手册](docs/agents/sdlc-pilot-workflow.md#分流影子试点)留样，交付后回填；不向用户询问模式，不改变以上派单与高风险独验。
 - **多智能体 SDLC 首个试点（ADR-0391）**：本仓通过 `.agents/skills.json` 与 `.agents/skills/` 向 Antigravity、Codex 与 Claude Code 统一暴露项目验证技能，并通过 `python3 tools/verification/sdlc_pilot_check.py --base origin/main` 联动宿主机 `trendpower-sdlc` 守卫与 CI 策略门禁；完整多宿主协同流程见[SDLC 试点手册](docs/agents/sdlc-pilot-workflow.md)。
 
 ## 验证与交付

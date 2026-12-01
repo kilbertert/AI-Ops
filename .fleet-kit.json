@@ -2,6 +2,7 @@
   "schema": "fleet.config/v1",
   "fleet_kit_ref": "v1",
   "consensus_compatibility": ">=1.0.0 <2.0.0",
+  "dispatch_shadow": {"pilot": "slices-v1", "limit": 20},
   "policy_gate": {
     "adr_check": true,
     "custom_checks": [
