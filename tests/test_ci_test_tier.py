@@ -4,7 +4,7 @@
 1. 纯 Python 侧对 `.fleet-kit.json` `ci_gate` 配置与 `.github/workflows/ci.yml` 薄壳委托结构的确定性校验
    （在任意隔离容器或无外仓检出的环境均可运行）；
 2. 当本机或 Actions 缓存存在统一 L0 CLI（`fleet-ci-gate` / `tp-ci-gate` / `packages/fleet_core/ci_gate.py`，
-   或旧版 `packages/policy-gate/ci-gate.mjs`）时，直接运行真实 CLI 复核三点 diff、空 diff 回退与 LPT 均分，
+   或旧版 `packages/policy-gate/ci-gate.mjs`）时，直接运行真实 CLI 复核路径分档、缺失 refs 回退与 LPT 均分，
    防止配置解释漂移。
 """
 
