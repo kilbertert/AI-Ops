@@ -204,25 +204,49 @@ describe('AgentStudio', () => {
     expect(screen.getByLabelText('页面路径')).toBeTruthy()
     await click('预设提示词')
     expect(screen.queryByLabelText('页面路径')).toBeNull()
+    expect(screen.getByLabelText('提示词（必填）')).toBeTruthy()
     await click('选择订单')
     expect(screen.getByRole('tablist', { name: '文案语言' }).querySelectorAll('[role="tab"]')).toHaveLength(11)
-    fireEvent.change(screen.getByLabelText('提示词（必填）'), { target: { value: '诊断订单' } })
+    expect((screen.getByLabelText('意图') as HTMLSelectElement).value).toBe('order_issue')
+    expect(screen.getByText(/客户端会自动附带所选订单号发送给助手/)).toBeTruthy()
+    const orderQuestionInput = screen.getByLabelText('选单后默认提问（可选）') as HTMLTextAreaElement
+    expect(orderQuestionInput.placeholder).toContain('无需填写订单号')
+    // Optional default question in order mode: zh label alone already counts as 1/11 covered
+    expect(screen.getByText(/已配 1\/11 语.*待补/)).toBeTruthy()
+    // Filling non-zh default question without zh must fail closed and switch back to zh
     fireEvent.click(screen.getByRole('tab', { name: 'English' }))
     fireEvent.change(screen.getByLabelText('名称', { exact: true }), { target: { value: ' Diagnose ' } })
-    fireEvent.change(screen.getByLabelText('提示词', { exact: true }), { target: { value: 'Check order' } })
+    fireEvent.change(screen.getByLabelText('选单后默认提问', { exact: true }), { target: { value: 'Check order' } })
     fireEvent.change(screen.getByLabelText('说明'), { target: { value: '   ' } })
+    await click('保存草稿')
+    expect(screen.getByText('填写其他语言的选单后默认提问时，请同时填写简体中文默认提问')).toBeTruthy()
+    expect(writes).toHaveLength(0)
+    fireEvent.change(screen.getByLabelText('选单后默认提问（可选）'), { target: { value: '诊断订单' } })
     expect(screen.getByText(/已配 2\/11 语.*待补/)).toBeTruthy()
     await click('保存草稿')
     expect(await screen.findByText(/快捷指令的修订或状态已变化/)).toBeTruthy()
     expect(writes[0]).toEqual({
       action: 'shortcut-save', app_id, shortcut_id: 'sc_1', expected_revision: 3, sort_order: 20,
-      intent: 'knowledge', kind: 'button', requires_order: true, jump_path: null, image_url: null,
+      intent: 'order_issue', kind: 'button', requires_order: true, jump_path: null, image_url: null,
       labels: { zh: '诊断', en: 'Diagnose' }, descriptions: {}, question_templates: { zh: '诊断订单', en: 'Check order' },
     })
     row = { ...row, revision: 6 }
     await click('返回列表')
     await click('编辑')
+    // Order mode allows saving directly without default question (aligned with backend require_zh=False)
+    await click('选择订单')
+    expect((screen.getByLabelText('意图') as HTMLSelectElement).value).toBe('order_issue')
+    await click('保存草稿')
+    expect(writes[1]).toEqual({
+      action: 'shortcut-save', app_id, shortcut_id: 'sc_1', expected_revision: 6, sort_order: 20,
+      intent: 'order_issue', kind: 'button', requires_order: true, jump_path: null, image_url: null,
+      labels: { zh: '诊断' }, descriptions: {}, question_templates: {},
+    })
+    await click('编辑')
     await click('预设提示词')
+    expect((screen.getByLabelText('意图') as HTMLSelectElement).value).toBe('knowledge')
+    await click('保存草稿')
+    expect(screen.getByText('请填写简体中文名称和提示词')).toBeTruthy()
     const tabs = Array.from(screen.getByRole('tablist', { name: '文案语言' }).querySelectorAll('button'))
     const names: Record<string, string> = {}
     const prompts: Record<string, string> = {}
@@ -236,13 +260,13 @@ describe('AgentStudio', () => {
     }
     expect(screen.getByText('已配 11/11 语')).toBeTruthy()
     await click('保存草稿')
-    expect(writes[1]).toMatchObject({ expected_revision: 6, requires_order: false, jump_path: null, labels: names, question_templates: prompts })
+    expect(writes[2]).toMatchObject({ expected_revision: 7, requires_order: false, jump_path: null, intent: 'knowledge', labels: names, question_templates: prompts })
     await click('发布生效')
     await click('停用')
     expect(await screen.findByText('已停用', { exact: true })).toBeTruthy()
     await click('恢复启用')
     expect(await screen.findByText('已发布', { exact: true })).toBeTruthy()
-    expect(writes.slice(2)).toEqual([
+    expect(writes.slice(3)).toEqual([
       { action: 'shortcut-action', app_id, shortcut_action: 'publish', shortcut_id: 'sc_1', expected_revision: 7 },
       { action: 'shortcut-action', app_id, shortcut_action: 'disable', shortcut_id: 'sc_1', expected_revision: 8 },
       { action: 'shortcut-action', app_id, shortcut_action: 'restore', code: 'diagnose' },
