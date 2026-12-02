@@ -161,7 +161,7 @@ def decode_scope_envelope(encoded: str | None) -> ScopeContext:
     try:
         raw_bytes = base64.urlsafe_b64decode(text.encode("ascii"))
         return scope_from_json(raw_bytes.decode("utf-8"))
-    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, ValueError, TypeError) as exc:
+    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, ValueError, TypeError, KeyError) as exc:
         raise ValueError("invalid scope envelope") from exc
 
 

@@ -1,5 +1,6 @@
 """跨主机线协议和内核原语：原入口与新入口必须使用同一份实现。"""
 
+import base64
 from dataclasses import FrozenInstanceError, fields
 
 import pytest
@@ -106,8 +107,16 @@ def test_scope_envelope_round_trip() -> None:
         permissions=frozenset(),
     )
     assert remote.decode_scope_envelope(remote.encode_scope_envelope(scope)) == scope
-    for invalid in (None, "not-an-envelope", "x" * (remote.MAX_SCOPE_ENVELOPE_BYTES + 1)):
-        with pytest.raises(ValueError):
+    empty_json_envelope = base64.urlsafe_b64encode(b"{}").decode("ascii")
+    partial_json_envelope = base64.urlsafe_b64encode(b'{"caller":{}}').decode("ascii")
+    for invalid in (
+        None,
+        "not-an-envelope",
+        "x" * (remote.MAX_SCOPE_ENVELOPE_BYTES + 1),
+        empty_json_envelope,
+        partial_json_envelope,
+    ):
+        with pytest.raises(ValueError, match="scope envelope"):
             remote.decode_scope_envelope(invalid)
 
 
