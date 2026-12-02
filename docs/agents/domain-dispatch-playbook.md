@@ -26,12 +26,14 @@
 例如，调整管理台运行日志的租户显示并同步管家排障手册，虽然触及 S2 和 S1b，却只有一个可验收结果。以下为这项改动的最小候选路径示例：
 
 ```bash
-fleet-domain-topology --classify \
+fleet-domain-topology --repo . --classify \
   --paths 'services/aiops-console/src/components/aiops-operator-run-logs.tsx,docs/agents/operator-cpms/run-logs.md' \
   --plan-json - --json <<'JSON'
 {"high_risk":true,"kernel_contract":false,"slices":[]}
 JSON
 ```
+
+命令从当前任务工作树根执行。若任一文件名含逗号，对每个候选文件分别传 `--path <文件>`，不要与 `--paths <csv>` 混用。
 
 此例按 `single-session` 交给一位作者，租户边界仍由独立 V1 验证。每次执行都要读取三个结果：`dispatch_mode` 是作者分工，`contract_first=true` 要求先合兼容的内核契约，`v1_required=true` 要求合入前独立核验（包括原路径规则会要求 V1 的情形）。单作者同样遵守后两项。无路径归属、计划不合法或 CLI 不支持 `--plan-json` 时暂停派工，修正输入或刷新受管套件；不把旧版仅含路径的提示当新判决。
 
@@ -39,18 +41,18 @@ JSON
 
 - **Wave 0 — 契约先行（单点串行，消除耦合串扰）**
   - 先由主控会话完成 Doc-first 设计并划定各并行切片的文件写集与预分配 ADR 编号（例如分支 A 用 `N`，分支 B 用 `N+1`）。
-  - 若涉及 `L0` 公共契约（`AgentSpec`、`TurnGuard`、Schema、内部签名端点），先单独提交并合并 `L0` 小 PR 至 `main`；若不改 `L0` 契约，则无需伪造 `L0` PR。
-  - **完成判据**：各片写集及所需 ADR 编号已锁定；`contract_first=true` 时，兼容契约 PR 还须已合入 `origin/main`，本地主检出已快进同步。
+  - 若涉及 `L0` 公共契约（`AgentSpec`、`TurnGuard`、Schema、内部签名端点），将契约文件留给协调者，不列入 Worker 写集；先单独提交并合并兼容契约 PR 至 `main`。若不改契约，无需另开内核 PR。
+  - **完成判据**：各片写集及所需 ADR 编号已锁定；`contract_first=true` 时，在兼容契约合入、同步新基线后，主控以剩余候选文件重新运行 `--classify --plan-json`，只按新判决启动各片。
 - **Wave 1 — 写集隔离并行（多 `dev-worktree` 并发）**
   - 按已判定的切片各建一个独立 `dev-worktree`，不按域数量建树（或经 `hey-my-buddy` 派发 `codex-main`，强制 `"checkout": "worktree"` 与窄 `writeScope`）。
   - 业务分支**严禁**修改 `serial_paths`（`VERSION`、`RELEASE-NOTES.md`、`pyproject.toml`、`uv.lock` 等）。
-  - 每个 Worker 交付本片源码与相应单测。提交前及协调者 `accept` 前，对照实际差异与该片具体路径，运行涉及域的 `verify`，并在 `--allow` 所列域内用 `--allow-path` 锁定本片每个具体文件。例如一个 S2 切片只改组件与配套单测时：
+  - 每个 Worker 交付本片源码与相应单测。提交前及协调者 `accept` 前，对照实际差异与该片具体路径，运行涉及域的 `verify`。写集检查在待验 Worker 实际工作树根以 `--repo .` 运行，不沿用 SessionStart 的主检出；在 `--allow` 所列域内用 `--allow-path` 锁定本片每个具体文件。例如一个 S2 切片只改组件与配套单测时：
     ```bash
-    fleet-domain-topology --enforce --base origin/main --allow S2 \
+    fleet-domain-topology --repo . --enforce --base origin/main --allow S2 \
       --allow-path services/aiops-console/src/components/aiops-operator-run-logs.tsx \
       --allow-path services/aiops-console/src/App.test.tsx
     ```
-  - **含 ADR 的收口**：若按[决策记录约定](architecture-decisions.md)须同 PR 提交 ADR，由协调者在最终 rebase 时补入预留编号的 ADR 及获准改动的索引、水位文件。`--enforce --base origin/main` 的文件白名单从**原切片清单**扩展：保留原有的每一个 `--allow-path`，再为具体 ADR 文件、`docs/adr-index.md`、`docs/doc-lifecycle.json` 中获准改动的文件各加一个 `--allow-path`。域清单加入 `V1`；确需更新串行文件时才加 `--allow-serial`。用这份清单复验整条分支，不从最终 diff 反推授权。
+  - **含 ADR 的收口**：若按[决策记录约定](architecture-decisions.md)须同 PR 提交 ADR，由协调者在最终 rebase 时补入预留编号的 ADR 及获准改动的索引、水位文件。在该分支实际工作树根复验时，`--repo . --enforce --base origin/main` 的文件白名单从**原切片清单**扩展：保留原有的每一个 `--allow-path`，再为具体 ADR 文件、`docs/adr-index.md`、`docs/doc-lifecycle.json` 中获准改动的文件各加一个 `--allow-path`。域清单加入 `V1`；确需更新串行文件时才加 `--allow-serial`。用这份清单复验整条分支，不从最终 diff 反推授权。
   - **完成判据**：差异限于该切片、域级守卫退出码为 `0`，且切片验收与涉及域的 `verify` 均通过。
 - **Wave 2 — 上下文隔离对抗验证（`V1` IV&V）**
   - 使用下方第三节模板启动全新上下文的 `V1` 验证智能体；修复-复验循环上限 **2 轮**，超限即停手回架构复盘。
