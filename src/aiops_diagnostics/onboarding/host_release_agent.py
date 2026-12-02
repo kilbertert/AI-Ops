@@ -16,11 +16,13 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -68,14 +70,24 @@ def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _write_atomic(path: Path, content: str | bytes, mode: int) -> None:
-    tmp = path.with_name(f".{path.name}.next")
-    if isinstance(content, bytes):
-        tmp.write_bytes(content)
-    else:
-        tmp.write_text(content, encoding="utf-8")
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+def _write_atomic(
+    path: Path, content: str | bytes, mode: int, *, owner: tuple[int, int] | None = None
+) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        tmp = Path(handle.name)
+        try:
+            handle.write(content.encode("utf-8") if isinstance(content, str) else content)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            if owner:
+                try:
+                    os.fchown(handle.fileno(), *owner)
+                except PermissionError:
+                    if os.geteuid() == 0:
+                        raise
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _hash_files(paths: list[str]) -> dict[str, str]:
@@ -527,8 +539,13 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
 
     nginx_bin = _nginx_bin()
     container_mutated = False
+    manifest_path = _etc_root(env) / "runtime/operator-manifest.json"
+    manifest_backup = bak_dir / "operator-manifest.json.bak"
+    manifest_changed = False
 
     def _auto_rollback() -> None:
+        if manifest_changed:
+            _write_atomic(manifest_path, manifest_backup.read_bytes(), 0o600, owner=(uid, gid))
         if ctr_bak.is_file():
             shutil.copy2(ctr_bak, ctr_env_p)
         if unit_bak.is_file():
@@ -543,6 +560,33 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
             subprocess.run(["systemctl", "restart", svc], check=False)
 
     try:
+        defs_path = stage / "operator-tools-defs.json"
+        if defs_path.is_file() and manifest_path.is_file():
+            new_tools = json.loads(defs_path.read_bytes())
+            if (
+                not isinstance(new_tools, list)
+                or not new_tools
+                or not all(
+                    isinstance(item, dict)
+                    and all(
+                        isinstance(item.get(key), str) and item[key].strip()
+                        for key in ("name", "description", "input_schema")
+                    )
+                    for item in new_tools
+                )
+            ):
+                raise ValueError("OPERATOR_TOOL_DEFS_INVALID")
+            if manifest_path.is_symlink():
+                raise ValueError("OPERATOR_MANIFEST_PATH_INVALID")
+            original = manifest_path.read_bytes()
+            manifest = json.loads(original)
+            if manifest.get("tools") != new_tools:
+                _write_atomic(manifest_backup, original, 0o600)
+                manifest["tools"] = new_tools
+                _write_atomic(
+                    manifest_path, json.dumps(manifest, ensure_ascii=False) + "\n", 0o600, owner=(uid, gid)
+                )
+                manifest_changed = True
         ctr_env_txt = _render_container_env(env, image_ref, port, uid, gid)
         _write_atomic(ctr_env_p, ctr_env_txt, 0o644)
 
@@ -572,6 +616,7 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
                 "image_ref": old_img_ref,
                 "image_digest": str(old_inst.get("image_digest") or ""),
                 "nginx_backup_dir": str(bak_dir) if nginx_changed else "",
+                "manifest_backup_path": str(manifest_backup) if manifest_changed else "",
                 "unit_backup_path": str(unit_bak) if unit_bak.is_file() else "",
                 "recorded_at": time.time(),
             }
@@ -586,7 +631,12 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
         # 切换与核验全绿后再清理旧版 run-container.sh，确保自动回滚时旧 systemd unit 仍可用
         (root / "run-container.sh").unlink(missing_ok=True)
         shutil.rmtree(stage, ignore_errors=True)
-        return {"ok": True, "untouched_config_verified": True, "health": health}
+        return {
+            "ok": True,
+            "untouched_config_verified": True,
+            "health": health,
+            "operator_manifest_changed": manifest_changed,
+        }
     except Exception as exc:
         _auto_rollback()
         shutil.rmtree(stage, ignore_errors=True)
@@ -620,6 +670,19 @@ def cmd_rollback(payload: dict[str, Any]) -> dict[str, Any]:
 
     pre_hashes = _hash_files(protected)
     pw = pwd.getpwnam(f"aiops-access-{env}")
+    manifest_restored = False
+    if prev.get("manifest_backup_path"):
+        backup = Path(prev["manifest_backup_path"])
+        if backup.is_symlink() or not backup.is_file():
+            raise RuntimeError("OPERATOR_MANIFEST_BACKUP_MISSING")
+        _write_atomic(
+            _etc_root(env) / "runtime/operator-manifest.json",
+            backup.read_bytes(),
+            0o600,
+            owner=(pw.pw_uid, pw.pw_gid),
+        )
+        manifest_restored = True
+
     _write_atomic(
         root / "container.env", _render_container_env(env, prev_img, port, pw.pw_uid, pw.pw_gid), 0o644
     )
@@ -667,6 +730,7 @@ def cmd_rollback(payload: dict[str, Any]) -> dict[str, Any]:
         "to_version": target_ver,
         "runtime_mode": "docker",
         "nginx_restored": ngx_restored,
+        "manifest_restored": manifest_restored,
         "unit_restored": unit_restored,
         "untouched_config_verified": True,
     }
@@ -825,7 +889,77 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "version": ver, "health": health}
 
 
+def cmd_sync_node_toolpack(payload: dict[str, Any]) -> dict[str, Any]:
+    env, revision = payload["env"], payload["revision"]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", env) or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("NODE_TOOLPACK_TARGET_INVALID")
+    cfg = ETC_BASE / "aiops-node-runtime/environments" / env
+    runtime, callback = cfg / "runtime.env", cfg / "callback.conf"
+    if runtime.is_symlink() or callback.is_symlink():
+        raise ValueError("NODE_CONFIG_PATH_INVALID")
+    if not runtime.is_file():
+        return {"node_synced": False}
+    raw = Path(payload["stage_file"]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != payload["artifact_sha256"]:
+        raise ValueError("NODE_TOOLPACK_TRANSFER_INVALID")
+    pack = json.loads(raw)
+    base = OPT_BASE / "aiops-node-runtime/environments" / env
+    current = base / "current"
+    previous = current.resolve(strict=True)
+    releases = base / "releases"
+    if previous.parent != releases.resolve():
+        raise ValueError("NODE_DIST_PATH_INVALID")
+    tool_path = Path("src/aiops_diagnostics/operator/operator_tools.json")
+    declaration = pack["tools"].encode()
+    # 工具包不替换 Java 引擎；构建标识保留实际运行的 jar 摘要。
+    jar = previous / "node/aiops-execution-node.jar"
+    jar_id = hashlib.sha256(jar.read_bytes()).hexdigest()[:12]
+    release = releases / f"{revision}-tools-{jar_id}"
+    if not release.exists():
+        with tempfile.TemporaryDirectory(dir=releases) as tmp:
+            candidate = Path(tmp) / "dist"
+            shutil.copytree(previous, candidate)
+            _write_atomic(candidate / tool_path, declaration, 0o644)
+            _write_atomic(candidate / "REVISION", revision + "\n", 0o644)
+            candidate.rename(release)
+    if (release / tool_path).read_bytes() != declaration:
+        raise ValueError("NODE_DIST_TOOLPACK_MISMATCH")
+
+    old_runtime, old_callback = runtime.read_bytes(), callback.read_bytes()
+    settings = old_runtime.decode()
+    for key, value in (("AIOPS_ENV_DIST", str(release)), ("AIOPS_NODE_BUILD", f"{revision[:12]}-{jar_id}")):
+        settings, count = re.subn(rf"^{key}=.*$", f"{key}={value}", settings, flags=re.M)
+        if count != 1:
+            raise ValueError("NODE_RUNTIME_ENV_INVALID")
+    new_callback = pack["callback"].encode()
+    if previous == release and settings.encode() == old_runtime and new_callback == old_callback:
+        return {"node_synced": True}
+
+    def install(dist: Path, env_bytes: bytes, callback_bytes: bytes) -> None:
+        for path, content in ((runtime, env_bytes), (callback, callback_bytes)):
+            st = path.stat()
+            _write_atomic(path, content, 0o600, owner=(st.st_uid, st.st_gid))
+        link = base / ".current.next"
+        link.unlink(missing_ok=True)
+        link.symlink_to(dist)
+        link.replace(current)
+        subprocess.run(
+            ["systemctl", "restart", f"aiops-environment-node@{env}.service"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    try:
+        install(release, settings.encode(), new_callback)
+    except Exception:
+        install(previous, old_runtime, old_callback)
+        raise
+    return {"node_synced": True}
+
+
 _COMMANDS = {
+    "sync-node-toolpack": cmd_sync_node_toolpack,
     "probe": cmd_probe,
     "pull-verify": cmd_pull_verify,
     "sync-nginx": cmd_sync_nginx,

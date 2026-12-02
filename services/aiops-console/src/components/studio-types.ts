@@ -54,6 +54,8 @@ export type OperatorToolDeclaration = {
   output_shape?: Record<string, unknown>
   limitations?: string[]
   sop_guidance?: string
+  supported_by_environment?: boolean
+  unavailable_reason?: string
 }
 
 export type OperatorStudioDetail = {
@@ -71,6 +73,8 @@ export type OperatorStudioDetail = {
   published_prompt: string
   published_tools: string[]
   available_tools: OperatorToolDeclaration[]
+  environment_supported_tools?: string[]
+  environment_tool_sync_required?: boolean
   default_sop?: string
   model: string
   model_options?: { max_tokens?: number } | null

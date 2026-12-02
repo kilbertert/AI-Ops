@@ -1150,4 +1150,87 @@ describe('AgentStudio', () => {
       expect(promptInput.value).toBe(richStudio.default_sop)
     })
   })
+
+  it('locks environment-unsupported tools from selection and select-all while keeping contract inspection open', async () => {
+    const partialEnvStudio = {
+      ...baseOperatorStudio,
+      app_id: 'native-operator-jiejia-2001',
+      environment: 'jiejia',
+      environment_name: '捷佳四轮国内充电',
+      tenant_id: '2001',
+      tenant_name: '捷佳',
+      remote_managed: true,
+      published_tools: ['cpms_order_detail'],
+      environment_supported_tools: ['cpms_order_detail', 'cpms_order_billing'],
+      environment_tool_sync_required: true,
+      available_tools: [
+        {
+          name: 'cpms_order_detail',
+          title: '订单详情',
+          description: 'Read order detail.',
+          category: '订单',
+          summary: '读取订单详情。',
+          supported_by_environment: true,
+          unavailable_reason: '',
+          inputs: [{ name: 'order_no', description: '订单号', type: 'string', source: 'model', required: true }],
+          outputs: [{ path: 'orderNo', type: 'string', description: '订单号' }],
+        },
+        {
+          name: 'cpms_order_billing',
+          title: '计费明细',
+          description: 'Read billing.',
+          category: '费用',
+          summary: '读取计费明细。',
+          supported_by_environment: true,
+          unavailable_reason: '',
+          inputs: [{ name: 'order_no', description: '订单号', type: 'string', source: 'model', required: true }],
+          outputs: [{ path: 'payAmount', type: 'number', description: '实付金额' }],
+        },
+        {
+          name: 'cpms_order_settlement',
+          title: '商城结算明细',
+          description: 'Read settlement.',
+          category: '结算分析',
+          summary: '读取场站商城清分结果。',
+          supported_by_environment: false,
+          unavailable_reason: '当前环境执行节点模板尚未包含该工具，请先升级该环境并同步执行节点工具包',
+          requires_tools: ['cpms_order_detail'],
+          inputs: [{ name: 'order_no', description: '订单号', type: 'string', source: 'model', required: true }],
+          outputs: [{ path: 'settlement.settlementAmount', type: 'number', description: '结算金额' }],
+        },
+      ],
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        if (body.action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: [baseApps[2]] }), { status: 200 })
+        }
+        if (body.action === 'operator-studio') {
+          return new Response(JSON.stringify(partialEnvStudio), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    render(<AgentStudio initialTarget={{ appId: 'native-operator-jiejia-2001', entry: 'operator' }} />)
+    const settlementCheckbox = (await screen.findByLabelText('启用工具：商城结算明细')) as HTMLInputElement
+    expect(settlementCheckbox.disabled).toBe(true)
+    expect(settlementCheckbox.checked).toBe(false)
+    expect(screen.getByText(/当前环境执行节点模板尚未包含「商城结算明细」/)).toBeTruthy()
+    expect(screen.getByText('需升级环境节点')).toBeTruthy()
+
+    // Clicking "全选可用" selects only supported tools, leaving unsupported tools unchecked
+    fireEvent.click(screen.getByRole('button', { name: '全选可用' }))
+    expect((screen.getByLabelText('启用工具：计费明细') as HTMLInputElement).checked).toBe(true)
+    expect(settlementCheckbox.checked).toBe(false)
+
+    // Contract inspection dialog remains accessible and surfaces the environment unavailability notice
+    fireEvent.click(screen.getByRole('button', { name: '查看接口结构：商城结算明细' }))
+    const dialog = await screen.findByRole('dialog', { name: '工具接口结构：商城结算明细' })
+    expect(dialog.textContent).toContain('当前环境执行节点模板尚未包含该工具')
+    expect(dialog.textContent).toContain('settlement.settlementAmount')
+  })
 })

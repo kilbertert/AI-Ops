@@ -1221,3 +1221,24 @@ def test_shortcut_bundle_rechecks_registered_app_and_entry(tmp_path):
         ]
         == "editor"
     )
+
+
+def test_operator_state_projects_latest_capability_from_target_environment(tmp_path):
+    from aiops_diagnostics.gateway import gateway_db
+
+    d = _prepare_target_host(tmp_path)
+    query = dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["op_uuid"], entry="operator")
+    assert _call(d, "app-state", query)["node_capabilities"] is None
+    body = {"tools_sha256": "observed", "tool_contract": "cpms", "schemas": ["operator-agent/1"]}
+    with gateway_db.connection(d["db_path"], write=True) as conn:
+        for env, node, timestamp in [(d["env"], "old", 1), (d["env"], "new", 2), ("other", "foreign", 3)]:
+            conn.execute(
+                "INSERT INTO execution_node_capabilities(environment,node_id,body,observed_at) "
+                "VALUES(?,?,?,?)",
+                (env, node, json.dumps({**body, "private": "ignored"}), timestamp),
+            )
+    assert _call(d, "app-state", query)["node_capabilities"] == {**body, "node_id": "new", "observed_at": 2}
+    # 当 runtime/agent-runs.json 声明了 expected_node_id 时，仅采信该预期执行节点的能力上报
+    runtime_dir = d["etc_root"] / f"aiops-access-{d['env']}" / "runtime"
+    (runtime_dir / "agent-runs.json").write_text(json.dumps({"expected_node_id": "old"}), encoding="utf-8")
+    assert _call(d, "app-state", query)["node_capabilities"] == {**body, "node_id": "old", "observed_at": 1}

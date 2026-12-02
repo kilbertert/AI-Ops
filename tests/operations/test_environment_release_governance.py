@@ -1115,3 +1115,201 @@ def test_save_release_catalog_dispatch_budget_and_changelog_bounds(
     )
     assert len(sync_calls) == 1
     assert release_worker._LAST_RELEASE_CATALOG_DIGEST != ""
+
+
+def test_node_toolpack_renderers_match_declared_tools_and_callback():
+    from aiops_diagnostics.operator import operator_tools
+
+    root = Path(__file__).resolve().parents[2]
+    tools = (root / "src/aiops_diagnostics/operator/operator_tools.json").read_text()
+    locations = (root / "deploy/node-runtime/gateway-callback-locations.conf.template").read_text()
+    origin = "https://localhost:9444"
+    render = runpy.run_path(str(root / "tools/content/render_node_callback.py"))["render_egress"]
+    assert release_governance.render_node_egress_callback_conf(
+        tools, locations, gateway_url=origin
+    ) == render(origin)
+    assert release_governance.render_operator_tool_defs_from_json(tools) == [
+        {"name": t.name, "description": t.description, "input_schema": t.input_schema()}
+        for t in operator_tools.tools()
+    ]
+    with pytest.raises(ValueError):
+        release_governance.render_operator_tool_defs_from_json("{}")
+    with pytest.raises(ValueError):
+        release_governance.render_node_egress_callback_conf(tools, locations, gateway_url=origin + "/path")
+
+
+@pytest.mark.parametrize("has_node", [True, False])
+def test_day2_stages_target_defs_and_syncs_existing_central_node(tmp_path, monkeypatch, has_node):
+    import shlex
+
+    from aiops_diagnostics.operator import operator_tools
+
+    root = Path(__file__).resolve().parents[2]
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    env = "customer"
+    probe = dict(docker_available=True, port=8888, current_version="test", business_mutations="disabled")
+    monkeypatch.setattr(release_worker, "_validate_target_release_tag", lambda *_: rev)
+    monkeypatch.setattr(release_worker, "sync_release_catalog_to_central", lambda *_, **kw: [])
+    monkeypatch.setattr(release_worker, "probe_customer_release_state", lambda *_: probe)
+    monkeypatch.setattr(release_worker, "_persist_release_state", lambda *_: None)
+    customer_stage = {}
+    host = SimpleNamespace(
+        run_cmd=lambda *_a, **kw: None,
+        copy_file=lambda path, dst: customer_stage.update({Path(dst).name: path.read_bytes()}),
+    )
+    switched = []
+
+    def customer_agent(_, command, payload, **kw):
+        if command == "switch":
+            assert (
+                json.loads(customer_stage["operator-tools-defs.json"])[-1]["name"]
+                == operator_tools.names()[-1]
+            )
+            switched.append(True)
+            return {"operator_manifest_changed": True}
+        return {"run_uid": 1, "run_gid": 1}
+
+    monkeypatch.setattr(release_worker, "run_host_agent", customer_agent)
+    monkeypatch.setattr(host_release_agent, "ETC_BASE", tmp_path / "etc")
+    monkeypatch.setattr(host_release_agent, "OPT_BASE", tmp_path / "opt")
+    cfg = host_release_agent.ETC_BASE / "aiops-node-runtime/environments" / env
+    base = host_release_agent.OPT_BASE / "aiops-node-runtime/environments" / env
+    old = base / "releases/old"
+    tool_rel = "src/aiops_diagnostics/operator/operator_tools.json"
+    if has_node:
+        cfg.mkdir(parents=True)
+        (cfg / "runtime.env").write_text(f"AIOPS_ENV_DIST={old}\nAIOPS_NODE_BUILD=old\nUNRELATED=keep\n")
+        (cfg / "callback.conf").write_text("old callback")
+        (old / "node").mkdir(parents=True)
+        (old / "node/aiops-execution-node.jar").write_bytes(b"existing jar")
+        (old / tool_rel).parent.mkdir(parents=True)
+        (old / tool_rel).write_bytes(b"old declaration")
+        (base / "current").symlink_to(old)
+
+    restarts = []
+    staged = tmp_path / "received.json"
+
+    def central_cp(_target, path, _remote, **_kw):
+        assert has_node
+        staged.write_bytes(path.read_bytes())
+
+    def central_exec(_target, cmd, **_kw):
+        assert switched
+        if "test -f" in cmd:
+            stdout = "present" if has_node else "absent"
+        elif cmd.startswith("mktemp"):
+            stdout = "/tmp/aiops-toolpack.1234567890"
+        elif cmd.startswith("unlink"):
+            stdout = ""
+        else:
+            payload = json.loads(shlex.split(cmd)[-1]) | {"stage_file": str(staged)}
+            with monkeypatch.context() as m:
+                m.setattr(host_release_agent.subprocess, "run", lambda argv, **kw: restarts.append(argv))
+                out = host_release_agent.cmd_sync_node_toolpack(payload)
+                assert host_release_agent.cmd_sync_node_toolpack(payload) == out
+            stdout = json.dumps(out)
+        return SimpleNamespace(returncode=0, stdout=stdout)
+
+    job = dict(
+        job_id="test",
+        environment=env,
+        request={
+            "target_image_ref": f"acr.example.com/release/gateway@sha256:{'a' * 64}",
+            "api_domain": "customer.invalid",
+        },
+    )
+    done = release_worker.execute_environment_upgrade_job(
+        root,
+        "41",
+        job,
+        request=lambda obj: obj,
+        pinned_factory=lambda *a, **kw: host,
+        read_central_fn=lambda *a, **kw: b"",
+        public_smoke_fn=lambda *_: {"passed": True},
+        exec_central_fn=central_exec,
+        cp_central_fn=central_cp,
+    )
+    assert done["passed"], done
+    assert done["result"]["operator_manifest_changed"]
+    assert done["result"]["node_synced"] is has_node
+    if has_node:
+        assert restarts == [["systemctl", "restart", "aiops-environment-node@customer.service"]]
+        assert (old / tool_rel).read_bytes() == b"old declaration"
+        dist = (base / "current").resolve()
+        assert (dist / tool_rel).read_bytes() == subprocess.check_output(
+            ["git", "show", f"{rev}:{tool_rel}"], cwd=root
+        )
+        assert "cpms_order_settlement" in (cfg / "callback.conf").read_text()
+        runtime = (cfg / "runtime.env").read_text()
+        assert f"AIOPS_ENV_DIST={dist}\n" in runtime and f"AIOPS_NODE_BUILD={rev[:12]}-" in runtime
+        assert "UNRELATED=keep\n" in runtime
+    else:
+        assert not staged.exists() and not base.exists() and not restarts
+
+
+def test_sync_node_toolpack_rejects_bad_digest_symlinks_and_rolls_back_on_restart_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from aiops_diagnostics.onboarding import host_release_agent
+
+    env = "cust"
+    rev = "b" * 40
+    etc = tmp_path / "etc"
+    opt = tmp_path / "opt"
+    cfg = etc / "aiops-node-runtime/environments" / env
+    base = opt / "aiops-node-runtime/environments" / env
+    old = base / "releases" / ("a" * 40)
+    tool_rel = Path("src/aiops_diagnostics/operator/operator_tools.json")
+    (old / tool_rel).parent.mkdir(parents=True)
+    (old / tool_rel).write_bytes(b"old-tools")
+    (old / "node").mkdir()
+    (old / "node/aiops-execution-node.jar").write_bytes(b"jar-bytes")
+    (base / "current").symlink_to(old)
+    cfg.mkdir(parents=True)
+    old_runtime = f"AIOPS_ENV_DIST={old}\nAIOPS_NODE_BUILD=old-123\n"
+    old_callback = "old-callback\n"
+    (cfg / "runtime.env").write_text(old_runtime, encoding="utf-8")
+    (cfg / "callback.conf").write_text(old_callback, encoding="utf-8")
+
+    stage_file = tmp_path / "pack.json"
+    pack_bytes = json.dumps({"tools": "new-tools", "callback": "new-callback\n"}).encode("utf-8")
+    stage_file.write_bytes(pack_bytes)
+    good_sha = hashlib.sha256(pack_bytes).hexdigest()
+
+    monkeypatch.setattr(host_release_agent, "ETC_BASE", etc)
+    monkeypatch.setattr(host_release_agent, "OPT_BASE", opt)
+
+    # 1. Digest mismatch fails closed
+    with pytest.raises(ValueError, match="NODE_TOOLPACK_TRANSFER_INVALID"):
+        host_release_agent.cmd_sync_node_toolpack(
+            {"env": env, "revision": rev, "stage_file": str(stage_file), "artifact_sha256": "0" * 64}
+        )
+
+    # 2. Restart failure rolls back current symlink, runtime config, and callback.conf
+    calls: list[list[str]] = []
+
+    def flaky_run(argv: list[str], **kwargs: object) -> object:
+        calls.append(list(argv))
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(host_release_agent.subprocess, "run", flaky_run)
+    with pytest.raises(subprocess.CalledProcessError):
+        host_release_agent.cmd_sync_node_toolpack(
+            {"env": env, "revision": rev, "stage_file": str(stage_file), "artifact_sha256": good_sha}
+        )
+    assert len(calls) == 2
+    assert (base / "current").resolve() == old.resolve()
+    assert (cfg / "runtime.env").read_text(encoding="utf-8") == old_runtime
+    assert (cfg / "callback.conf").read_text(encoding="utf-8") == old_callback
+
+    # 3. Symlinked callback.conf fails closed
+    (cfg / "callback.conf").unlink()
+    (cfg / "callback.conf").symlink_to(tmp_path / "other.conf")
+    with pytest.raises(ValueError, match="NODE_CONFIG_PATH_INVALID"):
+        host_release_agent.cmd_sync_node_toolpack(
+            {"env": env, "revision": rev, "stage_file": str(stage_file), "artifact_sha256": good_sha}
+        )
