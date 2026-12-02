@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
-from aiops_diagnostics.conversation.conversation_store import TurnCompletionMetadata
+from aiops_diagnostics.common.turn_metadata import TurnCompletionMetadata
 from aiops_diagnostics.data.sources import SourceError
 from aiops_diagnostics.execution import chat_execution, execution_manifest
 from aiops_diagnostics.execution.agent_runs import (
