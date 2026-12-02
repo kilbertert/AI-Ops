@@ -1,11 +1,6 @@
 # 正交五域与四波次无感自动派单手册
 
-> **无感自治原则**：本手册供智能体在静默判定为 `dispatch_mode=four-wave`（或 `kernel_contract_advisory=true` 且确认改变下游契约）时按需加载，**严禁把分流判断、域代号、`fleet-domain-topology` 命令或 `/swarm` 指令转嫁给用户**。用户只需自然语言提需求；若用户未显式输入 `/swarm`，由主控会话直接在后台经 `hey-my-buddy`（独立 `worktree`）与原生子智能体（`invoke_subagent` / `Task`）完成四波次编排与独立 `V1` 验收。
-> **机器真源**：精确路径边界、串行热点与默认验证命令以根层 [`.fleet-kit.json`](../../.fleet-kit.json) 为唯一权威（由 `trendpower-sdlc` L0 内核及其只读投影镜像 `kilbertert/fleet-kit@v1` 自动校验；已配置 `SessionStart` Hook `fleet-domain-topology-hook` 的开发机启动即自动注入，未将 `~/.local/bin` 加入 `PATH` 的环境可直接调用 `~/.local/bin/fleet-domain-topology` 或 `python3 <fleet-kit>/packages/fleet_core/domain_topology.py`）；智能体随时静默调用：
-> ```bash
-> fleet-domain-topology --summary
-> fleet-domain-topology --classify --paths "<候选文件逗号分隔>" --json
-> ```
+> 主控根据需求和仓库证据派工，不要求用户指定模式、域代号或输入 `/swarm`。路径归属、串行热点与各域验证命令以 [`.fleet-kit.json`](../../.fleet-kit.json) 为准；通用决策规则由开发机受管的 `trendpower-sdlc` 提供。需要查路径归属时用 `fleet-domain-topology --summary`。
 
 ---
 
@@ -24,31 +19,47 @@
 
 ---
 
-## 二、单会话 vs 四波次调度准则
+## 二、先确定交付物，再决定是否并行
 
-1. **单域常规需求（`dispatch_mode = single-session`）**
-   - 条件：改动仅落入单一 `S1a`、`S1b`、`S2` 或 `P1`，不改变 `L0` 公开接口或跨主机协议。
-   - 做法：1 个会话 + 1 个 `dev-worktree` 写完源码与同域单测；若触及 Gateway 对外路由、鉴权或高风险边界，提交前按下方第三节拉起独立 **V1 子智能体**跑黑盒验证。
-2. **跨端大特性 / 触及 `L0` 契约 / 季度重构（`dispatch_mode = four-wave`）**
-   - **Wave 0 — 契约先行（单点串行，消除耦合串扰）**
-     - 先由主控会话完成 Doc-first 设计并划定各并行业务域的写集与预分配 ADR 编号（例如分支 A 用 `N`，分支 B 用 `N+1`）。
-     - 若涉及 `L0` 公共契约（`AgentSpec`、`TurnGuard`、Schema、内部签名端点），先单独提交并合并 `L0` 小 PR 至 `main`；若不改 `L0` 契约，则无需伪造 `L0` PR。
-     - **完成判据**：无 `L0` 改动时为「各域写集与 ADR 编号已锁定」；有 `L0` 改动时为「`L0` PR 已合入 `origin/main` 且本地主检出已快进同步」。
-   - **Wave 1 — 写集隔离并行（多 `dev-worktree` 并发）**
-     - 为互不重叠的 `S1a` / `S1b` / `S2` / `P1` 各自创建 `dev-worktree`（或经 `hey-my-buddy` 派发 `codex-main`，强制 `"checkout": "worktree"` 与窄 `writeScope`）。
-     - 业务分支**严禁**修改 `serial_paths`（`VERSION`、`RELEASE-NOTES.md`、`pyproject.toml`、`uv.lock` 等）。
-     - 每个 Worker 聚焦交付本域源码与同域 `tests/` 单测，提交前及协调者 `accept` 前必须跑通写集硬锁与本域 `verify` 测试：
-       ```bash
-       fleet-domain-topology --enforce --base origin/main --allow <DOMAIN_ID>
-       ```
-     - **含 ADR 变更的并行分支衔接**：`docs/adr/**` 归属 `V1`，`docs/adr-index.md` 与 `docs/doc-lifecycle.json` 属 `serial_paths`。Wave 1 Worker 先对纯本域实现跑通 `--allow <DOMAIN_ID>`；若该 PR 按 [architecture-decisions.md](architecture-decisions.md) 须同 PR 交付 ADR，在最终合并前 rebase 收口阶段由协调者（或经授权的 Worker）补入预留编号的 `docs/adr/NNNN-*.md` 及索引/水位线，并用 `--enforce --base origin/main --allow <DOMAIN_ID>,V1 --allow-serial` 复验整条分支后再推送。
-     - **完成判据**：`--enforce` 退出码 `0` 且本域 `verify` 测试全绿。
-   - **Wave 2 — 上下文隔离对抗验证（`V1` IV&V）**
-     - 使用下方第三节模板启动全新上下文的 `V1` 验证智能体；修复-复验循环上限 **2 轮**，超限即停手回架构复盘。
-   - **Wave 3 — 串行收口、定版与灰度（`P1` + `V1`）**
-     - 按下三角依赖顺序（`L0 → S1a/S1b/S2 → P1`）逐个 Squash 合入 `main`。
-     - 所有业务 PR 合入后，再由 `P1` 单独开串行定版 PR 同步版本元数据（`fleet-domain-topology --enforce --base origin/main --allow P1 --allow-serial`），随后按分层维护窗口上线并在 `docs/validation/` 留下实网与只读 SQL 对账回执。
-     - 完成后通过 `dev-worktree retire` 回收全部工作树，必要时用 `/learn` 沉淀规则至 `AGENTS.md` 或 `Agent-Team-Memory`，不长期保留常驻模块聊天窗口。
+主控按[阶段合入条件](actions-delivery.md#阶段合入条件)确定哪些成果能在现有前置条件下分别验收，而非等待另一分支补完。在计划中填写高风险行为（`high_risk`）、下游内核契约变化（`kernel_contract`）和候选切片（`slices`）；每片说明可观察的产出（`outcome`）、自己的验收判据（`acceptance`）和具体文件写集（`paths`）。各片的验收不能互相依赖；动同一状态机、补同一行为的单测或同步手册都不能据此拆出第二位作者。
+
+例如，调整管理台运行日志的租户显示并同步管家排障手册，虽然触及 S2 和 S1b，却只有一个可验收结果。以下为这项改动的最小候选路径示例：
+
+```bash
+fleet-domain-topology --repo . --classify \
+  --paths 'services/aiops-console/src/components/aiops-operator-run-logs.tsx,docs/agents/operator-cpms/run-logs.md' \
+  --plan-json - --json <<'JSON'
+{"high_risk":true,"kernel_contract":false,"slices":[]}
+JSON
+```
+
+命令从当前任务工作树根执行。若任一文件名含逗号，对每个候选文件分别传 `--path <文件>`，不要与 `--paths <csv>` 混用。
+
+此例按 `single-session` 交给一位作者，租户边界仍由独立 V1 验证。每次执行都要读取三个结果：`dispatch_mode` 是作者分工，`contract_first=true` 要求先合兼容的内核契约，`v1_required=true` 要求合入前独立核验（包括原路径规则会要求 V1 的情形）。单作者同样遵守后两项。无路径归属、计划不合法或 CLI 不支持 `--plan-json` 时暂停派工，修正输入或刷新受管套件；不把旧版仅含路径的提示当新判决。
+
+**`four-wave`：** 只有至少两片能分别验收、具体写集互斥且不含串行热点时才并行。不属于任何切片的候选文件留给协调者，不隐式授权给 Worker。用户未显式输入 `/swarm` 时，主控通过 `hey-my-buddy` 和原生子智能体在后台完成以下步骤：
+
+- **Wave 0 — 契约先行（单点串行，消除耦合串扰）**
+  - 先由主控会话完成 Doc-first 设计并划定各并行切片的文件写集与预分配 ADR 编号（例如分支 A 用 `N`，分支 B 用 `N+1`）。
+  - 若涉及 `L0` 公共契约（`AgentSpec`、`TurnGuard`、Schema、内部签名端点），将契约文件留给协调者，不列入 Worker 写集；先单独提交并合并兼容契约 PR 至 `main`。若不改契约，无需另开内核 PR。
+  - **完成判据**：各片写集及所需 ADR 编号已锁定；`contract_first=true` 时，在兼容契约合入、同步新基线后，主控以剩余候选文件重新运行 `--classify --plan-json`，只按新判决启动各片。
+- **Wave 1 — 写集隔离并行（多 `dev-worktree` 并发）**
+  - 按已判定的切片各建一个独立 `dev-worktree`，不按域数量建树（或经 `hey-my-buddy` 派发 `codex-main`，强制 `"checkout": "worktree"` 与窄 `writeScope`）。
+  - 业务分支**严禁**修改 `serial_paths`（`VERSION`、`RELEASE-NOTES.md`、`pyproject.toml`、`uv.lock` 等）。
+  - 每个 Worker 交付本片源码与相应单测。提交前及协调者 `accept` 前，对照实际差异与该片具体路径，运行涉及域的 `verify`。写集检查在待验 Worker 实际工作树根以 `--repo .` 运行，不沿用 SessionStart 的主检出；在 `--allow` 所列域内用 `--allow-path` 锁定本片每个具体文件。例如一个 S2 切片只改组件与配套单测时：
+    ```bash
+    fleet-domain-topology --repo . --enforce --base origin/main --allow S2 \
+      --allow-path services/aiops-console/src/components/aiops-operator-run-logs.tsx \
+      --allow-path services/aiops-console/src/App.test.tsx
+    ```
+  - **含 ADR 的收口**：若按[决策记录约定](architecture-decisions.md)须同 PR 提交 ADR，由协调者在最终 rebase 时补入预留编号的 ADR 及获准改动的索引、水位文件。在该分支实际工作树根复验时，`--repo . --enforce --base origin/main` 的文件白名单从**原切片清单**扩展：保留原有的每一个 `--allow-path`，再为具体 ADR 文件、`docs/adr-index.md`、`docs/doc-lifecycle.json` 中获准改动的文件各加一个 `--allow-path`。域清单加入 `V1`；确需更新串行文件时才加 `--allow-serial`。用这份清单复验整条分支，不从最终 diff 反推授权。
+  - **完成判据**：差异限于该切片、域级守卫退出码为 `0`，且切片验收与涉及域的 `verify` 均通过。
+- **Wave 2 — 上下文隔离对抗验证（`V1` IV&V）**
+  - 使用下方第三节模板启动全新上下文的 `V1` 验证智能体；修复-复验循环上限 **2 轮**，超限即停手回架构复盘。
+- **Wave 3 — 串行收口、定版与灰度（`P1` + `V1`）**
+  - 按下三角依赖顺序（`L0 → S1a/S1b/S2 → P1`）逐个 Squash 合入 `main`。
+  - 所有业务 PR 合入后，再由 `P1` 单独开串行定版 PR 同步版本元数据（`fleet-domain-topology --enforce --base origin/main --allow P1 --allow-serial`），随后按分层维护窗口上线并在 `docs/validation/` 留下实网与只读 SQL 对账回执。
+  - 完成后通过 `dev-worktree retire` 回收全部工作树，必要时用 `/learn` 沉淀规则至 `AGENTS.md` 或 `Agent-Team-Memory`，不长期保留常驻模块聊天窗口。
 
 - **合并前预检与事件优先评审（评审时机见 ADR-0397；CI 分片见 ADR-0392）**：
   - 每次 `git push` 或开 Ready PR 前先跑 <15 秒本地快门（`ruff` + `policy-gate` + `fleet-domain-topology --enforce` + 定向 `-n 0` 单测，高风险改动先完成下方 `V1` 核验）；

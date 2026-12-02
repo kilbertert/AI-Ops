@@ -25,8 +25,8 @@
    - 接到外部任务单时，通过 `tp-build-index` 刷新本地私有缓存中的 `AI-Ops` 能力索引，再用 `tp-req-intake` 生成四分类裁决与 `RequirementPacket`（引用精确 `repo:branch:file:line`）。
 2. **L1 隔离工作树初始化**：
    - 外部任务单使用 `sdlc-workspace-bootstrap --repo ai-products/ai-ops --zt <id> --type <type> --slug <slug>`（或日常 GitHub 变更使用 `dev-worktree start`）拉起独立任务工作树，严禁在规范主检出直接改码。
-3. **静默正交五域分流（ADR-0388）**：
-   - 定位目标文件后静默运行 `fleet-domain-topology --classify --paths "<csv>" --json`；单域需求单会话闭环，跨端或触及 `L0` 契约时按[正交五域派单手册](domain-dispatch-playbook.md)走四波次隔离并行。
+3. **正式派工（ADR-0399）**：
+   - 主控按[派单手册](domain-dispatch-playbook.md)在现有分类命令中提交交付计划；按结果安排作者、前置契约与独立验证，模块单测由实现者负责。
 4. **L3 静态与试点守卫**：
    ```bash
    # 1. 仓内格式、架构与试点测试
@@ -49,3 +49,10 @@
 | --- | --- | --- | --- |
 | `python3 tools/verification/sdlc_pilot_check.py --policy-gate` | GitHub `Workflow policy`（`.fleet-kit.json`）与本机 | 零跟踪 `.sdlc-run/`、`.agents/skills` 完整性；仅对含外部单号（`ZT-*` / `Zentao:`）的提交校验 4 段 Commit Body 验证账本与单提交单目标 | 纯 Python 标准库内置校验，零外部依赖 |
 | `python3 tools/verification/sdlc_pilot_check.py --base origin/main` | 本机开发机（任意智能体宿主） | 上述全部检查 + `fleet-domain-topology --self-check` + `tp-look-for-harm` + `tp-stale-tree-guard` | 提示跳过外部守卫（传入 `--require-sdlc` 时 fail-closed 阻断） |
+
+开发机安装或升级套件后，单独验收正式派工入口；上表的 `--self-check` 只证明路径归属，不证明计划判决或逐文件门禁可用：
+
+1. 在本仓运行[派单手册的租户日志示例](domain-dispatch-playbook.md#二先确定交付物再决定是否并行)，核对 `dispatch_mode=single-session`、`contract_first=false`、`v1_required=true`。
+2. 在一次性 Git 仓复制本仓拓扑，提交两个同属 S2 的文件作基线，再同时修改两者。以 `--enforce --base HEAD --allow S2` 检查实际差异：只给其中一个文件 `--allow-path` 时必须因另一个文件越界而失败；分别列出两个文件时必须通过。
+
+任一步不符，先刷新受管套件再复验，不以仅含路径的输出启动任务。上述检查用于开发机派工，不改变 CI 的 `--policy-gate` 或其他仓库原有用法。
