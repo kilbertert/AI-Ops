@@ -508,6 +508,7 @@ const intentNames: Record<string, string> = {
 const statusNames = { draft: '草稿', published: '已发布', disabled: '已停用' }
 const copyNames = { labels: '名称', descriptions: '说明', question_templates: '提示词' }
 const copyKeys = ['labels', 'descriptions', 'question_templates'] as const
+type CopyKey = (typeof copyKeys)[number]
 type DraftFields = Pick<
   Shortcut,
   'code' | 'kind' | 'intent' | 'labels' | 'descriptions' | 'question_templates'
@@ -523,10 +524,26 @@ const blankDraft: DraftFields = {
 function behaviorOf(row: Shortcut): Behavior {
   return row.jump_path ? 'jump' : row.requires_order ? 'order' : 'prompt'
 }
+function hasCopy(values: Record<string, string>) {
+  return Object.values(values).some((text) => text.trim())
+}
+function copyFieldLabel(field: CopyKey, mode: Behavior, lang: string) {
+  const base = field === 'question_templates' && mode === 'order' ? '选单后默认提问' : copyNames[field]
+  if (lang !== 'zh') return base
+  if (field === 'labels' || (field === 'question_templates' && mode === 'prompt')) return `${base}（必填）`
+  if (field === 'question_templates' && mode === 'order') return `${base}（可选）`
+  return base
+}
+function questionPlaceholder(mode: Behavior) {
+  if (mode === 'order') return '例如：帮我检测这个订单的充电异常（无需填写订单号，客户端选单后自动附带）'
+  if (mode === 'prompt') return '例如：帮我查看充电费用规则与常见异常处理方式'
+  return undefined
+}
 function missingCopy(draft: DraftFields, behavior: Behavior, languages: string[]) {
   const fields = copyKeys.filter((field) => {
-    if (field === 'question_templates') return behavior !== 'jump'
-    return field !== 'descriptions' || Object.values(draft.descriptions).some((text) => text.trim())
+    if (field === 'question_templates')
+      return behavior === 'prompt' || (behavior === 'order' && hasCopy(draft.question_templates))
+    return field !== 'descriptions' || hasCopy(draft.descriptions)
   })
   return languages.filter((lang) => fields.some((field) => !draft[field][lang]?.trim()))
 }
@@ -781,9 +798,13 @@ function ShortcutForm({
     const code = draft.code.trim()
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/.test(code))
       return setError('编码须以字母或数字开头，限 64 位，可包含 _ . : -')
-    if (!draft.labels.zh?.trim() || (mode !== 'jump' && !draft.question_templates.zh?.trim())) {
+    if (!draft.labels.zh?.trim() || (mode === 'prompt' && !draft.question_templates.zh?.trim())) {
       setLang('zh')
-      return setError(mode === 'jump' ? '请填写简体中文名称' : '请填写简体中文名称和提示词')
+      return setError(mode === 'prompt' ? '请填写简体中文名称和提示词' : '请填写简体中文名称')
+    }
+    if (mode === 'order' && hasCopy(draft.question_templates) && !draft.question_templates.zh?.trim()) {
+      setLang('zh')
+      return setError('填写其他语言的选单后默认提问时，请同时填写简体中文默认提问')
     }
     if (!/^\d+$/.test(sort) || Number(sort) > 9999) return setError('排序须为 0 至 9999 的整数')
     if (mode === 'jump' && !/^\/(?:[^/\\\s][^\\\s]*)?$/.test(path.trim()))
@@ -876,7 +897,9 @@ function ShortcutForm({
             onClick={() => {
               setError('')
               setMode(key as Behavior)
-              if (key !== 'order' && draft.intent === 'order_issue')
+              if (mode !== 'order' && key === 'order' && draft.intent === 'knowledge')
+                setDraft({ ...draft, intent: 'order_issue' })
+              else if (key !== 'order' && draft.intent === 'order_issue')
                 setDraft({ ...draft, intent: 'knowledge' })
             }}
           >
@@ -884,6 +907,11 @@ function ShortcutForm({
           </Button>
         ))}
       </div>
+      {mode === 'order' && (
+        <p className="system-xs-regular text-text-tertiary">
+          用户点击后先选择订单，客户端会自动附带所选订单号发送给助手；下方「选单后默认提问」可留空，或填写自然语言提问（无需写订单号占位符）。
+        </p>
+      )}
       {mode === 'jump' && (
         <label>
           页面路径
@@ -915,12 +943,12 @@ function ShortcutForm({
           .filter((field) => field !== 'question_templates' || mode !== 'jump')
           .map((field) => (
             <label key={field}>
-              {copyNames[field]}
-              {lang === 'zh' && field !== 'descriptions' ? '（必填）' : ''}
+              {copyFieldLabel(field, mode, lang)}
               {field === 'question_templates' ? (
                 <Textarea
                   rows={3}
                   maxLength={500}
+                  placeholder={questionPlaceholder(mode)}
                   value={draft[field][lang] ?? ''}
                   onValueChange={(text) => setDraft({ ...draft, [field]: { ...draft[field], [lang]: text } })}
                 />
