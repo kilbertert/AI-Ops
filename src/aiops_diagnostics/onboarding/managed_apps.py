@@ -475,10 +475,26 @@ class SelfService:
         st = self.status(caller, row["app_id"])
         published_prompt = str(st.get("published_prompt") or "")
         published_tools = list(st.get("published_tools") or [])
+        declared = set(operator_tools.names())
+        raw_tools = st.get("template_tools")
+        supported = set(raw_tools) if isinstance(raw_tools, list) else declared
+        reason = (
+            "当前环境执行节点模板尚未包含该工具，请先前往「环境与租户 → 版本与发版」"
+            "升级该环境并同步执行节点工具包"
+        )
+        tools_view = [
+            {
+                **item,
+                "supported_by_environment": item["name"] in supported,
+                "unavailable_reason": "" if item["name"] in supported else reason,
+            }
+            for item in available_operator_tools()
+        ]
+        environment_tools = [item["name"] for item in tools_view if item["supported_by_environment"]]
         default_sop = operator_agent.sop()
         if st.get("version_no") is None and not published_prompt:
             published_prompt = default_sop
-            published_tools = [t.name for t in operator_tools.tools()]
+            published_tools = environment_tools
         can_diagnose, readiness_reason = self._operator_readiness(caller, row, session)
         return {
             "managed": True,
@@ -494,7 +510,10 @@ class SelfService:
             "route_revision": st["route_revision"],
             "published_prompt": published_prompt,
             "published_tools": published_tools,
-            "available_tools": available_operator_tools(),
+            "available_tools": tools_view,
+            "environment_supported_tools": environment_tools,
+            "environment_tool_sync_required": len(environment_tools) != len(tools_view)
+            or remote_app_management.executor_sync_required(declared, supported, st.get("node_capabilities")),
             "default_sop": default_sop,
             "model": st["model"],
             "model_options": st["model_options"],
@@ -534,6 +553,8 @@ class SelfService:
             try:
                 manifest_text = node_publication.compile_native_operator_manifest(t, prompt, tools)
             except ValueError as exc:
+                if str(exc) == "CPMS tool missing from node template":
+                    raise auth.SetupRefused("OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT") from exc
                 raise auth.SetupRefused(str(exc)) from exc
             from aiops_diagnostics.execution.node_capabilities import require_compatible
 
@@ -596,6 +617,7 @@ class SelfService:
         profile = config.profiles(self.settings)[row["profile_id"]]
         t = node_publication.managed_target(self.settings, row["profile_id"], app_id, row["tenant_id"])
         template = execution_manifest.load(t.manifest_file)
+        raw_manifest = json.loads(Path(t.manifest_file).read_text())
         route = self.route(row["tenant_id"])
         published_prompt = ""
         published_tools = []
@@ -618,7 +640,8 @@ class SelfService:
             "app_id": app_id,
             "platform": caller.platform,
             "model": template.model_key,
-            "model_options": json.loads(Path(t.manifest_file).read_text())["model_options"],
+            "model_options": raw_manifest["model_options"],
+            "template_tools": remote_app_management.template_tool_names(raw_manifest),
             "published": bool(route and route.active and route.app_id == app_id),
             "version_no": route.agent_version_no if route and route.app_id == app_id else None,
             "route_revision": route.revision if route else 0,

@@ -106,6 +106,8 @@ export const messages: Record<string, string> = {
   OPERATOR_PROMPT_REQUIRED: '请填写管家 SOP 系统提示词',
   OPERATOR_PROMPT_TOO_LONG: '管家 SOP 系统提示词超出长度上限（最多 16000 字符）',
   OPERATOR_TOOL_UNKNOWN: '包含系统未声明的未知工具，请刷新后重试',
+  OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT:
+    '当前环境执行节点模板尚未包含所选工具，请先前往「环境与租户 → 版本与发版」升级该环境并同步执行节点工具包后再发布',
   OPERATOR_PREVIEW_UNAVAILABLE: '管家预览服务暂时不可用，请稍后重试',
   STUDIO_APP_NOT_FOUND: '未找到对应的受管智能体应用',
   SETUP_APP_NOT_MANAGED: '该应用不在受管应用登记中，请核对应用归属或联系平台管理员',

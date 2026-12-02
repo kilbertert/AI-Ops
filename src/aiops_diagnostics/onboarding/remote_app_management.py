@@ -18,6 +18,7 @@ import hashlib
 import json
 import shlex
 import tempfile
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
 from aiops_diagnostics.onboarding import app_bundle, host_enrollment
 from aiops_diagnostics.onboarding import self_service_identity as auth
+from aiops_diagnostics.operator import operator_tools
 from aiops_diagnostics.publication.shortcut_models import (
     ShortcutForbidden,
     ShortcutNotFound,
@@ -232,6 +234,18 @@ def remote_app_summary(service: Any, row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def template_tool_names(template: dict) -> list[str]:
+    return [str(t["name"]) for t in (template.get("tools") or []) if isinstance(t, dict) and t.get("name")]
+
+
+def executor_sync_required(declared: set[str], supported: set[str], caps: Any) -> bool:
+    reported = caps.get("tools_sha256") if isinstance(caps, dict) else None
+    if not (declared <= supported and isinstance(reported, str) and reported):
+        return False
+    raw = files("aiops_diagnostics.operator").joinpath("operator_tools.json").read_bytes()
+    return reported != hashlib.sha256(raw).hexdigest()
+
+
 def remote_publish_operator_studio(
     service: Any,
     caller: Any,
@@ -262,6 +276,12 @@ def remote_publish_operator_studio(
     template = state.get("operator_manifest_template")
     if not isinstance(template, dict) or not template:
         raise auth.SetupRefused("SETUP_EXECUTOR_UNAVAILABLE")
+
+    supported = set(template_tool_names(template))
+    if any(name not in supported for name in tools):
+        raise auth.SetupRefused("OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT")
+    if executor_sync_required(set(operator_tools.names()), supported, state.get("node_capabilities")):
+        raise auth.SetupRefused("SETUP_EXECUTOR_INCOMPATIBLE")
 
     with tempfile.TemporaryDirectory(prefix="aiops-remote-manifest-") as tmp:
         tpl_file = write_private_text(
@@ -401,6 +421,8 @@ def remote_status(service: Any, caller: Any, row: dict[str, Any]) -> dict[str, A
             "model": str(model_info.get("model_key") or ""),
             "model_options": model_options,
             "profile": f"operator-{env}",
+            "template_tools": template_tool_names(template) if isinstance(template, dict) else [],
+            "node_capabilities": state.get("node_capabilities"),
             "channel": channel_state,
         }
 

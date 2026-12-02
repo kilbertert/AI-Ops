@@ -424,3 +424,31 @@ def test_operator_prep_and_wizard_prepare_native_operator_zero_dify(tmp_path: Pa
     # 确保 DifyAppBinding 兼容 native-operator-*
     binding = DifyAppBinding("T-NEW-1", "operator", first["app_id"], first["agent_name"])
     assert binding.app_id == first["app_id"]
+
+
+def test_operator_studio_seeds_only_environment_tools(managed, monkeypatch):  # noqa: F811
+    _f, service, caller, *_ = managed
+    names = list(operator_tools.names())
+    state = service.status(caller, APP) | {
+        "published_prompt": "",
+        "version_no": None,
+        "template_tools": names[:11],
+        "node_capabilities": {"tools_sha256": "stale"},
+    }
+    monkeypatch.setattr(service, "status", lambda *_: state)
+    view = service.operator_studio(caller, app_id=APP)
+    assert view["environment_supported_tools"] == view["published_tools"] == names[:11]
+    assert view["environment_tool_sync_required"]
+    for item in view["available_tools"]:
+        assert item["supported_by_environment"] == (item["name"] in names[:11])
+        assert bool(item["unavailable_reason"]) != item["supported_by_environment"]
+    state["template_tools"] = names
+    assert service.operator_studio(caller, app_id=APP)["environment_tool_sync_required"]
+    state["node_capabilities"] = None
+    assert not service.operator_studio(caller, app_id=APP)["environment_tool_sync_required"]
+    state["template_tools"] = []
+    empty_view = service.operator_studio(caller, app_id=APP)
+    assert empty_view["environment_supported_tools"] == []
+    assert empty_view["published_tools"] == []
+    assert empty_view["environment_tool_sync_required"]
+    assert all(not item["supported_by_environment"] for item in empty_view["available_tools"])

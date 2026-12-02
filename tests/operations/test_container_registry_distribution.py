@@ -702,6 +702,7 @@ def test_host_release_agent_remains_readonly_sqlite_and_no_app_commands() -> Non
         "switch",
         "rollback",
         "cold-install",
+        "sync-node-toolpack",
     }
 
 
@@ -963,7 +964,19 @@ def test_oci_upgrade_auto_syncs_tool_ingress_when_present_and_skips_when_absent(
         "tools": [
             {
                 "name": "cpms_order_detail",
+                "description": "Read authorized order detail.",
+                "inputs": ["order_no"],
+                "model_inputs": [],
+                "applies_to": ["order"],
+                "source": "cpms",
                 "request": {"method": "GET", "path_template": "/chOrderInfo/getOrderInfoDetail/{order_no}"},
+                "response": {
+                    "kind": "single",
+                    "row_path": "data",
+                    "require_envelope_identity": True,
+                    "flags": {},
+                },
+                "evidence_fields": ["orderNo"],
             }
         ],
     }
@@ -981,7 +994,19 @@ def test_oci_upgrade_auto_syncs_tool_ingress_when_present_and_skips_when_absent(
             *tools_v22["tools"],
             {
                 "name": "cpms_order_settlement",
+                "description": "Read mall settlement evidence.",
+                "inputs": ["order_no"],
+                "model_inputs": [],
+                "applies_to": ["order"],
+                "source": "cpms",
                 "request": {"method": "GET", "path_template": "/chOrderInfo/settlement/{order_no}"},
+                "response": {
+                    "kind": "single",
+                    "row_path": "data",
+                    "require_envelope_identity": True,
+                    "flags": {},
+                },
+                "evidence_fields": ["settlement"],
             },
         ],
     }
@@ -1163,6 +1188,10 @@ def test_oci_upgrade_auto_syncs_tool_ingress_when_present_and_skips_when_absent(
             job,
             request=_req,
             pinned_factory=lambda *_a, **_kw: _Host(),
+            exec_central_fn=lambda *_a, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout="absent\n", stderr=""
+            ),
+            cp_central_fn=lambda *_a, **_kw: None,
             public_smoke_fn=lambda *_a: {"passed": True, "checks": []},
         )
         return done, copied, state_store["jiejia"]

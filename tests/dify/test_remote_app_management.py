@@ -380,6 +380,7 @@ def test_host_release_agent_has_no_sqlite_writes_or_app_commands() -> None:
         "switch",
         "rollback",
         "cold-install",
+        "sync-node-toolpack",
     }
 
 
@@ -874,3 +875,66 @@ def test_run_remote_app_command_passes_bundle_over_docker_exec_stdin(
         "subcmd": "app-state",
         "payload": payload,
     }
+
+
+def test_remote_publish_checks_environment_before_writing(monkeypatch):
+    from aiops_diagnostics.execution import execution_manifest
+    from aiops_diagnostics.operator import operator_tools
+
+    all_defs = [
+        dict(name=t.name, description=t.description, input_schema=t.input_schema())
+        for t in operator_tools.tools()
+    ]
+    missing = {"cpms_order_settlement", "cpms_order_settlement_check"}
+    old = [item for item in all_defs if item["name"] not in missing]
+    assert len(old) == 11
+    template = {
+        "schema": execution_manifest.AGENT_SCHEMA,
+        "history_policy": execution_manifest.AGENT_HISTORY,
+        "name": "test",
+        "model": dict(
+            model_key="test", provider_key="test", adapter_key="test", endpoint="https://localhost:9101"
+        ),
+        "model_options": {},
+        "system_messages": ["old"],
+        "tools": old,
+    }
+    selected = [old[0]["name"]]
+    state = {
+        "ok": True,
+        "operator_manifest_template": template,
+        "node_capabilities": {"tools_sha256": "stale"},
+        "snapshot": {"node_manifest": json.dumps({"tools": [old[0]], "system_messages": ["old"]})},
+        "route": {"revision": 1},
+    }
+    writes = []
+
+    def run(_ctx, _env, cmd, payload):
+        if cmd == "app-state":
+            return state
+        assert cmd == "app-publish"
+        writes.append(json.loads(payload["snapshot"]["node_manifest"]))
+        return {"ok": True, "version_no": 2, "revision": 2}
+
+    monkeypatch.setattr(remote_app_management, "run_remote_app_command", run)
+    svc = SimpleNamespace(
+        context=SimpleNamespace(store=SimpleNamespace(record_publish_audit=lambda **_: None))
+    )
+    args = (
+        svc,
+        SimpleNamespace(user_id="sys"),
+        dict(environment="old", tenant_id="t", app_id="a"),
+        1,
+        "new SOP",
+    )
+    with pytest.raises(
+        self_service_identity.SetupRefused, match="OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT"
+    ):
+        remote_app_management.remote_publish_operator_studio(*args, ["cpms_order_settlement"])
+    assert (
+        remote_app_management.remote_publish_operator_studio(*args, selected)["published_tools"] == selected
+    )
+    template["tools"] = all_defs
+    with pytest.raises(self_service_identity.SetupRefused, match="SETUP_EXECUTOR_INCOMPATIBLE"):
+        remote_app_management.remote_publish_operator_studio(*args, selected)
+    assert len(writes) == 1

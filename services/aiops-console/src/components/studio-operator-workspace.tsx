@@ -286,7 +286,12 @@ export function OperatorStudioWorkspace({
     void executePublish()
   }
 
+  const availableToolMap = new Map(studio.available_tools.map((item) => [item.name, item]))
+  const supportedTools = studio.available_tools.filter((item) => item.supported_by_environment !== false)
+  const unsupportedTools = studio.available_tools.filter((item) => item.supported_by_environment === false)
+
   const toggleTool = (toolName: string, checked: boolean) => {
+    if (checked && availableToolMap.get(toolName)?.supported_by_environment === false) return
     setDraftTools((prev) => {
       if (checked) return prev.includes(toolName) ? prev : [...prev, toolName]
       return prev.filter((item) => item !== toolName)
@@ -294,10 +299,11 @@ export function OperatorStudioWorkspace({
   }
 
   const enableTools = (toolNames: string[]) => {
-    if (!toolNames.length) return
+    const allowed = toolNames.filter((name) => availableToolMap.get(name)?.supported_by_environment !== false)
+    if (!allowed.length) return
     setDraftTools((prev) => {
       const next = [...prev]
-      for (const name of toolNames) {
+      for (const name of allowed) {
         if (!next.includes(name)) next.push(name)
       }
       return next
@@ -343,7 +349,6 @@ export function OperatorStudioWorkspace({
     void apply()
   }
 
-  const availableToolMap = new Map(studio.available_tools.map((item) => [item.name, item]))
   const missingPrereqs = Array.from(
     new Set(
       draftTools.flatMap((name) => {
@@ -351,6 +356,9 @@ export function OperatorStudioWorkspace({
         return (decl?.requires_tools ?? []).filter((req) => !draftTools.includes(req))
       }),
     ),
+  )
+  const enableableMissingPrereqs = missingPrereqs.filter(
+    (name) => availableToolMap.get(name)?.supported_by_environment !== false,
   )
   const unsyncedGuidanceTools = studio.available_tools.filter((tool) => {
     if (!draftTools.includes(tool.name) || !tool.sop_guidance) return false
@@ -603,18 +611,33 @@ export function OperatorStudioWorkspace({
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="system-xs-medium text-text-secondary tabular-nums">
-                    已启用 {draftTools.length} / {studio.available_tools.length}
+                    {unsupportedTools.length > 0
+                      ? `已启用 ${draftTools.length} / ${supportedTools.length} 可用（共 ${studio.available_tools.length} 项）`
+                      : `已启用 ${draftTools.length} / ${studio.available_tools.length}`}
                   </span>
                   <Button
                     variant="ghost"
                     size="small"
-                    disabled={busy || !studio.available_tools.length}
-                    onClick={() => setDraftTools(studio.available_tools.map((t) => t.name))}
+                    disabled={busy || !supportedTools.length}
+                    onClick={() => setDraftTools(supportedTools.map((t) => t.name))}
                   >
-                    全选
+                    {unsupportedTools.length > 0 ? '全选可用' : '全选'}
                   </Button>
                 </div>
               </div>
+
+              {(unsupportedTools.length > 0 || studio.environment_tool_sync_required) && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-state-warning-active/40 bg-components-badge-bg-orange-soft/75 px-3 py-2 system-xs-medium text-text-warning"
+                >
+                  {unsupportedTools.length > 0
+                    ? `当前环境执行节点模板尚未包含「${unsupportedTools
+                        .map((item) => item.title || operatorToolName(item.name, toolTitleMap))
+                        .join('、')}」（共 ${unsupportedTools.length} 项），已自动锁定勾选以免发布失败；请先前往「环境与租户 → 版本与发版」升级该环境并同步执行节点工具包。仍可点击「查看接口结构」查阅字段说明。`
+                    : '检测到当前环境执行节点工具包指纹与模板不一致，请先前往「环境与租户 → 版本与发版」同步升级该环境与执行节点后再发布。'}
+                </div>
+              )}
 
               {missingPrereqs.length > 0 && (
                 <div
@@ -626,14 +649,16 @@ export function OperatorStudioWorkspace({
                     {missingPrereqs.map((name) => operatorToolName(name, toolTitleMap)).join('、')}
                     （未启用时运行时将被拒绝）
                   </span>
-                  <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={busy}
-                    onClick={() => enableTools(missingPrereqs)}
-                  >
-                    一键补选前置工具
-                  </Button>
+                  {enableableMissingPrereqs.length > 0 && (
+                    <Button
+                      variant="secondary"
+                      size="small"
+                      disabled={busy}
+                      onClick={() => enableTools(enableableMissingPrereqs)}
+                    >
+                      一键补选前置工具
+                    </Button>
+                  )}
                 </div>
               )}
 
@@ -656,6 +681,7 @@ export function OperatorStudioWorkspace({
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   {studio.available_tools.map((tool) => {
                     const checked = draftTools.includes(tool.name)
+                    const unsupported = tool.supported_by_environment === false
                     const title = tool.title || operatorToolName(tool.name)
                     const inputCount = tool.inputs?.length ?? 0
                     const outputCount = tool.outputs?.length ?? 0
@@ -668,14 +694,20 @@ export function OperatorStudioWorkspace({
                         className={`flex flex-col justify-between gap-2 rounded-xl border p-3 transition-colors ${
                           checked
                             ? 'border-divider-accent bg-state-accent-hover/40'
-                            : 'border-divider-regular bg-components-panel-bg/80 hover:border-divider-deep'
+                            : unsupported
+                              ? 'border-divider-subtle bg-background-section-burn/45'
+                              : 'border-divider-regular bg-components-panel-bg/80 hover:border-divider-deep'
                         }`}
                       >
-                        <label className="flex cursor-pointer items-start gap-2.5">
+                        <label
+                          className={`flex items-start gap-2.5 ${
+                            unsupported && !checked ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
+                          }`}
+                        >
                           <Checkbox
                             aria-label={`启用工具：${title}`}
                             checked={checked}
-                            disabled={busy}
+                            disabled={busy || (unsupported && !checked)}
                             onCheckedChange={(val) => toggleTool(tool.name, val)}
                             className="mt-0.5"
                           />
@@ -685,6 +717,11 @@ export function OperatorStudioWorkspace({
                               {tool.category && (
                                 <span className="rounded bg-background-section-burn px-1.5 py-0.5 text-[10px] font-medium text-text-tertiary">
                                   {tool.category}
+                                </span>
+                              )}
+                              {unsupported && (
+                                <span className="rounded bg-components-badge-bg-orange-soft px-1.5 py-0.5 text-[10px] font-medium text-text-warning">
+                                  需升级环境节点
                                 </span>
                               )}
                             </div>

@@ -175,6 +175,16 @@ export function ToolContractDialog({
         </div>
 
         <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
+          {tool.supported_by_environment === false && (
+            <div
+              role="status"
+              className="rounded-xl border border-state-warning-active/40 bg-components-badge-bg-orange-soft/75 px-3.5 py-2.5 system-xs-medium text-text-warning"
+            >
+              {tool.unavailable_reason ||
+                '当前环境执行节点模板尚未包含该工具，暂不可勾选发布；请先前往「环境与租户 → 版本与发版」升级该环境并同步执行节点工具包。'}
+            </div>
+          )}
+
           <div className="space-y-2 rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3.5">
             <p className="system-sm-medium text-text-primary">{tool.summary || tool.description}</p>
             {limitations.length > 0 && (
@@ -193,7 +203,7 @@ export function ToolContractDialog({
             <section className="space-y-2" aria-label="前置依赖工具">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="system-sm-semibold text-text-primary">前置依赖工具</h4>
-                {missingRequires.length > 0 && (
+                {missingRequires.length > 0 && tool.supported_by_environment !== false && (
                   <Button
                     variant="secondary"
                     size="small"

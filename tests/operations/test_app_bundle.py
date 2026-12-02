@@ -1221,3 +1221,20 @@ def test_shortcut_bundle_rechecks_registered_app_and_entry(tmp_path):
         ]
         == "editor"
     )
+
+
+def test_operator_state_projects_latest_capability_from_target_environment(tmp_path):
+    from aiops_diagnostics.gateway import gateway_db
+
+    d = _prepare_target_host(tmp_path)
+    query = dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["op_uuid"], entry="operator")
+    assert _call(d, "app-state", query)["node_capabilities"] is None
+    body = {"tools_sha256": "observed", "tool_contract": "cpms", "schemas": ["operator-agent/1"]}
+    with gateway_db.connection(d["db_path"], write=True) as conn:
+        for env, node, timestamp in [(d["env"], "old", 1), (d["env"], "new", 2), ("other", "foreign", 3)]:
+            conn.execute(
+                "INSERT INTO execution_node_capabilities(environment,node_id,body,observed_at) "
+                "VALUES(?,?,?,?)",
+                (env, node, json.dumps({**body, "private": "ignored"}), timestamp),
+            )
+    assert _call(d, "app-state", query)["node_capabilities"] == {**body, "node_id": "new", "observed_at": 2}

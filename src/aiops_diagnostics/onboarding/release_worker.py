@@ -23,9 +23,11 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlunsplit
 
 from aiops_diagnostics.onboarding import (
     container_registry,
+    host_enrollment,
     public_smoke,
     release_governance,
 )
@@ -474,6 +476,74 @@ def execute_release_probe_job(
     )
 
 
+def _revision_toolpack(root: Path, revision: str, api_domain: str, required: bool):
+    def read(path: str) -> str | None:
+        proc = subprocess.run(
+            ["git", "show", f"{revision}:{path}"], cwd=root, capture_output=True, timeout=15
+        )
+        if proc.returncode:
+            missing = (
+                b"does not exist" in proc.stderr
+                or b"exists on disk, but not in" in proc.stderr
+                or b"not a git repository" in proc.stderr
+            )
+            if required or not missing:
+                raise ValueError("RELEASE_TOOLPACK_MISSING")
+            return None
+        return proc.stdout.decode("utf-8")
+
+    tools = read("src/aiops_diagnostics/operator/operator_tools.json")
+    if tools is None:
+        return None, "", ""
+    defs = release_governance.render_operator_tool_defs_from_json(tools)
+    locations = read("deploy/node-runtime/gateway-callback-locations.conf.template") if api_domain else None
+    callback = (
+        release_governance.render_node_egress_callback_conf(
+            tools, locations, gateway_url=urlunsplit(("https", api_domain, "", "", ""))
+        )
+        if locations is not None
+        else ""
+    )
+    return defs, tools, callback
+
+
+def _sync_central_environment_node(root, target, env, revision, tools, callback, exec_fn, cp_fn) -> bool:
+    host_enrollment._validate_environment(env)
+    runtime = f"/etc/aiops-node-runtime/environments/{env}/runtime.env"
+    probe = exec_fn(
+        target, f"sudo -n sh -c 'if test -f {runtime}; then echo present; else echo absent; fi'", cwd=root
+    )
+    if probe.returncode == 0 and probe.stdout.strip() == "absent":
+        return False
+    if probe.returncode or probe.stdout.strip() != "present":
+        raise RuntimeError("CENTRAL_NODE_PROBE_FAILED")
+
+    with tempfile.TemporaryDirectory(prefix="aiops-toolpack-") as tmp:
+        pack = Path(tmp) / "toolpack.json"
+        pack.write_text(
+            json.dumps({"tools": tools, "callback": callback}, ensure_ascii=False), encoding="utf-8"
+        )
+        digest = hashlib.sha256(pack.read_bytes()).hexdigest()
+        stage = exec_fn(target, "mktemp /tmp/aiops-toolpack.XXXXXXXXXX", cwd=root)
+        remote = stage.stdout.strip()
+        if stage.returncode or not re.fullmatch(r"/tmp/aiops-toolpack\.[A-Za-z0-9]{10}", remote):
+            raise RuntimeError("CENTRAL_NODE_STAGE_FAILED")
+        try:
+            cp_fn(target, pack, remote, sha256_hex=digest, cwd=root)
+            payload = {"env": env, "revision": revision, "stage_file": remote, "artifact_sha256": digest}
+            cmd = "sudo -n python3 - sync-node-toolpack " + shlex.quote(json.dumps(payload))
+            result = exec_fn(target, cmd, input_text=_host_agent_source(), cwd=root, timeout_sec=300)
+            if result.returncode:
+                raise RuntimeError("CENTRAL_NODE_SYNC_FAILED")
+            lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+            if not lines:
+                raise RuntimeError("CENTRAL_NODE_SYNC_FAILED")
+            return bool(json.loads(lines[-1])["node_synced"])
+        finally:
+            with suppress(Exception):
+                exec_fn(target, f"unlink {remote}", cwd=root)
+
+
 def execute_environment_upgrade_job(
     root: Path,
     central_target: str,
@@ -482,6 +552,8 @@ def execute_environment_upgrade_job(
     request: Callable[[dict[str, Any]], dict[str, Any]],
     pinned_factory: Callable[..., Any],
     read_central_fn: Callable[..., bytes],
+    exec_central_fn: Callable[..., Any] | None = None,
+    cp_central_fn: Callable[..., None] | None = None,
     public_smoke_fn: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """执行已上线客户环境无损 OCI 容器升级（国内秒拉 + 零触碰核验 + 自动回滚）。"""
@@ -534,6 +606,9 @@ def execute_environment_upgrade_job(
         local_port = int(before_probe["port"])
         registry_cfg = _read_registry_config_from_central(read_central_fn, root, central_target)
         nginx_bundle = _render_revision_user_ingress(root, target_rev, env, local_port)
+        operator_tool_defs, tools_json, node_callback_conf = _revision_toolpack(
+            root, target_rev, api_domain, bool(before_probe.get("tool_ingress_present"))
+        )
         tool_ingress_bundle: dict[str, Any] | None = None
         tool_sources = list(before_probe.get("tool_ingress_sources") or [])
         if before_probe.get("tool_ingress_present") and 1 <= len(tool_sources) <= 8:
@@ -559,13 +634,17 @@ def execute_environment_upgrade_job(
             unit_f.write_text(container_registry.render_container_systemd_unit(env), encoding="utf-8")
             unit_f.chmod(0o644)
             pinned_host.copy_file(unit_f, f"{stage_remote}/aiops-access-{env}.service")
-            nginx_files: list[tuple[str, str]] = [
+            staged_files: list[tuple[str, str]] = [
                 ("aiops-user-ingress.conf", nginx_bundle["user_conf"]),
                 ("environment-user-ingress-proxy.inc", nginx_bundle["proxy_inc"]),
             ]
+            if operator_tool_defs is not None:
+                staged_files.append(
+                    ("operator-tools-defs.json", json.dumps(operator_tool_defs, ensure_ascii=False))
+                )
             if tool_ingress_bundle is not None:
-                nginx_files.append(("aiops-tool-ingress.conf", tool_ingress_bundle["tool_conf"]))
-            for fname, txt in nginx_files:
+                staged_files.append(("aiops-tool-ingress.conf", tool_ingress_bundle["tool_conf"]))
+            for fname, txt in staged_files:
                 nf = tmp / fname
                 nf.write_text(txt, encoding="utf-8")
                 nf.chmod(0o644)
@@ -609,7 +688,7 @@ def execute_environment_upgrade_job(
     # Step 3: 在飞排空守卫后原子切换 container.env 与 systemd unit、/health 与零触碰 SHA 校验；异常自动回退
     _update(3, "running", "")
     try:
-        run_host_agent(
+        switched = run_host_agent(
             pinned_host,
             "switch",
             {
@@ -644,6 +723,30 @@ def execute_environment_upgrade_job(
                 )
             },
         )
+    node_synced = False
+    manifest_changed = bool(switched.get("operator_manifest_changed"))
+    if exec_central_fn and cp_central_fn and central_target and node_callback_conf:
+        try:
+            node_synced = _sync_central_environment_node(
+                root,
+                central_target,
+                env,
+                target_rev,
+                tools_json,
+                node_callback_conf,
+                exec_central_fn,
+                cp_central_fn,
+            )
+        except Exception as exc:
+            return _fail(
+                3,
+                str(exc)[:120] or "CENTRAL_NODE_SYNC_FAILED",
+                {
+                    "rolled_back_automatically": False,
+                    "operator_manifest_changed": manifest_changed,
+                    "node_synced": False,
+                },
+            )
     _update(3, "passed", "")
 
     # Step 4: 公网 HTTPS 冒烟 + 回写 41 版本账本
@@ -673,6 +776,8 @@ def execute_environment_upgrade_job(
                 "image_digest": target_digest,
                 "nginx_changed": nginx_changed,
                 "tool_nginx_changed": tool_nginx_changed,
+                "node_synced": node_synced,
+                "operator_manifest_changed": manifest_changed,
                 "untouched_config_verified": True,
                 "rolled_back_automatically": False,
                 "smoke_passed": True,

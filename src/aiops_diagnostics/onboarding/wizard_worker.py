@@ -422,6 +422,8 @@ def execute_environment_upgrade_job(
     *,
     request: Callable[[dict[str, Any]], dict[str, Any]],
     pinned_factory: Callable[..., PinnedCustomerHost] | None = None,
+    exec_central_fn: Callable[..., Any] | None = None,
+    cp_central_fn: Callable[..., None] | None = None,
     public_smoke_fn: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return release_worker.execute_environment_upgrade_job(
@@ -431,6 +433,8 @@ def execute_environment_upgrade_job(
         request=request,
         pinned_factory=pinned_factory or PinnedCustomerHost.from_central,
         read_central_fn=_dev_host_read,
+        exec_central_fn=exec_central_fn or _dev_host_exec,
+        cp_central_fn=cp_central_fn or _dev_host_cp,
         public_smoke_fn=public_smoke_fn,
     )
 

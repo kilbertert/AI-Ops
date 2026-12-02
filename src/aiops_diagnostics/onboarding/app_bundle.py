@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import sqlite3
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -258,7 +259,32 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
     except Exception:  # noqa: BLE001 - fail-closed：观测表不可读按未接入处理
         observed = False
 
+    extra = {}
+    if entry == "operator":
+        caps = None
+        with gateway_db.connection(db_path, readonly=True) as conn:
+            try:
+                row = conn.execute(
+                    "SELECT node_id, body, observed_at FROM execution_node_capabilities "
+                    "WHERE environment=? ORDER BY observed_at DESC, node_id LIMIT 1",
+                    (env,),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc):
+                    raise
+                row = None
+        if row:
+            try:
+                body = json.loads(row[1])
+            except (ValueError, TypeError):
+                body = None
+            if isinstance(body, dict):
+                caps = {key: body.get(key) for key in ("tools_sha256", "tool_contract", "schemas")}
+                caps.update(node_id=row[0], observed_at=row[2])
+        extra["node_capabilities"] = caps
+
     return {
+        **extra,
         "ok": True,
         "environment": env,
         "app": app_row,

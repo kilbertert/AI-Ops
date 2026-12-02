@@ -232,3 +232,67 @@ def test_foreign_route_with_same_version_is_not_adopted_or_restored(prepared, fi
     with pytest.raises(ValueError, match="route changed"):
         release.operation(ctx, doc, "restore")
     assert routes.get(doc["environment"], doc["tenant_id"], "consumer", "consumer_service") == foreign
+
+
+@pytest.mark.parametrize("health_failure", [False, True])
+def test_day2_manifest_is_part_of_switch_and_rollback(tmp_path, monkeypatch, health_failure):
+    import os
+
+    from aiops_diagnostics.onboarding import host_release_agent as agent
+
+    env = "sample"
+    for attr in ("ETC_BASE", "OPT_BASE", "VAR_BASE", "SYSTEMD_DIR"):
+        monkeypatch.setattr(agent, attr, tmp_path / attr)
+    monkeypatch.setattr(agent.subprocess, "run", lambda *_a, **_kw: SimpleNamespace(returncode=0))
+    uid, gid = os.getuid(), os.getgid()
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=uid, pw_gid=gid))
+    stage, bak = tmp_path / "stage", tmp_path / "backup"
+    stage.mkdir()
+    agent.SYSTEMD_DIR.mkdir()
+    svc = f"aiops-access-{env}.service"
+    (stage / svc).write_text("unit")
+    root = agent._opt_root(env)
+    root.mkdir(parents=True)
+    (root / "installed.json").write_text(
+        json.dumps({"runtime_mode": "docker", "version": "old", "image_ref": "old-image"})
+    )
+    manifest = agent._etc_root(env) / "runtime/operator-manifest.json"
+    manifest.parent.mkdir(parents=True)
+    original = b'{"tenant":"preserved", "tools":[]}'
+    manifest.write_bytes(original)
+    defs = [{"name": "cpms_order_settlement", "description": "read", "input_schema": "{}"}]
+    (stage / "operator-tools-defs.json").write_text(json.dumps(defs))
+
+    def health(_port, target_ver):
+        if target_ver == "new":
+            assert json.loads(manifest.read_bytes()) == {"tenant": "preserved", "tools": defs}
+            assert manifest.stat().st_mode & 0o777 == 0o600
+            if health_failure:
+                raise RuntimeError("health failed")
+        return {}
+
+    monkeypatch.setattr(agent, "_poll_health", health)
+    payload = dict(
+        env=env,
+        port=8888,
+        bak_dir=str(bak),
+        stage_dir=str(stage),
+        target_ver="new",
+        target_rev="rev",
+        target_tag="tag",
+        image_ref="ref",
+        image_digest="digest",
+        run_uid=uid,
+        run_gid=gid,
+        force_drain=True,
+    )
+    if health_failure:
+        with pytest.raises(SystemExit, match="AUTO_ROLLED_BACK:health failed"):
+            agent.cmd_switch(payload)
+    else:
+        assert agent.cmd_switch(payload)["operator_manifest_changed"]
+        record = json.loads((root / "installed.json").read_text())["previous_release"]
+        assert Path(record["manifest_backup_path"]).read_bytes() == original
+        assert agent.cmd_rollback({"env": env, "port": 8888})["manifest_restored"]
+    assert manifest.read_bytes() == original
+    assert manifest.stat().st_mode & 0o777 == 0o600
