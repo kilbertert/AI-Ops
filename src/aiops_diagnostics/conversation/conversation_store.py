@@ -17,9 +17,8 @@ import json
 import re
 import sqlite3
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,7 @@ from typing import Any
 from aiops_diagnostics.common.private_files import ensure_private_directory, protect_private_file
 from aiops_diagnostics.common.redaction import redact_text
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc, parse_stored_time
+from aiops_diagnostics.common.turn_metadata import TurnCompletionMetadata
 from aiops_diagnostics.gateway import gateway_db, gateway_schema
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 
@@ -65,24 +65,6 @@ class ConversationBusy(ConversationError):
 
 class RegenerateNotAllowed(ConversationError):
     """Only the latest completed turn of a conversation can be regenerated."""
-
-
-@dataclass(frozen=True, slots=True)
-class TurnCompletionMetadata:
-    """单轮问答落库与释放生成槽位时的附加元数据。"""
-
-    token_count: int = 0
-    status_qa_id: str | None = None
-    active_order_no: str | None = None
-    attempt_no: int | None = None
-    parent_qa_id: str | None = None
-    attachment_ids: Iterable[str] | None = None
-    citations: Iterable[dict[str, Any]] | None = None
-    steps: Iterable[dict[str, Any]] | None = None
-    elapsed_ms: int | None = None
-    delivery_mode: str | None = None
-    preserve_completed: bool = False
-    claim_id: str | None = None
 
 
 def reject_mixed_completion_kwargs(
