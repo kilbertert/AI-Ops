@@ -123,7 +123,22 @@ def test_operator_studio_reads_legacy_uuid_and_initializes_zero_dify_native_app(
     assert body["published"] is True
     assert body["version_no"] == f["route"].agent_version_no
     assert len(body["available_tools"]) == len(operator_tools.tools())
-    assert all({"name", "title", "description", "category"} <= set(t) for t in body["available_tools"])
+    assert body["default_sop"] == operator_agent.sop()
+    fields = {
+        "name",
+        "title",
+        "description",
+        "category",
+        "summary",
+        "applies_to",
+        "requires_tools",
+        "inputs",
+        "outputs",
+        "output_shape",
+        "limitations",
+        "sop_guidance",
+    }
+    assert all(fields <= t.keys() for t in body["available_tools"])
 
     # 2. 新租户 TENANT-B 按 (environment, tenant_id) 零 Dify 初始化 native-operator-*
     init = f["client"].post(
@@ -366,6 +381,10 @@ def test_remote_native_operator_studio_publish_and_rollback_zero_dify(tmp_path: 
         service.publish_operator_studio(
             caller, native_id, revision=1, prompt="stale", tools=["cpms_order_detail"]
         )
+
+    view = service.operator_studio(caller, app_id=native_id)
+    assert view["default_sop"] == operator_agent.sop()
+    assert view["published_prompt"] == "远端零 Dify 原生管家 SOP"
 
     # 远端版本查询与回读
     versions = service.versions(caller, native_id)

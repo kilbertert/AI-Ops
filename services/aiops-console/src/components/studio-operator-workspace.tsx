@@ -1,6 +1,7 @@
 import type {
   ConfirmDialogState,
   OperatorStudioDetail,
+  OperatorToolDeclaration,
   PreviewPayload,
   StudioAppItem,
 } from './studio-types'
@@ -10,6 +11,12 @@ import OperatorRunLogs, { operatorReasonLabel, operatorToolName } from './aiops-
 import { ShortcutsEditor } from './aiops-shortcuts-editor'
 import { LiquidGlassSurface } from './liquid-glass'
 import { VersionActionsMenu } from './studio-entry-cards'
+import {
+  buildAppendedSopPrompt,
+  DefaultSopReferenceDialog,
+  promptMentionsToolName,
+  ToolContractDialog,
+} from './studio-tool-contract-panel'
 import {
   extractPreviewLimitations,
   extractPreviewSummary,
@@ -49,6 +56,8 @@ export function OperatorStudioWorkspace({
   const [subTab, setSubTab] = useState<'studio' | 'logs' | 'shortcuts'>('studio')
   const [busy, setBusy] = useState(false)
   const [statusMessage, setStatusMessage] = useState('')
+  const [inspectingToolName, setInspectingToolName] = useState<string | null>(null)
+  const [showDefaultSop, setShowDefaultSop] = useState(false)
 
   // Preview state
   const [question, setQuestion] = useState('')
@@ -95,6 +104,7 @@ export function OperatorStudioWorkspace({
         published_prompt: typeof data.published_prompt === 'string' ? data.published_prompt : '',
         published_tools: Array.isArray(data.published_tools) ? data.published_tools : [],
         available_tools: Array.isArray(data.available_tools) ? data.available_tools : [],
+        default_sop: typeof data.default_sop === 'string' ? data.default_sop : '',
       }
       setStudio(normalized)
       setDraftPrompt(normalized.published_prompt)
@@ -282,6 +292,73 @@ export function OperatorStudioWorkspace({
       return prev.filter((item) => item !== toolName)
     })
   }
+
+  const enableTools = (toolNames: string[]) => {
+    if (!toolNames.length) return
+    setDraftTools((prev) => {
+      const next = [...prev]
+      for (const name of toolNames) {
+        if (!next.includes(name)) next.push(name)
+      }
+      return next
+    })
+  }
+
+  const appendToolSopGuidance = (tool: OperatorToolDeclaration) => {
+    const guidance = (tool.sop_guidance || '').trim()
+    if (!guidance) return
+    if (draftPrompt.includes(guidance)) {
+      setStatusMessage(`当前草稿已包含「${tool.title || tool.name}」的推荐 SOP 要点`)
+      return
+    }
+    const label = tool.title || operatorToolName(tool.name, toolTitleMap)
+    const nextPrompt = buildAppendedSopPrompt(draftPrompt, tool, label)
+    if (!nextPrompt) return
+    if (nextPrompt.length > MAX_PROMPT_LENGTH) {
+      setStatusMessage(`追加后将超过 ${MAX_PROMPT_LENGTH} 字符上限，请先精简当前草稿`)
+      return
+    }
+    setDraftPrompt(nextPrompt)
+    setStatusMessage(`已将「${label}」的推荐 SOP 要点追加至草稿（未发布）`)
+  }
+
+  const requestApplyDefaultSop = () => {
+    const baseline = studio.default_sop || ''
+    if (!baseline) return
+    const apply = async () => {
+      setDraftPrompt(baseline)
+      setShowDefaultSop(false)
+      setStatusMessage('已将官方最新版 SOP 基准载入草稿（尚未发布，请预览确认后再发布）')
+    }
+    if (draftPrompt.trim() && draftPrompt.trim() !== baseline.trim()) {
+      setShowDefaultSop(false)
+      onRequestConfirm({
+        title: '用官方最新 SOP 基准替换当前草稿？',
+        description: '当前草稿中与官方基准不同的自定义提示词将被替换为官方最新版 SOP（仅修改本地草稿，不会立即影响线上正式版本）。',
+        confirmLabel: '确认载入草稿',
+        action: apply,
+      })
+      return
+    }
+    void apply()
+  }
+
+  const availableToolMap = new Map(studio.available_tools.map((item) => [item.name, item]))
+  const missingPrereqs = Array.from(
+    new Set(
+      draftTools.flatMap((name) => {
+        const decl = availableToolMap.get(name)
+        return (decl?.requires_tools ?? []).filter((req) => !draftTools.includes(req))
+      }),
+    ),
+  )
+  const unsyncedGuidanceTools = studio.available_tools.filter((tool) => {
+    if (!draftTools.includes(tool.name) || !tool.sop_guidance) return false
+    const inDefaultSop = Boolean(studio.default_sop && promptMentionsToolName(studio.default_sop, tool.name))
+    if (!inDefaultSop) return false
+    return !promptMentionsToolName(draftPrompt, tool.name) && !draftPrompt.includes(tool.sop_guidance.trim())
+  })
+  const inspectingTool = inspectingToolName ? availableToolMap.get(inspectingToolName) ?? null : null
 
   const startPreview = async () => {
     if (!question.trim() || promptEmpty || promptTooLong) return
@@ -476,13 +553,25 @@ export function OperatorStudioWorkspace({
                     编辑后可先在右侧使用当前草稿试运行预览，确认无误再一键发布冻结至生产节点清单。
                   </p>
                 </div>
-                <span
-                  className={`font-mono text-xs tabular-nums ${
-                    promptTooLong ? 'text-text-destructive' : 'text-text-tertiary'
-                  }`}
-                >
-                  {draftPrompt.length} / {MAX_PROMPT_LENGTH}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {studio.default_sop && (
+                    <Button
+                      variant="secondary"
+                      size="small"
+                      disabled={busy}
+                      onClick={() => setShowDefaultSop(true)}
+                    >
+                      查看官方 SOP 基准
+                    </Button>
+                  )}
+                  <span
+                    className={`font-mono text-xs tabular-nums ${
+                      promptTooLong ? 'text-text-destructive' : 'text-text-tertiary'
+                    }`}
+                  >
+                    {draftPrompt.length} / {MAX_PROMPT_LENGTH}
+                  </span>
+                </div>
               </div>
               <Textarea
                 aria-label="管家 SOP 系统提示词"
@@ -527,6 +616,40 @@ export function OperatorStudioWorkspace({
                 </div>
               </div>
 
+              {missingPrereqs.length > 0 && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-state-warning-active/40 bg-components-badge-bg-orange-soft/75 px-3 py-2 system-xs-medium text-text-warning"
+                >
+                  <span>
+                    当前已选工具缺少前置依赖：
+                    {missingPrereqs.map((name) => operatorToolName(name, toolTitleMap)).join('、')}
+                    （未启用时运行时将被拒绝）
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    disabled={busy}
+                    onClick={() => enableTools(missingPrereqs)}
+                  >
+                    一键补选前置工具
+                  </Button>
+                </div>
+              )}
+
+              {unsyncedGuidanceTools.length > 0 && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-divider-accent/40 bg-state-accent-hover/35 px-3 py-2 system-xs-regular text-text-secondary"
+                >
+                  <span>
+                    已启用「
+                    {unsyncedGuidanceTools.map((item) => item.title || operatorToolName(item.name, toolTitleMap)).join('、')}
+                    」，但当前 SOP 草稿尚未提及该工具指引；可点卡片「查看接口结构」核对字段并追加推荐要点，或对照「查看官方 SOP 基准」补充。
+                  </span>
+                </div>
+              )}
+
               {!studio.available_tools.length ? (
                 <p className="system-sm-regular text-text-tertiary">暂无可用工具声明</p>
               ) : (
@@ -534,41 +657,63 @@ export function OperatorStudioWorkspace({
                   {studio.available_tools.map((tool) => {
                     const checked = draftTools.includes(tool.name)
                     const title = tool.title || operatorToolName(tool.name)
+                    const inputCount = tool.inputs?.length ?? 0
+                    const outputCount = tool.outputs?.length ?? 0
+                    const hasContract = Boolean(
+                      tool.summary || tool.inputs?.length || tool.outputs?.length || tool.output_shape,
+                    )
                     return (
-                      <label
+                      <div
                         key={tool.name}
-                        className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition-colors ${
+                        className={`flex flex-col justify-between gap-2 rounded-xl border p-3 transition-colors ${
                           checked
                             ? 'border-divider-accent bg-state-accent-hover/40'
                             : 'border-divider-regular bg-components-panel-bg/80 hover:border-divider-deep'
                         }`}
                       >
-                        <Checkbox
-                          aria-label={`启用工具：${title}`}
-                          checked={checked}
-                          disabled={busy}
-                          onCheckedChange={(val) => toggleTool(tool.name, val)}
-                          className="mt-0.5"
-                        />
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="system-sm-semibold text-text-primary">{title}</span>
-                            {tool.category && (
-                              <span className="rounded bg-background-section-burn px-1.5 py-0.5 text-[10px] font-medium text-text-tertiary">
-                                {tool.category}
-                              </span>
+                        <label className="flex cursor-pointer items-start gap-2.5">
+                          <Checkbox
+                            aria-label={`启用工具：${title}`}
+                            checked={checked}
+                            disabled={busy}
+                            onCheckedChange={(val) => toggleTool(tool.name, val)}
+                            className="mt-0.5"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="system-sm-semibold text-text-primary">{title}</span>
+                              {tool.category && (
+                                <span className="rounded bg-background-section-burn px-1.5 py-0.5 text-[10px] font-medium text-text-tertiary">
+                                  {tool.category}
+                                </span>
+                              )}
+                            </div>
+                            <div className="truncate font-mono text-[11px] text-text-tertiary">
+                              {tool.name}
+                            </div>
+                            {(tool.summary || tool.description) && (
+                              <p className="line-clamp-2 text-[11px] leading-4 text-text-secondary">
+                                {tool.summary || tool.description}
+                              </p>
                             )}
                           </div>
-                          <div className="truncate font-mono text-[11px] text-text-tertiary">
-                            {tool.name}
+                        </label>
+                        {hasContract && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-divider-subtle/70 pt-2 pl-6">
+                            <span className="text-[11px] text-text-tertiary tabular-nums">
+                              {inputCount} 入参 · {outputCount} 出参字段
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setInspectingToolName(tool.name)}
+                              aria-label={`查看接口结构：${title}`}
+                              className="cursor-pointer text-[11px] font-medium text-text-accent hover:underline"
+                            >
+                              查看接口结构
+                            </button>
                           </div>
-                          {tool.description && (
-                            <p className="line-clamp-2 text-[11px] leading-4 text-text-secondary">
-                              {tool.description}
-                            </p>
-                          )}
-                        </div>
-                      </label>
+                        )}
+                      </div>
                     )
                   })}
                 </div>
@@ -729,6 +874,27 @@ export function OperatorStudioWorkspace({
             </div>
           </LiquidGlassSurface>
         </div>
+      )}
+
+      {inspectingTool && (
+        <ToolContractDialog
+          tool={inspectingTool}
+          draftTools={draftTools}
+          draftPrompt={draftPrompt}
+          toolTitleMap={toolTitleMap}
+          onClose={() => setInspectingToolName(null)}
+          onEnableTools={enableTools}
+          onAppendSopGuidance={appendToolSopGuidance}
+        />
+      )}
+
+      {showDefaultSop && studio.default_sop && (
+        <DefaultSopReferenceDialog
+          defaultSop={studio.default_sop}
+          draftPrompt={draftPrompt}
+          onClose={() => setShowDefaultSop(false)}
+          onApplyDefaultSop={requestApplyDefaultSop}
+        />
       )}
     </div>
   )

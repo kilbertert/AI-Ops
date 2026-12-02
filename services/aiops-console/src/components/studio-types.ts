@@ -27,11 +27,33 @@ export type StudioAppItem = {
   channel_note?: string | null
 }
 
+export type OperatorToolInputField = {
+  name: string
+  type: string
+  source: 'model' | 'system' | string
+  required?: boolean
+  description: string
+}
+
+export type OperatorToolOutputField = {
+  path: string
+  type: 'scalar' | 'object' | 'array' | string
+  description: string
+}
+
 export type OperatorToolDeclaration = {
   name: string
   title: string
   description: string
   category?: string
+  summary?: string
+  applies_to?: string[]
+  requires_tools?: string[]
+  inputs?: OperatorToolInputField[]
+  outputs?: OperatorToolOutputField[]
+  output_shape?: Record<string, unknown>
+  limitations?: string[]
+  sop_guidance?: string
 }
 
 export type OperatorStudioDetail = {
@@ -49,6 +71,7 @@ export type OperatorStudioDetail = {
   published_prompt: string
   published_tools: string[]
   available_tools: OperatorToolDeclaration[]
+  default_sop?: string
   model: string
   model_options?: { max_tokens?: number } | null
   channel?: string | null
