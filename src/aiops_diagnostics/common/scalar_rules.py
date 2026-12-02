@@ -23,13 +23,14 @@
   ``parse_stored_time`` 会抛——它读的是本模块写下的文本，读不出来意味
   着数据损坏，不是「没有值」。
 * ``now_utc`` —— 「现在」也只有一处回答。
+* ``readable_time`` —— 展示取证时间：只对带时区的输入换算 UTC，读不出则显示原文。
 
 **不在这里的**（台账见 ``tests/common/test_scalar_rules.py``）：
 ``ops_analysis._iso_z`` 是 API 响应合同（``Z`` 后缀由合同定义）；
 ``health_report`` 报告体与 ``consumer_tool_grants``/``operator_cpms`` 的
 wire 字段是对外形状；``chat_execution`` 与 ``operator_cpms`` 对
 ``observed_at`` 的校验要求文本**显式带偏移**——naive 补 UTC 会放宽它；
-``consumer_time`` 是展示层容错；``station_pricing``/``station_tariff`` 的
+``station_pricing``/``station_tariff`` 的
 ``date.fromisoformat`` 解析的是日期类型与上游字段；``sources``/
 ``tdengine_proxy`` 的时间函数是 SQL 字面量规则；``node_capabilities``
 的 ``observed_at`` 是 epoch 秒列，不是 ISO 文本。它们回答的是别的问题。
@@ -167,3 +168,14 @@ def parse_stored_time(value: object) -> datetime:
         raise ValueError(f"stored time must be ISO-8601 text, got {type(value).__name__}")
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def readable_time(iso: object) -> str:
+    """将 ISO-8601 取证时间渲染成人类易核对格式；解析失败原样返回。"""
+    try:
+        parsed = datetime.fromisoformat(str(iso))
+    except (TypeError, ValueError):
+        return str(iso)
+    if parsed.tzinfo is None:
+        return parsed.strftime("%Y-%m-%d %H:%M:%S")
+    return parsed.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S") + " UTC"

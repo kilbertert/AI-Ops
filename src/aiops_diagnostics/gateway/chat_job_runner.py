@@ -14,7 +14,7 @@ import threading
 from typing import Any
 
 from aiops_diagnostics.common.caller_location import CallerLocation
-from aiops_diagnostics.conversation.conversation_store import TurnCompletionMetadata
+from aiops_diagnostics.common.turn_metadata import TurnCompletionMetadata
 from aiops_diagnostics.dify import (
     DifyRunSpec,
     DifyRunStore,
