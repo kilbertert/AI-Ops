@@ -49,3 +49,10 @@
 | --- | --- | --- | --- |
 | `python3 tools/verification/sdlc_pilot_check.py --policy-gate` | GitHub `Workflow policy`（`.fleet-kit.json`）与本机 | 零跟踪 `.sdlc-run/`、`.agents/skills` 完整性；仅对含外部单号（`ZT-*` / `Zentao:`）的提交校验 4 段 Commit Body 验证账本与单提交单目标 | 纯 Python 标准库内置校验，零外部依赖 |
 | `python3 tools/verification/sdlc_pilot_check.py --base origin/main` | 本机开发机（任意智能体宿主） | 上述全部检查 + `fleet-domain-topology --self-check` + `tp-look-for-harm` + `tp-stale-tree-guard` | 提示跳过外部守卫（传入 `--require-sdlc` 时 fail-closed 阻断） |
+
+开发机安装或升级套件后，单独验收正式派工入口；上表的 `--self-check` 只证明路径归属，不证明计划判决或逐文件门禁可用：
+
+1. 在本仓运行[派单手册的租户日志示例](domain-dispatch-playbook.md#二先确定交付物再决定是否并行)，核对 `dispatch_mode=single-session`、`contract_first=false`、`v1_required=true`。
+2. 在一次性 Git 仓复制本仓拓扑，提交两个同属 S2 的文件作基线，再同时修改两者。以 `--enforce --base HEAD --allow S2` 检查实际差异：只给其中一个文件 `--allow-path` 时必须因另一个文件越界而失败；分别列出两个文件时必须通过。
+
+任一步不符，先刷新受管套件再复验，不以仅含路径的输出启动任务。上述检查用于开发机派工，不改变 CI 的 `--policy-gate` 或其他仓库原有用法。

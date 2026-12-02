@@ -50,7 +50,7 @@ JSON
       --allow-path services/aiops-console/src/components/aiops-operator-run-logs.tsx \
       --allow-path services/aiops-console/src/App.test.tsx
     ```
-  - **含 ADR 变更的并行分支衔接**：`docs/adr/**` 归属 `V1`，`docs/adr-index.md` 与 `docs/doc-lifecycle.json` 属 `serial_paths`。Wave 1 Worker 先对本片实现按文件锁定写集；若该 PR 按 [architecture-decisions.md](architecture-decisions.md) 须同 PR 交付 ADR，在最终合并前 rebase 收口阶段由协调者（或经授权的 Worker）补入预留编号的 `docs/adr/NNNN-*.md` 及索引/水位线，并用 `--enforce --base origin/main --allow <DOMAIN_ID>,V1 --allow-serial` 复验整条分支后再推送。
+  - **含 ADR 的收口**：若按[决策记录约定](architecture-decisions.md)须同 PR 提交 ADR，由协调者在最终 rebase 时补入预留编号的 ADR 及获准改动的索引、水位文件。`--enforce --base origin/main` 的文件白名单从**原切片清单**扩展：保留原有的每一个 `--allow-path`，再为具体 ADR 文件、`docs/adr-index.md`、`docs/doc-lifecycle.json` 中获准改动的文件各加一个 `--allow-path`。域清单加入 `V1`；确需更新串行文件时才加 `--allow-serial`。用这份清单复验整条分支，不从最终 diff 反推授权。
   - **完成判据**：差异限于该切片、域级守卫退出码为 `0`，且切片验收与涉及域的 `verify` 均通过。
 - **Wave 2 — 上下文隔离对抗验证（`V1` IV&V）**
   - 使用下方第三节模板启动全新上下文的 `V1` 验证智能体；修复-复验循环上限 **2 轮**，超限即停手回架构复盘。
