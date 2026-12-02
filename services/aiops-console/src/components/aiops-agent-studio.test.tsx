@@ -1005,4 +1005,149 @@ describe('AgentStudio', () => {
       expect(onActiveWorkspaceChange).toHaveBeenLastCalledWith('ws-tenant-3003')
     })
   })
+
+  it('inspects read-only tool contract without toggling selection, resolves missing prereqs, and loads official SOP baseline via confirmation', async () => {
+    const richStudio = {
+      ...baseOperatorStudio,
+      published_prompt: '你是趋视只读充电故障管家（旧版冻结提示词）。',
+      default_sop: '官方最新管家 SOP 基准：当问题涉及商城结算时先调 cpms_order_settlement 再调 cpms_order_settlement_check。',
+      published_tools: ['cpms_order_detail'],
+      available_tools: [
+        {
+          name: 'cpms_order_detail',
+          title: '订单详情',
+          description: 'Read authorized order detail.',
+          category: '订单',
+          summary: '读取授权订单的基础状态与金额字段。',
+          applies_to: ['order'],
+          requires_tools: [],
+          inputs: [
+            { name: 'order_no', description: '待查询充电订单号', type: 'string', source: 'model', required: true },
+          ],
+          outputs: [
+            { path: 'orderNo', type: 'string', description: '充电订单号' },
+          ],
+          output_shape: { orderNo: 'string' },
+          limitations: ['仅读取当前租户已授权订单。'],
+          sop_guidance: '所有订单类问题均先查询订单详情确认基础状态。',
+        },
+        {
+          name: 'cpms_order_settlement',
+          title: '订单商城结算明细',
+          description: 'Read station settlement evidence.',
+          category: '结算',
+          summary: '读取订单对应的场站清分结果与通道费率配置。',
+          applies_to: ['order'],
+          requires_tools: ['cpms_order_detail'],
+          inputs: [
+            { name: 'order_no', description: '待查询充电订单号', type: 'string', source: 'model', required: true },
+            { name: 'tenant_id', description: '当前租户编号', type: 'string', source: 'system', required: true },
+          ],
+          outputs: [
+            { path: 'settlement.rateOfPayment', type: 'number', description: '平台通道费率（比例，如 0.006）' },
+            { path: 'items[].rateOfPayment', type: 'number', description: '商户承担的通道费金额' },
+            { path: 'items[].elecLossFee', type: 'number', description: '商户承担的电损费用' },
+            { path: 'items[].settlementFee', type: 'number', description: '商户最终应结算金额' },
+            { path: 'settlement.totalFee', type: 'number', description: '订单结算总金额' },
+            { path: 'settlement.electricityFee', type: 'number', description: '订单电费总额' },
+            { path: 'settlement.serviceFee', type: 'number', description: '订单服务费总额' },
+          ],
+          output_shape: {
+            settlement: { rateOfPayment: 'number', totalFee: 'number' },
+            items: [{ rateOfPayment: 'number', elecLossFee: 'number', settlementFee: 'number' }],
+          },
+          limitations: ['不返回敏感银行卡或实名信息。'],
+          sop_guidance: '用户咨询场站分账/结算金额时，须同时结合订单详情与结算明细，并区分费率比例与通道费金额。',
+        },
+        {
+          name: 'cpms_order_settlement_check',
+          title: '订单结算规则校验',
+          description: 'Run deterministic settlement rules.',
+          category: '结算',
+          summary: '基于订单详情与结算明细执行规则 1-6 确定性结算验算。',
+          applies_to: ['order'],
+          requires_tools: ['cpms_order_detail', 'cpms_order_settlement'],
+          inputs: [
+            { name: 'order_no', description: '待验算充电订单号', type: 'string', source: 'model', required: true },
+          ],
+          outputs: [
+            { path: 'matched', type: 'boolean', description: '是否全部命中预期结算规则' },
+          ],
+          output_shape: { matched: 'boolean' },
+          limitations: ['调用前必须已启用订单详情和订单商城结算明细。'],
+          sop_guidance: '核算分账金额是否有差异时，必须以规则校验结论为准，不得手工心算替代。',
+        },
+      ],
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        if (body.action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: baseApps }), { status: 200 })
+        }
+        if (body.action === 'operator-studio') {
+          return new Response(JSON.stringify(richStudio), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    render(<AgentStudio />)
+    const settlementCheckbox = (await screen.findByLabelText('启用工具：订单商城结算明细')) as HTMLInputElement
+    expect(settlementCheckbox.checked).toBe(false)
+
+    // Clicking "查看接口结构" opens contract dialog WITHOUT toggling checkbox
+    fireEvent.click(screen.getByRole('button', { name: '查看接口结构：订单商城结算明细' }))
+    const dialog = await screen.findByRole('dialog', { name: '工具接口结构：订单商城结算明细' })
+    expect(settlementCheckbox.checked).toBe(false)
+    expect(dialog.textContent).toContain('模型提取')
+    expect(dialog.textContent).toContain('系统注入')
+    expect(dialog.textContent).toContain('平台通道费率（比例，如 0.006）')
+    expect(dialog.textContent).toContain('商户承担的通道费金额')
+    expect(dialog.textContent).toContain('无需把英文字段名整段复制到提示词')
+
+    // Filter output fields inside the contract dialog
+    fireEvent.change(screen.getByLabelText('筛选输出字段'), { target: { value: 'elecLossFee' } })
+    expect(dialog.textContent).toContain('items[].elecLossFee')
+    expect(dialog.textContent).not.toContain('settlement.totalFee')
+
+    // Append SOP guidance idempotently
+    fireEvent.click(screen.getByRole('button', { name: '追加到当前 SOP 草稿' }))
+    const promptInput = screen.getByLabelText('管家 SOP 系统提示词') as HTMLTextAreaElement
+    expect(promptInput.value).toContain('用户咨询场站分账/结算金额时')
+    expect(screen.getByRole('button', { name: '草稿已包含此建议' }).hasAttribute('disabled')).toBe(true)
+
+    // Close dialog
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    expect(screen.queryByRole('dialog', { name: '工具接口结构：订单商城结算明细' })).toBeNull()
+
+    // Enabling cpms_order_settlement_check alone triggers missing prerequisite warning & one-click repair
+    fireEvent.click(screen.getByLabelText('启用工具：订单结算规则校验'))
+    expect(screen.getByText(/当前已选工具缺少前置依赖：订单商城结算明细/)).toBeTruthy()
+    expect(screen.getByText(/当前 SOP 草稿尚未提及该工具指引/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '一键补选前置工具' }))
+    expect((screen.getByLabelText('启用工具：订单商城结算明细') as HTMLInputElement).checked).toBe(true)
+    expect(screen.queryByText(/当前已选工具缺少前置依赖/)).toBeNull()
+
+    // Identifier-boundary check: mentioning cpms_order_settlement_check must NOT suppress hint for cpms_order_settlement
+    fireEvent.change(promptInput, { target: { value: '只提到了 cpms_order_settlement_check 工具。' } })
+    expect(screen.getByText(/已启用「订单商城结算明细」，但当前 SOP 草稿尚未提及该工具指引/)).toBeTruthy()
+
+    // Open official SOP baseline reference dialog and load into draft with confirmation gate
+    fireEvent.click(screen.getByRole('button', { name: '查看官方 SOP 基准' }))
+    const sopDialog = await screen.findByRole('dialog', { name: '官方最新管家 SOP 基准' })
+    expect(sopDialog.textContent).toContain('官方最新管家 SOP 基准：当问题涉及商城结算时')
+    fireEvent.click(screen.getByRole('button', { name: '载入官方基准到草稿' }))
+
+    // Underlying SOP reference dialog closes before confirmation dialog opens (no stacked Escape conflict)
+    expect(screen.queryByRole('dialog', { name: '官方最新管家 SOP 基准' })).toBeNull()
+    const confirmButton = await screen.findByRole('button', { name: '确认载入草稿' })
+    expect(promptInput.value).not.toBe(richStudio.default_sop)
+    fireEvent.click(confirmButton)
+    await waitFor(() => {
+      expect(promptInput.value).toBe(richStudio.default_sop)
+    })
+  })
 })

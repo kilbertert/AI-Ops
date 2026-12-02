@@ -52,41 +52,13 @@ from aiops_diagnostics.onboarding import app_bundle, operator_prep, remote_app_m
 from aiops_diagnostics.onboarding import self_service_config as config
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding import self_service_prepare as prepare
-from aiops_diagnostics.operator import operator_agent, operator_tools
+from aiops_diagnostics.operator import operator_agent, operator_tool_docs, operator_tools
 from aiops_diagnostics.publication.agent_manifest import admin_context
 from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome, sync_workflow_from_dify
 
-_OPERATOR_TOOL_META: dict[str, tuple[str, str]] = {
-    "cpms_order_detail": ("订单基础详情", "订单基础"),
-    "cpms_charging_samples": ("充电监测样本", "充电过程"),
-    "cpms_charging_timeline": ("充电枪时序遥测", "充电过程"),
-    "cpms_order_process_stats": ("充电过程统计", "充电过程"),
-    "cpms_order_communications": ("订单通信与事件", "充电过程"),
-    "cpms_order_tariff": ("订单历史费率", "计费核验"),
-    "cpms_order_billing": ("订单账单明细", "计费核验"),
-    "cpms_order_amount_check": ("订单金额核算", "计费核验"),
-    "cpms_order_settlement": ("商城结算明细", "结算分析"),
-    "cpms_order_settlement_check": ("商城结算核算", "结算分析"),
-    "cpms_site_search": ("场站目录检索", "场站与设备"),
-    "cpms_station_plan": ("场站充电方案估算", "场站与设备"),
-    "cpms_device_offline": ("设备离线分析", "场站与设备"),
-}
 
-
-def available_operator_tools() -> list[dict[str, str]]:
-    """从权威 ``operator/operator_tools.json`` 构造原生管家工作台可用工具清单。"""
-    items: list[dict[str, str]] = []
-    for tool in operator_tools.tools():
-        title, category = _OPERATOR_TOOL_META.get(tool.name, (tool.name, "其他"))
-        items.append(
-            {
-                "name": tool.name,
-                "title": title,
-                "description": tool.description,
-                "category": category,
-            }
-        )
-    return items
+def available_operator_tools() -> list[dict]:
+    return operator_tool_docs.describe_operator_tools()
 
 
 class SelfService:
@@ -503,8 +475,9 @@ class SelfService:
         st = self.status(caller, row["app_id"])
         published_prompt = str(st.get("published_prompt") or "")
         published_tools = list(st.get("published_tools") or [])
+        default_sop = operator_agent.sop()
         if st.get("version_no") is None and not published_prompt:
-            published_prompt = operator_agent.sop()
+            published_prompt = default_sop
             published_tools = [t.name for t in operator_tools.tools()]
         can_diagnose, readiness_reason = self._operator_readiness(caller, row, session)
         return {
@@ -522,6 +495,7 @@ class SelfService:
             "published_prompt": published_prompt,
             "published_tools": published_tools,
             "available_tools": available_operator_tools(),
+            "default_sop": default_sop,
             "model": st["model"],
             "model_options": st["model_options"],
             "channel": st["channel"],
