@@ -1238,3 +1238,7 @@ def test_operator_state_projects_latest_capability_from_target_environment(tmp_p
                 (env, node, json.dumps({**body, "private": "ignored"}), timestamp),
             )
     assert _call(d, "app-state", query)["node_capabilities"] == {**body, "node_id": "new", "observed_at": 2}
+    # 当 runtime/agent-runs.json 声明了 expected_node_id 时，仅采信该预期执行节点的能力上报
+    runtime_dir = d["etc_root"] / f"aiops-access-{d['env']}" / "runtime"
+    (runtime_dir / "agent-runs.json").write_text(json.dumps({"expected_node_id": "old"}), encoding="utf-8")
+    assert _call(d, "app-state", query)["node_capabilities"] == {**body, "node_id": "old", "observed_at": 1}

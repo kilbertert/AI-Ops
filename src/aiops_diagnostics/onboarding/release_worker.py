@@ -526,7 +526,14 @@ def _sync_central_environment_node(root, target, env, revision, tools, callback,
         digest = hashlib.sha256(pack.read_bytes()).hexdigest()
         stage = exec_fn(target, "mktemp /tmp/aiops-toolpack.XXXXXXXXXX", cwd=root)
         remote = stage.stdout.strip()
-        if stage.returncode or not re.fullmatch(r"/tmp/aiops-toolpack\.[A-Za-z0-9]{10}", remote):
+        prefix = "/tmp/aiops-toolpack."
+        suffix = remote.removeprefix(prefix)
+        if (
+            stage.returncode
+            or not remote.startswith(prefix)
+            or len(suffix) != 10
+            or not (suffix.isascii() and suffix.isalnum())
+        ):
             raise RuntimeError("CENTRAL_NODE_STAGE_FAILED")
         try:
             cp_fn(target, pack, remote, sha256_hex=digest, cwd=root)

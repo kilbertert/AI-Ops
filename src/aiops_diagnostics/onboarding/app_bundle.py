@@ -262,13 +262,24 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
     extra = {}
     if entry == "operator":
         caps = None
+        expected_node_id = ""
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            agent_runs_cfg = _read_json_dict(runtime_dir / "agent-runs.json")
+            expected_node_id = str(agent_runs_cfg.get("expected_node_id") or "").strip()
         with gateway_db.connection(db_path, readonly=True) as conn:
             try:
-                row = conn.execute(
-                    "SELECT node_id, body, observed_at FROM execution_node_capabilities "
-                    "WHERE environment=? ORDER BY observed_at DESC, node_id LIMIT 1",
-                    (env,),
-                ).fetchone()
+                if expected_node_id:
+                    row = conn.execute(
+                        "SELECT node_id, body, observed_at FROM execution_node_capabilities "
+                        "WHERE environment=? AND node_id=? LIMIT 1",
+                        (env, expected_node_id),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT node_id, body, observed_at FROM execution_node_capabilities "
+                        "WHERE environment=? ORDER BY observed_at DESC, node_id LIMIT 1",
+                        (env,),
+                    ).fetchone()
             except sqlite3.OperationalError as exc:
                 if "no such table" not in str(exc):
                     raise
