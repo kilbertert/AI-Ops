@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from aiops_diagnostics.common.deployment_environment import canonical_environment
 from aiops_diagnostics.common.endpoint_policy import require_secure_endpoint
 from aiops_diagnostics.common.private_files import (
     PrivatePathError,
@@ -28,7 +29,6 @@ from aiops_diagnostics.common.scalar_rules import (
     parse_stored_time,
     unique_json_object,
 )
-from aiops_diagnostics.gateway.deployment_environment import canonical_environment
 
 SCHEMA = "aiops-environment-registry/1"
 MANAGED_SCHEMA = "aiops-environment-registry/2"
