@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -27,24 +26,9 @@ from aiops_diagnostics.common.i18n import (
     localized_pack,
     rendering_language,
 )
+from aiops_diagnostics.common.scalar_rules import readable_time
 from aiops_diagnostics.data.order_status import StatusRole, role_of
 from aiops_diagnostics.health.rules import ORDER_STATUS
-
-# ---------------------------------------------------------------------------
-# 1. 取证时间展示
-# ---------------------------------------------------------------------------
-
-
-def readable_time(iso: object) -> str:
-    """将 ISO-8601 取证时间渲染成人类易核对格式；解析失败原样返回。"""
-    try:
-        parsed = datetime.fromisoformat(str(iso))
-    except (TypeError, ValueError):
-        return str(iso)
-    if parsed.tzinfo is None:
-        return parsed.strftime("%Y-%m-%d %H:%M:%S")
-    return parsed.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S") + " UTC"
-
 
 # ---------------------------------------------------------------------------
 # 2. 多语言固定模板与状态词表
