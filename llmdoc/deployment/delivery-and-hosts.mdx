@@ -1,5 +1,5 @@
 ---
-description: "交付面与主机拓扑：按组件制品表（Gateway src/ 是唯一 CD 制品、文件拷贝无 .git）、dev-host 角色断言+artifact-sha256、deploy-41.sh 各闸（陈旧审批/节点制品/依赖漂移/schema/健康+自动回滚）、images.lock 合同、暴露登记纪律、41/36/95 分工（95旧试验已撤回，新环境独立模块安装与流量切换分开）、环境登记表作入口地址权威、手工部署台账、GitLab 镜像非运行源、main合并不部署、显式SHA批次发布、注释SemVer标签与该版本Release"
+description: "Gateway 按组件交付：客户机经阿里云 ACR 分发不可变 OCI 镜像，41 保留源码同步与显式 OCI 切换；说明定版、在飞排空、容器内应用发布与回滚边界。"
 kind: architecture
 relations:
   related:
@@ -37,7 +37,11 @@ code:
     - ops/README.md
     - ops/dify-exposure-registry.md
     - ops/nginx/business-environment-ingress.md
-    - ops/environments/gateway/**
+    - ops/environments/gateway/README.md
+    - src/aiops_diagnostics/onboarding/host_release_agent.py
+    - src/aiops_diagnostics/onboarding/app_bundle.py
+    - src/aiops_diagnostics/onboarding/container_registry.py
+    - tools/content/prepare_release.py
     - docs/agents/environment-onboarding-preflight.md
     - docs/agents/environment-registry.md
     - docs/acceptance/environment-directory.feature
@@ -88,7 +92,9 @@ code:
 
 | 组件 | 目标 | 机制 |
 |---|---|---|
-| Gateway `src/` | 41 `/opt/aiops-41` | 负责人在 main 显式 dispatch `target_sha`——main 普通合并不部署；CD 固定同 SHA 注释版本标签后跑 `deploy-41.sh --commit`。文件拷贝部署，41 无 .git；批次机制见 `docs/agents/actions-delivery.md#版本发布` |
+| Gateway 镜像 | 客户机 | 冷装、升级与回滚均从阿里云 ACR 按 `<repo>@sha256:<digest>` 分发不可变 OCI 镜像（ADR-0379）。Day-2 升级同时校准用户入口与受限工具入口（ADR-0381）。 |
+| Gateway 控制面 | 41 | main 合并不部署。现役 CD 显式选择 `target_sha`，用 `deploy-41.sh --commit <sha>` 同步源码；受控容器切换须另传 `--oci-image <repo>@sha256:<digest>`（ADR-0382）。 |
+| 远端受管应用 | 客户机运行中的 Gateway 容器 | 控制面经钉扎 SSH 调用 `docker exec -i aiops-access-<env> /opt/aiops/venv/bin/aiops-admin environment-app-bundle`，以标准输入传递 `aiops-app-bundle/1`。容器内使用同版本 Store 在单事务中发布。宿主执行器 `host_release_agent.py` 不写业务表；缺少该命令时先升级容器，不回退到宿主写库（ADR-0380）。 |
 | Gateway release notes | GitHub Releases | 部署成功后发布同 tag 的单版本 Release；说明失败单独重跑，不回滚服务；分节与重跑细则见 `docs/agents/actions-delivery.md#版本发布` |
 | Java 节点 jar+声明+回调 | 41 node-runtime | 手工三件套（见 [execution-node-contract](../execution/execution-node-contract.mdx)）：git archive→离线 mvn→`dev-host cp --artifact-sha256`→原子 `current`→定向重建→就绪轮询 |
 | model-proxy | 41 | 随 Gateway 镜像走；Compose+镜像成对切换（见 [execution-node-contract](../execution/execution-node-contract.mdx)） |
@@ -97,7 +103,7 @@ code:
 | kb-service 补丁 | 36 | `deploy/kb-service/build.py`+`verify_defaults.py`；dev-host cp+原子替换+只重启适配器 |
 | 宿主机 nginx 片段 | 41/36 vhosts | `ops/nginx/*.conf` 作已识别制品安装（`--artifact-sha256`+`nginx -t`+reload）；**在 CD 之外**，记 `deploy/manual-deploys.md` |
 | 最小Gateway候选预演（历史 V1 保留边界） | 已登记目标服务宿主 | 现役生产冷装与 Day-2 升级统一走阿里云 ACR `@sha256` OCI 镜像（ADR-0363，`publish-release-image.sh`）；原离线 wheelhouse 打包脚本已按 ADR-0379 退役，仅保留 `build-installer.sh` 与 `probe.py` 支撑历史 V1 候选审计测试，不改旧服务或准入，健康负载不等于业务容量 |
-| 最小Gateway独立安装 | 已登记目标服务宿主 | `build-installer.sh`携同修订`onboarding.artifacts`校验模块（旧修订回退 legacy 路径），与应用包分别固定摘要；管理计划/P3共用只读成员校验，冷安装不依赖预装AI-Ops；`install.py`只管理`aiops-access-<环境>`，同计划不重启；升级要求同 Python 小版本+零在飞+默认相同配置摘要——**前向 schema 升级已支持**（ADR-0272 扩展）：先在候选目录对 `.backup()` 副本演练，停服后落地 root 持有的校验备份并记进 `pending.json`，再以服务身份单事务迁移；降级与未知漂移一律拒绝，升级失败仅在零新增写入且摘要一致时恢复停服快照；pending要求先恢复；支持固定停用候选的env/私有目录成套切换与递增恢复；preflight持久回读仅核已装实例就绪；中央任务由独立运维worker经dev-host到本机内部HMAC领取，用户timer自动选择只读任务，只读失联先核对，网络/业务独立未验；不切旧入口或启用租户 |
+| 历史 V1 候选的独立安装 | 已登记目标服务宿主 | `build-installer.sh`携同修订`onboarding.artifacts`校验模块（旧修订回退 legacy 路径），与应用包分别固定摘要；管理计划/P3共用只读成员校验，冷安装不依赖预装AI-Ops；`install.py`只管理`aiops-access-<环境>`，同计划不重启；升级要求同 Python 小版本+零在飞+默认相同配置摘要——**前向 schema 升级已支持**（ADR-0272 扩展）：先在候选目录对 `.backup()` 副本演练，停服后落地 root 持有的校验备份并记进 `pending.json`，再以服务身份单事务迁移；降级与未知漂移一律拒绝，升级失败仅在零新增写入且摘要一致时恢复停服快照；pending要求先恢复；支持固定停用候选的env/私有目录成套切换与递增恢复；preflight持久回读仅核已装实例就绪；中央任务由独立运维worker经dev-host到本机内部HMAC领取，用户timer自动选择只读任务，只读失联先核对，网络/业务独立未验；不切旧入口或启用租户 |
 | 环境工具HTTPS扩展 | 既有TLS虚拟主机 | `build-ingress.sh`从合并修订共享节点路由/客服片段，生成固定回环上游和实际连接来源限制；每路径校验TLS/来源，Gateway保留运行授权；安装需独立批准，不等于目标已开通 |
 | 环境执行入口 | 目标TLS虚拟主机 | `build-execution-ingress.sh`+`execution-ingress.md`（ADR-0274）：经 `tools/content/render_execution_ingress.py` 生成 `aiops-execution-ingress.conf`——**反方向**入口：目标→共享平台 HTTPS dispatch；上游限 RFC1918/回环 IPv4、64KiB body 上限、server 层 `Snail-Ai-Token` 头隔离 |
 | 环境用户助手精确入口 | 目标TLS虚拟主机 | `build-user-ingress.sh`（ADR-0319）：固定合并修订 git archive `ops/nginx/environment-user-ingress{.conf,-proxy.inc,-routes.txt}` 并做 `__ENV__` 替换——**环境号是部署参数、凭据永不入制品**（0600 root 持有片段现场生成，缺失即 `nginx -t` 失败 fail-closed），确定性 tar+SHA256SUMS；精确路径白名单唯一声明在 routes.txt，`tests/operations/test_environment_user_ingress.py` 用真实 nginx 双向钉住 |
@@ -113,14 +119,25 @@ code:
 
 统一主机访问：`dev-host show` 断言 role=service-host+status=active 否则停；`dev-host cp --artifact-sha256` 在上传时强制制品身份（不符 exit 77——策略闸不是自我声明）；`dev-host exec --allow-service-exec` 门控服务主机写。仓库 `.dev-host.toml` 是本项目可达目标逻辑名与路径键的声明权威（逐目标用途注释随声明自带）。CD 用派生注册表视图，只换 `ssh_alias→aiops-41-cd`，与权威 `~/.config/dev-host/hosts.toml` 逐字段核对。
 
+## 定版与切换
+
+版本批次先在 `RELEASE-NOTES.md` 写好目标版本说明，再运行
+`uv run python tools/content/prepare_release.py --version X.Y.Z --write`，同步四处版本号并检查入口清单。
+用 `--check` 可只读核验。定版不创建标签、不触发部署。
+
+客户机升级与 41 正常部署在切换前以 SQLite `?mode=ro` 查询
+`agent_runs.state`、`async_jobs.status`、`assistant_questions.status`、`health_report_jobs.status`。
+四表在飞任务排空后才切换；超时拒绝切换，旧服务继续运行。41 紧急回滚（`--rollback-to`）跳过等待；
+正常发布应择低峰重试。只有能接受在飞任务被中断时，才用 `--force-drain` 跳过等待。
+
 ## deploy-41.sh 各闸
 
 - **陈旧审批闸**：目标 commit 是当前生产 commit 的祖先 → 拒；job 并发串行化但不给审批排序；`--rollback-to` 自豁免。
 - **节点制品闸**（ADR-0188）：目标祖先里最后一个碰 `services/execution-node/` 的 commit ≤ 运行容器 `AIOPS_NODE_BUILD`（读 `docker inspect` 不读 runtime.env——env 与容器窗口就是真 bug）。不过 → "先部署节点，再重跑 CD"。机制背景见 [execution-node-contract](../execution/execution-node-contract.mdx)。
-- **依赖漂移闸**：pyproject 按依赖**声明**比（注释差异曾卡死 CD）；uv.lock 按解析包集比（去掉本项目自身版本）。漂移 → 停并指向依赖更新手册；41 上绝不自动安装（uv sync 会替换 editable 安装悄悄弄坏 src 同步）。
+- **源码同步模式的依赖漂移闸**：pyproject 按依赖**声明**比（注释差异曾卡死 CD）；uv.lock 按解析包集比（去掉本项目自身版本）。漂移 → 停并指向依赖更新手册；41 上绝不自动安装（uv sync 会替换 editable 安装悄悄弄坏 src 同步）。
 - **健康+自动回滚**：变更阶段累积状态绝不早退（远端 `set -e` 中断曾留半部署）；检查 = mutate_rc==0 + systemctl active + `/health` 版本==`<semver>+<sha12>`；回滚恢复自带备份并用同一解析器核对部署前版本；marker 只走 stdout 给 `classify-remote-result.sh` 分类（测试钉住失败分类法）。
-- **console 预检**：替换源码前先用候选代码验活 Dify 控制台配置。
-- **schema 闸**（1.7.0 前向合同闸，非事故修复）：console 预检后、源码 rsync 前两段——`schema-preflight` 把在线库一致备份到 `$B/schema/gateway.db` 再对副本试跑 `startup` 迁移+settings `validate`；`schema-migrate` 对真实库跑 `startup`+`integrity`（单事务，失败即拒，不自动恢复备份）。任一段 refused 即清理退出、**不进回滚块**（此刻源码未动、服务未停）。`classify-remote-result.sh` 尚无 `schema-*` 具名分支，schema 拒绝暂落「状态未知」通配。细则见 `docs/agents/gateway-schema-runbook.md`。
+- **源码同步模式的 console 预检**：替换源码前先用候选代码验活 Dify 控制台配置。
+- **源码同步模式的 schema 闸**（1.7.0 前向合同闸，非事故修复）：console 预检后、源码 rsync 前两段——`schema-preflight` 把在线库一致备份到 `$B/schema/gateway.db` 再对副本试跑 `startup` 迁移+settings `validate`；`schema-migrate` 对真实库跑 `startup`+`integrity`（单事务，失败即拒，不自动恢复备份）。任一段 refused 即清理退出、**不进回滚块**（此刻源码未动、服务未停）。`classify-remote-result.sh` 尚无 `schema-*` 具名分支，schema 拒绝暂落「状态未知」通配。细则见 `docs/agents/gateway-schema-runbook.md`。
 
 ## images.lock.json 合同
 
