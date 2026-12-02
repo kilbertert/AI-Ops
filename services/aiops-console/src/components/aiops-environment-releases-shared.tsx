@@ -148,15 +148,29 @@ export function formatEpoch(sec: number | null | undefined): string {
   }
 }
 
-export function hasUnconfirmedPostSwitchState(job: ReleaseJob | null | undefined): boolean {
+function hasUnconfirmedToolpackSync(job: ReleaseJob | null | undefined): boolean {
+  // Only the post-switch central sync failure includes these fields together.
   return job?.state === 'failed'
-    && job.failed_step === 'public_smoke'
-    && job.steps?.some(step => step.step === 'switch_and_verify' && step.state === 'passed') === true
+    && job.action === 'environment_upgrade'
+    && job.failed_step === 'switch_and_verify'
+    && job.result?.node_synced === false
+    && typeof job.result.operator_manifest_changed === 'boolean'
+    && job.result.rolled_back_automatically === false
+}
+
+export function hasUnconfirmedPostSwitchState(job: ReleaseJob | null | undefined): boolean {
+  return hasUnconfirmedToolpackSync(job)
+    || (job?.state === 'failed'
+      && job.failed_step === 'public_smoke'
+      && job.steps?.some(step => step.step === 'switch_and_verify' && step.state === 'passed') === true)
 }
 
 export const POST_SWITCH_REFRESH_HINT = '公网冒烟验证或状态回写未完成，页面版本与回滚目标可能仍是旧记录。请先点击「刷新实时版本」核实，再决定下一步。'
 
 export function postSwitchWarning(job: ReleaseJob | undefined): string {
+  if (hasUnconfirmedToolpackSync(job)) {
+    return '目标机已完成版本切换，但中央执行节点工具包同步未确认，系统未自动回退目标机。请先点击「刷新实时版本」并核对节点同步状态，再决定下一步。'
+  }
   if (!hasUnconfirmedPostSwitchState(job)) return ''
   if (job?.action === 'environment_upgrade') {
     return `目标机已完成版本切换，但升级尚未确认：${POST_SWITCH_REFRESH_HINT}`

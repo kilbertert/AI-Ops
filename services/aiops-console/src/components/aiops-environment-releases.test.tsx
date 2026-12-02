@@ -76,6 +76,27 @@ describe('aiops-environment-releases shared helpers', () => {
     expect(latestPostSwitchWarning([failedUpgrade], passedProbe)).toBe('')
   })
 
+  it.each([false, true])('warns after central toolpack sync fails (template changed: %s)', (changed) => {
+    const failedUpgrade: ReleaseJob = {
+      action: 'environment_upgrade',
+      state: 'failed',
+      failed_step: 'switch_and_verify',
+      updated_at: 200,
+      result: {
+        rolled_back_automatically: false,
+        operator_manifest_changed: changed,
+        node_synced: false,
+      },
+    }
+
+    expect(hasUnconfirmedPostSwitchState(failedUpgrade)).toBe(true)
+    expect(postSwitchWarning(failedUpgrade)).toContain('中央执行节点工具包同步未确认')
+    expect(latestPostSwitchWarning([failedUpgrade], null)).toContain('刷新实时版本')
+    expect(hasUnconfirmedPostSwitchState({ ...failedUpgrade, result: {} })).toBe(false)
+    expect(hasUnconfirmedPostSwitchState({ ...failedUpgrade, state: 'completed' })).toBe(false)
+    expect(hasUnconfirmedPostSwitchState({ ...failedUpgrade, action: 'environment_rollback' })).toBe(false)
+  })
+
   it('maps job status metadata consistently', () => {
     expect(jobStatusMeta({ state: 'queued' }).label).toBe('排队待执行')
     expect(jobStatusMeta({ state: 'running' }).label).toBe('执行中…')

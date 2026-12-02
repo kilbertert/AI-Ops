@@ -805,8 +805,9 @@ describe('AI-Ops Standalone Console', () => {
     { action: 'environment_upgrade', switchPassed: true, message: /目标机已完成版本切换，但升级尚未确认.*刷新实时版本/ },
     { action: 'environment_rollback', switchPassed: true, message: /目标机已切换至回滚版本，但回滚尚未确认.*刷新实时版本/ },
     { action: 'environment_upgrade', switchPassed: false, message: /升级阻断（switch_and_verify）/ },
-  ])('distinguishes release failure before and after host switch: $action $switchPassed', async ({
-    action, switchPassed, message,
+    { action: 'environment_upgrade', switchPassed: false, centralSyncFailed: true, message: /中央执行节点工具包同步未确认.*刷新实时版本/ },
+  ])('distinguishes release failure before and after host switch: $action $switchPassed $centralSyncFailed', async ({
+    action, switchPassed, centralSyncFailed, message,
   }) => {
     const isUpgrade = action === 'environment_upgrade'
     const target = {
@@ -839,7 +840,10 @@ describe('AI-Ops Standalone Console', () => {
       failed_step: switchPassed ? 'public_smoke' : 'switch_and_verify',
       error_code: switchPassed
         ? isUpgrade ? 'POST_UPGRADE_PUBLIC_SMOKE_FAILED' : 'POST_ROLLBACK_PUBLIC_SMOKE_FAILED'
-        : 'TARGET_SWITCH_VERIFY_ROLLED_BACK',
+        : centralSyncFailed ? 'CENTRAL_NODE_SYNC_FAILED' : 'TARGET_SWITCH_VERIFY_ROLLED_BACK',
+      result: centralSyncFailed
+        ? { rolled_back_automatically: false, operator_manifest_changed: true, node_synced: false }
+        : undefined,
       steps: [
         { step: 'switch_and_verify', state: switchPassed ? 'passed' : 'failed' },
         { step: 'public_smoke', state: switchPassed ? 'failed' : 'pending' },
