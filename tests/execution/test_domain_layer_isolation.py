@@ -1,15 +1,20 @@
-"""10 核心业务/基础包零 ``onboarding``/``admin``/控制面反向依赖 AST 永久回归锁（ADR-0384）。
+"""核心领域分层单向隔离与正交五域叶层纯度 AST 永久回归锁（ADR-0384 / ADR-0400）。
 
 静态 AST 守卫（覆盖顶层导入、相对导入与函数内延迟导入）：
 1. ``{common, identity, data, health, conversation, knowledge, publication, consumer, operator, execution}``
    10 个核心包对 ``aiops_diagnostics.onboarding``、``aiops_diagnostics.admin``、
    ``aiops_diagnostics.gateway.routers`` 及 ``aiops_diagnostics.gateway.gateway_api``
    的导入边数必须严格为 **0**。
-2. ``consumer/consumer_agent.py`` 与 ``consumer/consumer_trial.py`` 不得残留 ``.candidate`` 属性特判
+2. ``common/`` 为全仓纯叶子包，对任意非 ``common`` 的 ``aiops_diagnostics.*`` 导入边严格为 **0**（ADR-0400）。
+3. ``data/`` 仅允许依赖 ``common`` / ``identity`` / ``data``，对 ``{operator, consumer, conversation,
+   knowledge, dify, gateway, execution, publication, onboarding, admin}`` 导入边严格为 **0**（ADR-0400）。
+4. ``S1b`` 读源与 B 端域（``{operator, health, data}``）对 ``S1a`` C 端/会话/知识域
+   （``{consumer, conversation, knowledge}``）的导入边严格为 **0**（ADR-0400）。
+5. ``consumer/consumer_agent.py`` 与 ``consumer/consumer_trial.py`` 不得残留 ``.candidate`` 属性特判
    （停用候选逻辑须经 ``execution/turn_guard.py`` 的 ``TurnGuard`` 协议注入）。
-3. ``gateway/routers/internal_callbacks.py`` 不得反向导入 ``aiops_diagnostics.onboarding``
+6. ``gateway/routers/internal_callbacks.py`` 不得反向导入 ``aiops_diagnostics.onboarding``
    （前缀路由经注册式 ``CatalogueTokenDispatcher`` / ``ConsumerCallbackDispatcher`` 装配）。
-4. 业务源码中除 ``gateway_store.py`` 自身兼容别名定义外，不得再调用 ``get_standard_diagnosis``
+7. 业务源码中除 ``gateway_store.py`` 自身兼容别名定义外，不得再调用 ``get_standard_diagnosis``
    （统一迁移至 ``get_async_job`` / ``get_ops_analysis_job`` / ``get_studio_trial_job``）。
 """
 
@@ -45,6 +50,25 @@ FORBIDDEN_TARGET_PREFIXES: tuple[str, ...] = (
     "gateway.routers",
     "gateway.gateway_api",
 )
+
+#: ``data/`` 数据读源层严禁依赖的上层业务、接口与控制面包（ADR-0400）。
+#: 仅允许依赖 ``common``、``identity`` 与 ``data`` 自身。
+DATA_FORBIDDEN_TARGETS: tuple[str, ...] = (
+    "operator",
+    "consumer",
+    "conversation",
+    "knowledge",
+    "dify",
+    "gateway",
+    "execution",
+    "publication",
+    "onboarding",
+    "admin",
+)
+
+#: ``S1b`` 读源与 B 端域包集合，严禁横向导入 ``S1a`` 域（ADR-0400）。
+S1B_PACKAGES: tuple[str, ...] = ("operator", "health", "data")
+S1A_FORBIDDEN_TARGETS: tuple[str, ...] = ("consumer", "conversation", "knowledge")
 
 
 def _module_name(path: Path, package_root: Path = PACKAGE_ROOT) -> str:
@@ -197,3 +221,151 @@ def test_production_source_migrated_away_from_get_standard_diagnosis() -> None:
 )
 def test_forbidden_target_predicate_matches_declared_targets(target: str) -> None:
     assert _is_forbidden_target(target)
+
+
+def _matches_any_prefix(target: str, prefixes: tuple[str, ...]) -> bool:
+    return any(target == prefix or target.startswith(prefix + ".") for prefix in prefixes)
+
+
+def _scan_common_leaf_violations(package_root: Path = PACKAGE_ROOT) -> list[str]:
+    """扫描 ``common/`` 中指向非 ``common`` 的任何 ``aiops_diagnostics.*`` 导入。"""
+    violations: list[str] = []
+    common_root = package_root / "common"
+    if not common_root.exists():
+        return violations
+    for path in sorted(common_root.rglob("*.py")):
+        rel = path.relative_to(package_root)
+        for lineno, target in _iter_aiops_import_targets(path, package_root):
+            if target != "common" and not target.startswith("common."):
+                violations.append(f"{rel}:{lineno} -> aiops_diagnostics.{target}")
+    return violations
+
+
+def _scan_area_forbidden_imports(
+    areas: tuple[str, ...],
+    forbidden_prefixes: tuple[str, ...],
+    package_root: Path = PACKAGE_ROOT,
+) -> list[str]:
+    """扫描指定目录集合对禁止前缀的全部顶层/相对/延迟导入。"""
+    violations: list[str] = []
+    for area in areas:
+        area_root = package_root / area
+        if not area_root.exists():
+            continue
+        for path in sorted(area_root.rglob("*.py")):
+            rel = path.relative_to(package_root)
+            for lineno, target in _iter_aiops_import_targets(path, package_root):
+                if _matches_any_prefix(target, forbidden_prefixes):
+                    violations.append(f"{rel}:{lineno} -> aiops_diagnostics.{target}")
+    return violations
+
+
+def test_common_package_is_strict_leaf_with_zero_external_aiops_imports() -> None:
+    """``common/`` 必须保持纯叶子包，零非 ``common`` 包导入（ADR-0400）。"""
+    assert (PACKAGE_ROOT / "common").is_dir(), "核心基础包目录缺失: common"
+    violations = _scan_common_leaf_violations(PACKAGE_ROOT)
+    assert violations == [], "common/ 出现禁止的包外导入（违反 ADR-0400 纯叶约束）：\n" + "\n".join(
+        violations
+    )
+
+
+def test_common_leaf_scanner_catches_absolute_relative_and_lazy_imports(tmp_path: Path) -> None:
+    """自证 ``common/`` 纯叶扫描器能检出绝对/相对/延迟越界导入并放行包内导入。"""
+    pkg = tmp_path / "aiops_diagnostics"
+    (pkg / "common").mkdir(parents=True)
+    (pkg / "common" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "common" / "good.py").write_text(
+        "from . import scalar_rules\n"
+        "from aiops_diagnostics.common.turn_metadata import TurnCompletionMetadata\n",
+        encoding="utf-8",
+    )
+    assert _scan_common_leaf_violations(pkg) == []
+
+    (pkg / "common" / "bad.py").write_text(
+        "from aiops_diagnostics.gateway import deployment_environment\n"
+        "from ..data import sources\n"
+        "def f():\n"
+        "    import aiops_diagnostics.consumer.presentation\n",
+        encoding="utf-8",
+    )
+    hits = _scan_common_leaf_violations(pkg)
+    assert any("gateway" in item for item in hits)
+    assert any("data" in item for item in hits)
+    assert any("consumer.presentation" in item for item in hits)
+
+
+def test_data_layer_has_zero_upward_or_control_plane_imports() -> None:
+    """``data/`` 对上层业务、网关、执行器、发布与控制面包导入边严格为 0（ADR-0400）。"""
+    assert (PACKAGE_ROOT / "data").is_dir(), "数据读源目录缺失: data"
+    violations = _scan_area_forbidden_imports(("data",), DATA_FORBIDDEN_TARGETS, PACKAGE_ROOT)
+    assert violations == [], (
+        "data/ 出现禁止的上行或控制面导入（违反 ADR-0400 数据层纯度约束）：\n" + "\n".join(violations)
+    )
+
+
+def test_data_layer_scanner_catches_upward_and_lazy_imports(tmp_path: Path) -> None:
+    """自证 ``data/`` 单向扫描器放行 ``common``/``identity``/``data`` 并检出全部禁入上行导入。"""
+    pkg = tmp_path / "aiops_diagnostics"
+    (pkg / "data").mkdir(parents=True)
+    (pkg / "data" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "data" / "good.py").write_text(
+        "from aiops_diagnostics.common.scalar_rules import as_datetime\n"
+        "from aiops_diagnostics.identity.query_scope import QueryScope\n"
+        "from . import time_window\n",
+        encoding="utf-8",
+    )
+    assert _scan_area_forbidden_imports(("data",), DATA_FORBIDDEN_TARGETS, pkg) == []
+
+    (pkg / "data" / "bad.py").write_text(
+        "from aiops_diagnostics.operator import device_offline\n"
+        "from ..gateway import gateway_db\n"
+        "def f():\n"
+        "    import aiops_diagnostics.execution.scoped_agent_runner\n"
+        "    from aiops_diagnostics.dify import adapter\n",
+        encoding="utf-8",
+    )
+    hits = _scan_area_forbidden_imports(("data",), DATA_FORBIDDEN_TARGETS, pkg)
+    assert any("operator" in item for item in hits)
+    assert any("gateway" in item for item in hits)
+    assert any("execution.scoped_agent_runner" in item for item in hits)
+    assert any("dify" in item for item in hits)
+
+
+def test_s1b_read_and_operator_layers_have_zero_s1a_imports() -> None:
+    """``S1b``（``operator``/``health``/``data``）对 ``S1a`` 导入边严格为 0（ADR-0400）。"""
+    for area in S1B_PACKAGES:
+        assert (PACKAGE_ROOT / area).is_dir(), f"S1b 域目录缺失: {area}"
+    violations = _scan_area_forbidden_imports(S1B_PACKAGES, S1A_FORBIDDEN_TARGETS, PACKAGE_ROOT)
+    assert violations == [], "S1b 域出现禁止的 S1a 跨流导入（违反 ADR-0400 正交域隔离）：\n" + "\n".join(
+        violations
+    )
+
+
+def test_s1b_to_s1a_scanner_catches_cross_stream_imports(tmp_path: Path) -> None:
+    """自证 ``S1b ↛ S1a`` 扫描器能检出 ``operator``/``health``/``data`` 对 ``S1a`` 的绝对/相对/延迟导入。"""
+    pkg = tmp_path / "aiops_diagnostics"
+    for area in S1B_PACKAGES:
+        (pkg / area).mkdir(parents=True)
+        (pkg / area / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "operator" / "good.py").write_text(
+        "from aiops_diagnostics.common.scalar_rules import readable_time\n",
+        encoding="utf-8",
+    )
+    assert _scan_area_forbidden_imports(S1B_PACKAGES, S1A_FORBIDDEN_TARGETS, pkg) == []
+
+    (pkg / "operator" / "bad.py").write_text(
+        "from aiops_diagnostics.consumer.presentation import readable_time\n",
+        encoding="utf-8",
+    )
+    (pkg / "health" / "bad.py").write_text(
+        "from ..knowledge import knowledge_retrieval\n",
+        encoding="utf-8",
+    )
+    (pkg / "data" / "bad.py").write_text(
+        "def f():\n    import aiops_diagnostics.conversation.conversation_store\n",
+        encoding="utf-8",
+    )
+    hits = _scan_area_forbidden_imports(S1B_PACKAGES, S1A_FORBIDDEN_TARGETS, pkg)
+    assert any("operator/bad.py" in item and "consumer.presentation" in item for item in hits)
+    assert any("health/bad.py" in item and "knowledge" in item for item in hits)
+    assert any("data/bad.py" in item and "conversation.conversation_store" in item for item in hits)

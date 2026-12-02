@@ -214,12 +214,13 @@
 | [ADR-0392](adr/0392-adopt-fleet-ci-sharding-and-preemptive-review-protocol.md) | 接入 `fleet-kit@v1` 三分片并发 CI、前端管理台 PR 门禁与 原抢占式评审协议 | 固定窗口由 ADR-0397 替代；其余继续生效 |
 | [ADR-0397](adr/0397-event-first-review.md) | 评审与 CI 按事件处理 | 已采纳 |
 | [ADR-0399](adr/0399-dispatch-independent-deliverables.md) | 以可独立验收的成果确定作者分工，分别执行契约先行与独立核验 | 已采纳 |
+| [ADR-0400](adr/0400-orthogonal-domain-debt-cleanup-and-leaf-isolation-locks.md) | 按正交五域四波次完成跨层历史技术债清创、7 处巨石模块拆解，并固化 `common/` 纯叶、`data/` 单向与 `S1b ↛ S1a` 永久 AST 回归锁及文档去漂移收口 | 已采纳 |
 
 ---
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0399`**。新增 ADR **必须从 `0400` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0400`**。新增 ADR **必须从 `0401` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。
