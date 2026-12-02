@@ -6,8 +6,7 @@
    ``aiops_diagnostics.gateway.routers`` 及 ``aiops_diagnostics.gateway.gateway_api``
    的导入边数必须严格为 **0**。
 2. ``common/`` 为全仓纯叶子包，对任意非 ``common`` 的 ``aiops_diagnostics.*`` 导入边严格为 **0**（ADR-0400）。
-3. ``data/`` 仅允许依赖 ``common`` / ``identity`` / ``data``，对 ``{operator, consumer, conversation,
-   knowledge, dify, gateway, execution, publication, onboarding, admin}`` 导入边严格为 **0**（ADR-0400）。
+3. ``data/`` 的仓内依赖仅允许 ``common`` / ``identity`` / ``data``（ADR-0400）。
 4. ``S1b`` 读源与 B 端域（``{operator, health, data}``）对 ``S1a`` C 端/会话/知识域
    （``{consumer, conversation, knowledge}``）的导入边严格为 **0**（ADR-0400）。
 5. ``consumer/consumer_agent.py`` 与 ``consumer/consumer_trial.py`` 不得残留 ``.candidate`` 属性特判
@@ -21,6 +20,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -51,20 +51,8 @@ FORBIDDEN_TARGET_PREFIXES: tuple[str, ...] = (
     "gateway.gateway_api",
 )
 
-#: ``data/`` 数据读源层严禁依赖的上层业务、接口与控制面包（ADR-0400）。
-#: 仅允许依赖 ``common``、``identity`` 与 ``data`` 自身。
-DATA_FORBIDDEN_TARGETS: tuple[str, ...] = (
-    "operator",
-    "consumer",
-    "conversation",
-    "knowledge",
-    "dify",
-    "gateway",
-    "execution",
-    "publication",
-    "onboarding",
-    "admin",
-)
+#: ``data/`` 可依赖的仓内包（ADR-0400）。
+DATA_ALLOWED_TARGETS: tuple[str, ...] = ("common", "identity", "data")
 
 #: ``S1b`` 读源与 B 端域包集合，严禁横向导入 ``S1a`` 域（ADR-0400）。
 S1B_PACKAGES: tuple[str, ...] = ("operator", "health", "data")
@@ -241,12 +229,12 @@ def _scan_common_leaf_violations(package_root: Path = PACKAGE_ROOT) -> list[str]
     return violations
 
 
-def _scan_area_forbidden_imports(
+def _scan_area_import_violations(
     areas: tuple[str, ...],
-    forbidden_prefixes: tuple[str, ...],
+    is_violation: Callable[[str], bool],
     package_root: Path = PACKAGE_ROOT,
 ) -> list[str]:
-    """扫描指定目录集合对禁止前缀的全部顶层/相对/延迟导入。"""
+    """扫描指定目录集合的全部顶层、相对和延迟导入。"""
     violations: list[str] = []
     for area in areas:
         area_root = package_root / area
@@ -255,9 +243,21 @@ def _scan_area_forbidden_imports(
         for path in sorted(area_root.rglob("*.py")):
             rel = path.relative_to(package_root)
             for lineno, target in _iter_aiops_import_targets(path, package_root):
-                if _matches_any_prefix(target, forbidden_prefixes):
+                if is_violation(target):
                     violations.append(f"{rel}:{lineno} -> aiops_diagnostics.{target}")
     return violations
+
+
+def _scan_data_layer_violations(package_root: Path = PACKAGE_ROOT) -> list[str]:
+    return _scan_area_import_violations(
+        ("data",), lambda target: not _matches_any_prefix(target, DATA_ALLOWED_TARGETS), package_root
+    )
+
+
+def _scan_s1b_to_s1a_violations(package_root: Path = PACKAGE_ROOT) -> list[str]:
+    return _scan_area_import_violations(
+        S1B_PACKAGES, lambda target: _matches_any_prefix(target, S1A_FORBIDDEN_TARGETS), package_root
+    )
 
 
 def test_common_package_is_strict_leaf_with_zero_external_aiops_imports() -> None:
@@ -297,7 +297,7 @@ def test_common_leaf_scanner_catches_absolute_relative_and_lazy_imports(tmp_path
 def test_data_layer_has_zero_upward_or_control_plane_imports() -> None:
     """``data/`` 对上层业务、网关、执行器、发布与控制面包导入边严格为 0（ADR-0400）。"""
     assert (PACKAGE_ROOT / "data").is_dir(), "数据读源目录缺失: data"
-    violations = _scan_area_forbidden_imports(("data",), DATA_FORBIDDEN_TARGETS, PACKAGE_ROOT)
+    violations = _scan_data_layer_violations(PACKAGE_ROOT)
     assert violations == [], (
         "data/ 出现禁止的上行或控制面导入（违反 ADR-0400 数据层纯度约束）：\n" + "\n".join(violations)
     )
@@ -314,28 +314,30 @@ def test_data_layer_scanner_catches_upward_and_lazy_imports(tmp_path: Path) -> N
         "from . import time_window\n",
         encoding="utf-8",
     )
-    assert _scan_area_forbidden_imports(("data",), DATA_FORBIDDEN_TARGETS, pkg) == []
+    assert _scan_data_layer_violations(pkg) == []
 
     (pkg / "data" / "bad.py").write_text(
         "from aiops_diagnostics.operator import device_offline\n"
         "from ..gateway import gateway_db\n"
         "def f():\n"
         "    import aiops_diagnostics.execution.scoped_agent_runner\n"
-        "    from aiops_diagnostics.dify import adapter\n",
+        "    from aiops_diagnostics.dify import adapter\n"
+        "    from aiops_diagnostics.health import health_report\n",
         encoding="utf-8",
     )
-    hits = _scan_area_forbidden_imports(("data",), DATA_FORBIDDEN_TARGETS, pkg)
+    hits = _scan_data_layer_violations(pkg)
     assert any("operator" in item for item in hits)
     assert any("gateway" in item for item in hits)
     assert any("execution.scoped_agent_runner" in item for item in hits)
     assert any("dify" in item for item in hits)
+    assert "data/bad.py:6 -> aiops_diagnostics.health" in hits
 
 
 def test_s1b_read_and_operator_layers_have_zero_s1a_imports() -> None:
     """``S1b``（``operator``/``health``/``data``）对 ``S1a`` 导入边严格为 0（ADR-0400）。"""
     for area in S1B_PACKAGES:
         assert (PACKAGE_ROOT / area).is_dir(), f"S1b 域目录缺失: {area}"
-    violations = _scan_area_forbidden_imports(S1B_PACKAGES, S1A_FORBIDDEN_TARGETS, PACKAGE_ROOT)
+    violations = _scan_s1b_to_s1a_violations(PACKAGE_ROOT)
     assert violations == [], "S1b 域出现禁止的 S1a 跨流导入（违反 ADR-0400 正交域隔离）：\n" + "\n".join(
         violations
     )
@@ -351,7 +353,7 @@ def test_s1b_to_s1a_scanner_catches_cross_stream_imports(tmp_path: Path) -> None
         "from aiops_diagnostics.common.scalar_rules import readable_time\n",
         encoding="utf-8",
     )
-    assert _scan_area_forbidden_imports(S1B_PACKAGES, S1A_FORBIDDEN_TARGETS, pkg) == []
+    assert _scan_s1b_to_s1a_violations(pkg) == []
 
     (pkg / "operator" / "bad.py").write_text(
         "from aiops_diagnostics.consumer.presentation import readable_time\n",
@@ -365,7 +367,7 @@ def test_s1b_to_s1a_scanner_catches_cross_stream_imports(tmp_path: Path) -> None
         "def f():\n    import aiops_diagnostics.conversation.conversation_store\n",
         encoding="utf-8",
     )
-    hits = _scan_area_forbidden_imports(S1B_PACKAGES, S1A_FORBIDDEN_TARGETS, pkg)
+    hits = _scan_s1b_to_s1a_violations(pkg)
     assert any("operator/bad.py" in item and "consumer.presentation" in item for item in hits)
     assert any("health/bad.py" in item and "knowledge" in item for item in hits)
     assert any("data/bad.py" in item and "conversation.conversation_store" in item for item in hits)
