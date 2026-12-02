@@ -7,6 +7,8 @@ status: active
 日期：2026-11-30
 状态：已采纳；承接 [ADR-0376](0376-deepen-dify-package-into-unidirectional-adapter-ports.md)、[ADR-0384](0384-turn-guard-capability-seam-and-domain-layer-isolation.md) 与 `kilbertert/fleet-kit@v1`（`v1.3.0` / `ADR 0016`），以零拷贝薄壳方式在 `.fleet-kit.json` 声明全仓正交五域代码主权（`L0` / `S1a` / `S1b` / `S2` / `P1` / `V1`）与串行热点，并固化单会话与四波次多智能体协同派单规约。
 
+其中按触及域数选择实现会话的规则由 [ADR-0399](0399-dispatch-independent-deliverables.md) 替代。下文保留当时决策，域归属、串行热点与独立 V1 继续生效。
+
 ## 上下文
 
 2026-11-29 架构收敛战役（`#1843`～`#1867`，`v1.45.0`～`v1.46.2`）期间，人工按「AI-Ops 功能业务」「Dify」「功能发版」三板块并行指派三个长会话推进重构。事后取证表明，该三分法虽适合一次性历史债清创，但因混叠了三个非正交维度（业务流 × 外部供应商 × 交付生命周期）而引发严重并发串扰：

@@ -25,8 +25,8 @@
    - 接到外部任务单时，通过 `tp-build-index` 刷新本地私有缓存中的 `AI-Ops` 能力索引，再用 `tp-req-intake` 生成四分类裁决与 `RequirementPacket`（引用精确 `repo:branch:file:line`）。
 2. **L1 隔离工作树初始化**：
    - 外部任务单使用 `sdlc-workspace-bootstrap --repo ai-products/ai-ops --zt <id> --type <type> --slug <slug>`（或日常 GitHub 变更使用 `dev-worktree start`）拉起独立任务工作树，严禁在规范主检出直接改码。
-3. **静默正交五域分流（ADR-0388）**：
-   - 定位目标文件后静默运行 `fleet-domain-topology --classify --paths "<csv>" --json`；单域需求单会话闭环，跨端或触及 `L0` 契约时按[正交五域派单手册](domain-dispatch-playbook.md)走四波次隔离并行。
+3. **正式派工（ADR-0399）**：
+   - 主控按[派单手册](domain-dispatch-playbook.md)在现有分类命令中提交交付计划；按结果安排作者、前置契约与独立验证，模块单测由实现者负责。
 4. **L3 静态与试点守卫**：
    ```bash
    # 1. 仓内格式、架构与试点测试
