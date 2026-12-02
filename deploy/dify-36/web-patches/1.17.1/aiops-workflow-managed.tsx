@@ -897,7 +897,7 @@ function ShortcutForm({
             onClick={() => {
               setError('')
               setMode(key as Behavior)
-              if (key === 'order' && draft.intent === 'knowledge')
+              if (mode !== 'order' && key === 'order' && draft.intent === 'knowledge')
                 setDraft({ ...draft, intent: 'order_issue' })
               else if (key !== 'order' && draft.intent === 'order_issue')
                 setDraft({ ...draft, intent: 'knowledge' })

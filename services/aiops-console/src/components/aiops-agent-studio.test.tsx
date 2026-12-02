@@ -208,6 +208,11 @@ describe('AgentStudio', () => {
     await click('选择订单')
     expect(screen.getByRole('tablist', { name: '文案语言' }).querySelectorAll('[role="tab"]')).toHaveLength(11)
     expect((screen.getByLabelText('意图') as HTMLSelectElement).value).toBe('order_issue')
+    // Re-clicking active order mode preserves explicit intent selection (e.g. knowledge)
+    fireEvent.change(screen.getByLabelText('意图'), { target: { value: 'knowledge' } })
+    await click('选择订单')
+    expect((screen.getByLabelText('意图') as HTMLSelectElement).value).toBe('knowledge')
+    fireEvent.change(screen.getByLabelText('意图'), { target: { value: 'order_issue' } })
     expect(screen.getByText(/客户端会自动附带所选订单号发送给助手/)).toBeTruthy()
     const orderQuestionInput = screen.getByLabelText('选单后默认提问（可选）') as HTMLTextAreaElement
     expect(orderQuestionInput.placeholder).toContain('无需填写订单号')
