@@ -15,6 +15,13 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.50.1] - 2026-12-02
+
+### Fixed
+- **按环境收口管家工具能力真源并补齐 Day-2 升级工具包全链同步（ADR-0402，#1930）**：
+  - **控制面与远端环境能力真源对齐**：`app-state` 与 Studio 管理接口按目标环境自身的 `operator-manifest.json`（及远端节点最近心跳的 `node_capabilities`）计算每个工具的 `supported_by_environment` 与 `unavailable_reason`，不再将中心全局工具清单无条件投射给尚未升级工具包的存量客户环境；在 `aiops-console` 管家工作台中锁定未就绪工具的勾选框（仍保留点击「查看接口结构」查阅契约）、新增「全选可用」与升级横幅，并在仅编辑 SOP 或修改已就绪工具时绝不误拦截；
+  - **Day-2 升级四端工具包原子同步**：在 `host_release_agent`、`release_worker` 与 `release_governance` 中补齐客户环境升级时的完整工具包同步链——切换客户 Gateway 版本时原子同步客户机 `operator-manifest.json`（并纳入自动/手动回滚保护），同时通过 SHA-256 校验与不可变发布目录同步中心托管的客户环境执行节点 `operator_tools.json` 与对应 `callback.conf` 并在重启失败时自动回滚，根治「客户 Gateway 已升级但工具清单/执行节点停留在首装旧版」导致的发布 `403 (CPMS tool missing from node template)` 问题。
+
 ## [1.50.0] - 2026-12-02
 
 ### Added
