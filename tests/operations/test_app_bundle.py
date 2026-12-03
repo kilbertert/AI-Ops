@@ -78,6 +78,50 @@ def _call(env_dirs: dict[str, Any], subcmd: str, payload: dict[str, Any]) -> dic
     )
 
 
+def test_publish_refuses_capability_removed_after_app_state(tmp_path):
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
+
+    d = _prepare_target_host(tmp_path)
+    store = SelfServiceStore(d["db_path"])
+    ids = dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["con_uuid"], entry="consumer")
+    flags = dict(live_order_status=True, live_billing_record=False)
+    store.register(
+        **ids, workspace_id=d["workspace_id"], agent_name="con", profile_id="", actor="grant", targets=flags
+    )
+    before = _call(d, "app-state", ids)
+    assert json.loads(before["app"]["targets_json"]) == flags
+    store.set_targets(d["con_uuid"], {**flags, "live_order_status": False})
+    content = dict(tenant_id=d["tenant_id"], environment=d["env"])
+    spec = AgentSpec(
+        entry="consumer",
+        system_prompt="SOP",
+        model="test",
+        content_snapshot=content,
+        allowed_tools=default_consumer_tools(**flags),
+        **flags,
+    )
+    result = _call(
+        d,
+        "app-publish",
+        {
+            **ids,
+            "workspace_id": d["workspace_id"],
+            "agent_name": "con",
+            "workflow_id": "wf",
+            "expected_revision": 0,
+            "actor": "test",
+            "snapshot": {
+                "consumer_service": {**flags, "content": content, "knowledge_base_ids": []},
+                "agent_spec": spec.to_dict(),
+            },
+            "targets_json": {**flags, "knowledge_base_ids": []},
+        },
+    )
+    assert result == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+    assert _call(d, "app-state", ids)["route"] is None
+    assert json.loads(store.app(d["con_uuid"])["targets_json"])["live_order_status"] is False
+
+
 def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_path: Path) -> None:
     """5 条子命令全链路：UUID 与 native-* app_id、消费端 0600 密钥、撤回/恢复、知识授权与渠道观测。"""
     d = _prepare_target_host(tmp_path)

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from aiops_diagnostics.common.private_files import validate_private_file, write_private_text
+from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError, publication_settings
 from aiops_diagnostics.consumer.consumer_publication import bootstrap_config
 from aiops_diagnostics.dify import DifyAppBinding, SelfServiceStore
 from aiops_diagnostics.execution import node_publication
@@ -12,6 +13,7 @@ from aiops_diagnostics.execution.node_capabilities import require_compatible
 from aiops_diagnostics.knowledge.delegated_knowledge_client import for_application
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
 from aiops_diagnostics.publication.agent_manifest import admin_context
+from aiops_diagnostics.publication.agent_spec import AgentSpecError, compile_consumer_workflow_to_spec
 from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome, commit_workflow_snapshot
 
 
@@ -39,7 +41,19 @@ def context_for(settings):
     )
 
 
-def frozen_consumer(manager, admin, binding, workspace, workflow, workflow_id, settings):
+def consumer_spec_fields(workflow, settings, owned, allowed_models):
+    """只有通过既有 v6 工作流和知识授权校验的图才可用于 native。"""
+    try:
+        approved = publication_settings(workflow, settings, owned_libraries=owned)
+        if set(approved["knowledge_base_ids"]) != set(settings["knowledge_base_ids"]):
+            return {}
+        spec = compile_consumer_workflow_to_spec(workflow, consumer_settings=approved)
+        return {"agent_spec": spec.to_dict()} if spec.model in allowed_models else {}
+    except (ConsumerFlowError, AgentSpecError):
+        return {}
+
+
+def frozen_consumer(manager, admin, binding, workspace, workflow, workflow_id, settings, owned):
     config = AgentConfig(**bootstrap_config(settings["knowledge_base_ids"], settings)({"workflow": workflow}))
     manager._validate_config(config, enforce_model=True)
     agent = next((a for a in manager.list(admin) if a.name == binding.agent_name), None)
@@ -53,6 +67,7 @@ def frozen_consumer(manager, admin, binding, workspace, workflow, workflow_id, s
         else {"name": agent.name, "description": agent.description, **config.to_dict()}
     )
     snapshot = {
+        **consumer_spec_fields(workflow, settings, owned, manager.allowed_models),
         "kind": "dify-workflow",
         "app_id": binding.app_id,
         "workspace_id": workspace,
@@ -63,7 +78,9 @@ def frozen_consumer(manager, admin, binding, workspace, workflow, workflow_id, s
         "prompt": config.prompt,
         "model": config.model,
     }
-    if all(previous.get(k) == v for k, v in snapshot.items()):
+    if previous.get("agent_spec") == snapshot.get("agent_spec") and all(
+        previous.get(k) == v for k, v in snapshot.items()
+    ):
         return SyncOutcome(
             binding.tenant_id,
             "consumer",
@@ -75,6 +92,7 @@ def frozen_consumer(manager, admin, binding, workspace, workflow, workflow_id, s
             agent_id=agent.agent_id,
             route_scenario="consumer_service",
         )
+    previous = {k: v for k, v in previous.items() if k != "agent_spec"}
     return commit_workflow_snapshot(manager, admin, binding, agent, previous, snapshot, workflow_id, True)
 
 
@@ -115,7 +133,8 @@ def import_versions(context, document):
                 raise ValueError("release requires delegated knowledge")
             from aiops_diagnostics.consumer.knowledge_access import require_owned
 
-            require_owned(app["settings"]["knowledge_base_ids"], remote.list_knowledge_bases())
+            owned = remote.list_knowledge_bases()
+            require_owned(app["settings"]["knowledge_base_ids"], owned)
             outcome = frozen_consumer(
                 context.agent_manager,
                 admin,
@@ -124,6 +143,7 @@ def import_versions(context, document):
                 app["workflow"],
                 app["workflow_id"],
                 app["settings"],
+                owned,
             )
         result[entry] = {
             "agent_id": outcome.agent_id,

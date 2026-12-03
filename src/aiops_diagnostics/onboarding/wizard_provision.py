@@ -39,6 +39,8 @@ from aiops_diagnostics.dify import (
     ConsoleApiError,
     ConsoleApiSettings,
     DifyConsoleAdmin,
+    DifyDslClient,
+    DifyDslSource,
     DifyInnerApi,
     DifyWorkspaces,
     InnerApiSettings,
@@ -46,6 +48,7 @@ from aiops_diagnostics.dify import (
     ensure_knowledge_connection,
     ensure_service_key,
     ensure_workspace,
+    workflow_content,
 )
 from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.knowledge import knowledge_delegation
@@ -67,6 +70,7 @@ from aiops_diagnostics.onboarding import (
     wizard_runtime,
     wizard_target_seed,
 )
+from aiops_diagnostics.onboarding.release import consumer_spec_fields
 from aiops_diagnostics.onboarding.wizard_target_seed import (
     WizardProvisionError,
     _build_environment_registry_doc,
@@ -577,8 +581,11 @@ def prepare_control_plane_bundle(
     con_app_detail = console._call(workspace_id, f"/console/api/apps/{con_app_id}")
     con_workflow_id = str((con_app_detail.get("workflow") or {}).get("id") or "")
     if not con_workflow_id:
-        draft_wf = console._call(workspace_id, f"/console/api/apps/{con_app_id}/workflows/draft")
-        con_workflow_id = str((draft_wf or {}).get("id") or "")
+        raise WizardProvisionError("ENVIRONMENT_CONSUMER_PUBLISHED_WORKFLOW_MISSING")
+    source = DifyDslSource(
+        settings.dify_console_base_url, con_app_id, settings.dify_console_api_key, workspace_id
+    )
+    frozen_workflow = workflow_content(DifyDslClient(source).export_dsl(workflow_id=con_workflow_id))
 
     # 3. Dify Service API Keys 落盘（控制面密钥目录 + 本次打包 staging 目录）
     staging_keys = wdir / "dify-keys"
@@ -712,6 +719,18 @@ def prepare_control_plane_bundle(
         "registrations": registrations_doc,
         "consumer_target": consumer_target_entry,
     }
+
+    allowed_models = getattr(getattr(context, "agent_manager", None), "allowed_models", ())
+    if node_model["model_key"] in allowed_models:
+        seed_doc["native_operator_model"] = node_model["model_key"]
+    fields = consumer_spec_fields(
+        frozen_workflow,
+        wizard_target_seed.consumer_seed_settings(seed_doc),
+        [{"knowledge_base_id": consumer_kb_id, "audience": "customer"}],
+        allowed_models,
+    )
+    if fields:
+        seed_doc["consumer_agent_spec"] = fields["agent_spec"]
 
     runtime_tar = wdir / "runtime-bundle.tar"
     files_to_pack: dict[str, bytes] = {

@@ -22,6 +22,7 @@ from aiops_diagnostics.dify import (
     DifyWorkspaces,
     SelfServiceStore,
 )
+from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.execution.chat_route_bindings import ENGINE_DIFY, ENGINE_NODE, ChatRouteBindingStore
 from aiops_diagnostics.gateway import gateway_schema
 from aiops_diagnostics.onboarding import (
@@ -32,6 +33,7 @@ from aiops_diagnostics.onboarding import (
 )
 from aiops_diagnostics.operator import operator_agent
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
+from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
 
 
 class WizardProvisionError(RuntimeError):
@@ -211,6 +213,24 @@ def _upsert_control_registry(
     )
 
 
+def consumer_seed_settings(seed_doc):
+    flags = seed_doc.get("consumer_flags") or {}
+    return {
+        "callback_version": 6,
+        "photo_enabled": bool(flags.get("photo_enabled", False)),
+        "content": {
+            "schema": consumer_documents.SCHEMA,
+            "tenant_id": str(seed_doc["tenant_id"]),
+            "environment": str(seed_doc["environment"]),
+            "state": "published",
+            "mode": "documents",
+        },
+        "knowledge_base_ids": [str(seed_doc["consumer_kb_id"])],
+        "live_order_status": bool(flags.get("live_order_status", True)),
+        "live_billing_record": bool(flags.get("live_billing_record", True)),
+    }
+
+
 def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dict[str, Any]:
     """在目标客户机使用安装好的当前版 schema 初始化并写入双端正式路由绑定。"""
     db = Path(db_path).expanduser().resolve()
@@ -227,6 +247,24 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
     con_flags = dict(seed_doc.get("consumer_flags") or {})
     agent_runs_path = str(seed_doc["agent_runs_path"])
     key_dir = str(seed_doc["key_dir"])
+
+    settings = consumer_seed_settings(seed_doc)
+    consumer_snapshot = {"app_id": con_app_id, "workflow_id": con_workflow_id, "consumer_service": settings}
+    if "consumer_agent_spec" in seed_doc:
+        spec = AgentSpec.from_dict(seed_doc["consumer_agent_spec"])
+        if (
+            spec.entry != "consumer"
+            or spec.knowledge_base_ids != (consumer_kb_id,)
+            or spec.content_snapshot != settings["content"]
+            or (spec.live_order_status and not settings["live_order_status"])
+            or (spec.live_billing_record and not settings["live_billing_record"])
+            or spec.allowed_tools
+            != default_consumer_tools(
+                live_order_status=spec.live_order_status, live_billing_record=spec.live_billing_record
+            )
+        ):
+            raise WizardProvisionError("ENVIRONMENT_CONSUMER_SPEC_MISMATCH")
+        consumer_snapshot["agent_spec"] = spec.to_dict()
 
     _ensure_workspace_record(db, tenant_id, env, workspace_id, "wizard-worker")
     KnowledgeGrants(db).grant(tenant_id, env, consumer_kb_id, "wizard-worker")
@@ -260,7 +298,9 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
     op_snapshot = {
         "app_id": op_app_id,
         "workflow_id": "",
-        "node_manifest": str(seed_doc["operator_manifest_text"]),
+        **node_publication.operator_snapshot(
+            str(seed_doc["operator_manifest_text"]), (seed_doc.get("native_operator_model"),)
+        ),
     }
     op_existing = bindings.get(env, tenant_id, "operator", "operator_order_diagnosis")
     if op_existing is None:
@@ -331,25 +371,6 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
             )
 
     # 2. C 端（Dify Chatflow 执行引擎）
-    expected_content = {
-        "schema": consumer_documents.SCHEMA,
-        "tenant_id": tenant_id,
-        "environment": env,
-        "state": "published",
-        "mode": "documents",
-    }
-    consumer_snapshot = {
-        "app_id": con_app_id,
-        "workflow_id": con_workflow_id,
-        "consumer_service": {
-            "callback_version": 6,
-            "photo_enabled": bool(con_flags.get("photo_enabled", False)),
-            "content": expected_content,
-            "knowledge_base_ids": [consumer_kb_id],
-            "live_order_status": bool(con_flags.get("live_order_status", True)),
-            "live_billing_record": bool(con_flags.get("live_billing_record", True)),
-        },
-    }
     con_existing = bindings.get(env, tenant_id, "consumer", "consumer_service")
     if con_existing is None:
         con_agt = agent_store.create(
@@ -395,7 +416,7 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
             if isinstance(existing_snap, dict)
             else None
         )
-        if existing_content != expected_content:
+        if existing_content != settings["content"]:
             con_agt = agent_store.get(con_existing.agent_id, tenant_id)
             if con_agt.status == "published":
                 con_agt = agent_store.fork_draft(con_agt.agent_id, tenant_id, con_agt.revision)
