@@ -239,12 +239,22 @@ def test_sse_stream_replay_resume_replace_cancel_and_isolation(tmp_path: Path) -
 
         # Cancel emits run_cancelled and closes SSE stream
         qa2 = store.create_assistant_question(scope_a, "运行中的提问", tenant_id="T-A")
+        events.append(qa2["qa_id"], "run_started", {"qa_id": qa2["qa_id"]})
+        draft = events.append(qa2["qa_id"], "message_delta", {"delta": "未复核的草稿"})
         cancel = client.post(f"/v1/assistant/questions/{qa2['qa_id']}/cancel", headers=_OP_A)
         assert cancel.status_code == 200
         assert cancel.json()["stream_url"] == f"/v1/assistant/questions/{qa2['qa_id']}/events"
         cancelled_stream = client.get(f"/v1/assistant/questions/{qa2['qa_id']}/events", headers=_OP_A)
         cancelled_frames = _parse_sse(cancelled_stream.text)
-        assert cancelled_frames[-1]["event"] == "run_cancelled"
+        assert [frame["event"] for frame in cancelled_frames] == ["run_started", "run_cancelled"]
+        assert "未复核的草稿" not in cancelled_stream.text
+        resumed = client.get(
+            f"/v1/assistant/questions/{qa2['qa_id']}/events",
+            headers={**_OP_A, "Last-Event-ID": str(draft["seq"])},
+        )
+        assert [(f["id"], f["event"]) for f in _parse_sse(resumed.text)] == [
+            (draft["seq"] + 1, "run_cancelled")
+        ]
 
         # Internal stream-chunks callback rejects unauthenticated requests
         unauth = client.post(
@@ -397,3 +407,24 @@ def test_sse_live_order_reauthorization_and_nonblocking_event_loop(tmp_path: Pat
 
         health_elapsed = asyncio.run(_verify_concurrent())
         assert health_elapsed < 0.25, f"event loop blocked during CPMS check ({health_elapsed:.3f}s)"
+
+
+def test_sse_failed_final_wait_does_not_release_late_unverified_preview(tmp_path, monkeypatch):
+    client, store = _client(tmp_path)
+    scope = _MultiUserCaller().resolve("user-a", required_scope="aiops:diagnoses:write").scope_fingerprint
+    with client:
+        qa = store.create_assistant_question(scope, "草稿回读", tenant_id="T-A")
+        qid = qa["qa_id"]
+        events = client.app.state.gateway.qa_events
+        events.append(qid, "run_started", {"qa_id": qid})
+        store.update_assistant_question(qid, status="failed", error_code="QA_FAILED")
+
+        async def during_final_wait(qa_id, *, timeout):
+            assert qa_id == qid
+            events.append(qid, "message_delta", {"delta": "不得交付的迟到正文"})
+            return True
+
+        monkeypatch.setattr(events, "wait_for_update", during_final_wait)
+        response = client.get(f"/v1/assistant/questions/{qid}/events", headers=_OP_A)
+        assert response.status_code == 200 and "不得交付的迟到正文" not in response.text
+        assert [f["event"] for f in _parse_sse(response.text)] == ["run_started", "run_failed"]
