@@ -402,9 +402,7 @@ def test_cancel_native_trial_waits_for_timeout_handoff_before_returning(tmp_path
         def __init__(self) -> None:
             self.on_timeout = None
 
-        def submit(
-            self, *, tenant_id, job_id, fn, on_queue_timeout=None, on_cancelled_before_start=None
-        ):
+        def submit(self, *, tenant_id, job_id, fn, on_queue_timeout=None, on_cancelled_before_start=None):
             self.on_timeout = on_queue_timeout
             return DispatchHandle(job_id, tenant_id, "queued", 1)
 

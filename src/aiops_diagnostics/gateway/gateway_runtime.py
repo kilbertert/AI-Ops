@@ -1030,9 +1030,7 @@ class GatewayRuntime:
                 self._qa_registrations.pop(qa_id, None)
                 if preissued_run is not None and self.agent_run_store is not None:
                     with self.agent_run_store._connection(write=True) as connection:
-                        connection.execute(
-                            "DELETE FROM agent_runs WHERE run_id = ?", (preissued_run.run_id,)
-                        )
+                        connection.execute("DELETE FROM agent_runs WHERE run_id = ?", (preissued_run.run_id,))
                 with self.store._connection(write=True) as connection:
                     connection.execute(
                         "DELETE FROM assistant_questions WHERE qa_id = ? AND status = 'queued'", (qa_id,)
