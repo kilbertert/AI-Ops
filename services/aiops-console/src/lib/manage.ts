@@ -190,6 +190,12 @@ type ErrorBody = {
   detail?: unknown
 }
 
+export class ManagementHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
+
 export function failureText(body: unknown, fallback = '管理操作未完成，请稍后重试'): string {
   const data = (body ?? {}) as ErrorBody
   const code = String(data.error?.code ?? data.error_code ?? '')
@@ -317,7 +323,7 @@ export async function manage(action: string, payload: Record<string, unknown> = 
   }
   const body = await response.json().catch(() => null)
   if (!response.ok) {
-    throw new Error(failureText(body, `管理操作未完成（${response.status}），请稍后重试`))
+    throw new ManagementHttpError(response.status, failureText(body, `管理操作未完成（${response.status}），请稍后重试`))
   }
   if (body === null || typeof body !== 'object') throw new Error('管理服务返回了无法解析的响应')
   return body

@@ -1661,6 +1661,71 @@ describe('AI-Ops Standalone Console', () => {
     expect(screen.queryByText('租户乙')).toBeNull()
   })
 
+  it.each(['overview', 'list', 'both'])('hides the old directory during reauthorization after a tenant refresh 403 (%s)', async (denied) => {
+    let refreshed = false
+    let reads = 0
+    let finish: ((response: Response) => void) | undefined
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'))
+      if (body.action === 'environment-drafts') {
+        reads++
+        if (reads === 1) return Response.json(disabled95Catalogue)
+        return new Promise<Response>((resolve) => { finish = resolve })
+      }
+      if (body.action === 'environment-overview') {
+        return denied !== 'list' ? Response.json({ reason: '权限已变更' }, { status: 403 })
+          : Response.json(disabled95Catalogue.overview)
+      }
+      if (body.action === 'environment-task') {
+        if (body.consumer_sources) return Response.json({ sources: [] })
+        return refreshed && denied !== 'overview' ? Response.json({ reason: '拒绝读取' }, { status: 403 })
+          : Response.json({ tasks: [] })
+      }
+      return Response.json({ apps: [], platform_account: true })
+    }))
+    render(<App />)
+    await screen.findByRole('button', { name: '一键开通：租户甲（1001）' })
+    refreshed = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(reads).toBe(2))
+    expect(screen.queryByText('租户甲')).toBeNull()
+    expect(screen.queryByRole('tab', { name: '连接配置' })).toBeNull()
+    finish!(Response.json({ reason: '目录授权已撤回' }, { status: 403 }))
+    await screen.findByText('目录授权已撤回')
+    expect(screen.queryByText('租户乙')).toBeNull()
+    expect(reads).toBe(2)
+  })
+
+  it('keeps unsaved input when tenant refresh cannot reach the service', async () => {
+    let failed = false
+    let directoryReads = 0
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'))
+      if (body.action === 'environment-drafts') {
+        directoryReads++
+        return Response.json(disabled95Catalogue)
+      }
+      if (body.action === 'environment-overview') throw new TypeError('offline')
+      if (body.action === 'environment-task') {
+        if (body.consumer_sources) return Response.json({ sources: [] })
+        return failed ? Response.json({ reason: '暂时不能读取任务' }, { status: 503 }) : Response.json({ tasks: [] })
+      }
+      return Response.json({ apps: [], platform_account: true })
+    }))
+    render(<App />)
+    await screen.findByRole('button', { name: '一键开通：租户甲（1001）' })
+    fireEvent.click(screen.getByRole('tab', { name: '连接配置' }))
+    fireEvent.change(screen.getByLabelText('环境名称'), { target: { value: '尚未保存的名称' } })
+    fireEvent.click(screen.getByRole('tab', { name: '开通与租户' }))
+    failed = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await screen.findByText('暂时不能读取任务')
+    expect(screen.queryByRole('button', { name: /一键开通|启用服务|验证业务/ })).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: '连接配置' }))
+    expect((screen.getByLabelText('环境名称') as HTMLInputElement).value).toBe('尚未保存的名称')
+    expect(directoryReads).toBe(1)
+  })
+
   it.each(['activated', 'restored'])('rereads authoritative admission when a publication reaches %s', async (phase) => {
     const activating = phase === 'activated'
     const overview = structuredClone(disabled95Catalogue.overview)
@@ -1695,10 +1760,13 @@ describe('AI-Ops Standalone Console', () => {
       render(<App />)
       const a = within(await screen.findByRole('listitem', { name: '租户：租户甲（1001）' }))
       await a.findByRole('button', { name: '停止并恢复' })
-      const poll = intervals.mock.calls.find(([, delay]) => delay === 5000)?.[0]
-      expect(typeof poll).toBe('function')
+      const poll = await waitFor(() => {
+        const timer = intervals.mock.calls.find(([, delay]) => delay === 5000)?.[0]
+        expect(typeof timer).toBe('function')
+        return timer as () => void
+      })
       terminal = true
-      ;(poll as () => void)()
+      poll()
       await waitFor(() => expect(reads).toBe(1))
       await a.findByText('待核对')
       setAdmission(activating)

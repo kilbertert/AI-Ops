@@ -11,7 +11,7 @@ import {
 import { Button } from './ui/button'
 import { StatusDot } from './ui/status-dot'
 import { useEffect, useRef, useState } from 'react'
-import { manage, messages } from '../lib/manage'
+import { manage, ManagementHttpError, messages } from '../lib/manage'
 import EnvironmentConfigTab from './aiops-environments-config-tab'
 import EnvironmentOnboardTab from './aiops-environments-onboard-tab'
 import EnvironmentOpsTab from './aiops-environments-ops-tab'
@@ -76,6 +76,7 @@ export default function EnvironmentManagement({
   const [tasksLoaded, setTasksLoaded] = useState(false)
   const [errorTenant, setErrorTenant] = useState('')
   const taskListVersion = useRef(0)
+  const accessRecheck = useRef('')
   const publicationStates = useRef(new Map<string, string>())
   const [expiredPlanIds, setExpiredPlanIds] = useState<string[]>([])
   const [showWizard, setShowWizard] = useState(false)
@@ -154,6 +155,46 @@ export default function EnvironmentManagement({
     else action()
   }
 
+  function clearDirectory() {
+    taskViewRef.current += 1
+    setSelected('')
+    setPlan(null)
+    setTasks([])
+    setTaskError('')
+    setConsumerSources([])
+    setConsumerSource('')
+    setExpandedTenants({})
+    setTasksLoaded(false)
+    setErrorTenant('')
+    setExpiredPlanIds([])
+    setData(null)
+    setOverview(null)
+    setOverviewError('')
+    setDraft(null)
+    setOriginal('')
+    setNotice('')
+    setCaseRef('')
+    setOnboardCaseRef('')
+    setPending(null)
+    setShowWizard(false)
+    setTaskListError('')
+    setOverviewBusy(false)
+    setActiveTab('onboard')
+  }
+
+  function recheckDeniedDirectory(message: string) {
+    clearDirectory()
+    overviewViewRef.current += 1
+    // 目录重读后同一环境仍拒绝任务列表时，等人工刷新，不循环重试。
+    if (accessRecheck.current === selected) {
+      setBusy(false)
+      setError(message)
+    } else {
+      accessRecheck.current = selected
+      void load(selected)
+    }
+  }
+
   async function load(preferred: string) {
     taskViewRef.current += 1
     setBusy(true)
@@ -175,23 +216,7 @@ export default function EnvironmentManagement({
       if (!next && catalogue.can_create) setActiveTab('config')
     } catch (e) {
       if (view !== overviewViewRef.current) return
-      taskViewRef.current += 1
-      setSelected('')
-      setPlan(null)
-      setTasks([])
-      setTaskError('')
-      setConsumerSources([])
-      setConsumerSource('')
-      setExpandedTenants({})
-      setTasksLoaded(false)
-      setErrorTenant('')
-      setExpiredPlanIds([])
-      setData(null)
-      setOverview(null)
-      setOverviewError('')
-      setDraft(null)
-      setOriginal('')
-      setNotice('')
+      clearDirectory()
       setError(e instanceof Error ? e.message : '读取环境目录失败')
     } finally {
       if (view === overviewViewRef.current) setBusy(false)
@@ -208,6 +233,10 @@ export default function EnvironmentManagement({
       setOverview(result)
     } catch (e) {
       if (view !== overviewViewRef.current) return
+      if (e instanceof ManagementHttpError && e.status === 403) {
+        recheckDeniedDirectory(e.message)
+        return
+      }
       setOverview(null)
       setOverviewError(e instanceof Error ? e.message : '读取运行总览失败')
     } finally {
@@ -251,6 +280,7 @@ export default function EnvironmentManagement({
 
   async function save() {
     if (!data || !draft || busy) return
+    const view = taskViewRef.current
     setBusy(true)
     setError('')
     setNotice('')
@@ -260,6 +290,7 @@ export default function EnvironmentManagement({
         registry_revision: data.registry_revision,
         draft,
       })
+      if (view !== taskViewRef.current) return
       // 使用保存回执更新版本；回读失败不能使下一次提交继续带旧版本。
       const row: SavedDraft = {
         environment: draft.id,
@@ -278,14 +309,16 @@ export default function EnvironmentManagement({
       setTaskGeneration((value) => value + 1)
       if (overview !== null) void refreshOverview()
     } catch (e) {
+      if (view !== taskViewRef.current) return
       setError(e instanceof Error ? e.message : '保存未完成，请刷新核对')
     } finally {
-      setBusy(false)
+      if (view === taskViewRef.current) setBusy(false)
     }
   }
 
   async function preflight(readback = false) {
     if (!data || !saved || busy || dirty) return
+    const view = taskViewRef.current
     setBusy(true)
     setError('')
     setNotice('')
@@ -300,16 +333,18 @@ export default function EnvironmentManagement({
               registry_revision: data.registry_revision,
             },
       )
+      if (view !== taskViewRef.current) return
       setPlan(result)
       if (result.state === 'expired') {
         setExpiredPlanIds((prev) => (prev.includes(result.id) ? prev : [...prev, result.id]))
       }
       if (!readback && activeTab === 'config') setActiveTab('onboard')
     } catch (e) {
+      if (view !== taskViewRef.current) return
       setPlan(null)
       setError(e instanceof Error ? e.message : '计划核对未完成')
     } finally {
-      setBusy(false)
+      if (view === taskViewRef.current) setBusy(false)
     }
   }
 
@@ -343,6 +378,7 @@ export default function EnvironmentManagement({
       if (view !== taskViewRef.current) return
       if (list && sequence !== taskListVersion.current) return
       if ('tasks' in result) {
+        accessRecheck.current = ''
         observePublications(result.tasks)
         setTasks(result.tasks)
         setTasksLoaded(true)
@@ -376,7 +412,9 @@ export default function EnvironmentManagement({
       if (view !== taskViewRef.current) return
       if (list && sequence !== taskListVersion.current) return
       const message = e instanceof Error ? e.message : '任务读取未完成，请刷新核对'
-      if (list) {
+      if (list && e instanceof ManagementHttpError && e.status === 403) {
+        recheckDeniedDirectory(message)
+      } else if (list) {
         setTasks([])
         setTasksLoaded(false)
         setTaskListError(message)
