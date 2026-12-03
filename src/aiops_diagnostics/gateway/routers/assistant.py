@@ -352,7 +352,13 @@ def _try_consumer_chatflow_route(
             },
         )
     except chat_execution.ChatRunUnavailable as exc:
-        raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
+        raise StandardAPIError(
+            exc.http_status,
+            exc.code,
+            str(exc),
+            retryable=exc.retryable,
+            retry_after_seconds=getattr(exc, "retry_after_seconds", None),
+        ) from exc
     except (ValueError, OSError, sqlite3.Error, SourceError, ScopeError) as exc:
         raise api._runtime_unavailable("CHATFLOW_UNAVAILABLE", "chatflow unavailable", exc) from exc
 

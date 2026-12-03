@@ -11,9 +11,11 @@ class StandardAPIError(RuntimeError):
         message: str,
         *,
         retryable: bool = False,
+        retry_after_seconds: int | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds

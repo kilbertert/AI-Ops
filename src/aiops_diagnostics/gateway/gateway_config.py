@@ -81,6 +81,21 @@ SETTING_SOURCES: dict[str, SettingSource] = {
     "bind_host": SettingSource("AIOPS_GATEWAY_BIND", file=False, default="127.0.0.1"),
     "port": SettingSource("AIOPS_GATEWAY_PORT", file=False, kind="int", default=8787),
     "max_workers": SettingSource("AIOPS_GATEWAY_MAX_WORKERS", file=False, kind="int", default=2),
+    "native_max_workers": SettingSource(
+        "AIOPS_GATEWAY_NATIVE_MAX_WORKERS", file=False, kind="int", default=8
+    ),
+    "native_tenant_max_concurrent": SettingSource(
+        "AIOPS_GATEWAY_NATIVE_TENANT_MAX_CONCURRENT", file=False, kind="int", default=4
+    ),
+    "native_tenant_max_queued": SettingSource(
+        "AIOPS_GATEWAY_NATIVE_TENANT_MAX_QUEUED", file=False, kind="int", default=8
+    ),
+    "native_max_queue_total": SettingSource(
+        "AIOPS_GATEWAY_NATIVE_MAX_QUEUE_TOTAL", file=False, kind="int", default=32
+    ),
+    "native_queue_timeout_seconds": SettingSource(
+        "AIOPS_GATEWAY_NATIVE_QUEUE_TIMEOUT_SECONDS", file=False, kind="float", default=30.0
+    ),
     "introspection_url": SettingSource("AIOPS_GATEWAY_INTROSPECTION_URL", file=False),
     "introspection_client_id": SettingSource("AIOPS_GATEWAY_INTROSPECTION_CLIENT_ID", file=False),
     "introspection_client_secret": SettingSource("AIOPS_GATEWAY_INTROSPECTION_CLIENT_SECRET", file=False),
@@ -477,6 +492,11 @@ class GatewayServerSettings:
     #: - ``customer-edge``：客户边缘最小只读接入网关，要求显式 ``environment``，并在启动期
     #:   fail-closed 断言零中心 Dify/RAGFlow 管理凭据、零多环境目录及零外联模型推理 API Key。
     role: str = GATEWAY_ROLE_COMPAT
+    native_max_workers: int = 8
+    native_tenant_max_concurrent: int = 4
+    native_tenant_max_queued: int = 8
+    native_max_queue_total: int = 32
+    native_queue_timeout_seconds: float = 30.0
 
     @classmethod
     def from_env(cls) -> GatewayServerSettings:
