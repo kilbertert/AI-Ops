@@ -12,6 +12,7 @@ from operations.test_operator_cpms import operator  # noqa: F401
 from aiops_diagnostics.common.private_files import write_private_text
 from aiops_diagnostics.consumer.agent_contract import agent_publication_settings as publication_settings
 from aiops_diagnostics.consumer.consumer_publication import frozen_settings
+from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.onboarding import release
@@ -119,6 +120,7 @@ def prepared(dual, tmp_path, monkeypatch):  # noqa: F811
             list_knowledge_bases=lambda: [{"knowledge_base_id": "kb-own", "audience": "customer"}]
         ),
     )
+    KnowledgeGrants(ctx.settings.database_file).grant("TENANT-B", "env-a", "kb-own", "operator")
     return ctx, doc
 
 
@@ -128,6 +130,16 @@ def test_frozen_import_route_cas_and_restore_preserve_existing_tenant(prepared):
     before = [r for r in routes.all() if r.tenant_id == "TENANT-A"]
     first = release.operation(ctx, doc, "prepare")
     assert set(first["versions"]) == {"operator", "consumer"}
+    version = first["versions"]["consumer"]
+    snapshot = ctx.agent_manager.store.version(
+        version["agent_id"], doc["tenant_id"], version["version_no"]
+    ).snapshot
+    assert snapshot["agent_spec"]["entry"] == "consumer"
+    assert (
+        snapshot["agent_spec"]["knowledge_base_ids"]
+        == doc["apps"]["consumer"]["settings"]["knowledge_base_ids"]
+    )
+    assert snapshot["agent_spec"]["model"] == snapshot["model"]
     assert release.operation(ctx, doc, "prepare")["versions"] == first["versions"]
     assert routes.get("env-a", "TENANT-B", "consumer", "consumer_service") is None
     published = release.operation(ctx, doc, "publish")
@@ -137,6 +149,123 @@ def test_frozen_import_route_cas_and_restore_preserve_existing_tenant(prepared):
     assert restored["phase"] == "restored" and restored["restored_routes"] == {"operator": 2, "consumer": 2}
     assert [r for r in routes.all() if r.tenant_id == "TENANT-A"] == before
     assert not routes.get("env-a", "TENANT-B", "consumer", "consumer_service").active
+
+
+@pytest.mark.parametrize("tighten", ["status", "app-library", "revoked"])
+def test_import_rechecks_target_after_remote_knowledge_read(prepared, monkeypatch, tighten):
+    ctx, doc = prepared
+    app = doc["apps"]["consumer"]["app_id"]
+    db = ctx.settings.database_file
+    store = SelfServiceStore(db)
+
+    def list_owned():
+        if tighten == "revoked":
+            KnowledgeGrants(db).revoke("TENANT-B", "env-a", "kb-own")
+        else:
+            limits = json.loads(store.app(app)["targets_json"])
+            if tighten == "status":
+                limits["live_order_status"] = False
+            else:
+                limits["knowledge_base_ids"] = []
+            store.set_targets(app, limits)
+        return [{"knowledge_base_id": "kb-own", "audience": "customer"}]
+
+    monkeypatch.setattr(
+        release, "for_application", lambda *a: SimpleNamespace(list_knowledge_bases=list_owned)
+    )
+    with pytest.raises(ValueError, match="no longer"):
+        release.operation(ctx, doc, "prepare")
+    with store.connection(write=False) as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM agent_versions WHERE json_extract(snapshot_json,'$.app_id')=?", (app,)
+        ).fetchone()
+
+
+def test_import_keeps_legacy_operator_description_without_inheriting_native_spec(prepared):
+    ctx, doc = prepared
+
+    def snapshot():
+        version = release.import_versions(ctx, doc)["operator"]
+        return ctx.agent_manager.store.version(
+            version["agent_id"], doc["tenant_id"], version["version_no"]
+        ).snapshot
+
+    first = snapshot()
+    assert first["agent_spec"]["entry"] == "operator"
+    changed = json.loads(first["node_manifest"])
+    changed["tools"][0]["description"] = "此前发布的节点说明"
+    doc["apps"]["operator"]["manifest"] = json.dumps(changed)
+    current = snapshot()
+    assert current["node_manifest"] == doc["apps"]["operator"]["manifest"] and "agent_spec" not in current
+
+
+def test_import_refuses_truthy_non_boolean_capability(prepared):
+    ctx, doc = prepared
+    doc["apps"]["consumer"]["settings"]["live_order_status"] = "false"
+    with pytest.raises(ValueError, match="invalid consumer capability"):
+        release.import_versions(ctx, doc)
+
+
+def test_import_rejects_operator_tool_removed_from_target_template(prepared):
+    from aiops_diagnostics.execution import node_publication
+
+    ctx, doc = prepared
+    app = doc["apps"]["operator"]
+    row = SelfServiceStore(ctx.settings.database_file).app(app["app_id"])
+    target = node_publication.managed_target(ctx.settings, row["profile_id"], app["app_id"], doc["tenant_id"])
+    data = json.loads(Path(target.manifest_file).read_text())
+    assert set(t["name"] for t in json.loads(app["manifest"])["tools"])
+    data["tools"] = []
+    write_private_text(Path(target.manifest_file), json.dumps(data))
+    with pytest.raises(ValueError, match="tools exceed"):
+        release.import_versions(ctx, doc)
+
+
+def test_delegation_only_import_remains_legacy(prepared):
+    ctx, doc = prepared
+    # 此模拟旧目标从未有本地授权行，原远端委派仍有效。
+    with SelfServiceStore(ctx.settings.database_file).connection(write=True) as conn:
+        conn.execute(
+            "DELETE FROM consumer_knowledge_grants WHERE environment=? AND tenant_id=? "
+            "AND knowledge_base_id=?",
+            ("env-a", "TENANT-B", "kb-own"),
+        )
+    version = release.operation(ctx, doc, "prepare")["versions"]["consumer"]
+    snapshot = ctx.agent_manager.store.version(
+        version["agent_id"], "TENANT-B", version["version_no"]
+    ).snapshot
+    assert version["binding"]["engine"] == "dify" and "agent_spec" not in snapshot
+
+
+def test_import_never_reuses_native_spec_from_an_older_snapshot(prepared):
+    from aiops_diagnostics.execution import execution_manifest
+
+    ctx, doc = prepared
+    first = release.import_versions(ctx, doc)
+
+    def snapshot(versions, entry):
+        v = versions[entry]
+        return ctx.agent_manager.store.version(v["agent_id"], doc["tenant_id"], v["version_no"]).snapshot
+
+    operator_spec = snapshot(first, "operator")["agent_spec"]
+    assert operator_spec["entry"] == "operator"
+    assert operator_spec["allowed_tools"] == [
+        t["name"] for t in json.loads(doc["apps"]["operator"]["manifest"])["tools"]
+    ]
+    # 下一版仍可在旧引擎执行，但旧规范不能冒充新版本的 native 能力。
+    op = json.loads(doc["apps"]["operator"]["manifest"])
+    op.update(
+        schema=execution_manifest.OPERATOR_SCHEMA, history_policy=execution_manifest.FIXED_HISTORY_POLICY
+    )
+    doc["apps"]["operator"]["manifest"] = json.dumps(op)
+    answer = doc["apps"]["consumer"]["workflow"]["graph"]["nodes"][1]["data"]
+    answer["retry_config"] = {"retry_enabled": True}
+    second = release.import_versions(ctx, doc)
+    for entry in ("operator", "consumer"):
+        assert second[entry]["version_no"] > first[entry]["version_no"]
+        assert "agent_spec" not in snapshot(second, entry)
+        assert "agent_spec" in snapshot(first, entry)
+    assert release.import_versions(ctx, doc) == second
 
 
 def test_route_concurrent_change_is_not_overwritten(prepared):

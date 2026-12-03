@@ -304,6 +304,26 @@ def _wait_for_drain(
         time.sleep(min(interval, remaining))
 
 
+def _existing_seed_state(env):
+    """冷装只写空的项目运行根；仅暂存目录或拉取镜像用的 docker-config 不算运行状态。"""
+    opt, etc, var = _opt_root(env), _etc_root(env), _var_root(env)
+    return any(
+        p.exists() or p.is_symlink()
+        for p in (
+            opt / "installed.json",
+            opt / "container.env",
+            _systemd_unit(env),
+            etc / "production.env",
+            etc / "runtime",
+            etc / "registry",
+            etc / "nginx-user-ingress-auth.conf",
+            var / "gateway",
+            var / "gateway.db",
+            var / "keys",
+        )
+    )
+
+
 def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
     """只读探测客户机容器运行态、/health、Nginx 入口文件与可回滚版本。"""
     env = str(payload["env"])
@@ -347,6 +367,7 @@ def cmd_probe(payload: dict[str, Any]) -> dict[str, Any]:
         "port": port,
         "runtime_mode": runtime_mode,
         "docker_available": docker_ok,
+        "existing_seed_state": _existing_seed_state(env),
         "current_image_ref": cur_img_ref,
         "current_image_digest": cur_digest,
         "current_release_name": cur_digest[:19] if cur_digest else "",
@@ -746,6 +767,17 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     tag = str(payload.get("tag") or "")
     stage = Path(str(payload["stage_dir"]))
 
+    seed_contract = payload.get("native_seed_contract")
+    if _existing_seed_state(env):
+        raise RuntimeError("ENVIRONMENT_EXISTING_RUNTIME_REQUIRES_MANAGED_UPGRADE")
+    version_check = "import aiops_diagnostics; print(aiops_diagnostics.__version__)"
+    if seed_contract == 1:
+        version_check = (
+            "from aiops_diagnostics.onboarding.wizard_target_seed import NATIVE_SEED_CONTRACT; "
+            "import sys; NATIVE_SEED_CONTRACT == 1 or "
+            "sys.exit('ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED'); "
+        ) + version_check
+
     svc_user = f"aiops-access-{env}"
     if subprocess.run(["id", "-u", svc_user], capture_output=True).returncode != 0:
         subprocess.run(
@@ -777,7 +809,7 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
             "/opt/aiops/venv/bin/python",
             image_ref,
             "-c",
-            "import aiops_diagnostics; print(aiops_diagnostics.__version__)",
+            version_check,
         ],
         env=d_env,
         text=True,

@@ -435,7 +435,9 @@ class AgentManager:
         self.knowledge_resolver = knowledge_resolver or UnavailableKnowledgeBindingResolver()
         self.allowed_models = frozenset(item.strip() for item in allowed_models if item and item.strip())
 
-    def create(self, context: Any, *, name: str, description: str, config: AgentConfig) -> Agent:
+    def create(
+        self, context: Any, *, name: str, description: str, config: AgentConfig, connection=None
+    ) -> Agent:
         self._require(context, EDIT_ROLES)
         self._validate_config(config, enforce_model=False)
         return self.store.create(
@@ -444,15 +446,16 @@ class AgentManager:
             _description(description),
             config,
             _actor(context),
+            connection=connection,
         )
 
     def get(self, context: Any, agent_id: str) -> Agent:
         self._require(context, VIEW_ROLES)
         return self.store.get(_id(agent_id), context.effective_tenant_id)
 
-    def list(self, context: Any) -> list[Agent]:
+    def list(self, context: Any, *, connection=None) -> list[Agent]:
         self._require(context, VIEW_ROLES)
-        return self.store.list(context.effective_tenant_id)
+        return self.store.list(context.effective_tenant_id, connection=connection)
 
     def update(
         self,
@@ -493,9 +496,11 @@ class AgentManager:
             agent.agent_id, context.effective_tenant_id, expected_revision, snapshot, _actor(context)
         )
 
-    def fork_draft(self, context: Any, agent_id: str, *, expected_revision: int) -> Agent:
+    def fork_draft(self, context: Any, agent_id: str, *, expected_revision: int, connection=None) -> Agent:
         self._require(context, EDIT_ROLES)
-        return self.store.fork_draft(_id(agent_id), context.effective_tenant_id, expected_revision)
+        return self.store.fork_draft(
+            _id(agent_id), context.effective_tenant_id, expected_revision, connection=connection
+        )
 
     def disable(self, context: Any, agent_id: str, *, expected_revision: int) -> Agent:
         self._require(context, PUBLISH_ROLES)

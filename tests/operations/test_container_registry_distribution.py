@@ -13,6 +13,7 @@ import ast
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from pathlib import Path
@@ -583,12 +585,35 @@ def test_oci_upgrade_rollback_and_guards_via_host_agent(
     assert rb_done["to_version"] == f"1.43.22+{rev22[:12]}"
 
 
+@pytest.mark.parametrize(
+    "native,existing,requested_tenant",
+    [
+        (False, False, ""),
+        (False, True, ""),
+        (True, False, ""),
+        (True, True, "tenant"),
+        (True, False, "tenant"),
+        (True, False, "other"),
+    ],
+)
 def test_oci_cold_install_and_onboard_calls_host_agent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, existing: bool, requested_tenant: str
 ) -> None:
+    from operations.test_onboarding_v21_wizard_worker import _operator_seed
+
+    _, seed, _ = _operator_seed(tmp_path)
+    seed.update(environment="jiejia", tenant_id="tenant", native_seed_contract=int(native))
+    seed_buffer = io.BytesIO()
+    with tarfile.open(fileobj=seed_buffer, mode="w") as archive:
+        if native:
+            seed.update(native_operator_model=None, consumer_agent_spec=None)
+        raw = json.dumps(seed).encode()
+        item = tarfile.TarInfo("runtime/gateway-seed.json")
+        item.size = len(raw)
+        archive.addfile(item, io.BytesIO(raw))
     files_bytes = {
         "/bundle/template.env": b"AIOPS_BIND=127.0.0.1\n",
-        "/bundle/runtime-bundle.tar": b"rt-bytes",
+        "/bundle/runtime-bundle.tar": seed_buffer.getvalue(),
         "/bundle/nginx-user-ingress-auth.conf": b"set $x 1;\n",
     }
     hashes = {k: hashlib.sha256(v).hexdigest() for k, v in files_bytes.items()}
@@ -604,6 +629,9 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
     (repo / "ops/nginx/environment-user-ingress.conf").write_text("location = /v1/faq/catalog {}\n")
     (repo / "ops/nginx/environment-user-ingress-proxy.inc").write_text("proxy_pass http://127.0.0.1:8788;\n")
     (repo / "ops/nginx/environment-user-ingress-routes.txt").write_text("GET /v1/faq/catalog\n")
+    path = Path("src/aiops_diagnostics/onboarding/wizard_target_seed.py")
+    (repo / path).parent.mkdir(parents=True)
+    (repo / path).write_text((REPO_ROOT / path).read_text() if native else "# legacy seed")
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "v23"], cwd=repo, check=True)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
@@ -638,31 +666,117 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
                 subcmds.append(sub)
                 if sub == "probe":
                     return SimpleNamespace(
-                        returncode=0, stdout=json.dumps({"docker_available": True}), stderr=""
+                        returncode=0,
+                        stdout=json.dumps({"docker_available": True, "existing_seed_state": existing}),
+                        stderr="",
                     )
                 if sub == "cold-install":
                     return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True}), stderr="")
             return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
-    out = wizard_worker._step_cold_install_and_onboard(
-        repo,
-        "41",
-        lambda _p: {
+    if existing:
+        with pytest.raises(ValueError, match="ENVIRONMENT_EXISTING_RUNTIME_REQUIRES_MANAGED_UPGRADE"):
+            wizard_worker._step_cold_install_and_onboard(
+                repo,
+                "41",
+                lambda _: pytest.fail("Dify prepare before target gate"),
+                {"environment": "jiejia", "api_domain": "api.juxichongdian.cn"},
+                pinned_host=_Pin(),
+            )
+        assert subcmds == ["probe"]
+        return
+
+    def prepare(payload):
+        assert payload["wizard_job"] == "prepare_checked_bundle"
+        assert payload["native_seed_contract"] == int(native)
+        return {
             "ok": True,
+            "environment": "jiejia",
+            "tenant_id": "tenant",
             "config_path": "/bundle/template.env",
             "config_sha256": hashes["/bundle/template.env"],
             "runtime_bundle_path": "/bundle/runtime-bundle.tar",
             "runtime_bundle_sha256": hashes["/bundle/runtime-bundle.tar"],
             "nginx_auth_path": "/bundle/nginx-user-ingress-auth.conf",
             "nginx_auth_sha256": hashes["/bundle/nginx-user-ingress-auth.conf"],
+        }
+
+    args = (
+        repo,
+        "41",
+        prepare,
+        {
+            "environment": "jiejia",
+            "api_domain": "api.juxichongdian.cn",
+            "tenant_id": requested_tenant,
+            "local_port": 8788,
         },
-        {"environment": "jiejia", "api_domain": "api.juxichongdian.cn", "local_port": 8788},
-        pinned_host=_Pin(),
     )
+    if requested_tenant == "other":
+        with pytest.raises(ValueError, match="ENVIRONMENT_SEED_BUNDLE_MISMATCH"):
+            wizard_worker._step_cold_install_and_onboard(*args, pinned_host=_Pin())
+        assert subcmds == ["probe"]
+        return
+    out = wizard_worker._step_cold_install_and_onboard(*args, pinned_host=_Pin())
     assert out["ok"] is True
     assert out["runtime_mode"] == "docker"
     assert out["image_digest"] == digest
     assert subcmds == ["probe", "cold-install"]
+
+
+@pytest.mark.parametrize("live", ["production.env", "keys", "unit", "db"])
+def test_cold_install_refuses_existing_state_before_host_mutation(tmp_path, monkeypatch, live):
+    host = _load_host_agent()
+    for name in ("OPT_BASE", "ETC_BASE", "VAR_BASE", "SYSTEMD_DIR"):
+        monkeypatch.setattr(host, name, tmp_path / name)
+    env = "edge"
+    path = {
+        "production.env": host._etc_root(env) / "production.env",
+        "db": host._var_root(env) / "gateway/gateway.db",
+        "keys": host._var_root(env) / "keys/key",
+        "unit": host._systemd_unit(env),
+    }[live]
+    path.parent.mkdir(parents=True)
+    path.write_text("previous")
+    monkeypatch.setattr(
+        host.subprocess, "run", lambda *a, **k: pytest.fail("cold-install touched installed host")
+    )
+    with pytest.raises(RuntimeError, match="ENVIRONMENT_EXISTING_RUNTIME_REQUIRES_MANAGED_UPGRADE"):
+        host.cmd_cold_install(
+            {
+                "env": env,
+                "port": 8788,
+                "image_ref": "unused",
+                "image_digest": "unused",
+                "stage_dir": str(tmp_path),
+            }
+        )
+    assert path.read_text() == "previous"
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        {"environment": "jiejia", "tenant_id": "tenant"},
+        {"environment": "jiejia", "tenant_id": "tenant", "native_seed_contract": 1},
+        {
+            "environment": "other",
+            "tenant_id": "tenant",
+            "native_seed_contract": 1,
+            "consumer_agent_spec": None,
+            "native_operator_model": None,
+        },
+    ],
+)
+def test_native_cold_prepare_requires_contract_in_actual_seed_bytes(tmp_path, seed):
+    path = tmp_path / "bundle.tar"
+    with tarfile.open(path, "w") as archive:
+        raw = json.dumps(seed).encode()
+        entry = tarfile.TarInfo("runtime/gateway-seed.json")
+        entry.size = len(raw)
+        archive.addfile(entry, io.BytesIO(raw))
+    with pytest.raises(ValueError, match="ENVIRONMENT_SEED_BUNDLE_MISMATCH"):
+        release_worker._check_seed_archive(path, "jiejia", "tenant", 1)
 
 
 def test_host_release_agent_remains_readonly_sqlite_and_no_app_commands() -> None:

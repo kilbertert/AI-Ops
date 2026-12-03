@@ -37,6 +37,7 @@ from aiops_diagnostics.onboarding import (
 )
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
 from aiops_diagnostics.onboarding import context as management
+from aiops_diagnostics.onboarding.release import register_seed_consumer
 from aiops_diagnostics.onboarding.self_service_prepare import consumer_plugin
 
 ACTION = "environment-publish"
@@ -513,30 +514,22 @@ def central_bundle(context, request, spec, readiness, identifier, *, observe_onl
         raise ValueError("workspace has another consumer; explicit credential migration required")
     authorize()
     grants = KnowledgeGrants(settings.database_file)
-    # 首次发布确认明确授予所选对客库；恢复不覆盖曾经撤销的记录。
-    grants.grant(tenant, env, library, str(request["identity"][2]), backfill=True)
-    if library not in grants.granted(tenant, env):
-        raise tasks.TaskRefused("ENVIRONMENT_PUBLICATION_KNOWLEDGE_GRANT_REQUIRED")
     store = SelfServiceStore(settings.database_file)
-    existing = store.app(source.app_id)
-    if existing and (
-        existing["environment"],
-        existing["tenant_id"],
-        existing["workspace_id"],
-        existing["entry"],
-    ) != (env, tenant, workspace, "consumer"):
-        raise ValueError("shared application identity conflict")
-    store.register(
-        app_id=source.app_id,
-        tenant_id=tenant,
-        workspace_id=workspace,
-        agent_name="consumer-" + source.app_id,
-        profile_id="",
-        actor=str(request["identity"][2]),
-        entry="consumer",
-        environment=env,
-        targets={"knowledge_base_ids": [library], **flags_of(workflow)},
-    )
+    try:
+        with store.connection(write=True) as conn:
+            register_seed_consumer(
+                store,
+                grants,
+                conn,
+                env=env,
+                tenant=tenant,
+                workspace=workspace,
+                app_id=source.app_id,
+                actor=str(request["identity"][2]),
+                settings={"knowledge_base_ids": [library], **flags_of(workflow)},
+            )
+    except ValueError as exc:
+        raise tasks.TaskRefused("ENVIRONMENT_PUBLICATION_KNOWLEDGE_GRANT_REQUIRED") from exc
     capability = knowledge_delegation.issue(settings, env, tenant, source.app_id, library)
     authorize()
     key = ensure_service_key(

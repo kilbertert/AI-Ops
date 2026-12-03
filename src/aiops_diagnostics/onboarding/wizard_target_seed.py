@@ -22,6 +22,7 @@ from aiops_diagnostics.dify import (
     DifyWorkspaces,
     SelfServiceStore,
 )
+from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.execution.chat_route_bindings import ENGINE_DIFY, ENGINE_NODE, ChatRouteBindingStore
 from aiops_diagnostics.gateway import gateway_schema
 from aiops_diagnostics.onboarding import (
@@ -30,8 +31,12 @@ from aiops_diagnostics.onboarding import (
     registry,
     self_service_prepare,
 )
+from aiops_diagnostics.onboarding.release import register_seed_consumer
 from aiops_diagnostics.operator import operator_agent
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
+from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
+
+NATIVE_SEED_CONTRACT = 1
 
 
 class WizardProvisionError(RuntimeError):
@@ -44,9 +49,11 @@ def _ensure_workspace_record(db_path: Path, tenant_id: str, env: str, workspace_
     existing_ws = ""
     with suppress(DifyWorkspaceError):
         existing_ws = ws_store.resolve(tenant_id, env)
-    if existing_ws != workspace_id:
-        ws_store.claim(tenant_id, env, owner=owner, lease_seconds=60)
-        ws_store.mark_created(tenant_id, env, workspace_id)
+    if existing_ws == workspace_id:
+        return
+    if existing_ws or not ws_store.claim(tenant_id, env, owner=owner, lease_seconds=60):
+        raise WizardProvisionError("ENVIRONMENT_SEED_WORKSPACE_CHANGED")
+    ws_store.mark_created(tenant_id, env, workspace_id, exclusive=True)
 
 
 def _wizard_dir(registry_path: str | Path, environment: str) -> Path:
@@ -211,6 +218,81 @@ def _upsert_control_registry(
     )
 
 
+def consumer_seed_settings(seed_doc):
+    flags = seed_doc.get("consumer_flags") or {}
+    if not isinstance(flags, dict) or any(
+        type(flags[k]) is not bool
+        for k in ("live_order_status", "live_billing_record", "photo_enabled")
+        if k in flags
+    ):
+        raise WizardProvisionError("ENVIRONMENT_CONSUMER_SPEC_MISMATCH")
+    return {
+        "callback_version": 6,
+        "photo_enabled": bool(flags.get("photo_enabled", False)),
+        "content": {
+            "schema": consumer_documents.SCHEMA,
+            "tenant_id": str(seed_doc["tenant_id"]),
+            "environment": str(seed_doc["environment"]),
+            "state": "published",
+            "mode": "documents",
+        },
+        "knowledge_base_ids": [str(seed_doc["consumer_kb_id"])],
+        "live_order_status": bool(flags.get("live_order_status", True)),
+        "live_billing_record": bool(flags.get("live_billing_record", True)),
+    }
+
+
+def checked_consumer_seed(seed_doc):
+    """在安装写盘前和种库事务前使用同一套规范/作用域检查。"""
+    for key in (
+        "environment",
+        "tenant_id",
+        "workspace_id",
+        "operator_app_id",
+        "consumer_app_id",
+        "operator_manifest_text",
+        "consumer_kb_id",
+        "agent_runs_path",
+        "key_dir",
+    ):
+        if not isinstance(seed_doc.get(key), str) or not seed_doc[key].strip():
+            raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
+    con_app_id = seed_doc["consumer_app_id"]
+    con_workflow_id = str(seed_doc.get("consumer_workflow_id") or "")
+    if seed_doc.get("native_seed_contract") == NATIVE_SEED_CONTRACT and not con_workflow_id:
+        raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
+    consumer_kb_id = seed_doc["consumer_kb_id"]
+    settings = consumer_seed_settings(seed_doc)
+    consumer_snapshot = {"app_id": con_app_id, "workflow_id": con_workflow_id, "consumer_service": settings}
+    if (
+        seed_doc.get("native_seed_contract") == NATIVE_SEED_CONTRACT
+        and not {"consumer_agent_spec", "native_operator_model"} <= seed_doc.keys()
+    ):
+        raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
+    if seed_doc.get("consumer_agent_spec") is not None:
+        spec = AgentSpec.from_dict(seed_doc["consumer_agent_spec"])
+        if (
+            spec.entry != "consumer"
+            or spec.knowledge_base_ids != (consumer_kb_id,)
+            or spec.content_snapshot != settings["content"]
+            or (spec.live_order_status and not settings["live_order_status"])
+            or (spec.live_billing_record and not settings["live_billing_record"])
+            or spec.allowed_tools
+            != default_consumer_tools(
+                live_order_status=spec.live_order_status, live_billing_record=spec.live_billing_record
+            )
+        ):
+            raise WizardProvisionError("ENVIRONMENT_CONSUMER_SPEC_MISMATCH")
+        consumer_snapshot["agent_spec"] = spec.to_dict()
+
+    model = seed_doc.get("native_operator_model")
+    if model is not None:
+        spec = node_publication.operator_snapshot(seed_doc["operator_manifest_text"], (model,))
+        if "agent_spec" not in spec:
+            raise WizardProvisionError("ENVIRONMENT_OPERATOR_SPEC_MISMATCH")
+    return consumer_snapshot
+
+
 def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dict[str, Any]:
     """在目标客户机使用安装好的当前版 schema 初始化并写入双端正式路由绑定。"""
     db = Path(db_path).expanduser().resolve()
@@ -224,201 +306,124 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
     con_app_id = str(seed_doc["consumer_app_id"])
     con_workflow_id = str(seed_doc.get("consumer_workflow_id") or "")
     consumer_kb_id = str(seed_doc["consumer_kb_id"])
-    con_flags = dict(seed_doc.get("consumer_flags") or {})
     agent_runs_path = str(seed_doc["agent_runs_path"])
     key_dir = str(seed_doc["key_dir"])
 
-    _ensure_workspace_record(db, tenant_id, env, workspace_id, "wizard-worker")
-    KnowledgeGrants(db).grant(tenant_id, env, consumer_kb_id, "wizard-worker")
-    store = SelfServiceStore(db)
-    store.register(
-        app_id=op_app_id,
-        tenant_id=tenant_id,
-        workspace_id=workspace_id,
-        agent_name=f"operator-{env}",
-        profile_id=f"operator-{env}",
-        actor="wizard-worker",
-        entry="operator",
-        environment=env,
-    )
-    store.register(
-        app_id=con_app_id,
-        tenant_id=tenant_id,
-        workspace_id=workspace_id,
-        agent_name=f"consumer-{con_app_id}",
-        profile_id="",
-        actor="wizard-worker",
-        entry="consumer",
-        environment=env,
-        targets={"knowledge_base_ids": [consumer_kb_id], **con_flags},
-    )
+    consumer_snapshot = checked_consumer_seed(seed_doc)
+    settings = consumer_snapshot["consumer_service"]
 
-    agent_store = AgentStore(db)
+    _ensure_workspace_record(db, tenant_id, env, workspace_id, "wizard-worker")
+    grants = KnowledgeGrants(db)
+    store = SelfServiceStore(db)
+    agents = AgentStore(db)
     bindings = ChatRouteBindingStore(db)
 
-    # 1. 管家端（Node 执行引擎）
-    op_snapshot = {
-        "app_id": op_app_id,
-        "workflow_id": "",
-        "node_manifest": str(seed_doc["operator_manifest_text"]),
-    }
-    op_existing = bindings.get(env, tenant_id, "operator", "operator_order_diagnosis")
-    if op_existing is None:
-        op_agt = agent_store.create(
-            tenant_id,
-            f"operator-{env}",
-            "V2.1 self-service onboarded operator agent",
-            AgentConfig(
-                agent_type="operations",
-                prompt=operator_agent.sop(),
-                knowledge_base_ids=(),
-                model="deepseek-v4-1-flash-261017",
-                output_contract="diagnosis-v1",
-            ),
-            "wizard-worker",
-        )
-        op_ver = agent_store.publish(
-            op_agt.agent_id,
-            tenant_id,
-            1,
-            op_snapshot,
-            "wizard-worker",
-        )
-        bindings.publish(
-            environment=env,
-            tenant_id=tenant_id,
-            entry="operator",
-            scenario="operator_order_diagnosis",
-            engine=ENGINE_NODE,
-            agent_id=op_agt.agent_id,
-            agent_version_no=op_ver.version_no,
-            app_id=op_app_id,
-            node_config_file=agent_runs_path,
-            expected_revision=0,
-            updated_by="wizard-worker",
-        )
-    else:
-        existing_op_snap = agent_store.version(
-            op_existing.agent_id, tenant_id, op_existing.agent_version_no
-        ).snapshot
-        if (
-            not isinstance(existing_op_snap, dict)
-            or existing_op_snap.get("node_manifest") != op_snapshot["node_manifest"]
-            or existing_op_snap.get("app_id") != op_app_id
-        ):
-            op_agt = agent_store.get(op_existing.agent_id, tenant_id)
-            if op_agt.status == "published":
-                op_agt = agent_store.fork_draft(op_agt.agent_id, tenant_id, op_agt.revision)
-            op_ver = agent_store.publish(
-                op_agt.agent_id,
-                tenant_id,
-                op_agt.revision,
-                op_snapshot,
-                "wizard-worker",
-            )
-            bindings.publish(
-                environment=env,
-                tenant_id=tenant_id,
-                entry="operator",
-                scenario="operator_order_diagnosis",
-                engine=ENGINE_NODE,
-                agent_id=op_agt.agent_id,
-                agent_version_no=op_ver.version_no,
-                app_id=op_app_id,
-                node_config_file=agent_runs_path,
-                expected_revision=op_existing.revision,
-                updated_by="wizard-worker",
-            )
-
-    # 2. C 端（Dify Chatflow 执行引擎）
-    expected_content = {
-        "schema": consumer_documents.SCHEMA,
-        "tenant_id": tenant_id,
-        "environment": env,
-        "state": "published",
-        "mode": "documents",
-    }
-    consumer_snapshot = {
-        "app_id": con_app_id,
-        "workflow_id": con_workflow_id,
-        "consumer_service": {
-            "callback_version": 6,
-            "photo_enabled": bool(con_flags.get("photo_enabled", False)),
-            "content": expected_content,
-            "knowledge_base_ids": [consumer_kb_id],
-            "live_order_status": bool(con_flags.get("live_order_status", True)),
-            "live_billing_record": bool(con_flags.get("live_billing_record", True)),
-        },
-    }
-    con_existing = bindings.get(env, tenant_id, "consumer", "consumer_service")
-    if con_existing is None:
-        con_agt = agent_store.create(
-            tenant_id,
-            f"consumer-{env}",
-            "V2.1 self-service onboarded consumer agent",
-            AgentConfig(
-                agent_type="customer",
-                prompt="",
-                knowledge_base_ids=(consumer_kb_id,),
-                model="deepseek-v4-1-flash-261017",
-                output_contract="blocks-v1",
-            ),
-            "wizard-worker",
-        )
-        con_ver = agent_store.publish(
-            con_agt.agent_id,
-            tenant_id,
-            1,
-            consumer_snapshot,
-            "wizard-worker",
-        )
-        bindings.publish(
-            environment=env,
-            tenant_id=tenant_id,
-            entry="consumer",
-            scenario="consumer_service",
-            engine=ENGINE_DIFY,
-            agent_id=con_agt.agent_id,
-            agent_version_no=con_ver.version_no,
+    with store.connection(write=True) as conn:
+        register_seed_consumer(
+            store,
+            grants,
+            conn,
+            env=env,
+            tenant=tenant_id,
+            workspace=workspace_id,
             app_id=con_app_id,
-            workflow_id=con_workflow_id,
-            workflow_key_ref=f"{key_dir}/{con_app_id}.key",
-            expected_revision=0,
-            updated_by="wizard-worker",
+            actor="wizard-worker",
+            settings={
+                k: settings[k]
+                for k in ("knowledge_base_ids", "live_order_status", "live_billing_record", "photo_enabled")
+            },
         )
-    else:
-        existing_snap = agent_store.version(
-            con_existing.agent_id, tenant_id, con_existing.agent_version_no
-        ).snapshot
-        existing_content = (
-            (existing_snap.get("consumer_service") or {}).get("content")
-            if isinstance(existing_snap, dict)
-            else None
-        )
-        if existing_content != expected_content:
-            con_agt = agent_store.get(con_existing.agent_id, tenant_id)
-            if con_agt.status == "published":
-                con_agt = agent_store.fork_draft(con_agt.agent_id, tenant_id, con_agt.revision)
-            con_ver = agent_store.publish(
-                con_agt.agent_id,
-                tenant_id,
-                con_agt.revision,
-                consumer_snapshot,
-                "wizard-worker",
+        op_row = store.app(op_app_id, connection=conn)
+        if op_row and (
+            op_row["environment"],
+            op_row["tenant_id"],
+            op_row["workspace_id"],
+            op_row["entry"],
+        ) != (env, tenant_id, workspace_id, "operator"):
+            raise WizardProvisionError("ENVIRONMENT_SEED_APP_MISMATCH")
+        if op_row is None:
+            store.register(
+                app_id=op_app_id,
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                agent_name=f"operator-{env}",
+                profile_id=f"operator-{env}",
+                actor="wizard-worker",
+                entry="operator",
+                environment=env,
+                connection=conn,
+            )
+        for entry in ("operator", "consumer"):
+            operator = entry == "operator"
+            scenario = "operator_order_diagnosis" if operator else "consumer_service"
+            engine = ENGINE_NODE if operator else ENGINE_DIFY
+            app_id = op_app_id if operator else con_app_id
+            old = bindings.get(env, tenant_id, entry, scenario, connection=conn)
+            if old and (not old.active or old.app_id != app_id):
+                raise WizardProvisionError("ENVIRONMENT_SEED_ROUTE_CHANGED")
+            if old and old.engine != engine:
+                # 向导只修复自己的旧引擎版本，不接管已经迁移的原生路由。
+                continue
+            snapshot = (
+                {
+                    "app_id": op_app_id,
+                    "workflow_id": "",
+                    **node_publication.operator_snapshot(
+                        str(seed_doc["operator_manifest_text"]), (seed_doc.get("native_operator_model"),)
+                    ),
+                }
+                if operator
+                else consumer_snapshot
+            )
+            if old:
+                previous = agents.version(
+                    old.agent_id, tenant_id, old.agent_version_no, connection=conn
+                ).snapshot
+                if old.updated_by not in ("wizard-worker", "") or previous == snapshot:
+                    continue
+                if (
+                    previous.get("agent_spec") is not None
+                    and seed_doc.get("native_seed_contract") != NATIVE_SEED_CONTRACT
+                ):
+                    if {k: v for k, v in previous.items() if k != "agent_spec"} == snapshot:
+                        continue
+                    raise WizardProvisionError("ENVIRONMENT_WIZARD_WORKER_UPGRADE_REQUIRED")
+                agent = agents.get(old.agent_id, tenant_id, connection=conn)
+                if agent.status == "published":
+                    agent = agents.fork_draft(agent.agent_id, tenant_id, agent.revision, connection=conn)
+            else:
+                agent = agents.create(
+                    tenant_id,
+                    f"{entry}-{env}",
+                    f"V2.1 self-service onboarded {entry} agent",
+                    AgentConfig(
+                        agent_type="operations" if operator else "customer",
+                        prompt=operator_agent.sop() if operator else "",
+                        knowledge_base_ids=() if operator else (consumer_kb_id,),
+                        model="deepseek-v4-1-flash-261017",
+                        output_contract="diagnosis-v1" if operator else "blocks-v1",
+                    ),
+                    "wizard-worker",
+                    connection=conn,
+                )
+            version = agents.publish(
+                agent.agent_id, tenant_id, agent.revision, snapshot, "wizard-worker", connection=conn
             )
             bindings.publish(
                 environment=env,
                 tenant_id=tenant_id,
-                entry="consumer",
-                scenario="consumer_service",
-                engine=ENGINE_DIFY,
-                agent_id=con_agt.agent_id,
-                agent_version_no=con_ver.version_no,
-                app_id=con_app_id,
-                workflow_id=con_workflow_id,
-                workflow_key_ref=f"{key_dir}/{con_app_id}.key",
-                expected_revision=con_existing.revision,
+                entry=entry,
+                scenario=scenario,
+                engine=engine,
+                agent_id=agent.agent_id,
+                agent_version_no=version.version_no,
+                app_id=app_id,
+                node_config_file=agent_runs_path if operator else "",
+                workflow_id="" if operator else con_workflow_id,
+                workflow_key_ref="" if operator else f"{key_dir}/{con_app_id}.key",
+                expected_revision=old.revision if old else 0,
                 updated_by="wizard-worker",
+                connection=conn,
             )
 
     return {"ok": True, "environment": env, "tenant_id": tenant_id}
