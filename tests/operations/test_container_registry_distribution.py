@@ -583,8 +583,9 @@ def test_oci_upgrade_rollback_and_guards_via_host_agent(
     assert rb_done["to_version"] == f"1.43.22+{rev22[:12]}"
 
 
+@pytest.mark.parametrize("native,existing", [(False, False), (False, True), (True, True)])
 def test_oci_cold_install_and_onboard_calls_host_agent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, existing: bool
 ) -> None:
     files_bytes = {
         "/bundle/template.env": b"AIOPS_BIND=127.0.0.1\n",
@@ -604,6 +605,9 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
     (repo / "ops/nginx/environment-user-ingress.conf").write_text("location = /v1/faq/catalog {}\n")
     (repo / "ops/nginx/environment-user-ingress-proxy.inc").write_text("proxy_pass http://127.0.0.1:8788;\n")
     (repo / "ops/nginx/environment-user-ingress-routes.txt").write_text("GET /v1/faq/catalog\n")
+    path = Path("src/aiops_diagnostics/onboarding/wizard_target_seed.py")
+    (repo / path).parent.mkdir(parents=True)
+    (repo / path).write_text((REPO_ROOT / path).read_text() if native else "# legacy seed")
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "v23"], cwd=repo, check=True)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
@@ -638,16 +642,29 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
                 subcmds.append(sub)
                 if sub == "probe":
                     return SimpleNamespace(
-                        returncode=0, stdout=json.dumps({"docker_available": True}), stderr=""
+                        returncode=0,
+                        stdout=json.dumps({"docker_available": True, "existing_seed_state": existing}),
+                        stderr="",
                     )
                 if sub == "cold-install":
                     return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True}), stderr="")
             return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
-    out = wizard_worker._step_cold_install_and_onboard(
-        repo,
-        "41",
-        lambda _p: {
+    if existing and not native:
+        with pytest.raises(ValueError, match="ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED"):
+            wizard_worker._step_cold_install_and_onboard(
+                repo,
+                "41",
+                lambda _: pytest.fail("Dify prepare before target gate"),
+                {"environment": "jiejia", "api_domain": "api.juxichongdian.cn"},
+                pinned_host=_Pin(),
+            )
+        assert subcmds == ["probe"]
+        return
+
+    def prepare(payload):
+        assert payload["native_seed_contract"] == int(native)
+        return {
             "ok": True,
             "config_path": "/bundle/template.env",
             "config_sha256": hashes["/bundle/template.env"],
@@ -655,7 +672,12 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
             "runtime_bundle_sha256": hashes["/bundle/runtime-bundle.tar"],
             "nginx_auth_path": "/bundle/nginx-user-ingress-auth.conf",
             "nginx_auth_sha256": hashes["/bundle/nginx-user-ingress-auth.conf"],
-        },
+        }
+
+    out = wizard_worker._step_cold_install_and_onboard(
+        repo,
+        "41",
+        prepare,
         {"environment": "jiejia", "api_domain": "api.juxichongdian.cn", "local_port": 8788},
         pinned_host=_Pin(),
     )

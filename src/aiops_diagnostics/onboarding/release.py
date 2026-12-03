@@ -4,14 +4,16 @@ import json
 from pathlib import Path
 
 from aiops_diagnostics.common.private_files import validate_private_file, write_private_text
+from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError, publication_settings
 from aiops_diagnostics.consumer.consumer_publication import bootstrap_config
 from aiops_diagnostics.dify import DifyAppBinding, SelfServiceStore
-from aiops_diagnostics.execution import node_publication
+from aiops_diagnostics.execution import execution_manifest, node_publication
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.execution.node_capabilities import require_compatible
 from aiops_diagnostics.knowledge.delegated_knowledge_client import for_application
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
 from aiops_diagnostics.publication.agent_manifest import admin_context
+from aiops_diagnostics.publication.agent_spec import AgentSpecError, compile_consumer_workflow_to_spec
 from aiops_diagnostics.publication.dify_dsl_sync import SyncOutcome, commit_workflow_snapshot
 
 
@@ -39,20 +41,85 @@ def context_for(settings):
     )
 
 
-def frozen_consumer(manager, admin, binding, workspace, workflow, workflow_id, settings):
+def consumer_spec_fields(workflow, settings, owned, allowed_models):
+    """只有通过既有 v6 工作流和知识授权校验的图才可用于 native。"""
+    try:
+        approved = publication_settings(workflow, settings, owned_libraries=owned)
+        if set(approved["knowledge_base_ids"]) != set(settings["knowledge_base_ids"]):
+            return {}
+        spec = compile_consumer_workflow_to_spec(workflow, consumer_settings=approved)
+        return {"agent_spec": spec.to_dict()} if spec.model in allowed_models else {}
+    except (ConsumerFlowError, AgentSpecError):
+        return {}
+
+
+def require_consumer_scope(row, env, tenant, workspace, settings):
+    if not row or (row["environment"], row["tenant_id"], row["workspace_id"], row["entry"]) != (
+        env,
+        tenant,
+        workspace,
+        "consumer",
+    ):
+        raise ValueError("consumer registration mismatch")
+    content = settings.get("content") or {}
+    if any(content.get(k, v) != v for k, v in (("tenant_id", tenant), ("environment", env))):
+        raise ValueError("consumer content scope mismatch")
+    ceiling = json.loads(row["targets_json"])
+    for key in ("live_order_status", "live_billing_record", "photo_enabled"):
+        if settings.get(key) is True and ceiling.get(key) is not True:
+            raise ValueError("consumer capability is no longer registered")
+    selected = set(settings["knowledge_base_ids"])
+    if not selected <= set(ceiling.get("knowledge_base_ids") or ()):
+        raise ValueError("consumer knowledge is no longer authorized")
+
+
+def register_seed_consumer(store, grants, conn, *, env, tenant, workspace, app_id, actor, settings):
+    """仅首次建立应用登记和授权；重跑不改变既有登记和授权世代。"""
+    row = store.app(app_id, connection=conn)
+    if row is None:
+        for library in settings["knowledge_base_ids"]:
+            grants.grant(tenant, env, library, actor, backfill=True, connection=conn)
+        store.register(
+            app_id=app_id,
+            tenant_id=tenant,
+            workspace_id=workspace,
+            agent_name=f"consumer-{app_id}",
+            profile_id="",
+            actor=actor,
+            entry="consumer",
+            environment=env,
+            targets=settings,
+            connection=conn,
+        )
+        row = store.app(app_id, connection=conn)
+    require_consumer_scope(row, env, tenant, workspace, settings)
+    if not set(settings["knowledge_base_ids"]) <= grants.granted(tenant, env, connection=conn):
+        raise ValueError("consumer knowledge is no longer authorized")
+
+
+def frozen_consumer(
+    manager, admin, binding, workspace, workflow, workflow_id, settings, owned, *, native_models, connection
+):
     config = AgentConfig(**bootstrap_config(settings["knowledge_base_ids"], settings)({"workflow": workflow}))
     manager._validate_config(config, enforce_model=True)
-    agent = next((a for a in manager.list(admin) if a.name == binding.agent_name), None)
+    agent = next(
+        (a for a in manager.list(admin, connection=connection) if a.name == binding.agent_name), None
+    )
     if agent is None:
-        agent = manager.create(admin, name=binding.agent_name, description="", config=config)
+        agent = manager.create(
+            admin, name=binding.agent_name, description="", config=config, connection=connection
+        )
     if agent.status not in {"draft", "published"}:
         raise ValueError("publication agent disabled")
     previous = (
-        manager.store.version(agent.agent_id, binding.tenant_id, agent.published_version).snapshot
+        manager.store.version(
+            agent.agent_id, binding.tenant_id, agent.published_version, connection=connection
+        ).snapshot
         if agent.published_version
         else {"name": agent.name, "description": agent.description, **config.to_dict()}
     )
     snapshot = {
+        **consumer_spec_fields(workflow, settings, owned, native_models),
         "kind": "dify-workflow",
         "app_id": binding.app_id,
         "workspace_id": workspace,
@@ -63,7 +130,9 @@ def frozen_consumer(manager, admin, binding, workspace, workflow, workflow_id, s
         "prompt": config.prompt,
         "model": config.model,
     }
-    if all(previous.get(k) == v for k, v in snapshot.items()):
+    if previous.get("agent_spec") == snapshot.get("agent_spec") and all(
+        previous.get(k) == v for k, v in snapshot.items()
+    ):
         return SyncOutcome(
             binding.tenant_id,
             "consumer",
@@ -75,7 +144,10 @@ def frozen_consumer(manager, admin, binding, workspace, workflow, workflow_id, s
             agent_id=agent.agent_id,
             route_scenario="consumer_service",
         )
-    return commit_workflow_snapshot(manager, admin, binding, agent, previous, snapshot, workflow_id, True)
+    previous = {k: v for k, v in previous.items() if k != "agent_spec"}
+    return commit_workflow_snapshot(
+        manager, admin, binding, agent, previous, snapshot, workflow_id, True, connection=connection
+    )
 
 
 def import_versions(context, document):
@@ -102,12 +174,23 @@ def import_versions(context, document):
                 settings, row["profile_id"], row["app_id"], row["tenant_id"]
             )
             manifest = json.loads(app["manifest"])
+            template = execution_manifest.load(target.manifest_file)
+            if template is None or not {tool["name"] for tool in manifest["tools"]} <= set(
+                template.tool_names
+            ):
+                raise ValueError("publication tools exceed target manifest")
             require_compatible(settings.database_file, target, manifest)
             config = AgentConfig(
                 "operations", app["prompt"], (), manifest["model"]["model_key"], "diagnosis-v1"
             )
             outcome = node_publication.publish_frozen(
-                context.agent_manager, admin, binding, row["workspace_id"], app["manifest"], config
+                context.agent_manager,
+                admin,
+                binding,
+                row["workspace_id"],
+                app["manifest"],
+                config,
+                remote=True,
             )
         else:
             remote = for_application(context.runtime, row["tenant_id"], row["app_id"])
@@ -115,16 +198,43 @@ def import_versions(context, document):
                 raise ValueError("release requires delegated knowledge")
             from aiops_diagnostics.consumer.knowledge_access import require_owned
 
-            require_owned(app["settings"]["knowledge_base_ids"], remote.list_knowledge_bases())
-            outcome = frozen_consumer(
-                context.agent_manager,
-                admin,
-                binding,
-                row["workspace_id"],
-                app["workflow"],
-                app["workflow_id"],
-                app["settings"],
-            )
+            owned = remote.list_knowledge_bases()
+            require_owned(app["settings"]["knowledge_base_ids"], owned)
+            with store.connection(write=True) as conn:
+                require_consumer_scope(
+                    store.app(app["app_id"], connection=conn),
+                    document["environment"],
+                    row["tenant_id"],
+                    row["workspace_id"],
+                    app["settings"],
+                )
+                local_grants = {
+                    r["knowledge_base_id"]: r["revoked_at"]
+                    for r in conn.execute(
+                        "SELECT knowledge_base_id,revoked_at FROM consumer_knowledge_grants "
+                        "WHERE tenant_id=? AND environment=?",
+                        (row["tenant_id"], document["environment"]),
+                    )
+                }
+                selected = set(app["settings"]["knowledge_base_ids"])
+                if any(local_grants.get(k) is not None for k in selected):
+                    raise ValueError("consumer knowledge is no longer authorized")
+                # 旧委派只在中心授权：保留 Dify 导入，但不签发需要边缘本地准入的原生规范。
+                native_models = (
+                    context.agent_manager.allowed_models if selected <= local_grants.keys() else ()
+                )
+                outcome = frozen_consumer(
+                    context.agent_manager,
+                    admin,
+                    binding,
+                    row["workspace_id"],
+                    app["workflow"],
+                    app["workflow_id"],
+                    app["settings"],
+                    owned,
+                    native_models=native_models,
+                    connection=conn,
+                )
         result[entry] = {
             "agent_id": outcome.agent_id,
             "version_no": outcome.version_no,

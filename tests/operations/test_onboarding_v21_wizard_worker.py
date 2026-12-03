@@ -478,8 +478,23 @@ def test_ephemeral_pty_runner_attaches_controlling_tty(monkeypatch) -> None:
     assert writes == [(101, b"temp-pw\n")]
 
 
+@pytest.fixture
+def published_consumer_dsl(monkeypatch):
+    from consumer.test_consumer_agent_flow import candidate
+
+    def export(*, workflow_id):
+        assert workflow_id == "wf-con-1"
+        return (
+            json.dumps({"workflow": candidate()})
+            .replace("kb-own", "kb-c-1")
+            .replace("__MODEL__", "fixture-model")
+        )
+
+    monkeypatch.setattr(wizard_provision, "DifyDslClient", lambda _: SimpleNamespace(export_dsl=export))
+
+
 def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, published_consumer_dsl
 ) -> None:
     from dotenv import dotenv_values
 
@@ -644,6 +659,7 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
         ctx,
         reg_path,
         {
+            "native_seed_contract": 1,
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
             "tenant_id": "1990990768688599040",
@@ -880,7 +896,7 @@ def test_execute_infra_provision_job_completes_failed_when_allowlist_raises(
 
 
 def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, published_consumer_dsl
 ) -> None:
     import re
     import types
@@ -1043,9 +1059,13 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         execution_environment="41",
     )
     out = wizard_provision.prepare_control_plane_bundle(
-        SimpleNamespace(settings=settings),
+        SimpleNamespace(
+            settings=settings,
+            agent_manager=SimpleNamespace(allowed_models={"fixture-model", "deepseek-v4-1-flash-261017"}),
+        ),
         str(reg_path),
         {
+            "native_seed_contract": 1,
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
             "tenant_id": "1990990768688599040",
@@ -1092,6 +1112,27 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     assert agent_manifest["schema"] == "operator-agent/1"
     assert len(agent_manifest["tools"]) == 13
     assert seed_doc["key_dir"] == "/var/lib/aiops-access-jiejia/keys"
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+    from aiops_diagnostics.publication.agent_lifecycle import AgentStore
+
+    db = tmp_path / "seeded.db"
+    wizard_provision.seed_target_gateway_db(db, seed_doc)
+    routes = ChatRouteBindingStore(db).all()
+    assert {r.engine for r in routes} == {"node", "dify"}
+    for route in routes:
+        snap = AgentStore(db).version(route.agent_id, route.tenant_id, route.agent_version_no).snapshot
+        spec = snap["agent_spec"]
+        assert spec["entry"] == route.entry
+        if route.entry == "consumer":
+            assert spec["knowledge_base_ids"] == ["kb-c-1"]
+            assert spec == seed_doc["consumer_agent_spec"]
+        else:
+            assert spec["allowed_tools"] == [t["name"] for t in agent_manifest["tools"]]
+
+    seed_doc["consumer_agent_spec"]["knowledge_base_ids"] = ["another-kb"]
+    with pytest.raises(wizard_provision.WizardProvisionError, match="ENVIRONMENT_CONSUMER_SPEC_MISMATCH"):
+        wizard_provision.seed_target_gateway_db(db, seed_doc)
+    assert ChatRouteBindingStore(db).all() == routes
 
 
 def test_seed_target_gateway_db_populates_workspace_and_apps(tmp_path: Path) -> None:
@@ -1307,11 +1348,7 @@ def test_step_execution_node_normalizes_jar_filename_perms_and_checks_running(mo
     assert "('maxTokens', 'max_tokens', 'max_tokens')" in script
 
 
-def test_seed_target_gateway_db_upgrades_operator_manifest_when_model_options_change(tmp_path: Path) -> None:
-    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-    from aiops_diagnostics.onboarding import wizard_provision
-    from aiops_diagnostics.publication.agent_lifecycle import AgentStore
-
+def _operator_seed(tmp_path: Path):
     env = "jiejia"
     tenant_id = "1990990768688599040"
     db = tmp_path / "target-gateway.db"
@@ -1371,6 +1408,16 @@ def test_seed_target_gateway_db_upgrades_operator_manifest_when_model_options_ch
         "agent_runs_path": str(agent_runs_file),
         "key_dir": str(key_dir),
     }
+    return db, base_seed, _manifest
+
+
+def test_seed_target_gateway_db_upgrades_operator_manifest_when_model_options_change(tmp_path: Path) -> None:
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+    from aiops_diagnostics.onboarding import wizard_provision
+    from aiops_diagnostics.publication.agent_lifecycle import AgentStore
+
+    db, base_seed, _manifest = _operator_seed(tmp_path)
+    env, tenant_id = base_seed["environment"], base_seed["tenant_id"]
     assert wizard_provision.seed_target_gateway_db(db, base_seed)["ok"] is True
 
     updated_seed = {
@@ -1389,6 +1436,42 @@ def test_seed_target_gateway_db_upgrades_operator_manifest_when_model_options_ch
     assert op_binding.revision == 2
     snap = agents.version(op_binding.agent_id, tenant_id, op_binding.agent_version_no).snapshot
     assert json.loads(snap["node_manifest"])["model_options"] == {"max_tokens": 4096, "temperature": 0.3}
+
+
+@pytest.mark.parametrize("change", ["app-library", "tenant-grant", "live-order", "retracted"])
+def test_wizard_seed_cannot_regrant_or_revive_on_rerun(tmp_path, change):
+    from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
+    from aiops_diagnostics.dify import SelfServiceStore
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+    from aiops_diagnostics.onboarding.wizard_target_seed import WizardProvisionError, seed_target_gateway_db
+
+    db, seed, manifest = _operator_seed(tmp_path)
+    assert seed_target_gateway_db(db, seed)["ok"]
+    store, grants, routes = SelfServiceStore(db), KnowledgeGrants(db), ChatRouteBindingStore(db)
+    env, tenant, app, kb = (
+        seed[k] for k in ("environment", "tenant_id", "consumer_app_id", "consumer_kb_id")
+    )
+    gen = grants.generation(tenant, env, kb)
+    assert gen is not None
+    assert seed_target_gateway_db(db, seed)["ok"] and grants.generation(tenant, env, kb) == gen
+    if change == "tenant-grant":
+        assert grants.revoke(tenant, env, kb)
+    elif change == "retracted":
+        routes.retract(
+            environment=env,
+            tenant_id=tenant,
+            entry="consumer",
+            scenario="consumer_service",
+            expected_revision=1,
+        )
+    else:
+        flags = json.loads(store.app(app)["targets_json"])
+        flags.update({"knowledge_base_ids": []} if change == "app-library" else {"live_order_status": False})
+        store.set_targets(app, flags)
+    before = routes.all(), store.app(app)["targets_json"], grants.generation(tenant, env, kb)
+    with pytest.raises((ValueError, WizardProvisionError)):
+        seed_target_gateway_db(db, {**seed, "operator_manifest_text": manifest({"temperature": 0.6})})
+    assert before == (routes.all(), store.app(app)["targets_json"], grants.generation(tenant, env, kb))
 
 
 def test_consumer_knowledge_catalogue_accepts_delegated_kdx_token(tmp_path: Path, monkeypatch) -> None:
@@ -1488,7 +1571,7 @@ def test_activate_environment_registry_accepts_str_path_and_returns_int_revision
 
 
 def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, published_consumer_dsl
 ) -> None:
     import tarfile
     import types
@@ -1652,6 +1735,7 @@ def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
         SimpleNamespace(settings=settings),
         str(reg_path),
         {
+            "native_seed_contract": 1,
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
             "tenant_id": "1990990768688599040",

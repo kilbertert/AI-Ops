@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -879,6 +880,27 @@ def execute_environment_rollback_job(
     )
 
 
+def _release_supports_native_seed(root, revision):
+    """按选中的正式制品修订识别 seed 协议，不以开发机当前版本代替客户机能力。"""
+    source = subprocess.run(
+        ["git", "show", f"{revision}:src/aiops_diagnostics/onboarding/wizard_target_seed.py"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if source.returncode:
+        return False
+    return any(
+        isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "NATIVE_SEED_CONTRACT" for t in node.targets)
+        and isinstance(node.value, ast.Constant)
+        and type(node.value.value) is int
+        and node.value.value == 1
+        for node in ast.parse(source.stdout).body
+    )
+
+
 def run_oci_cold_install_and_onboard(
     root: Path,
     central_target: str,
@@ -915,11 +937,15 @@ def run_oci_cold_install_and_onboard(
     image_ref = str(image_desc["image_ref"])
     image_digest = str(image_desc["image_digest"])
     container_registry.validate_image_ref(image_ref)
+    native_seed = _release_supports_native_seed(root, target_rel["revision"])
+    if not native_seed and probe.get("existing_seed_state") is not False:
+        raise ValueError("ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED")
     registry_cfg = _read_registry_config_from_central(read_central_fn, root, central_target)
 
     bundle = request(
         {
             "wizard_job": "prepare_bundle",
+            "native_seed_contract": int(native_seed),
             "environment": env,
             "api_domain": job_req["api_domain"],
             "tenant_id": job_req.get("tenant_id", ""),
@@ -978,6 +1004,7 @@ def run_oci_cold_install_and_onboard(
             "revision": str(target_rel.get("revision") or revision),
             "tag": str(target_rel.get("tag") or ""),
             "stage_dir": stage_remote,
+            "native_seed_contract": int(native_seed),
         },
         timeout_sec=300,
     )
