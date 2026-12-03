@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import time
 from importlib.metadata import PackageNotFoundError
@@ -13,10 +14,11 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+from aiops_diagnostics.common.private_files import PrivatePathError
 from aiops_diagnostics.dify import DIFY_PLATFORM_WORKSPACE_ID
 from aiops_diagnostics.execution import node_capabilities
 from aiops_diagnostics.gateway import gateway_db
-from aiops_diagnostics.onboarding import drafts, registry
+from aiops_diagnostics.onboarding import drafts, registry, release_governance
 from aiops_diagnostics.onboarding import tasks as environment_tasks
 from aiops_diagnostics.operator.operator_cpms import OBJECT_CONTRACT, TOOL_CONTRACT
 
@@ -417,14 +419,88 @@ def _build_control_nodes(
     return nodes
 
 
-def _build_remote_node_receipts(env_id: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """汇总远端受管任务点时回执；版本按最新有效观察选取，不与旧安装版本错配时间戳。"""
+def _finite_timestamp(raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.0
+    try:
+        value = float(raw)
+    except OverflowError:
+        return 0.0
+    return value if math.isfinite(value) and value > 0.0 else 0.0
+
+
+def _load_release_states(registry_path: str, allowed: set[str]) -> dict[str, dict[str, Any]]:
+    """只读加载 Day-2 发版与探活台账，仅保留当前身份授权环境，绝不触碰远端或泄密。"""
+    if not registry_path:
+        return {}
+    try:
+        assets_dir = release_governance.assets_dir_for_registry(registry_path)
+        doc = release_governance.load_environment_release_states(assets_dir)
+    except (PrivatePathError, OSError, ValueError, TypeError):
+        return {}
+    return {
+        env: state
+        for env, state in doc["environments"].items()
+        if isinstance(state, dict) and ("*" in allowed or env in allowed)
+    }
+
+
+def _build_release_node_receipt(
+    env_id: str,
+    release_state: dict[str, Any] | None,
+    *,
+    remote_hostname: str = "",
+    service_user_present: bool | None = None,
+) -> dict[str, Any] | None:
+    """将 Day-2 release_governance 台账映射为兼容旧版总览视图的远端节点回执。"""
+    if not isinstance(release_state, dict):
+        return None
+    raw_version = release_state.get("current_version")
+    version = raw_version.strip() if isinstance(raw_version, str) else ""
+    # 台账来自远端，只展示版本标识，不把路径、URL 或自由文本带到管理页。
+    match = re.fullmatch(r"[vV]?([0-9][a-zA-Z0-9.+_-]{0,127})", version)
+    version = match[1] if match else ""
+    health_ok = release_state.get("health_ok")
+    observed_at = _finite_timestamp(release_state.get("last_probed_at")) or _finite_timestamp(
+        release_state.get("updated_at")
+    )
+    if not version and not isinstance(health_ok, bool):
+        return None
+
+    if health_ok is True:
+        status = "observed"
+    elif health_ok is False:
+        status = "blocked"
+    else:
+        status = "unobserved"
+
+    return {
+        "source": "task_receipt",
+        "node_id": remote_hostname or env_id,
+        "status": status,
+        "observed_at": observed_at,
+        "version": version,
+        "remote_hostname": remote_hostname,
+        "service_user_present": service_user_present,
+        "installation": "installed" if version else "",
+        "task_id": "",
+        "task_action": "release_probe",
+    }
+
+
+def _build_remote_node_receipts(
+    env_id: str,
+    tasks: list[dict[str, Any]],
+    release_state: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """汇总远端受管任务与 Day-2 发版台账点时回执；按最新有效观察选取，不与旧版本错配时间戳。"""
     host_task = _find_latest(tasks, {"host-verify"})
     install_task = _find_latest(tasks, {"candidate-install", "site-install"})
     preflight_task = _find_latest(tasks, {"site-preflight"})
     observing = [t for t in (host_task, install_task, preflight_task) if t is not None]
     if not observing:
-        return []
+        release_receipt = _build_release_node_receipt(env_id, release_state)
+        return [release_receipt] if release_receipt is not None else []
 
     evidence: dict[str, Any] = {}
     if host_task is not None and isinstance(host_task.get("result"), dict):
@@ -479,8 +555,15 @@ def _build_remote_node_receipts(env_id: str, tasks: list[dict[str, Any]]) -> lis
     else:
         status = "unobserved"
 
-    updated = primary.get("updated_at")
-    observed_at = float(updated) if isinstance(updated, (int, float)) and math.isfinite(updated) else 0.0
+    observed_at = _finite_timestamp(primary.get("updated_at"))
+    release_receipt = _build_release_node_receipt(
+        env_id,
+        release_state,
+        remote_hostname=remote_hostname,
+        service_user_present=service_user_present,
+    )
+    if release_receipt is not None and release_receipt["observed_at"] > observed_at:
+        return [release_receipt]
     return [
         {
             "source": "task_receipt",
@@ -732,6 +815,7 @@ def _assemble_overview(
     draft_map: dict[str, dict[str, Any]],
     task_map: dict[str, list[dict[str, Any]]],
     *,
+    release_states: dict[str, dict[str, Any]] | None = None,
     tolerate_runtime_errors: bool = False,
     session_environment: str = "",
 ) -> dict[str, Any]:
@@ -833,10 +917,11 @@ def _assemble_overview(
             for tid in tenant_ids
         ]
 
+        env_release_state = (release_states or {}).get(env_id.lower())
         nodes = (
             _build_control_nodes(node_rows, now, tools_digest, tool_names, gateway_version)
             if is_control
-            else _build_remote_node_receipts(env_id, env_tasks)
+            else _build_remote_node_receipts(env_id, env_tasks, env_release_state)
         )
         environments.append(
             {
@@ -888,6 +973,7 @@ def build_overview_locked(
         allowed = allowed_override if allowed_override is not None else drafts.access(body, identity)
         _, draft_only_ids, draft_map, raw_task_rows = _read_locked_snapshot(registry_path, allowed)
     task_map = _normalize_tasks(raw_task_rows, registry_path, reference)
+    release_states = _load_release_states(registry_path, allowed)
     return _assemble_overview(
         context,
         body,
@@ -895,6 +981,7 @@ def build_overview_locked(
         draft_only_ids,
         draft_map,
         task_map,
+        release_states=release_states,
         session_environment=identity[0],
     )
 
@@ -944,6 +1031,7 @@ def catalogue_with_overview(
             catalogue_result["overview"] = None
         else:
             task_map = _normalize_tasks(raw_task_rows, registry_path, reference)
+            release_states = _load_release_states(registry_path, allowed)
             overview = _assemble_overview(
                 context,
                 body,
@@ -951,6 +1039,7 @@ def catalogue_with_overview(
                 draft_only_ids,
                 draft_map,
                 task_map,
+                release_states=release_states,
                 tolerate_runtime_errors=True,
                 session_environment=identity[0],
             )

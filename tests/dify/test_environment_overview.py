@@ -1144,3 +1144,121 @@ def test_overview_resolves_v21_managed_apps_without_publish_tasks(tmp_path: Path
     by_id = {tenant["id"]: tenant for tenant in tenants}
     assert by_id["2001"]["apps"] == t2001["apps"]
     assert by_id["2002"]["apps"]["operator"]["state"] == "unprepared"
+
+
+@pytest.mark.parametrize("embedded", [False, True], ids=["overview", "catalogue"])
+def test_overview_surfaces_release_governance_remote_version_and_probe_status(
+    tmp_path: Path, embedded: bool
+) -> None:
+    """V2.1/Day-2 远端环境无旧版 environment_tasks 时，总览从 release_governance 如实展示版本与探活态。"""
+    from aiops_diagnostics.onboarding import overview, release_governance
+
+    reg_path, gw_db, _ = _seed_overview_fixture(tmp_path)
+    assets_dir = tmp_path / "onboarding-assets"
+    probed_at = time.time()
+    state = {"current_version": "v1.2.3+test", "health_ok": True, "last_probed_at": probed_at}
+    release_governance.save_environment_release_state(assets_dir, "96", state)
+    release_governance.save_environment_release_state(assets_dir, "41", state)
+    ctx = SimpleNamespace(
+        settings=SimpleNamespace(
+            environment="41", execution_environment="production-41", database_file=str(gw_db)
+        )
+    )
+
+    def nodes(user: str = "root-admin") -> dict:
+        identity = ("41", "platform", user)
+        if embedded:
+            result = overview.catalogue_with_overview(ctx, str(reg_path), identity)["overview"]
+        else:
+            result = overview.build_overview_locked(ctx, str(reg_path), identity)
+        return {e["id"]: e["nodes"] for e in result["environments"]}
+
+    full = nodes()
+    (receipt,) = full["96"]
+    assert (receipt["source"], receipt["version"], receipt["status"], receipt["observed_at"]) == (
+        "task_receipt",
+        "1.2.3+test",
+        "observed",
+        probed_at,
+    )
+    assert full["41"] and all(n["source"] == "heartbeat" for n in full["41"])
+    assert set(nodes("only-41")) == {"41"}
+    assert full["124"] == []
+
+    ledger = assets_dir / "environment-releases.json"
+    ledger.chmod(0o644)
+    for malformed in (False, True):
+        if malformed:
+            ledger.chmod(0o600)
+            ledger.write_text("{broken json", encoding="utf-8")
+        envs = nodes()
+        assert envs["96"] == []
+        assert envs["95"][0]["version"] == "1.40.4"
+        assert envs["41"][0]["source"] == "heartbeat"
+
+
+def test_overview_remote_node_receipt_precedence_between_tasks_and_release_probe() -> None:
+    """旧版任务回执与 Day-2 探活台账并存时，按最新有效观测时间选取，并保留已知主机名。"""
+    from aiops_diagnostics.onboarding import overview
+
+    legacy_tasks = [
+        {
+            "id": "task_host",
+            "action": "host-verify",
+            "state": "observed",
+            "updated_at": 1000.0,
+            "result": {"evidence": {"remote_hostname": "ecs-jiejia", "service_user_present": True}},
+        },
+        {
+            "id": "task_install",
+            "action": "site-install",
+            "state": "expired",
+            "updated_at": 1100.0,
+            "result": {"version": "1.40.4+9c1b35a57d84", "installation": "installed"},
+        },
+    ]
+
+    # 更新的 Day-2 探活覆盖过期旧任务回执，同时保留 host-verify 的主机名元数据
+    newer = overview._build_remote_node_receipts(
+        "jiejia",
+        legacy_tasks,
+        {"current_version": "1.53.0+ad10f37b9b8d", "health_ok": True, "last_probed_at": 1200.0},
+    )
+    assert newer == [
+        {
+            "source": "task_receipt",
+            "node_id": "ecs-jiejia",
+            "status": "observed",
+            "observed_at": 1200.0,
+            "version": "1.53.0+ad10f37b9b8d",
+            "remote_hostname": "ecs-jiejia",
+            "service_user_present": True,
+            "installation": "installed",
+            "task_id": "",
+            "task_action": "release_probe",
+        }
+    ]
+
+    # 更旧的 Day-2 探活不得覆盖更新的受管任务回执
+    older = overview._build_remote_node_receipts(
+        "jiejia",
+        legacy_tasks,
+        {"current_version": "1.39.0+000000000000", "health_ok": True, "last_probed_at": 900.0},
+    )
+    assert older[0]["version"] == "1.40.4+9c1b35a57d84"
+    assert older[0]["status"] == "expired"
+    assert older[0]["task_id"] == "task_install"
+
+    empty_state = {"updated_at": 1200.0}
+    assert overview._build_remote_node_receipts("jiejia", [], empty_state) == []
+    assert overview._build_remote_node_receipts("jiejia", legacy_tasks, empty_state) == older
+
+    (failed,) = overview._build_remote_node_receipts("jiejia", [], {"health_ok": False, "updated_at": 1200.0})
+    assert (failed["status"], failed["installation"], failed["observed_at"]) == ("blocked", "", 1200.0)
+
+    (unknown,) = overview._build_remote_node_receipts("jiejia", [], {"current_version": "v1.2.3"})
+    assert (unknown["status"], unknown["version"]) == ("unobserved", "1.2.3")
+
+    assert (
+        overview._build_remote_node_receipts("jiejia", [], {"current_version": "/private/release/path"}) == []
+    )
