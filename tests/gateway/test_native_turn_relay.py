@@ -460,3 +460,13 @@ def test_center_quota_rejects_without_claim_or_model(pair, monkeypatch):
     finally:
         release.set()
         scheduler.shutdown()
+
+
+def test_edge_egress_checks_literal_credentials_before_json_escaping():
+    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+    from aiops_diagnostics.gateway.native_turn_relay import EdgeTurn
+
+    sentinel = 'edge-"quoted"-\\credential'
+    turn = SimpleNamespace(guard=object(), secrets=(sentinel,))
+    with pytest.raises(ChatRunUnavailable):
+        EdgeTurn.safe(turn, {"inputs": {"history_messages": [{"content": sentinel}]}})

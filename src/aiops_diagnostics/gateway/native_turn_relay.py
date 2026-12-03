@@ -121,8 +121,16 @@ class EdgeTurn:
     def safe(self, data):
         task = getattr(self.guard, "task", None)
         protected = (*self.secrets, getattr(task, "bearer", ""), getattr(task, "grant", ""))
-        if contains_secret(json.dumps(data, ensure_ascii=False), protected):
-            raise refused("NATIVE_RELAY_SECRET_REJECTED")
+        pending = [data]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, (list, tuple)):
+                pending.extend(item)
+            elif isinstance(item, str) and contains_secret(item, protected):
+                raise refused("NATIVE_RELAY_SECRET_REJECTED")
         return data
 
     def callback(self, op: str, value: dict):
