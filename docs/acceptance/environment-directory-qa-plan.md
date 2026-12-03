@@ -358,6 +358,7 @@ D38主机身份验收：页面在有效冻结计划提交host-verify（verify_ta
 | ID | 环境/前置 | 步骤与输入 | 可观察结果/清理 |
 |---|---|---|---|
 | D50 | 隔离 Gateway、真实 SQLite（含 `dify_workspaces`、`chat_route_bindings`、`consumer_knowledge_grants`、`execution_node_capabilities`、`environment_drafts`、`environment_tasks`）、同源管理桥替身与 Vitest 浏览器环境 | 全局/受限管理员读取 `GET /v1/dify/management/environment-overview` 及 `environment-drafts` 附带总览；分别构造控制环境在线/超时/工具摘要不匹配节点、远端环境主机验收与安装/恢复/过期验证任务、撤权后刷新及浏览器四区渲染 | 仅返回授权环境，零 `config_ref`/`managers`/路径/SSH/凭据泄露；控制环境实时心跳与远端任务点时回执明确区分，工具摘要不匹配不列工具，过期验证标 `expired`、已恢复发布不标 `active`、业务准确性恒为 `false`；桥拒绝额外参数与非同源；浏览器展示四区且刷新失败清空旧总览，临时根清理 |
+| D50b | 隔离 Gateway 目录与受管发版台账，远端环境无旧安装任务 | 写入版本与成功、失败或未知的探活结果，全局和受限管理员分别读取上述两个入口；再测试空记录、损坏或权限过宽的台账 | 两个入口按授权显示点时证据；较新有效回执优先，无有效台账回退旧回执，没有回执的环境仍待观察。控制环境继续显示心跳；清理临时根 |
 
 新增行为检查覆盖总览聚合的越权隔离、零泄密、工具摘要兼容、过期/恢复口径诚实与前端四区展示，判据来自 ADR-0335 与 2026-11-16 规划 §7；本地测试不替代生产 36/41 真实登录会话与实网节点心跳验证。
 
