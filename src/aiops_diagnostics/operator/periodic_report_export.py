@@ -15,6 +15,7 @@ from docx.shared import Cm
 
 from aiops_diagnostics.common.redaction import redact_text
 from aiops_diagnostics.common.scalar_rules import as_datetime
+from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.operator.periodic_availability_report import _DIMS, _FUNNEL, _KPI, _STATUS, _percent
 from aiops_diagnostics.operator.report_export import _READONLY_DISCLAIMER, DOCX_CONTENT_TYPE
 
@@ -93,7 +94,7 @@ def _cell(value, key=""):
     text = str(value)
     # 具名资产/订单标识（含字母/符号前缀编号如 CD2026...、ORD-2026...、PILE.001-...）按原值保真，
     # 避免 redact_text 将内部数字段误伤为 *REDACTED；叙述/凭据/URL 仍走全量脱敏。
-    if key in _IDS and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", text) and not _SECRET_ID_PREFIX.match(text):
+    if key in _IDS and is_order_identifier(text) and not _SECRET_ID_PREFIX.match(text):
         return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", text)
     text = redact_text(re.sub(r"""https?://[^\s<>"']+""", "[URL_REDACTED]", text, flags=re.I))
     return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", text)
