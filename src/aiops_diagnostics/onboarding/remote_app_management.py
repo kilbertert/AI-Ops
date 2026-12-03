@@ -234,7 +234,7 @@ def remote_app_summary(service: Any, row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _native_models(context):
-    return getattr(getattr(context, "agent_manager", None), "allowed_models", ())
+    return getattr(getattr(context, "agent_manager", None), "allowed_models", ()) or ()
 
 
 def template_tool_names(template: dict) -> list[str]:

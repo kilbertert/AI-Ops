@@ -344,12 +344,12 @@ def operator_snapshot(text: str, allowed_models) -> dict[str, Any]:
     snapshot: dict[str, Any] = {"node_manifest": text}
     with contextlib.suppress(AgentSpecError):
         spec = compile_operator_manifest_to_spec(text)
-        if spec.model in allowed_models:
+        if allowed_models is None or spec.model in allowed_models:
             snapshot["agent_spec"] = spec.to_dict()
     return snapshot
 
 
-def publish_frozen(manager, admin, binding, workspace_id, text, config):
+def publish_frozen(manager, admin, binding, workspace_id, text, config, *, remote=False):
     """已核冻结manifest沿原不可变版本提交；不访问Console、不提前切route。"""
     execution_manifest.from_text(text)
     agent = next((a for a in manager.list(admin) if a.name == binding.agent_name), None)
@@ -363,7 +363,7 @@ def publish_frozen(manager, admin, binding, workspace_id, text, config):
         if agent.published_version
         else {"name": agent.name, "description": agent.description, **agent.config.to_dict()}
     )
-    frozen = operator_snapshot(text, manager.allowed_models)
+    frozen = operator_snapshot(text, (manager.allowed_models or ()) if remote else None)
     if (
         previous.get("agent_spec") == frozen.get("agent_spec")
         and previous.get("node_manifest") == text

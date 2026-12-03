@@ -568,7 +568,8 @@ def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monk
     d = _seed_remote_host_dirs(tmp_path)
     row = SelfServiceStore(d["db_path"]).app(d["con_app_id"])
     edge = SelfServiceStore(d["db_path"])
-    edge.set_targets(d["con_app_id"], {**json.loads(row["targets_json"]), "live_billing_record": False})
+    registered = {**json.loads(row["targets_json"]), "live_billing_record": False}
+    edge.set_targets(d["con_app_id"], registered)
     target = {
         "environment": d["env"],
         "tenant_id": d["tenant_id"],
@@ -638,7 +639,7 @@ def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monk
         for revision in (1, 2):
             remote_app_management.remote_publish(*args[:3], revision)
             flags = json.loads(edge.app(d["con_app_id"])["targets_json"])
-            assert (flags["live_order_status"], flags["live_billing_record"]) == (False, False)
+            assert flags == registered
     assert ids == [None, "wf-published"] * (1 if case in {"changed", "revoked"} else 2)
     state = _exec_bundle(
         d,

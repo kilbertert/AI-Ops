@@ -78,7 +78,8 @@ def _call(env_dirs: dict[str, Any], subcmd: str, payload: dict[str, Any]) -> dic
     )
 
 
-def test_publish_refuses_capability_removed_after_app_state(tmp_path):
+@pytest.mark.parametrize("include_spec", [True, False], ids=["native-capable", "legacy"])
+def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_spec):
     from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
 
     d = _prepare_target_host(tmp_path)
@@ -112,7 +113,7 @@ def test_publish_refuses_capability_removed_after_app_state(tmp_path):
             "actor": "test",
             "snapshot": {
                 "consumer_service": {**flags, "content": content, "knowledge_base_ids": []},
-                "agent_spec": spec.to_dict(),
+                **({"agent_spec": spec.to_dict()} if include_spec else {}),
             },
             "targets_json": {**flags, "knowledge_base_ids": []},
         },

@@ -335,14 +335,11 @@ def _check_consumer_spec(conn, existing_app, snapshot, targets, env, tenant_id, 
         )
     ):
         raise AppBundleError("AGENT_SPEC_INVALID")
-    current = _parse_targets(existing_app["targets_json"], error_code="INVALID_APP_PUBLISH")
     for flag in ("live_order_status", "live_billing_record"):
         if settings.get(flag) is not getattr(spec, flag) or (
             settings[flag] and targets.get(flag) is not True
         ):
             raise AppBundleError("AGENT_SPEC_INVALID")
-        if targets.get(flag) is True and current.get(flag) is not True:
-            raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
     granted = {
         r[0]
         for r in conn.execute(
@@ -403,6 +400,18 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                 raise _BundleRollback(
                     {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": current_rev}
                 )
+
+            if existing_app is not None and entry == "consumer":
+                current = _parse_targets(existing_app["targets_json"], error_code="INVALID_APP_PUBLISH")
+                settings = snapshot.get("consumer_service") or {}
+                if not isinstance(settings, dict):
+                    raise AppBundleError("INVALID_APP_PUBLISH")
+                if any(
+                    (targets.get(flag) is True or settings.get(flag) is True)
+                    and current.get(flag) is not True
+                    for flag in ("live_order_status", "live_billing_record")
+                ):
+                    raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
 
             if entry == "consumer" and "agent_spec" in snapshot:
                 _check_consumer_spec(conn, existing_app, snapshot, targets, env, tenant_id, workspace_id)
@@ -508,7 +517,8 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                     entry=entry,
                     scenario=scenario,
                     environment=env,
-                    targets=targets,
+                    # 首次登记沿用开通协议；后续发布不改能力登记，包括旧控制面请求。
+                    targets=targets if existing_app is None else None,
                     connection=conn,
                 )
             except SetupConflict as exc:

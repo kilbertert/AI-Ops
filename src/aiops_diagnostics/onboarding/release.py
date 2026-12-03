@@ -125,7 +125,13 @@ def import_versions(context, document):
                 "operations", app["prompt"], (), manifest["model"]["model_key"], "diagnosis-v1"
             )
             outcome = node_publication.publish_frozen(
-                context.agent_manager, admin, binding, row["workspace_id"], app["manifest"], config
+                context.agent_manager,
+                admin,
+                binding,
+                row["workspace_id"],
+                app["manifest"],
+                config,
+                remote=True,
             )
         else:
             remote = for_application(context.runtime, row["tenant_id"], row["app_id"])
