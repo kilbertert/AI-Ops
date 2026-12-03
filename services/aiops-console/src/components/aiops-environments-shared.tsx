@@ -7,6 +7,8 @@ import {
   type SiteTask,
   badgeToneStyles,
   confirmAction,
+  isFullValidationReady,
+  isPublishReadyOnboard,
 } from './aiops-environments-types'
 
 export function StatusPill({
@@ -203,6 +205,7 @@ export function CompactProgressSteps({
 
 export function PublishConfirmButton({
   item,
+  tenantLabel,
   plan,
   expiredPlanIds,
   busy,
@@ -211,6 +214,7 @@ export function PublishConfirmButton({
   onSubmitTask,
 }: {
   item: SiteTask
+  tenantLabel?: string
   plan: Plan | null
   expiredPlanIds: string[]
   busy: boolean
@@ -218,13 +222,12 @@ export function PublishConfirmButton({
   registryChanged: boolean
   onSubmitTask: (payload: Record<string, unknown>) => void
 }) {
-  if (
-    item.action !== 'tenant-onboard' ||
-    item.state !== 'observed' ||
-    !item.result.ready_to_publish ||
-    !item.result.validation_task_id
-  )
-    return null
+  const validationId = isFullValidationReady(item)
+    ? item.id
+    : isPublishReadyOnboard(item)
+      ? item.result.validation_task_id
+      : undefined
+  if (!validationId) return null
   // 优先使用任务自身最新的续签计划 ID（防止旧页面态 plan 覆盖后台续签计划）；
   // 仅当任务原计划 ID 已被确认过期时，改用重新预检得到的有效新计划 ID。
   const itemPlanExpired = Boolean(item.plan_id) && expiredPlanIds.includes(item.plan_id)
@@ -243,11 +246,11 @@ export function PublishConfirmButton({
         if (
           publishPlanId &&
           confirmAction(
-            '按只读诊断范围发布并开通，并授权本应用所选知识库对客使用？系统会重新核验三项业务、权限、网络和容量；缺项不会启用，业务准确性仍待人工确认。',
+            `确认${tenantLabel ? `为「${tenantLabel}」` : ''}开放正式入口，仅用于只读诊断，并授权本应用所选知识库对客使用？系统会重新核验三项业务、权限、网络和容量；缺项不会启用，业务准确性仍待人工确认。`,
           )
         )
           onSubmitTask({
-            validation_task: item.result.validation_task_id,
+            validation_task: validationId,
             publication_plan: publishPlanId,
             confirm_readonly: true,
             confirm_customer_knowledge: true,
@@ -255,7 +258,7 @@ export function PublishConfirmButton({
           })
       }}
     >
-      确认发布并开通：{item.tenant_id}
+      {tenantLabel ? '启用服务' : `确认发布并开通：${item.tenant_id}`}
     </Button>
   )
 }

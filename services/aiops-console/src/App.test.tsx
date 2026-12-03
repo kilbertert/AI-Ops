@@ -319,6 +319,7 @@ describe('AI-Ops Standalone Console', () => {
       }),
     )
     render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '详情' }))
     await waitFor(() => {
       expect(screen.getByText('进入知识库')).toBeTruthy()
       expect(screen.getByRole('link', { name: '打开画布' }).getAttribute('href')).toBe(
@@ -344,7 +345,8 @@ describe('AI-Ops Standalone Console', () => {
     expect(fetch).toHaveBeenCalledWith('/__aiops/manage', expect.objectContaining({
       body: JSON.stringify({ action: 'workspace', workspace_id: tenantOverview.workspace.id }),
     }))
-    expect(screen.queryByText('5 步自助开通向导')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '环境操作' }))
+    expect(screen.queryByText('接入新服务器')).toBeNull()
     expect(screen.queryByText('切换至此环境登录')).toBeNull()
   })
 
@@ -463,6 +465,7 @@ describe('AI-Ops Standalone Console', () => {
 
     // 点击顶栏「环境与租户」切回
     fireEvent.click(screen.getByRole('button', { name: '环境与租户' }))
+    fireEvent.click(await screen.findByRole('button', { name: '详情' }))
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '底层容器排障' })).toBeTruthy()
     })
@@ -675,7 +678,8 @@ describe('AI-Ops Standalone Console', () => {
     window.history.pushState(null, '', '/aiops/environments')
     render(<App />)
 
-    fireEvent.click(await screen.findByRole('button', { name: '5 步自助开通向导' }))
+    fireEvent.click(await screen.findByRole('button', { name: '环境操作' }))
+    fireEvent.click(await screen.findByRole('button', { name: '接入新服务器' }))
     fireEvent.change(screen.getByLabelText('环境代号'), { target: { value: 'acme' } })
     fireEvent.change(screen.getByLabelText('服务器公网 IP'), { target: { value: '203.0.113.10' } })
     fireEvent.change(screen.getByLabelText('客户 API 域名'), {
@@ -1291,130 +1295,130 @@ describe('AI-Ops Standalone Console', () => {
     expect(alert.textContent).toContain('目标客户节点网关版本较低')
   })
 
-  it('supports true one-click onboarding with unified tenant list, friendly error guidance, and zero stale badges on disabled tenants', async () => {
-    const calls: Record<string, unknown>[] = []
-    const disabled95Catalogue = {
-      registry_revision: 29,
-      session_environment: '41',
-      can_create: true,
-      effective: [
-        {
+  const disabled95Catalogue = {
+    registry_revision: 29,
+    session_environment: '41',
+    can_create: true,
+    effective: [
+      {
+        id: '95',
+        name: '95测试环境',
+        enabled: false,
+        gateway_url: 'https://localhost:9501',
+        cpms_base_url: 'https://localhost:9502',
+        company_gateway_url: 'https://localhost:9503',
+        tenants: [
+          { id: '1001', name: '租户甲', enabled: false },
+          { id: '1002', name: '租户乙', enabled: false },
+        ],
+      },
+    ],
+    drafts: [
+      {
+        environment: '95',
+        revision: 20,
+        registry_changed: false,
+        draft: {
           id: '95',
           name: '95测试环境',
           enabled: false,
           gateway_url: 'https://localhost:9501',
           cpms_base_url: 'https://localhost:9502',
           company_gateway_url: 'https://localhost:9503',
+          deployment_target: 'host-95',
+          credential_ref: 'config-95',
+          timezone: 'Asia/Shanghai',
           tenants: [
             { id: '1001', name: '租户甲', enabled: false },
             { id: '1002', name: '租户乙', enabled: false },
           ],
         },
-      ],
-      drafts: [
+      },
+    ],
+    overview: {
+      schema: 'aiops-environment-overview/1',
+      session_environment: '41',
+      control_environment: '41',
+      control_execution_environment: 'production-41',
+      control_version: '1.52.0',
+      generated_at: 1796278000,
+      registry_revision: 29,
+      environments: [
         {
-          environment: '95',
-          revision: 20,
+          id: '95',
+          name: '95测试环境',
+          is_control: false,
+          status: 'disabled',
+          enabled: false,
+          draft_revision: 20,
           registry_changed: false,
-          draft: {
-            id: '95',
-            name: '95测试环境',
-            enabled: false,
-            gateway_url: 'https://localhost:9501',
-            cpms_base_url: 'https://localhost:9502',
-            company_gateway_url: 'https://localhost:9503',
-            deployment_target: 'host-95',
-            credential_ref: 'config-95',
-            timezone: 'Asia/Shanghai',
-            tenants: [
-              { id: '1001', name: '租户甲', enabled: false },
-              { id: '1002', name: '租户乙', enabled: false },
-            ],
-          },
+          tenant_count: 2,
+          enabled_tenant_count: 0,
+          active_route_count: 0,
+          nodes: [
+            {
+              source: 'task_receipt',
+              node_id: 'test-node',
+              status: 'observed',
+              observed_at: 1796277000,
+              version: '1.40.4+9c1b35a57d84',
+              remote_hostname: 'test-node',
+              service_user_present: true,
+              installation: 'installed',
+              task_id: 'task_prev',
+              task_action: 'site-preflight',
+            },
+          ],
+          tenants: [
+            {
+              id: '1001',
+              name: '租户甲',
+              admission: 'disabled',
+              effective_enabled: false,
+              draft_enabled: false,
+              workspace: { id: 'ws-tenant-a', state: 'created', source: 'runtime' },
+              knowledge: { knowledge_base_id: '', connection_id: '', active_grants: 0, state: 'unprepared' },
+              apps: {
+                operator: { app_id: '', version_no: null, state: 'unprepared', source: 'none' },
+                consumer: { app_id: '', version_no: null, state: 'unprepared', source: 'none' },
+              },
+              capabilities: {
+                consumer: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
+                order: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
+                offline: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
+              },
+              accuracy_confirmed: false,
+              latest_task: null,
+            },
+            {
+              id: '1002',
+              name: '租户乙',
+              admission: 'disabled',
+              effective_enabled: false,
+              draft_enabled: false,
+              workspace: { id: 'ws-tenant-b', state: 'created', source: 'runtime' },
+              knowledge: { knowledge_base_id: '', connection_id: '', active_grants: 0, state: 'unprepared' },
+              apps: {
+                operator: { app_id: '', version_no: null, state: 'unprepared', source: 'none' },
+                consumer: { app_id: '', version_no: null, state: 'unprepared', source: 'none' },
+              },
+              capabilities: {
+                consumer: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
+                order: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
+                offline: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
+              },
+              accuracy_confirmed: false,
+              latest_task: null,
+            },
+          ],
+          latest_task: null,
         },
       ],
-      overview: {
-        schema: 'aiops-environment-overview/1',
-        session_environment: '41',
-        control_environment: '41',
-        control_execution_environment: 'production-41',
-        control_version: '1.52.0',
-        generated_at: 1796278000,
-        registry_revision: 29,
-        environments: [
-          {
-            id: '95',
-            name: '95测试环境',
-            is_control: false,
-            status: 'disabled',
-            enabled: false,
-            draft_revision: 20,
-            registry_changed: false,
-            tenant_count: 2,
-            enabled_tenant_count: 0,
-            active_route_count: 0,
-            nodes: [
-              {
-                source: 'task_receipt',
-                node_id: 'test-node',
-                status: 'observed',
-                observed_at: 1796277000,
-                version: '1.40.4+9c1b35a57d84',
-                remote_hostname: 'test-node',
-                service_user_present: true,
-                installation: 'installed',
-                task_id: 'task_prev',
-                task_action: 'site-preflight',
-              },
-            ],
-            tenants: [
-              {
-                id: '1001',
-                name: '租户甲',
-                admission: 'disabled',
-                effective_enabled: false,
-                draft_enabled: false,
-                workspace: { id: 'ws-tenant-a', state: 'created', source: 'runtime' },
-                knowledge: { knowledge_base_id: '', connection_id: '', active_grants: 0, state: 'unprepared' },
-                apps: {
-                  operator: { app_id: '', version_no: null, state: 'unprepared', source: 'none' },
-                  consumer: { app_id: '', version_no: null, state: 'unprepared', source: 'none' },
-                },
-                capabilities: {
-                  consumer: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
-                  order: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
-                  offline: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
-                },
-                accuracy_confirmed: false,
-                latest_task: null,
-              },
-              {
-                id: '1002',
-                name: '租户乙',
-                admission: 'disabled',
-                effective_enabled: false,
-                draft_enabled: false,
-                workspace: { id: 'ws-tenant-b', state: 'created', source: 'runtime' },
-                knowledge: { knowledge_base_id: '', connection_id: '', active_grants: 0, state: 'unprepared' },
-                apps: {
-                  operator: { app_id: '', version_no: null, state: 'unprepared', source: 'none' },
-                  consumer: { app_id: '', version_no: null, state: 'unprepared', source: 'none' },
-                },
-                capabilities: {
-                  consumer: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
-                  order: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
-                  offline: { state: 'expired', error_code: '', observed_at: 1795600000, task_id: 't-old' },
-                },
-                accuracy_confirmed: false,
-                latest_task: null,
-              },
-            ],
-            latest_task: null,
-          },
-        ],
-      },
-    }
+    },
+  }
 
+  it('supports true one-click onboarding with unified tenant list, friendly error guidance, and zero stale badges on disabled tenants', async () => {
+    const calls: Record<string, unknown>[] = []
     const blockedTask = {
       id: 'task_11111111111111111111111111111111',
       action: 'tenant-onboard',
@@ -1497,9 +1501,10 @@ describe('AI-Ops Standalone Console', () => {
     render(<App />)
 
     // 1) 每个租户只出现一次，不重复堆叠；停用租户不显示「过期」能力标签与「切换至此环境登录」
-    await waitFor(() => {
-      expect(screen.getByText('示例客服 · 智能客服模板 (v3)', { exact: false })).toBeTruthy()
-    })
+    await screen.findByRole('button', { name: '重新一键开通：租户甲（1001）' })
+    fireEvent.click(screen.getByRole('button', { name: '开通选项' }))
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '客服模板版本' }).textContent).toContain('示例客服 · 智能客服模板 (v3)'))
+    fireEvent.click(screen.getByRole('button', { name: '收起开通选项' }))
     expect(screen.getAllByText('租户甲')).toHaveLength(1)
     expect(screen.getAllByText('租户乙')).toHaveLength(1)
     expect(screen.queryByText(/智能客服：过期/)).toBeNull()
@@ -1507,7 +1512,7 @@ describe('AI-Ops Standalone Console', () => {
     expect(screen.queryByText('停用安装')).toBeNull()
 
     // 2) 失败任务展示通俗中文阶段名与中文排障说明
-    expect(screen.getAllByText('同步环境服务配置').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('同步环境服务配置：')).toBeTruthy()
     expect(screen.getByText(/目标环境的管家工具与本次配置不兼容/)).toBeTruthy()
 
     // 3) 点击「重新一键开通」无需先手动预检或选模板，自动串联 environment-plan + onboard_plan
@@ -1549,4 +1554,160 @@ describe('AI-Ops Standalone Console', () => {
     expect(calls.filter((c) => c.onboard_plan)).toHaveLength(2)
 
   })
+  it.each(['observed', 'expired'])('continues registered tenant from its %s receipt without reinstalling or activating', async (state) => {
+    const requests: Record<string, unknown>[] = []
+    const parent = {
+      id: 'parent', plan_id: 'old', action: 'tenant-onboard', tenant_id: '1001', state,
+      cancel_requested: false, error_code: '', result: { ready_to_publish: false,
+        stages: [{ action: 'candidate-register', id: 'registration-1001', state: 'observed' }] },
+    }
+    const validation = {
+      ...parent, action: 'candidate-validate', id: 'validation-1001', plan_id: 'fresh', state: 'observed',
+      result: { checks: ['consumer', 'order', 'offline'].map((capability) => ({ capability, state: 'passed' })) },
+    }
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal('confirm', confirm)
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'))
+      requests.push(body)
+      if (body.action === 'environment-drafts') return Response.json(disabled95Catalogue)
+      if (body.action === 'environment-plan') return Response.json({ id: 'fresh', state: 'blocked', checks: [] })
+      if (body.action === 'environment-task') {
+        if (body.consumer_sources) return Response.json({ sources: [] })
+        if (body.registration_task) return Response.json(validation)
+        if (body.validation_task) return Response.json({ ...parent, action: 'environment-publish', state: 'queued', id: 'publication' })
+        return Response.json({ tasks: [parent, { ...parent, id: 'old-failure', state: 'blocked', result: {} }] })
+      }
+      return Response.json({ apps: [], platform_account: true })
+    }))
+    render(<App />)
+    const row = within(await screen.findByRole('listitem', { name: '租户：租户甲（1001）' }))
+    await row.findByText('待业务验证')
+    expect(row.queryByRole('button', { name: /一键开通|启用服务/ })).toBeNull()
+    expect(screen.getByRole('button', { name: '一键开通：租户乙（1002）' })).toBeTruthy()
+    fireEvent.click(row.getByRole('button', { name: '验证业务' }))
+    const input = row.getByLabelText('验收案例编号') as HTMLInputElement
+    expect(input.value).toBe('')
+    const submit = row.getByRole('button', { name: '开始验证' }) as HTMLButtonElement
+    expect(submit.disabled).toBe(true)
+    fireEvent.change(input, { target: { value: 'CASE-12' } })
+    confirm.mockReturnValueOnce(false)
+    fireEvent.click(submit)
+    expect(requests.some((r) => r.registration_task || r.onboard_plan)).toBe(false)
+    fireEvent.click(submit)
+    await row.findByText('待确认启用')
+    expect(requests.filter((r) => r.registration_task)).toEqual([{
+      action: 'environment-task', registration_task: 'registration-1001', validation_plan: 'fresh',
+      capabilities: ['consumer', 'order', 'offline'], case_ref: 'CASE-12',
+    }])
+    expect(requests.some((r) => r.onboard_plan || r.validation_task)).toBe(false)
+    confirm.mockReturnValueOnce(false)
+    fireEvent.click(row.getByRole('button', { name: '启用服务' }))
+    expect(requests.some((r) => r.validation_task)).toBe(false)
+    fireEvent.click(row.getByRole('button', { name: '启用服务' }))
+    await row.findByText('发布中')
+    expect(requests.filter((r) => r.validation_task)).toEqual([{
+      action: 'environment-task', validation_task: validation.id, publication_plan: 'fresh', confirm_readonly: true,
+      confirm_customer_knowledge: true, acceptance_ref: 'readonly-diagnosis',
+    }])
+  })
+
+  it.each([true, false])('requires admission and recovers the missing tenant task by id (platform: %s)', async (platform) => {
+    const requests: Record<string, unknown>[] = []
+    const missing = { id: 'missing-a', action: 'tenant-onboard', tenant_id: '1001', state: 'queued', updated_at: 30,
+      error_code: '', cancel_requested: false, result: {}, plan_id: 'p' }
+    const overview = structuredClone(disabled95Catalogue.overview)
+    Object.assign(overview.environments[0].tenants[0], { latest_task: missing })
+    const page = Array.from({ length: 20 }, (_, i) => ({ ...missing, id: `other-${i}`, tenant_id: '1002',
+      state: 'observed', result: { ready_to_publish: true, validation_task_id: 'validation-b' } }))
+    let available = false
+    let authorized = true
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'))
+      requests.push(body)
+      if (body.action === 'environment-drafts') return authorized
+        ? Response.json({ ...disabled95Catalogue, overview }) : Response.json({ reason: '目录已撤权' }, { status: 403 })
+      if (body.action === 'environment-overview') return available ? Response.json(overview)
+        : Response.json({ reason: '总览暂不可用' }, { status: 503 })
+      if (body.action === 'environment-task') {
+        if (body.consumer_sources) return Response.json({ sources: [] })
+        if (body.id) return Response.json(body.cancel ? { ...missing, state: 'cancelled' } : missing)
+        return Response.json({ tasks: page })
+      }
+      return Response.json({ apps: [], platform_account: platform })
+    }))
+    render(<App />)
+    const a = within(await screen.findByRole('listitem', { name: '租户：租户甲（1001）' }))
+    await a.findByRole('button', { name: '读取任务记录' })
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await screen.findByText('总览暂不可用')
+    expect(screen.queryByRole('button', { name: /一键开通|启用服务|验证业务/ })).toBeNull()
+    expect(a.getByText('待核对')).toBeTruthy()
+    available = true
+    fireEvent.click(screen.getByRole('button', { name: '重试读取运行状态' }))
+    fireEvent.click(await a.findByRole('button', { name: '读取任务记录' }))
+    fireEvent.click(await a.findByRole('button', { name: '取消任务' }))
+    await a.findByText('已取消')
+    expect(requests.filter((r) => r.id)).toEqual([
+      { action: 'environment-task', id: 'missing-a' },
+      { action: 'environment-task', id: 'missing-a', cancel: true },
+    ])
+    expect(Boolean(screen.queryByRole('button', { name: '启用服务' }))).toBe(platform)
+    authorized = false
+    fireEvent.click(screen.getByRole('button', { name: '环境操作' }))
+    fireEvent.click(screen.getByRole('button', { name: '刷新目录' }))
+    await screen.findByText('目录已撤权')
+    expect(screen.queryByText('租户甲')).toBeNull()
+    expect(screen.queryByText('租户乙')).toBeNull()
+  })
+
+  it.each(['activated', 'restored'])('rereads authoritative admission when a publication reaches %s', async (phase) => {
+    const activating = phase === 'activated'
+    const overview = structuredClone(disabled95Catalogue.overview)
+    const env = overview.environments[0]
+    const setAdmission = (enabled: boolean) => {
+      env.enabled = enabled
+      env.enabled_tenant_count = enabled ? 1 : 0
+      env.tenants[0].effective_enabled = enabled
+      env.tenants[0].admission = enabled ? 'enabled' : 'disabled'
+    }
+    setAdmission(!activating)
+    let terminal = false
+    let reads = 0
+    let finishRead: ((value: Response) => void) | undefined
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'))
+      if (body.action === 'environment-drafts') return Response.json({ ...disabled95Catalogue, overview })
+      if (body.action === 'environment-overview') {
+        reads++
+        return new Promise<Response>((resolve) => { finishRead = resolve })
+      }
+      if (body.action === 'environment-task') {
+        if (body.consumer_sources) return Response.json({ sources: [] })
+        return Response.json({ tasks: [{ id: 'publication', action: 'environment-publish', tenant_id: '1001',
+          state: terminal ? 'observed' : 'running', cancel_requested: false, error_code: '', plan_id: 'p',
+          result: { phase: terminal ? phase : (activating ? 'activate' : 'restoring'), activated: terminal && activating } }] })
+      }
+      return Response.json({ apps: [], platform_account: true })
+    }))
+    const intervals = vi.spyOn(globalThis, 'setInterval')
+    try {
+      render(<App />)
+      const a = within(await screen.findByRole('listitem', { name: '租户：租户甲（1001）' }))
+      await a.findByRole('button', { name: '停止并恢复' })
+      const poll = intervals.mock.calls.find(([, delay]) => delay === 5000)?.[0]
+      expect(typeof poll).toBe('function')
+      terminal = true
+      ;(poll as () => void)()
+      await waitFor(() => expect(reads).toBe(1))
+      await a.findByText('待核对')
+      setAdmission(activating)
+      finishRead!(Response.json(overview))
+      await a.findByText(activating ? '已启用' : '已撤回')
+      expect(screen.getByRole('button', { name: '一键开通：租户乙（1002）' })).toBeTruthy()
+    } finally {
+      intervals.mockRestore()
+    }
+  })
+
 })

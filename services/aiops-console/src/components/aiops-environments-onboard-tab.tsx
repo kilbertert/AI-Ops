@@ -13,11 +13,7 @@ import {
   SelectValue,
 } from './ui/select'
 import { StatusDot } from './ui/status-dot'
-import {
-  CopyableChip,
-  PublishConfirmButton,
-  StatusPill,
-} from './aiops-environments-shared'
+import { CopyableChip, PublishConfirmButton, StatusPill } from './aiops-environments-shared'
 import {
   type ConsumerSource,
   type Draft,
@@ -33,18 +29,11 @@ import {
   capabilityStateLabels,
   capabilityTone,
   checkDisplay,
-  confirmAction,
-  describeTaskError,
-  envTone,
   formatConsumerSourceLabel,
   onboardingStageLabels,
-  publicationPhases,
-  stageBoxClass,
-  taskActionIcon,
   taskActionLabels,
   taskLabels,
-  taskTone,
-  tenantAdmissionLabels,
+  tenantProgress,
   workspaceStateLabels,
 } from './aiops-environments-types'
 
@@ -64,14 +53,10 @@ export type EnvironmentOnboardTabProps = {
   selectedOverview: OverviewEnvironment | null
   plan: Plan | null
   expiredPlanIds: string[]
-  hasValidPlan: boolean
-  hasReadyOnboard: boolean
-  hasActivated: boolean
-  readyToPublishOnboard?: SiteTask
-  readyToPublishValidate?: SiteTask
-  pendingPublishOnboardIds: Set<string>
   tasks: SiteTask[]
-  focusedLifecycleTasks: SiteTask[]
+  tasksLoaded: boolean
+  errorTenant: string
+  onValidate: (tenant: string, registration: string, reference: string) => void
   taskError: string
   consumerSources: ConsumerSource[]
   consumerSource: string
@@ -80,13 +65,11 @@ export type EnvironmentOnboardTabProps = {
   onboardInitial: boolean
   onboardLaunchingTenant: string
   expandedTenants: Record<string, boolean>
-  tenantNameOf: (tenantId?: string) => string
   onOneClickOnboard: (tenantId: string) => void
-  onOpenWizard: () => void
   onPreflight: (readback?: boolean) => void
   onGoToTab: (tab: WorkspaceTab) => void
   onRefreshOverview: () => void
-  onSiteTasks: (payload?: Record<string, unknown>) => void
+  onSiteTasks: (payload?: Record<string, unknown>, tenantId?: string) => void
   onConsumerSourceChange: (next: string) => void
   onOnboardCaseRefChange: (next: string) => void
   onOnboardInitialChange: (next: boolean) => void
@@ -135,11 +118,10 @@ export default function EnvironmentOnboardTab({
   selectedOverview,
   plan,
   expiredPlanIds,
-  readyToPublishOnboard,
-  readyToPublishValidate,
-  pendingPublishOnboardIds,
   tasks,
-  focusedLifecycleTasks,
+  tasksLoaded,
+  errorTenant,
+  onValidate,
   taskError,
   consumerSources,
   consumerSource,
@@ -148,9 +130,7 @@ export default function EnvironmentOnboardTab({
   onboardInitial,
   onboardLaunchingTenant,
   expandedTenants,
-  tenantNameOf,
   onOneClickOnboard,
-  onOpenWizard,
   onPreflight,
   onGoToTab,
   onRefreshOverview,
@@ -164,6 +144,9 @@ export default function EnvironmentOnboardTab({
   onSwitchEnvironmentLogin,
 }: EnvironmentOnboardTabProps) {
   const [showOptions, setShowOptions] = useState(false)
+
+  const [validation, setValidation] = useState({ tenant: '', registration: '', reference: '' })
+  const mayOperate = canOpenRawContainer && !isScopedReadonly
 
   // 合并总览与草稿租户，保证每个租户仅呈现一次，彻底消除页面中重复租户列表。
   const unifiedTenants: OverviewTenant[] = (() => {
@@ -179,11 +162,8 @@ export default function EnvironmentOnboardTab({
     return Array.from(byId.values())
   })()
 
-  const enabledCount = unifiedTenants.filter((t) => t.effective_enabled).length
+  const enabledCount = selectedOverview?.enabled_tenant_count
   const hasDisabledTenants = unifiedTenants.some((t) => !t.effective_enabled)
-  const isV2ActiveWithoutDraft = Boolean(
-    !saved && !dirty && selectedOverview?.enabled && selectedOverview.enabled_tenant_count > 0,
-  )
   const hostAlreadyInstalled = Boolean(
     selectedOverview?.nodes.some(
       (node) =>
@@ -192,23 +172,9 @@ export default function EnvironmentOnboardTab({
         (node.source === 'heartbeat' && node.status === 'online'),
     ),
   )
-  const activeSourceObj =
-    consumerSource ? consumerSources.find((s) => s.app_id === consumerSource) : consumerSources[0]
-
-  const findTenantTasks = (tenantId: string) => {
-    const tenantLifecycle = tasks.filter(
-      (item) =>
-        item.tenant_id === tenantId &&
-        (item.action === 'tenant-onboard' || item.action === 'environment-publish'),
-    )
-    const active = tenantLifecycle.find((item) =>
-      ['queued', 'running', 'reconcile'].includes(item.state),
-    )
-    const readyPublish = tenantLifecycle.find((item) => pendingPublishOnboardIds.has(item.id))
-    const latest = tenantLifecycle[0] ?? null
-    const blocked = !active && !readyPublish && latest?.state === 'blocked' ? latest : null
-    return { active, readyPublish, latest, blocked }
-  }
+  const activeSourceObj = consumerSource
+    ? consumerSources.find((s) => s.app_id === consumerSource)
+    : consumerSources[0]
 
   return (
     <div
@@ -219,10 +185,7 @@ export default function EnvironmentOnboardTab({
     >
       {/* 1. 条件化顶部提示：仅当确实需要人工介入或确认发布时展示，无噪音废话 */}
       {!selected && !canCreate && (
-        <section
-          aria-label="环境授权提示"
-          className="aiops-glass-elevated rounded-2xl p-6"
-        >
+        <section aria-label="环境授权提示" className="aiops-glass-elevated rounded-2xl p-6">
           <div className="flex items-start gap-3">
             <span
               aria-hidden="true"
@@ -231,9 +194,7 @@ export default function EnvironmentOnboardTab({
               <span className="i-ri-information-line size-5" />
             </span>
             <div className="space-y-1">
-              <h3 className="system-md-semibold text-text-primary">
-                当前账号暂无已分配的业务环境
-              </h3>
+              <h3 className="system-md-semibold text-text-primary">当前账号暂无已分配的业务环境</h3>
               <p className="system-xs-regular text-text-secondary">
                 请联系平台管理员为当前账号分配环境授权后刷新页面。
               </p>
@@ -242,141 +203,12 @@ export default function EnvironmentOnboardTab({
         </section>
       )}
 
-      {!isScopedReadonly && selected && readyToPublishOnboard && draftReady && (
-        <section
-          aria-label="待确认正式启用"
-          className="aiops-glass-elevated rounded-2xl border-state-success-active/60 bg-linear-to-br from-components-badge-bg-green-soft/55 via-transparent to-transparent p-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <span
-                aria-hidden="true"
-                className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-components-icon-bg-green-soft text-text-success"
-              >
-                <span className="i-ri-checkbox-circle-fill size-5" />
-              </span>
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <StatusPill tone="success">开通准备就绪</StatusPill>
-                  <h3 className="system-md-semibold text-text-primary">
-                    确认正式启用：{tenantNameOf(readyToPublishOnboard.tenant_id)}
-                  </h3>
-                </div>
-                <p className="system-xs-regular text-text-secondary">
-                  候选已通过技术自检。确认后才会开放正式服务入口。
-                </p>
-              </div>
-            </div>
-            <PublishConfirmButton
-              item={readyToPublishOnboard}
-              plan={plan}
-              expiredPlanIds={expiredPlanIds}
-              busy={busy}
-              dirty={dirty}
-              registryChanged={Boolean(saved?.registry_changed)}
-              onSubmitTask={onSiteTasks}
-            />
-          </div>
-        </section>
-      )}
-
-      {!isScopedReadonly &&
-        selected &&
-        !readyToPublishOnboard &&
-        readyToPublishValidate &&
-        draftReady && (
-          <section
-            aria-label="能力验证就绪"
-            className="aiops-glass-elevated rounded-2xl border-state-success-active/60 bg-linear-to-br from-components-badge-bg-green-soft/55 via-transparent to-transparent p-5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <span
-                  aria-hidden="true"
-                  className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-components-icon-bg-green-soft text-text-success"
-                >
-                  <span className="i-ri-shield-check-line size-5" />
-                </span>
-                <div className="space-y-1">
-                  <h3 className="system-md-semibold text-text-primary">
-                    能力自检已通过：{tenantNameOf(readyToPublishValidate.tenant_id)}
-                  </h3>
-                  <p className="system-xs-regular text-text-secondary">
-                    三项业务连通性自检已完成，请前往「运行与排查」发起正式启用。
-                  </p>
-                </div>
-              </div>
-              <Button
-                type="button"
-                variant="primary"
-                onClick={() => onGoToTab('ops')}
-              >
-                前往正式启用
-              </Button>
-            </div>
-          </section>
-        )}
-
-      {!isScopedReadonly &&
-        selected &&
-        !draftReady &&
-        !isV2ActiveWithoutDraft && (
-          <section
-            aria-label="配置前置提示"
-            className="aiops-glass-elevated rounded-2xl border-state-warning-active/40 bg-components-badge-bg-orange-soft/35 p-5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <span
-                  aria-hidden="true"
-                  className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-components-icon-bg-orange-soft text-text-warning"
-                >
-                  <span className="i-ri-settings-3-line size-5" />
-                </span>
-                <div className="space-y-1">
-                  <h3 className="system-md-semibold text-text-primary">
-                    {dirty
-                      ? '有未保存的连接配置修改'
-                      : !saved
-                        ? '完善环境连接配置后即可一键开通'
-                        : '环境目录已更新，请先确认配置'}
-                  </h3>
-                  <p className="system-xs-regular text-text-secondary">
-                    {!saved
-                      ? '如为全新客户服务器，也可直接使用右上角「5 步自助开通向导」自动完成基建与开通。'
-                      : '保存连接配置后，直接点击下方租户的「一键开通」即可自动完成全部准备。'}
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {!saved && (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    onClick={onOpenWizard}
-                  >
-                    使用自助向导
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  variant="primary"
-                  onClick={() => onGoToTab('config')}
-                >
-                  前往连接配置
-                </Button>
-              </div>
-            </div>
-          </section>
-        )}
-
-      {/* 2. 单一统一「租户管理与一键开通」卡片 */}
       {selected && (
         <section
           aria-label="租户与能力总览"
           className="aiops-glass-elevated overflow-hidden rounded-2xl"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-divider-subtle px-6 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-divider-subtle px-4 py-3 sm:px-5">
             <div className="flex flex-wrap items-center gap-2.5">
               <span
                 aria-hidden="true"
@@ -384,19 +216,18 @@ export default function EnvironmentOnboardTab({
               >
                 <span className="i-ri-group-2-line size-4" />
               </span>
-              <h3 className="system-md-semibold text-text-primary">租户管理</h3>
+              <h3 className="system-md-semibold text-text-primary">
+                {isScopedReadonly ? '本环境租户' : '租户开通'}
+              </h3>
               <span className="rounded-full bg-background-section-burn px-2.5 py-0.5 text-[11px] font-medium text-text-tertiary tabular-nums">
-                {enabledCount}/{unifiedTenants.length} 已启用
+                {enabledCount === undefined || overviewBusy
+                  ? `${unifiedTenants.length} 个租户`
+                  : `${enabledCount}/${unifiedTenants.length} 已启用`}
               </span>
-              {!isScopedReadonly && hasDisabledTenants && activeSourceObj && (
-                <span className="hidden rounded-full bg-components-badge-bg-blue-light-soft/60 px-2.5 py-0.5 text-[11px] text-text-accent sm:inline-flex">
-                  默认模板：{formatConsumerSourceLabel(activeSourceObj)}
-                </span>
-              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {!isScopedReadonly && draftReady && hasDisabledTenants && (
+              {mayOperate && draftReady && hasDisabledTenants && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -410,10 +241,7 @@ export default function EnvironmentOnboardTab({
                     }
                   }}
                 >
-                  <span
-                    aria-hidden="true"
-                    className="mr-1 i-ri-equalizer-line size-3.5"
-                  />
+                  <span aria-hidden="true" className="mr-1 i-ri-equalizer-line size-3.5" />
                   {showOptions ? '收起开通选项' : '开通选项'}
                 </Button>
               )}
@@ -433,9 +261,8 @@ export default function EnvironmentOnboardTab({
             </div>
           </div>
 
-          {/* 折叠按需展开的「开通选项」：95% 常规场景完全隐藏，不打扰主操作 */}
-          {!isScopedReadonly && draftReady && hasDisabledTenants && showOptions && (
-            <div className="space-y-4 border-b border-divider-subtle bg-background-section-burn/45 px-6 py-4">
+          {mayOperate && draftReady && hasDisabledTenants && showOptions && (
+            <div className="space-y-4 border-b border-divider-subtle bg-background-section-burn/45 px-4 py-3 sm:px-5">
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="space-y-1.5 system-xs-medium text-text-secondary">
                   <div className="flex items-center justify-between gap-2">
@@ -461,15 +288,15 @@ export default function EnvironmentOnboardTab({
                       <SelectValue placeholder="自动选择默认已发布模板">
                         {activeSourceObj
                           ? formatConsumerSourceLabel(activeSourceObj)
-                          : consumerSource ? '原模板不可用，请重新选择' : '自动选择默认已发布模板'}
+                          : consumerSource
+                            ? '原模板不可用，请重新选择'
+                            : '自动选择默认已发布模板'}
                       </SelectValue>
                     </SelectTrigger>
                     <SelectContent className="w-(--anchor-width)">
                       {consumerSources.map((source) => (
                         <SelectItem key={source.app_id} value={source.app_id}>
-                          <SelectItemText>
-                            {formatConsumerSourceLabel(source)}
-                          </SelectItemText>
+                          <SelectItemText>{formatConsumerSourceLabel(source)}</SelectItemText>
                           <SelectItemIndicator />
                         </SelectItem>
                       ))}
@@ -537,10 +364,7 @@ export default function EnvironmentOnboardTab({
                                 key={check.id}
                                 className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] ${badgeToneStyles[tone].wrap}`}
                               >
-                                <StatusDot
-                                  status={badgeToneStyles[tone].dot}
-                                  size="small"
-                                />
+                                <StatusDot status={badgeToneStyles[tone].dot} size="small" />
                                 <span>
                                   {label}：{stateText}
                                 </span>
@@ -595,365 +419,453 @@ export default function EnvironmentOnboardTab({
             </div>
           )}
 
+          {taskError && !errorTenant && (
+            <p role="alert" className="px-4 py-3 system-sm-regular text-text-destructive">
+              {taskError}
+            </p>
+          )}
+
           {unifiedTenants.length > 0 ? (
             <ul className="divide-y divide-divider-subtle">
               {unifiedTenants.map((tenant) => {
+                const progress = tenantProgress(tenant, tasks)
+                const { task, registration } = progress
+                const sameSession = !sessionEnv || selected === sessionEnv
                 const expanded = Boolean(expandedTenants[tenant.id])
-                const initialChar = (tenant.name || tenant.id || '?').slice(0, 1)
-                const { active, readyPublish, blocked } = findTenantTasks(tenant.id)
-                const isLaunching = onboardLaunchingTenant === tenant.id
-                const activeStage = active?.result?.stages?.find((s) =>
-                  ['queued', 'running', 'reconcile'].includes(s.state),
-                )
-                const visibleCapabilities = tenant.effective_enabled
-                  ? (
-                      [
-                        ['智能客服', tenant.capabilities.consumer],
-                        ['异常订单', tenant.capabilities.order],
-                        ['离线分析', tenant.capabilities.offline],
-                      ] as const
-                    ).filter(([, cap]) =>
-                      ['passed', 'blocked', 'pending'].includes(cap.state),
-                    )
-                  : []
-
-                const rowPill: { tone: 'success' | 'info' | 'warning' | 'error' | 'neutral'; text: string } =
-                  tenant.effective_enabled
-                    ? { tone: 'success', text: '已启用' }
-                    : active
-                      ? { tone: 'info', text: '开通中' }
-                      : readyPublish
-                        ? { tone: 'success', text: '待确认启用' }
-                        : blocked
-                          ? { tone: 'error', text: '开通受阻' }
-                          : {
-                              tone: envTone(tenant.admission),
-                              text: tenantAdmissionLabels[tenant.admission] || '未启用',
-                            }
-
+                const actionBusy = busy || onboardLaunchingTenant !== ''
+                const verifying =
+                  validation.tenant === tenant.id &&
+                  validation.registration === registration &&
+                  progress.step === 'validate'
+                const admissionKnown =
+                  !overviewBusy && Boolean(selectedOverview?.tenants.includes(tenant))
+                const label = !admissionKnown
+                  ? '待核对'
+                  : tenant.effective_enabled
+                    ? '已启用'
+                    : isScopedReadonly
+                      ? '未启用'
+                      : !tasksLoaded
+                        ? '待核对'
+                        : progress.label
+                const tone = !admissionKnown
+                  ? 'neutral'
+                  : tenant.effective_enabled
+                    ? 'success'
+                    : isScopedReadonly || !tasksLoaded
+                      ? 'neutral'
+                      : progress.tone
+                const note = !admissionKnown
+                  ? overviewBusy
+                    ? '正在核对准入状态…'
+                    : '准入状态未确认，请刷新后继续。'
+                  : tenant.effective_enabled
+                    ? '正式入口已开放。'
+                    : isScopedReadonly
+                      ? '正式入口未开放。'
+                      : !tasksLoaded
+                        ? taskError
+                          ? '读取任务失败，请刷新核对。'
+                          : '正在读取开通记录…'
+                        : progress.note
+                const blockedStage = task?.result.stages?.find((stage) => stage.state === 'blocked')
                 return (
                   <li
                     key={tenant.id}
-                    className="px-6 py-4 transition-colors hover:bg-background-section-burn/35"
+                    aria-label={`租户：${tenant.name}（${tenant.id}）`}
+                    className="px-4 py-4 sm:px-5"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <span
-                          aria-hidden="true"
-                          className={`flex size-9 shrink-0 items-center justify-center rounded-xl text-xs font-semibold ${
-                            tenant.effective_enabled
-                              ? 'bg-components-icon-bg-green-soft text-text-success'
-                              : 'bg-components-icon-bg-indigo-soft text-text-accent'
-                          }`}
-                        >
-                          {initialChar}
-                        </span>
-                        <div className="space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="system-sm-semibold text-text-primary">
-                              {tenant.name}
-                            </span>
-                            <StatusPill tone={rowPill.tone}>{rowPill.text}</StatusPill>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2 text-[11px] text-text-tertiary">
-                            <span className="font-mono">租户 {tenant.id}</span>
-                            {!tenant.effective_enabled && active && (
-                              <span className="text-text-accent">
-                                ·{' '}
-                                {activeStage
-                                  ? `正在执行：${onboardingStageLabels[activeStage.action] || activeStage.action}`
-                                  : '正在自动执行开通流程…'}
-                              </span>
-                            )}
-                          </div>
+                    <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="system-md-semibold text-text-primary">
+                            {tenant.name}
+                          </span>
+                          <StatusPill tone={tone}>{label}</StatusPill>
                         </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        {visibleCapabilities.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {visibleCapabilities.map(([label, cap]) => {
-                              const tone = capabilityTone(cap.state)
-                              const boxBg =
-                                tone === 'success'
-                                  ? 'border-state-success-active/35 bg-components-badge-bg-green-soft/60 text-text-success'
-                                  : tone === 'error'
-                                    ? 'border-state-destructive-border bg-components-badge-bg-red-soft/70 text-text-destructive'
-                                    : 'border-state-warning-active/35 bg-components-badge-bg-orange-soft/60 text-text-warning'
-                              return (
-                                <span
-                                  key={label}
-                                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${boxBg}`}
-                                >
-                                  <StatusDot
-                                    status={badgeToneStyles[tone].dot}
-                                    size="small"
-                                  />
-                                  <span>
-                                    {label}：
-                                    {capabilityStateLabels[cap.state] || cap.state}
-                                  </span>
-                                </span>
-                              )
-                            })}
-                          </div>
+                        {unifiedTenants.some(
+                          (t) => t.id !== tenant.id && t.name === tenant.name,
+                        ) && (
+                          <p className="break-all font-mono text-xs text-text-tertiary">
+                            ID {tenant.id}
+                          </p>
                         )}
-
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {tenant.effective_enabled ? (
-                            !sessionEnv || selected === sessionEnv ? (
-                              <>
-                                {onOpenStudio && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onOpenStudio({
-                                        environment: selected,
-                                        tenantId: tenant.id,
-                                        appId:
-                                          tenant.apps.operator.app_id ||
-                                          tenant.apps.consumer.app_id ||
-                                          undefined,
-                                        entry: tenant.apps.operator.app_id
-                                          ? 'operator'
-                                          : tenant.apps.consumer.app_id
-                                            ? 'consumer'
-                                            : 'operator',
-                                      })
-                                    }
-                                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-accent/50 bg-state-accent-hover px-2.5 py-1 system-xs-semibold text-text-accent transition-opacity hover:opacity-90"
-                                  >
-                                    <span
-                                      aria-hidden="true"
-                                      className="i-ri-robot-2-line size-3.5"
-                                    />
-                                    <span>智能体工作台</span>
-                                  </button>
-                                )}
-                                {tenant.workspace.id && (
-                                  <>
-                                    {canOpenRawContainer && (
-                                      <button
-                                        type="button"
-                                        disabled={workspaceBusyKey !== ''}
-                                        onClick={() =>
-                                          onOpenTenantWorkspace(tenant.workspace.id, false)
-                                        }
-                                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-accent/40 bg-components-badge-bg-blue-light-soft px-2.5 py-1 system-xs-medium text-text-accent transition-colors hover:bg-state-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
-                                      >
-                                        <span
-                                          aria-hidden="true"
-                                          className="i-ri-apps-2-line size-3.5"
-                                        />
-                                        <span>
-                                          {workspaceBusyKey === `${tenant.workspace.id}:apps`
-                                            ? '切换中…'
-                                            : '底层容器排障'}
-                                        </span>
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      disabled={workspaceBusyKey !== ''}
-                                      onClick={() =>
-                                        onOpenTenantWorkspace(tenant.workspace.id, true)
-                                      }
-                                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-subtle bg-components-panel-bg px-2.5 py-1 system-xs-medium text-text-secondary transition-colors hover:border-divider-regular hover:bg-background-section-burn hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-60"
-                                    >
-                                      <span
-                                        aria-hidden="true"
-                                        className="i-ri-book-open-line size-3.5"
-                                      />
-                                      <span>
-                                        {workspaceBusyKey === `${tenant.workspace.id}:kb`
-                                          ? '打开中…'
-                                          : '进入知识库'}
-                                      </span>
-                                    </button>
-                                  </>
-                                )}
-                                {tenant.apps.consumer.app_id && (
-                                  <a
-                                    href={`/app/${encodeURIComponent(tenant.apps.consumer.app_id)}/workflow`}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-divider-subtle bg-components-panel-bg px-2.5 py-1 system-xs-medium text-text-secondary transition-colors hover:border-divider-regular hover:bg-background-section-burn hover:text-text-primary"
-                                  >
-                                    <span
-                                      aria-hidden="true"
-                                      className="i-ri-flow-chart size-3.5"
-                                    />
-                                    <span>打开画布</span>
-                                  </a>
-                                )}
-                              </>
-                            ) : (
-                              selectedOverview?.enabled &&
-                              tenant.workspace.id && (
+                        {note && (
+                          <p className="system-sm-regular text-text-secondary">
+                            {admissionKnown && blockedStage && !tenant.effective_enabled && (
+                              <strong>{onboardingStageLabels[blockedStage.action]}：</strong>
+                            )}
+                            {note}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {admissionKnown &&
+                        tenant.effective_enabled &&
+                        (progress.step !== 'running' || isScopedReadonly) ? (
+                          sameSession ? (
+                            <>
+                              {onOpenStudio && (
                                 <button
                                   type="button"
-                                  disabled={workspaceBusyKey !== ''}
-                                  title={`切换至 ${selected} 环境登录以管理该租户工作区与知识库`}
-                                  onClick={() => onSwitchEnvironmentLogin(selected)}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-accent/40 bg-components-badge-bg-blue-light-soft px-2.5 py-1 system-xs-medium text-text-accent transition-colors hover:bg-state-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
+                                  onClick={() =>
+                                    onOpenStudio({
+                                      environment: selected,
+                                      tenantId: tenant.id,
+                                      appId:
+                                        tenant.apps.operator.app_id ||
+                                        tenant.apps.consumer.app_id ||
+                                        undefined,
+                                      entry: tenant.apps.operator.app_id
+                                        ? 'operator'
+                                        : tenant.apps.consumer.app_id
+                                          ? 'consumer'
+                                          : 'operator',
+                                    })
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-accent/50 bg-state-accent-hover px-2.5 py-1 system-xs-semibold text-text-accent transition-opacity hover:opacity-90"
                                 >
-                                  <span
-                                    aria-hidden="true"
-                                    className="i-ri-login-box-line size-3.5"
-                                  />
-                                  <span>
-                                    {workspaceBusyKey === `switch:${selected}`
-                                      ? '跳转中…'
-                                      : '切换至此环境登录'}
-                                  </span>
+                                  <span aria-hidden="true" className="i-ri-robot-2-line size-3.5" />
+                                  <span>智能体工作台</span>
                                 </button>
-                              )
+                              )}
+                            </>
+                          ) : (
+                            selectedOverview?.enabled &&
+                            tenant.workspace.id && (
+                              <button
+                                type="button"
+                                disabled={workspaceBusyKey !== ''}
+                                title={`切换至 ${selected} 环境登录以管理该租户工作区与知识库`}
+                                onClick={() => onSwitchEnvironmentLogin(selected)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-accent/40 bg-components-badge-bg-blue-light-soft px-2.5 py-1 system-xs-medium text-text-accent transition-colors hover:bg-state-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                <span aria-hidden="true" className="i-ri-login-box-line size-3.5" />
+                                <span>
+                                  {workspaceBusyKey === `switch:${selected}`
+                                    ? '跳转中…'
+                                    : '切换至此环境登录'}
+                                </span>
+                              </button>
+                            )
+                          )
+                        ) : (
+                          !isScopedReadonly &&
+                          tasksLoaded &&
+                          (progress.step === 'running' && task ? (
+                            <Button
+                              variant="secondary"
+                              disabled={actionBusy || task.cancel_requested}
+                              onClick={() => onSiteTasks({ id: task.id, cancel: true }, tenant.id)}
+                            >
+                              {task.cancel_requested
+                                ? '取消中…'
+                                : task.action === 'environment-publish'
+                                  ? '停止并恢复'
+                                  : '取消任务'}
+                            </Button>
+                          ) : progress.step === 'lookup' && tenant.latest_task ? (
+                            <Button
+                              variant="secondary"
+                              disabled={actionBusy}
+                              onClick={() => onSiteTasks({ id: tenant.latest_task!.id }, tenant.id)}
+                            >
+                              读取任务记录
+                            </Button>
+                          ) : progress.step === 'inspect' ? (
+                            <Button variant="secondary" onClick={() => onGoToTab('ops')}>
+                              查看运行记录
+                            </Button>
+                          ) : !mayOperate || !admissionKnown ? null : !draftReady ? (
+                            <Button onClick={() => onGoToTab('config')}>完善配置</Button>
+                          ) : progress.step === 'publish' && task ? (
+                            <PublishConfirmButton
+                              item={task}
+                              tenantLabel={`${tenant.name}（${tenant.id}）`}
+                              plan={plan}
+                              expiredPlanIds={expiredPlanIds}
+                              busy={actionBusy}
+                              dirty={dirty}
+                              registryChanged={Boolean(saved?.registry_changed)}
+                              onSubmitTask={(payload) => onSiteTasks(payload, tenant.id)}
+                            />
+                          ) : progress.step === 'validate' && registration ? (
+                            !verifying && (
+                              <Button
+                                variant="primary"
+                                disabled={actionBusy}
+                                onClick={() =>
+                                  setValidation({ tenant: tenant.id, registration, reference: '' })
+                                }
+                              >
+                                验证业务
+                              </Button>
                             )
                           ) : (
-                            !isScopedReadonly && (
-                              <>
-                                {readyPublish ? (
-                                  <PublishConfirmButton
-                                    item={readyPublish}
-                                    plan={plan}
-                                    expiredPlanIds={expiredPlanIds}
-                                    busy={busy}
-                                    dirty={dirty}
-                                    registryChanged={Boolean(saved?.registry_changed)}
-                                    onSubmitTask={onSiteTasks}
-                                  />
-                                ) : active ? (
-                                  <>
-                                    <Button type="button" variant="secondary" size="small" disabled>
-                                      <span
-                                        aria-hidden="true"
-                                        className="mr-1.5 i-ri-loader-2-line size-3.5 animate-spin"
-                                      />
-                                      开通中…
-                                    </Button>
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="small"
-                                      onClick={() => onSiteTasks({ id: active.id, cancel: true })}
-                                    >
-                                      取消
-                                    </Button>
-                                  </>
-                                ) : draftReady ? (
-                                  <Button
-                                    type="button"
-                                    variant="primary"
-                                    size="small"
-                                    aria-label={`${blocked ? '重新一键开通' : '一键开通'}：${tenant.name}（${tenant.id}）`}
-                                    disabled={
-                                      busy ||
-                                      onboardCaseInvalid ||
-                                      onboardLaunchingTenant !== ''
-                                    }
-                                    onClick={() => onOneClickOnboard(tenant.id)}
-                                  >
-                                    <span
-                                      aria-hidden="true"
-                                      className={`mr-1.5 size-3.5 ${
-                                        isLaunching
-                                          ? 'i-ri-loader-2-line animate-spin'
-                                          : 'i-ri-rocket-line'
-                                      }`}
-                                    />
-                                    {isLaunching
-                                      ? '启动中…'
-                                      : blocked
-                                        ? '重新一键开通'
-                                        : '一键开通'}
-                                  </Button>
-                                ) : (
-                                  <Button
-                                    type="button"
-                                    variant="secondary"
-                                    size="small"
-                                    onClick={() => onGoToTab('config')}
-                                  >
-                                    完善配置
-                                  </Button>
-                                )}
-                              </>
-                            )
-                          )}
-                        </div>
-
-                        <button
-                          type="button"
+                            <Button
+                              variant="primary"
+                              disabled={actionBusy || onboardCaseInvalid}
+                              aria-label={`${progress.step === 'retry' ? '重新一键开通' : '一键开通'}：${tenant.name}（${tenant.id}）`}
+                              onClick={() => onOneClickOnboard(tenant.id)}
+                            >
+                              {onboardLaunchingTenant === tenant.id
+                                ? '提交中…'
+                                : progress.step === 'retry'
+                                  ? '重新一键开通'
+                                  : '一键开通'}
+                            </Button>
+                          ))
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="small"
                           aria-expanded={expanded}
                           onClick={() => onToggleTenantExpanded(tenant.id)}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-subtle bg-components-panel-bg px-2.5 py-1 system-xs-medium text-text-secondary transition-colors hover:border-divider-regular hover:bg-background-section-burn hover:text-text-primary"
                         >
-                          <span>{expanded ? '收起' : '详情'}</span>
-                          <span
-                            aria-hidden="true"
-                            className={`i-ri-arrow-down-s-line size-3.5 transition-transform ${
-                              expanded ? 'rotate-180' : ''
-                            }`}
-                          />
-                        </button>
+                          {expanded ? '收起详情' : '详情'}
+                        </Button>
                       </div>
                     </div>
-
-                    {expanded && (
-                      <div className="mt-3.5 grid gap-3 rounded-xl border border-divider-subtle bg-background-section-burn/60 p-4 system-xs-regular sm:grid-cols-2 lg:grid-cols-4">
-                        <div className="space-y-1.5 rounded-lg bg-components-panel-bg/80 p-3">
-                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary">
-                            <span aria-hidden="true" className="i-ri-key-2-line size-3.5" />
-                            <span>租户编号</span>
+                    {mayOperate &&
+                      admissionKnown &&
+                      tasksLoaded &&
+                      draftReady &&
+                      !tenant.effective_enabled &&
+                      verifying &&
+                      registration && (
+                        <form
+                          aria-label={`验证业务：${tenant.name}`}
+                          className="mt-3 space-y-2 rounded-xl bg-background-section-burn px-4 py-3"
+                          onSubmit={(e) => {
+                            e.preventDefault()
+                            onValidate(tenant.id, registration, validation.reference)
+                          }}
+                        >
+                          <label
+                            className="block system-sm-semibold text-text-primary"
+                            htmlFor={`validation-${tenant.id}`}
+                          >
+                            验收案例编号
+                          </label>
+                          <p className="system-xs-regular text-text-secondary">
+                            使用已登记的案例验证智能客服、异常订单和离线分析，无需重新安装。
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Input
+                              id={`validation-${tenant.id}`}
+                              autoFocus
+                              value={validation.reference}
+                              placeholder="填写已登记的案例编号"
+                              className="w-full sm:w-64"
+                              onChange={(e) =>
+                                setValidation({ ...validation, reference: e.target.value })
+                              }
+                            />
+                            <Button
+                              type="submit"
+                              variant="primary"
+                              disabled={actionBusy || !/^[\w-]{1,64}$/.test(validation.reference)}
+                            >
+                              {onboardLaunchingTenant === tenant.id ? '提交中…' : '开始验证'}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={actionBusy}
+                              onClick={() =>
+                                setValidation({ tenant: '', registration: '', reference: '' })
+                              }
+                            >
+                              取消
+                            </Button>
                           </div>
-                          <CopyableChip value={tenant.id} />
-                        </div>
-                        <div className="space-y-1.5 rounded-lg bg-components-panel-bg/80 p-3">
-                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary">
-                            <span aria-hidden="true" className="i-ri-global-line size-3.5" />
-                            <span>
-                              工作区（
-                              {workspaceStateLabels[tenant.workspace.state] ||
-                                tenant.workspace.state}
-                              ）
-                            </span>
-                          </div>
-                          {tenant.workspace.id ? (
-                            <CopyableChip value={tenant.workspace.id} />
-                          ) : (
-                            <span className="text-text-tertiary">未创建</span>
+                          {validation.reference && !/^[\w-]{1,64}$/.test(validation.reference) && (
+                            <p role="alert" className="system-xs-regular text-text-destructive">
+                              请输入 1–64 位字母、数字、下划线或短横线。
+                            </p>
                           )}
-                        </div>
-                        <div className="space-y-1.5 rounded-lg bg-components-panel-bg/80 p-3">
-                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary">
-                            <span aria-hidden="true" className="i-ri-apps-2-line size-3.5" />
-                            <span>双端智能体</span>
+                        </form>
+                      )}
+                    {errorTenant === tenant.id && taskError && (
+                      <div role="alert" className="mt-2 system-sm-medium text-text-destructive">
+                        {taskError}
+                        {registration && (
+                          <p>请核对案例与当前配置；如登记已不适用，可在详情中重新准备。</p>
+                        )}
+                      </div>
+                    )}
+                    {expanded && (
+                      <div className="mt-3 space-y-3 border-t border-divider-subtle pt-3">
+                        <div className="mt-3.5 grid gap-3 rounded-xl border border-divider-subtle bg-background-section-burn/60 p-4 system-xs-regular sm:grid-cols-2 lg:grid-cols-4">
+                          <div className="space-y-1.5 rounded-lg bg-components-panel-bg/80 p-3">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary">
+                              <span aria-hidden="true" className="i-ri-key-2-line size-3.5" />
+                              <span>租户编号</span>
+                            </div>
+                            <CopyableChip value={tenant.id} />
                           </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            <StatusPill tone={appTone(tenant.apps.operator.state)}>
-                              管家：
-                              {appStateLabels[tenant.apps.operator.state] ||
-                                tenant.apps.operator.state}
-                            </StatusPill>
-                            <StatusPill tone={appTone(tenant.apps.consumer.state)}>
-                              客服：
-                              {appStateLabels[tenant.apps.consumer.state] ||
-                                tenant.apps.consumer.state}
-                            </StatusPill>
+                          <div className="space-y-1.5 rounded-lg bg-components-panel-bg/80 p-3">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary">
+                              <span aria-hidden="true" className="i-ri-global-line size-3.5" />
+                              <span>
+                                工作区（
+                                {workspaceStateLabels[tenant.workspace.state] ||
+                                  tenant.workspace.state}
+                                ）
+                              </span>
+                            </div>
+                            {tenant.workspace.id ? (
+                              <CopyableChip value={tenant.workspace.id} />
+                            ) : (
+                              <span className="text-text-tertiary">未创建</span>
+                            )}
                           </div>
-                        </div>
-                        <div className="space-y-1.5 rounded-lg bg-components-panel-bg/80 p-3">
-                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary">
-                            <span aria-hidden="true" className="i-ri-book-open-line size-3.5" />
-                            <span>知识空间</span>
+                          <div className="space-y-1.5 rounded-lg bg-components-panel-bg/80 p-3">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary">
+                              <span aria-hidden="true" className="i-ri-apps-2-line size-3.5" />
+                              <span>双端智能体</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              <StatusPill tone={appTone(tenant.apps.operator.state)}>
+                                管家：
+                                {appStateLabels[tenant.apps.operator.state] ||
+                                  tenant.apps.operator.state}
+                              </StatusPill>
+                              <StatusPill tone={appTone(tenant.apps.consumer.state)}>
+                                客服：
+                                {appStateLabels[tenant.apps.consumer.state] ||
+                                  tenant.apps.consumer.state}
+                              </StatusPill>
+                            </div>
                           </div>
-                          <div className="space-y-0.5 text-text-secondary">
-                            <div>
-                              {tenant.knowledge.knowledge_base_id ||
-                              tenant.knowledge.active_grants > 0
-                                ? `已连接（${tenant.knowledge.active_grants} 项授权）`
-                                : '未初始化'}
+                          <div className="space-y-1.5 rounded-lg bg-components-panel-bg/80 p-3">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary">
+                              <span aria-hidden="true" className="i-ri-book-open-line size-3.5" />
+                              <span>知识空间</span>
+                            </div>
+                            <div className="space-y-0.5 text-text-secondary">
+                              <div>
+                                {tenant.knowledge.knowledge_base_id ||
+                                tenant.knowledge.active_grants > 0
+                                  ? `已连接（${tenant.knowledge.active_grants} 项授权）`
+                                  : '未初始化'}
+                              </div>
                             </div>
                           </div>
                         </div>
+                        {tenant.effective_enabled && (
+                          <div className="flex flex-wrap gap-2">
+                            {(
+                              [
+                                ['智能客服', tenant.capabilities.consumer],
+                                ['异常订单', tenant.capabilities.order],
+                                ['离线分析', tenant.capabilities.offline],
+                              ] as const
+                            ).map(([label, cap]) => (
+                              <StatusPill key={label} tone={capabilityTone(cap.state)}>
+                                {label}：{capabilityStateLabels[cap.state] || cap.state}
+                              </StatusPill>
+                            ))}
+                          </div>
+                        )}
+                        {admissionKnown && tenant.effective_enabled && sameSession && (
+                          <div className="flex flex-wrap gap-2">
+                            {tenant.workspace.id && (
+                              <>
+                                {canOpenRawContainer && (
+                                  <button
+                                    type="button"
+                                    disabled={workspaceBusyKey !== ''}
+                                    onClick={() =>
+                                      onOpenTenantWorkspace(tenant.workspace.id, false)
+                                    }
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-accent/40 bg-components-badge-bg-blue-light-soft px-2.5 py-1 system-xs-medium text-text-accent transition-colors hover:bg-state-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
+                                  >
+                                    <span
+                                      aria-hidden="true"
+                                      className="i-ri-apps-2-line size-3.5"
+                                    />
+                                    <span>
+                                      {workspaceBusyKey === `${tenant.workspace.id}:apps`
+                                        ? '切换中…'
+                                        : '底层容器排障'}
+                                    </span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={workspaceBusyKey !== ''}
+                                  onClick={() => onOpenTenantWorkspace(tenant.workspace.id, true)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-subtle bg-components-panel-bg px-2.5 py-1 system-xs-medium text-text-secondary transition-colors hover:border-divider-regular hover:bg-background-section-burn hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-60"
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className="i-ri-book-open-line size-3.5"
+                                  />
+                                  <span>
+                                    {workspaceBusyKey === `${tenant.workspace.id}:kb`
+                                      ? '打开中…'
+                                      : '进入知识库'}
+                                  </span>
+                                </button>
+                              </>
+                            )}
+                            {tenant.apps.consumer.app_id && (
+                              <a
+                                href={`/app/${encodeURIComponent(tenant.apps.consumer.app_id)}/workflow`}
+                                className="inline-flex items-center gap-1 rounded-lg border border-divider-subtle bg-components-panel-bg px-2.5 py-1 system-xs-medium text-text-secondary transition-colors hover:border-divider-regular hover:bg-background-section-burn hover:text-text-primary"
+                              >
+                                <span aria-hidden="true" className="i-ri-flow-chart size-3.5" />
+                                <span>打开画布</span>
+                              </a>
+                            )}
+                          </div>
+                        )}
+                        {task && (
+                          <div className="space-y-2 system-xs-regular text-text-secondary">
+                            <span>
+                              {taskActionLabels[task.action || ''] || '最近任务'} ·{' '}
+                              {taskLabels[task.state] || task.state}
+                            </span>
+                            <div className="flex flex-wrap gap-2">
+                              <CopyableChip label="任务" value={task.id} />
+                              {task.error_code && (
+                                <CopyableChip label="错误码" value={task.error_code} />
+                              )}
+                            </div>
+                            {task.result.stages?.map((stage) => (
+                              <p key={stage.id}>
+                                {onboardingStageLabels[stage.action] || stage.action}：
+                                {taskLabels[stage.state] || stage.state}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                        {!isScopedReadonly && (
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              variant="secondary"
+                              size="small"
+                              onClick={() => onGoToTab('ops')}
+                            >
+                              运行与排查
+                            </Button>
+                            {mayOperate &&
+                              admissionKnown &&
+                              draftReady &&
+                              tasksLoaded &&
+                              !tenant.effective_enabled &&
+                              progress.step === 'validate' && (
+                                <Button
+                                  variant="ghost"
+                                  size="small"
+                                  disabled={actionBusy || onboardCaseInvalid}
+                                  onClick={() => onOneClickOnboard(tenant.id)}
+                                >
+                                  按当前配置重新准备
+                                </Button>
+                              )}
+                          </div>
+                        )}
                       </div>
                     )}
                   </li>
@@ -973,250 +885,6 @@ export default function EnvironmentOnboardTab({
                   添加租户
                 </Button>
               )}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* 3. 开通进度与记录（仅在有开通/发布记录或报错时显示，保持页面干净） */}
-      {selected && (focusedLifecycleTasks.length > 0 || taskError) && (
-        <section
-          aria-label="近期开通与发布"
-          className="aiops-glass-elevated overflow-hidden rounded-2xl"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-divider-subtle px-6 py-4">
-            <div className="flex items-center gap-2.5">
-              <span
-                aria-hidden="true"
-                className="flex size-7 items-center justify-center rounded-lg bg-components-icon-bg-indigo-soft text-text-accent"
-              >
-                <span className="i-ri-history-line size-4" />
-              </span>
-              <h3 className="system-md-semibold text-text-primary">开通进度与记录</h3>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                type="button"
-                variant="ghost"
-                size="small"
-                onClick={() => onSiteTasks()}
-              >
-                <span aria-hidden="true" className="mr-1 i-ri-refresh-line size-3.5" />
-                刷新
-              </Button>
-              {tasks.length > 0 && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="small"
-                  onClick={() => onGoToTab('ops')}
-                >
-                  全部记录（{tasks.length}）→
-                </Button>
-              )}
-            </div>
-          </div>
-
-          {taskError && (
-            <div className="mx-6 my-4 rounded-xl border border-state-destructive-border bg-state-destructive-hover px-3.5 py-2.5">
-              <p role="alert" className="system-xs-medium text-text-destructive">
-                {taskError}
-              </p>
-            </div>
-          )}
-
-          {focusedLifecycleTasks.length > 0 && (
-            <div className="divide-y divide-divider-subtle">
-              {focusedLifecycleTasks.map((item) => {
-                const highlightedInHero =
-                  draftReady && readyToPublishOnboard?.id === item.id
-                const phase = String(item.result?.phase || '')
-                const phaseLabel = publicationPhases[phase] || phase
-                const tenantRow = item.tenant_id
-                  ? unifiedTenants.find((t) => t.id === item.tenant_id)
-                  : undefined
-                const canRetryBlocked = Boolean(
-                  !isScopedReadonly &&
-                    draftReady &&
-                    item.action === 'tenant-onboard' &&
-                    item.state === 'blocked' &&
-                    item.tenant_id &&
-                    !tenantRow?.effective_enabled &&
-                    findTenantTasks(item.tenant_id).blocked?.id === item.id,
-                )
-                return (
-                  <article key={item.id} className="space-y-3 px-6 py-4">
-                    <section
-                      aria-label={
-                        item.action === 'tenant-onboard'
-                          ? `一键开通进度：${item.tenant_id}`
-                          : undefined
-                      }
-                      className="space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <span
-                            aria-hidden="true"
-                            className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-background-section-burn text-text-secondary"
-                          >
-                            <span className={`${taskActionIcon(item.action)} size-4`} />
-                          </span>
-                          <span className="system-sm-semibold text-text-primary">
-                            {item.action === 'tenant-onboard'
-                              ? `一键开通 · ${tenantNameOf(item.tenant_id)}`
-                              : item.action === 'environment-publish'
-                                ? `正式启用 · ${tenantNameOf(item.tenant_id)}`
-                                : `${taskActionLabels[item.action || ''] || '环境任务'}${item.tenant_id ? ` · ${tenantNameOf(item.tenant_id)}` : ''}`}
-                          </span>
-                          <StatusPill tone={taskTone(item.state)}>
-                            {item.action === 'environment-publish' && phase
-                              ? phaseLabel
-                              : taskLabels[item.state] || item.state}
-                            {item.cancel_requested && item.state === 'running'
-                              ? ' · 取消中'
-                              : ''}
-                          </StatusPill>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          {!highlightedInHero &&
-                            pendingPublishOnboardIds.has(item.id) && (
-                              <PublishConfirmButton
-                                item={item}
-                                plan={plan}
-                                expiredPlanIds={expiredPlanIds}
-                                busy={busy}
-                                dirty={dirty}
-                                registryChanged={Boolean(saved?.registry_changed)}
-                                onSubmitTask={onSiteTasks}
-                              />
-                            )}
-
-                          {item.action === 'environment-publish' &&
-                            ['observed', 'reconcile', 'blocked'].includes(item.state) &&
-                            item.result?.phase !== 'restored' && (
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                tone="destructive"
-                                size="small"
-                                disabled={busy}
-                                onClick={() => {
-                                  if (
-                                    confirmAction(
-                                      '关闭本次租户准入并恢复原配置？其他租户不受影响。',
-                                    )
-                                  )
-                                    onSiteTasks({ restore_publication: item.id })
-                                }}
-                              >
-                                撤回本次启用
-                              </Button>
-                            )}
-
-                          {['queued', 'running', 'reconcile'].includes(item.state) && (
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              size="small"
-                              onClick={() => onSiteTasks({ id: item.id, cancel: true })}
-                            >
-                              {item.action === 'tenant-onboard'
-                                ? '取消开通'
-                                : item.action === 'environment-publish'
-                                  ? '停止并恢复'
-                                  : '取消任务'}
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* 面向用户的中文阻断说明与一键重试入口 */}
-                      {item.state === 'blocked' && (
-                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-state-destructive-border/70 bg-components-badge-bg-red-soft/45 px-4 py-3">
-                          <div className="flex items-start gap-2.5">
-                            <span
-                              aria-hidden="true"
-                              className="mt-0.5 i-ri-error-warning-line size-4 shrink-0 text-text-destructive"
-                            />
-                            <p className="system-xs-medium text-text-destructive">
-                              {describeTaskError(item.error_code)}
-                            </p>
-                          </div>
-                          {canRetryBlocked && item.tenant_id && (
-                            <Button
-                              type="button"
-                              variant="primary"
-                              size="small"
-                              disabled={busy || onboardCaseInvalid || onboardLaunchingTenant !== ''}
-                              onClick={() => onOneClickOnboard(item.tenant_id!)}
-                            >
-                              重新一键开通
-                            </Button>
-                          )}
-                        </div>
-                      )}
-
-                      {/* 清晰的四阶段中文进度条 */}
-                      {item.action === 'tenant-onboard' &&
-                        (item.result.stages || []).length > 0 && (
-                          <ul className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
-                            {(item.result.stages || []).map((stage, stageIndex) => (
-                              <li
-                                key={stage.action}
-                                className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 system-xs-regular ${stageBoxClass(stage.state)}`}
-                              >
-                                <span className="flex items-center gap-2 font-medium text-text-primary">
-                                  <span className="font-mono text-[10px] text-text-tertiary">
-                                    0{stageIndex + 1}
-                                  </span>
-                                  <StatusDot
-                                    status={badgeToneStyles[taskTone(stage.state)].dot}
-                                    size="small"
-                                  />
-                                  <span>
-                                    {onboardingStageLabels[stage.action] ||
-                                      stage.action}
-                                  </span>
-                                </span>
-                                <span className="text-[11px] font-medium text-text-secondary">
-                                  {taskLabels[stage.state] || stage.state}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                    </section>
-
-                    <details className="group text-text-tertiary">
-                      <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-[11px] select-none hover:text-text-primary [&::-webkit-details-marker]:hidden">
-                        <span>查看技术详情</span>
-                        <span
-                          aria-hidden="true"
-                          className="i-ri-arrow-down-s-line size-3.5 transition-transform group-open:rotate-180"
-                        />
-                      </summary>
-                      <div className="mt-2 flex flex-wrap gap-2">
-                        {item.error_code && (
-                          <CopyableChip label="错误码" value={item.error_code} />
-                        )}
-                        <CopyableChip label="任务" value={item.id} />
-                        {item.plan_id && (
-                          <CopyableChip label="计划" value={item.plan_id} />
-                        )}
-                        {(item.result.stages || []).map((stage) => (
-                          <CopyableChip
-                            key={stage.id}
-                            label={onboardingStageLabels[stage.action] || stage.action}
-                            value={stage.id}
-                          />
-                        ))}
-                      </div>
-                    </details>
-                  </article>
-                )
-              })}
             </div>
           )}
         </section>
