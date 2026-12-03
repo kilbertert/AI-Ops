@@ -448,9 +448,6 @@ def _load_release_states(registry_path: str, allowed: set[str]) -> dict[str, dic
 def _build_release_node_receipt(
     env_id: str,
     release_state: dict[str, Any] | None,
-    *,
-    remote_hostname: str = "",
-    service_user_present: bool | None = None,
 ) -> dict[str, Any] | None:
     """将 Day-2 release_governance 台账映射为兼容旧版总览视图的远端节点回执。"""
     if not isinstance(release_state, dict):
@@ -476,12 +473,12 @@ def _build_release_node_receipt(
 
     return {
         "source": "task_receipt",
-        "node_id": remote_hostname or env_id,
+        "node_id": env_id,
         "status": status,
         "observed_at": observed_at,
         "version": version,
-        "remote_hostname": remote_hostname,
-        "service_user_present": service_user_present,
+        "remote_hostname": "",
+        "service_user_present": None,
         "installation": "installed" if version else "",
         "task_id": "",
         "task_action": "release_probe",
@@ -494,12 +491,15 @@ def _build_remote_node_receipts(
     release_state: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """汇总远端受管任务与 Day-2 发版台账点时回执；按最新有效观察选取，不与旧版本错配时间戳。"""
+    release_receipt = _build_release_node_receipt(env_id, release_state)
+    if release_receipt is not None:
+        # 排队、领取和空结果到期只更新任务时间，不能盖过已观察到的版本。
+        tasks = [t for t in tasks if t.get("state") in {"observed", "blocked", "expired"} and t.get("result")]
     host_task = _find_latest(tasks, {"host-verify"})
     install_task = _find_latest(tasks, {"candidate-install", "site-install"})
     preflight_task = _find_latest(tasks, {"site-preflight"})
     observing = [t for t in (host_task, install_task, preflight_task) if t is not None]
     if not observing:
-        release_receipt = _build_release_node_receipt(env_id, release_state)
         return [release_receipt] if release_receipt is not None else []
 
     evidence: dict[str, Any] = {}
@@ -556,13 +556,12 @@ def _build_remote_node_receipts(
         status = "unobserved"
 
     observed_at = _finite_timestamp(primary.get("updated_at"))
-    release_receipt = _build_release_node_receipt(
-        env_id,
-        release_state,
-        remote_hostname=remote_hostname,
-        service_user_present=service_user_present,
-    )
     if release_receipt is not None and release_receipt["observed_at"] > observed_at:
+        release_receipt.update(
+            node_id=remote_hostname or env_id,
+            remote_hostname=remote_hostname,
+            service_user_present=service_user_present,
+        )
         return [release_receipt]
     return [
         {

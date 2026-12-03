@@ -1239,6 +1239,15 @@ def test_overview_remote_node_receipt_precedence_between_tasks_and_release_probe
         }
     ]
 
+    # 同动作也可能有更新的排队/过期空任务，不能盖过上一次实际回执。
+    for state in ("queued", "running", "expired"):
+        pending = {"id": "next", "action": "site-install", "state": state, "updated_at": 1300, "result": {}}
+        for probed_at, expected_id in [(1200, ""), (900, "task_install")]:
+            (receipt,) = overview._build_remote_node_receipts(
+                "jiejia", [pending, *legacy_tasks], {"current_version": "2.0.0", "last_probed_at": probed_at}
+            )
+            assert receipt["task_id"] == expected_id
+
     # 更旧的 Day-2 探活不得覆盖更新的受管任务回执
     older = overview._build_remote_node_receipts(
         "jiejia",
