@@ -6,8 +6,8 @@ import json
 import re
 from dataclasses import asdict
 
-from aiops_diagnostics.common.order_reference import explicit_orders
-from aiops_diagnostics.common.redaction import redact_text
+from aiops_diagnostics.common.order_reference import explicit_orders, order_candidates
+from aiops_diagnostics.common.redaction import PHONE_NUMBER, redact_text
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
@@ -57,21 +57,42 @@ def turn_inputs(turn):
         s for s in (local.get("selected_order"), local.get("active_order"), conv.get("selected_order")) if s
     }
     orders.update(local.get("observed_orders") or ())
-    orders.update(s for s in explicit_orders(local["question"]) if is_order_identifier(s))
+    orders.update(
+        s
+        for s in explicit_orders(local["question"])
+        if is_order_identifier(s) and not PHONE_NUMBER.fullmatch(s)
+    )
     for row in history:
         orders.update(row.get("order_ids") or ())
-    if len(orders) > 64 or len(history) > 60 or len(messages) > 120:
+    inferred = {
+        s
+        for s in order_candidates(local["question"])
+        if is_order_identifier(s) and not PHONE_NUMBER.fullmatch(s)
+    } - orders
+    if len(orders | inferred) > 64 or len(history) > 60 or len(messages) > 120:
         raise ChatRunUnavailable("NATIVE_RELAY_INPUT_LIMIT", "原生回合上下文超出试点限制", http_status=413)
     for oid in orders:
         if not is_order_identifier(oid):
             raise ChatRunUnavailable("NATIVE_RELAY_ORDER_INVALID", "无效的订单引用", http_status=400)
         turn.guard.authorize_order(turn.runtime, oid)
+    masked = set()
+    for candidate in inferred:
+        try:
+            turn.guard.authorize_order(turn.runtime, candidate)
+        except ChatRunUnavailable as exc:
+            if exc.code not in {"CPMS_SCOPE_MISMATCH", "ORDER_NOT_VISIBLE", "ORDER_NOT_FOUND"}:
+                raise
+            masked.add(candidate)
+        else:
+            orders.add(candidate)
     if any(row.get("used_knowledge") for row in history):
         turn.guard.authorize_knowledge(turn.runtime)
     preserve = orders.union(caller.data_scope.site_ids)
     names = {s.username for s in (caller.caller, caller.subject) if s.username}
 
     def clean(value):
+        for item in masked:
+            value = re.sub(r"(?<![A-Za-z0-9])" + re.escape(item) + r"(?![A-Za-z0-9])", "REDACTED", value)
         for name in names:
             value = value.replace(name, "REDACTED")
         return _EMAIL.sub("REDACTED", redact_text(value, preserve=preserve))

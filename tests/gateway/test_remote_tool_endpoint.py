@@ -146,6 +146,7 @@ def _make_edge_app(
     role: str = "customer-edge",
     dify_publish_api_key: str = "",
     support_map: dict[str, Any] | None = None,
+    nearby: bool = False,
 ) -> tuple[Any, GatewayServerSettings, GatewayStore]:
     cfg = tmp_path / "production.env"
     write_private_text(
@@ -199,7 +200,8 @@ def _make_edge_app(
         spec = AgentSpec(
             entry=ENTRY_CONSUMER,
             system_prompt="你是客户边缘测试客服。",
-            allowed_tools=("knowledge", "orders", "status", "billing", "support"),
+            allowed_tools=("knowledge", "orders", "status", "billing", "support")
+            + (("nearby_sites",) if nearby else ()),
             model="deepseek-v4-flash",
             live_order_status=live_order_status,
             live_billing_record=live_billing_record,

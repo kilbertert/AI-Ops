@@ -5,11 +5,16 @@ from __future__ import annotations
 import contextlib
 import json
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
-from aiops_diagnostics.common.caller_location import STATUS_PERMISSION_NOT_GRANTED, CallerLocation
+from aiops_diagnostics.common.caller_location import (
+    STATUS_GRANTED,
+    STATUS_PERMISSION_NOT_GRANTED,
+    CallerLocation,
+)
 from aiops_diagnostics.common.model_request import ToolCall
 from aiops_diagnostics.common.redaction import redact_text
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
@@ -207,6 +212,13 @@ class ScopedToolExecutor(Protocol):
     ) -> ToolExecutionResult: ...
 
 
+class GuardHeldLocation(ABC):
+    """守卫持有本轮定位时可只回答授权状态，不将坐标交给运行器。"""
+
+    @abstractmethod
+    def nearby_location_status(self) -> str: ...
+
+
 def _validate_and_authorize_tool_call(
     *,
     spec: AgentSpec,
@@ -272,9 +284,13 @@ def _validate_and_authorize_tool_call(
                     ):
                         raise ChatRunUnavailable("SITES_INVALID_QUERY", "站场筛选条件无效", http_status=400)
             location = exec_ctx.caller_location
-            if location is None or location.status == STATUS_PERMISSION_NOT_GRANTED:
+            if location is None and isinstance(guard, GuardHeldLocation):
+                status = guard.nearby_location_status()
+            else:
+                status = location.status if location is not None else STATUS_PERMISSION_NOT_GRANTED
+            if status == STATUS_PERMISSION_NOT_GRANTED:
                 raise ChatRunUnavailable("LOCATION_PERMISSION_REQUIRED", "请先授权定位", http_status=400)
-            if not location.granted:
+            if status != STATUS_GRANTED:
                 raise ChatRunUnavailable("INVALID_LOCATION", "当前位置无效", http_status=400)
             return arguments, None
         if tool_name in {"orders", "support"}:

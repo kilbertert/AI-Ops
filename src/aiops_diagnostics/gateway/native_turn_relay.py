@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from aiops_diagnostics.common.bounded_http import ErrorMapping, RequestSpec, request_json
+from aiops_diagnostics.common.caller_location import STATUS_PERMISSION_NOT_GRANTED
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.private_files import validate_private_file
 from aiops_diagnostics.common.redaction import contains_secret
@@ -161,6 +162,11 @@ class EdgeTurn:
                 raise refused("NATIVE_TURN_NOT_CLAIMED", 409)
             if op == "check":
                 return {}
+            if op == "nearby-location":
+                if self.spec.entry != "consumer" or "nearby_sites" not in self.spec.allowed_tools:
+                    raise refused("TOOL_NOT_ALLOWED")
+                loc = self.inputs.get("caller_location")
+                return {"status": loc.status if loc is not None else STATUS_PERMISSION_NOT_GRANTED}
             if op == "request":
                 return {"refusal": self.guard.validate_tool_request(self.run, value["tool"], value["order"])}
             if op == "order":

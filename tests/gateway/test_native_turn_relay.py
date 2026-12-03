@@ -53,7 +53,7 @@ def pair(tmp_path):
         ed, cd = tmp_path / "edge", tmp_path / "center"
         ed.mkdir(mode=0o700)
         cd.mkdir(mode=0o700)
-        _, es, store = _make_edge_app(ed)
+        _, es, store = _make_edge_app(ed, nearby=True)
         _, cs, cstore = _make_edge_app(
             cd,
             role="control-plane",
@@ -648,3 +648,82 @@ def test_two_active_runs_reject_each_others_leases(pair):
     finally:
         unblock.set()
     assert all(wait_qa(rt, q, pair.caller)["status"] == "completed" for q in qa)
+
+
+@pytest.mark.parametrize("granted,expected", [(True, "found"), (False, "LOCATION_PERMISSION_REQUIRED")])
+def test_nearby_sites_checks_location_at_owning_edge(pair, monkeypatch, granted, expected):
+    from aiops_diagnostics.common.caller_location import CallerLocation
+    from aiops_diagnostics.consumer import consumer_sites
+    from aiops_diagnostics.gateway import native_turn_control
+
+    location = CallerLocation("granted", longitude=113.123456, latitude=22.123456) if granted else None
+    reads, wire, model_results = [], [], []
+
+    def nearby(caller, settings, loc, **args):
+        reads.append(loc)
+        return {
+            "sites": [{"site_id": "SITE-1", "name": "东站"}],
+            "source": "fixture",
+            "observed_at": "now",
+            "empty": False,
+        }
+
+    monkeypatch.setattr(consumer_sites, "nearby_sites_for_consumer", nearby)
+    original = native_turn_control.PeerTurn.call
+
+    def inspect(self, op, **value):
+        data = original(self, op, **value)
+        wire.append(json.dumps([value, data], ensure_ascii=False))
+        return data
+
+    monkeypatch.setattr(native_turn_control.PeerTurn, "call", inspect)
+
+    def step(**kw):
+        msg = kw["messages"][-1]
+        if msg["role"] != "tool":
+            return ModelTurnResult(content="", tool_calls=(ToolCall("c1", "nearby_sites", '{"limit":2}'),))
+        data = json.loads(msg["content"])
+        model_results.append(data.get("code") or data["status"])
+        return ModelTurnResult(content="已查附近站点" if granted else "请先授权定位")
+
+    pair.center.runtime._native_model_step = step
+    rt = pair.edge.runtime
+    qa = rt.start_native_agent_qa(
+        pair.caller, "附近哪里能充电？", binding=pair.binding, caller_location=location
+    )
+    result = wait_qa(rt, qa["qa_id"], pair.caller)
+    assert result["status"] == "completed", result.get("error_code")
+    assert model_results == [expected] and reads == ([location] if granted else [])
+    assert all("113.123456" not in x and "22.123456" not in x for x in wire)
+
+
+def test_bare_order_is_preserved_only_after_authorization(pair, monkeypatch):
+    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+    from aiops_diagnostics.gateway import native_turn_control
+
+    order, other, phone = "2111234567890123456", "2111234567890123457", "13800138000"
+    rt = pair.edge.runtime
+    checked, claims = [], []
+
+    def permit(caller, candidate):
+        checked.append(candidate)
+        if candidate != order:
+            raise ChatRunUnavailable("ORDER_NOT_VISIBLE", "不可见", http_status=404)
+
+    monkeypatch.setattr(rt, "_require_chat_order_visible", permit)
+    original = native_turn_control.PeerTurn.call
+
+    def inspect(self, op, **value):
+        data = original(self, op, **value)
+        if op == "claim":
+            claims.append(data["inputs"]["question"])
+        return data
+
+    monkeypatch.setattr(native_turn_control.PeerTurn, "call", inspect)
+    pair.center.runtime._native_model_step = lambda **_: ModelTurnResult(content="ok")
+    question = f"帮我看这笔单{order}的电费，另一串{other}，电话{phone}。"
+    qa = rt.start_native_agent_qa(pair.caller, question, binding=pair.binding)
+    result = wait_qa(rt, qa["qa_id"], pair.caller)
+    assert result["status"] == "completed", result.get("error_code")
+    assert order in checked and other in checked and phone not in checked
+    assert len(claims) == 1 and order in claims[0] and other not in claims[0] and phone not in claims[0]

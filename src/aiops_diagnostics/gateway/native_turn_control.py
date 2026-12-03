@@ -24,6 +24,7 @@ from aiops_diagnostics.common.model_request import chat_tool_step
 from aiops_diagnostics.common.scalar_rules import unique_json_object
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.remote_tool_protocol import HttpRemoteToolClient, SignedRemoteToolExecutor
+from aiops_diagnostics.execution.runner_tool_guards import GuardHeldLocation
 from aiops_diagnostics.execution.scoped_agent_runner import ScopedAgentRunner
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.native_turn_projection import restore_scope
@@ -66,7 +67,7 @@ class _PilotTools(HttpRemoteToolClient):
         return super().invoke_signed(headers={**headers, PEER_HEADER: self.peer}, **kwargs)
 
 
-class PeerTurn:
+class PeerTurn(GuardHeldLocation):
     is_trial = False
 
     def __init__(self, control, ref, disconnected, claim_peer):
@@ -113,6 +114,9 @@ class PeerTurn:
                 if not self.cancelled:
                     raise
         return self.cancelled
+
+    def nearby_location_status(self):
+        return self.call("nearby-location")["status"]
 
     def verify_active(self, runtime):
         self.call("check")
