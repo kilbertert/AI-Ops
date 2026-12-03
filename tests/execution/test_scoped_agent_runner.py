@@ -1380,6 +1380,44 @@ def test_nearby_sites_checks_location_and_query_before_execution(coords, args, r
         assert executor.execute.call_args.kwargs["context"].caller_location == location
 
 
+@pytest.mark.parametrize(
+    ("held_status", "refusal"),
+    [
+        ("granted", None),
+        ("permission_not_granted", "LOCATION_PERMISSION_REQUIRED"),
+        ("invalid", "INVALID_LOCATION"),
+    ],
+)
+def test_nearby_guard_shares_only_the_location_status(held_status, refusal):
+    from aiops_diagnostics.execution.runner_tool_guards import (
+        GuardHeldLocation,
+        _validate_and_authorize_tool_call,
+    )
+    from aiops_diagnostics.execution.tool_catalog import catalog_for_entry
+
+    class LocationOwner(GuardHeldLocation):
+        def nearby_location_status(self):
+            return held_status
+
+    def check():
+        return _validate_and_authorize_tool_call(
+            spec=_consumer_spec(),
+            guard=LocationOwner(),
+            question_argument_validator=None,
+            definition=catalog_for_entry("consumer")["nearby_sites"],
+            arguments={},
+            exec_ctx=SimpleNamespace(caller_location=None),
+            reference_text="附近的站点",
+        )
+
+    if refusal:
+        with pytest.raises(ChatRunUnavailable) as exc:
+            check()
+        assert exc.value.code == refusal
+    else:
+        assert check() == ({}, None)
+
+
 @pytest.mark.parametrize("coords", [None, ("", ""), ("1", "2")])
 def test_remote_signed_tool_executor_preserves_key_and_db_boundary(coords) -> None:
     location = parse_caller_location_headers(*coords) if coords else None

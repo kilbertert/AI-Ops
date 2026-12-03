@@ -75,3 +75,5 @@ uv run python tools/content/upgrade_consumer_flow.py <原应用草稿.yml> --gat
    真正改选/发布另按用户意图执行，不为测试更换其正式知识来源。
 5. 清理本次浏览器与临时通道，保留脱敏网络结果与截图。自动化回归位于Dify补丁内的
    `tool-selector/__tests__/aiops-dynamic-settings.spec.tsx`，使用真实多选组件及合成目录。
+
+附近站点定位归属：运行 `uv run pytest tests/execution/test_scoped_agent_runner.py -k nearby`。在临时进程分别传本地坐标、无坐标且无定位守卫、仅由守卫报告本轮状态三类输入。已授权且有效时通过，拒绝或无效时不调用取数工具；不得用请求中的经纬度参数绕过授权。这组验证不调用模型或生产定位服务。
