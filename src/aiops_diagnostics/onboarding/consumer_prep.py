@@ -21,7 +21,7 @@ def sources(context, caller, app_id=None):
         raise auth.SetupRefused("SETUP_PLATFORM_PERMISSION_REQUIRED")
     if app_id is not None and (not isinstance(app_id, str) or not app_id):
         raise auth.SetupRefused("SETUP_SOURCE_NOT_AVAILABLE")
-    allowed = {r["id"] for r in auth.tenants(context, caller)}
+    allowed = {r["id"]: r.get("name") or r["id"] for r in auth.tenants(context, caller)}
     result = []
     route_file = getattr(context.settings, "chat_route_bindings_file", "")
     for route in ChatRouteBindingStore(route_file).all() if route_file else ():
@@ -58,7 +58,9 @@ def sources(context, caller, app_id=None):
         }
         if app_id is not None:
             return source
-        result.append({k: v for k, v in source.items() if k != "workflow"})
+        result.append(
+            {k: v for k, v in source.items() if k != "workflow"} | {"tenant_name": allowed[route.tenant_id]}
+        )
     if app_id is not None:
         raise auth.SetupRefused("SETUP_SOURCE_NOT_AVAILABLE")
     return {"sources": result}

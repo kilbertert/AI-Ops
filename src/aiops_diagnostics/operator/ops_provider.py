@@ -22,7 +22,15 @@ def _projection_digest(schema):
 
 
 def ensure_node_provider(
-    console, workspace, gateway_url, manifest=None, *, migrate=False, reconcile=False, verify_only=False
+    console,
+    workspace,
+    gateway_url,
+    manifest=None,
+    *,
+    migrate=False,
+    reconcile=False,
+    verify_only=False,
+    declared_tools: tuple | None = None,
 ):
     """从**声明**登记 CPMS 工具；提供方不持公司或整租户凭据。
 
@@ -36,7 +44,7 @@ def ensure_node_provider(
     """
     from aiops_diagnostics.operator import operator_tools
 
-    declared = operator_tools.tools()
+    declared = operator_tools.tools() if declared_tools is None else declared_tools
     names = {tool.name for tool in declared}
     if manifest is not None:
         tools = manifest.get("tools") or []
@@ -47,18 +55,14 @@ def ensure_node_provider(
         "info": {"title": "CPMS 节点只读工具", "version": "1.0.0"},
         "servers": [{"url": canonical_gateway_url(gateway_url)}],
         "paths": {
-            f"/v1/operator-tools/{declared_name}": {
+            f"/v1/operator-tools/{tool.name}": {
                 "post": {
-                    "operationId": declared_name,
-                    "summary": description,
+                    "operationId": tool.name,
+                    "summary": tool.description,
                     "description": "需要节点任务授权；请使用编辑器试运行，不使用共享业务凭据。",
                     "requestBody": {
                         "required": True,
-                        "content": {
-                            "application/json": {
-                                "schema": json.loads(operator_tools.tool(declared_name).input_schema())
-                            }
-                        },
+                        "content": {"application/json": {"schema": json.loads(tool.input_schema())}},
                     },
                     "responses": {
                         "200": {"description": "本次授权订单的CPMS证据"},
@@ -66,7 +70,7 @@ def ensure_node_provider(
                     },
                 }
             }
-            for declared_name, description in ((t.name, t.description) for t in declared)
+            for tool in declared
         },
     }
     schema["x-aiops-projection-sha256"] = _projection_digest(schema)
@@ -81,6 +85,9 @@ def ensure_node_provider(
         if verify_only and (observed != schema or existing.get("credentials", {}).get("auth_type") != "none"):
             raise ValueError("node provider no longer matches the managed declaration")
         stamped = observed.get("x-aiops-projection-sha256") == _projection_digest(observed)
+        managed_paths = set(schema["paths"]) | {
+            f"/v1/operator-tools/{t.name}" for t in operator_tools.tools()
+        }
         if reconcile and not (
             observed.get("openapi") == "3.0.3"
             and observed.get("info", {}).get("title") == schema["info"]["title"]
@@ -89,7 +96,7 @@ def ensure_node_provider(
             and set(observed) <= {"openapi", "info", "servers", "paths", "x-aiops-projection-sha256"}
             and ("x-aiops-projection-sha256" not in observed or stamped)
             and bool(observed.get("paths"))
-            and set(observed["paths"]) <= set(schema["paths"])
+            and set(observed["paths"]) <= managed_paths
             and all(
                 set(operations) == {"post"}
                 and operations["post"].get("operationId") == path.rsplit("/", 1)[-1]
@@ -97,7 +104,8 @@ def ensure_node_provider(
                 <= {"operationId", "summary", "description", "requestBody", "responses"}
                 and (
                     stamped
-                    or operations["post"].get("requestBody")
+                    or path in schema["paths"]
+                    and operations["post"].get("requestBody")
                     in (
                         schema["paths"][path]["post"]["requestBody"],
                         {

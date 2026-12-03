@@ -222,13 +222,15 @@ def _load_runtime_tables(
 ) -> tuple[
     dict[tuple[str, str], dict[str, str]],
     dict[tuple[str, str], dict[str, Any]],
-    dict[tuple[str, str], int],
+    dict[tuple[str, str, str], dict[str, Any]],
+    dict[tuple[str, str], tuple[int, str]],
     list[dict[str, Any]],
     int,
 ]:
     workspaces: dict[tuple[str, str], dict[str, str]] = {}
     routes: dict[tuple[str, str], dict[str, Any]] = {}
-    grants: dict[tuple[str, str], int] = {}
+    apps: dict[tuple[str, str, str], dict[str, Any]] = {}
+    grants: dict[tuple[str, str], tuple[int, str]] = {}
     node_rows: list[dict[str, Any]] = []
     active_route_count = 0
 
@@ -255,12 +257,38 @@ def _load_runtime_tables(
                         "state": str(row["setup_state"] or "pending"),
                         "source": "runtime",
                     }
+                has_agents = _table_exists(conn, "agents")
+                version = "a.published_version" if has_agents else "NULL"
+                join = (
+                    "LEFT JOIN agents a ON a.tenant_id=o.tenant_id AND a.name=o.agent_name"
+                    if has_agents
+                    else ""
+                )
+                for row in _safe_query(
+                    conn,
+                    "operator_apps",
+                    "SELECT o.environment, o.tenant_id, o.entry, o.app_id, "
+                    "CASE WHEN json_valid(o.targets_json) THEN "
+                    "json_extract(o.targets_json, '$.knowledge_base_ids[0]') END AS kb_id, "
+                    f"{version} AS version_no FROM operator_apps o {join} "
+                    "ORDER BY version_no DESC, o.app_id",
+                ):
+                    if row["environment"] not in allowed_env_ids or row["environment"] == control_env:
+                        continue
+                    apps.setdefault(
+                        (row["environment"], row["tenant_id"], row["entry"]),
+                        {
+                            "app_id": row["app_id"],
+                            "version_no": row["version_no"],
+                            "kb_id": row["kb_id"] if isinstance(row["kb_id"], str) else "",
+                        },
+                    )
                 # 正式对客知识授权在控制面 gateway.db 中同时覆盖控制环境与远端正式发布环境。
                 for row in _safe_query(
                     conn,
                     "consumer_knowledge_grants",
                     """
-                    SELECT environment, tenant_id, COUNT(*) AS cnt
+                    SELECT environment, tenant_id, COUNT(*) AS cnt, MIN(knowledge_base_id) AS kb_id
                       FROM consumer_knowledge_grants
                      WHERE revoked_at IS NULL
                      GROUP BY environment, tenant_id
@@ -270,7 +298,7 @@ def _load_runtime_tables(
                     mapped_env = grant_env_map.get(stored_env)
                     if mapped_env is None:
                         continue
-                    grants[(mapped_env, str(row["tenant_id"]))] = int(row["cnt"])
+                    grants[(mapped_env, str(row["tenant_id"]))] = (int(row["cnt"]), str(row["kb_id"]))
                 if control_env in allowed_env_ids:
                     for row in _safe_query(
                         conn,
@@ -303,7 +331,7 @@ def _load_runtime_tables(
         if str(routes_target):
             routes, active_route_count = _load_routes_from_db(routes_target, control_exec_env)
 
-    return workspaces, routes, grants, node_rows, active_route_count
+    return workspaces, routes, apps, grants, node_rows, active_route_count
 
 
 def _task_summary(task: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -532,7 +560,8 @@ def _build_tenant_overview(
     now: float,
     workspaces: dict[tuple[str, str], dict[str, str]],
     control_routes: dict[tuple[str, str], dict[str, Any]],
-    all_grants: dict[tuple[str, str], int],
+    runtime_apps: dict[tuple[str, str, str], dict[str, Any]],
+    all_grants: dict[tuple[str, str], tuple[int, str]],
     env_tasks: list[dict[str, Any]],
 ) -> dict[str, Any]:
     if effective_tenant is not None:
@@ -580,7 +609,13 @@ def _build_tenant_overview(
     )
     kb_id = str(kb_task["result"]["knowledge_base_id"]) if kb_task else ""
     conn_id = str(conn_task["result"]["connection_id"]) if conn_task else ""
-    active_grants = all_grants.get((env_id, tenant_id), 0)
+    active_grants, grant_kb = all_grants.get((env_id, tenant_id), (0, ""))
+    if not is_control and not kb_id:
+        kb_id = (
+            runtime_apps.get((env_id, tenant_id, "consumer"), {}).get("kb_id")
+            or runtime_apps.get((env_id, tenant_id, "operator"), {}).get("kb_id")
+            or grant_kb
+        )
     kb_state = (
         "ready" if (active_grants > 0 or (kb_id and conn_id)) else "prepared" if kb_id else "unprepared"
     )
@@ -595,6 +630,14 @@ def _build_tenant_overview(
                 return entry
         else:
             pub_task = _find_latest(env_tasks, {"environment-publish"}, tenant_id=tenant_id)
+            managed = runtime_apps.get((env_id, tenant_id, entry_key))
+            if managed and not pub_task:
+                return {
+                    "app_id": managed["app_id"],
+                    "version_no": managed["version_no"],
+                    "state": "active" if effective_enabled else "disabled",
+                    "source": "runtime",
+                }
             if (
                 env_enabled
                 and effective_enabled
@@ -713,13 +756,20 @@ def _assemble_overview(
             ordered_ids.append(env_id)
 
     try:
-        workspaces, control_routes, all_grants, node_rows, active_route_count = _load_runtime_tables(
+        workspaces, control_routes, apps, grants, node_rows, active_route_count = _load_runtime_tables(
             database_file, route_bindings_file, candidate_ids, control_env, control_exec_env
         )
     except (OSError, sqlite3.Error, ValueError, TypeError):
         if not tolerate_runtime_errors:
             raise
-        workspaces, control_routes, all_grants, node_rows, active_route_count = {}, {}, {}, [], 0
+        workspaces, control_routes, apps, grants, node_rows, active_route_count = (
+            {},
+            {},
+            {},
+            {},
+            [],
+            0,
+        )
 
     tools_digest, tool_names = _operator_tools_metadata()
     gateway_version = _control_version()
@@ -776,7 +826,8 @@ def _assemble_overview(
                 now=now,
                 workspaces=workspaces,
                 control_routes=control_routes,
-                all_grants=all_grants,
+                runtime_apps=apps,
+                all_grants=grants,
                 env_tasks=env_tasks,
             )
             for tid in tenant_ids

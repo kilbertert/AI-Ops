@@ -18,7 +18,14 @@ from aiops_diagnostics.dify import (
 from aiops_diagnostics.dify import (
     declared_dataset_ids as _declared_dataset_ids,
 )
-from aiops_diagnostics.onboarding import candidate_knowledge, self_service_config, self_service_prepare, tasks
+from aiops_diagnostics.onboarding import (
+    artifacts,
+    candidate_knowledge,
+    plans,
+    self_service_config,
+    self_service_prepare,
+    tasks,
+)
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
 from aiops_diagnostics.onboarding.knowledge_connection import binding as connection_binding
 from aiops_diagnostics.operator import operator_agent, operator_tools
@@ -97,7 +104,23 @@ def model(settings):
     return next(iter(choices.values()))
 
 
-def binding(settings):
+def target_protocol(reference: str | Path | None = None, target_id: str | None = None) -> dict[str, Any]:
+    if not reference or not target_id:
+        return artifacts.local_operator_protocol()
+    for target in plans._references(reference):
+        if target["id"] == target_id:
+            app = target["application"]
+            return artifacts.operator_protocol_from_archive(
+                Path(app["path"]), app["sha256"], target["python"]
+            )
+    raise ValueError("unknown deployment target")
+
+
+def binding(settings, *, reference=None, target_id=None):
+    return _binding(settings, target_protocol(reference, target_id))
+
+
+def _binding(settings, proto):
     template = model(settings)
     return hashlib.sha256(
         json.dumps(
@@ -105,10 +128,10 @@ def binding(settings):
                 "connection": connection_binding(settings),
                 "model": template,
                 "credential": hashlib.sha256(Path(template["credential_file"]).read_bytes()).hexdigest(),
-                "sop": operator_agent.sop(),
+                "sop": proto["sop"],
                 "tools": [
                     dict(name=t.name, description=t.description, schema=t.input_schema())
-                    for t in operator_tools.tools()
+                    for t in proto["tools"]
                 ],
             },
             sort_keys=True,
@@ -141,7 +164,7 @@ def run(context, path, reference, payload):
         return (
             environment_consumer.binding(settings, request["consumer_source"])
             if consumer
-            else binding(settings)
+            else _binding(settings, proto)
         )
 
     def boundary():
@@ -165,6 +188,7 @@ def run(context, path, reference, payload):
     console = Console(ConsoleApiSettings(settings.dify_console_base_url, settings.dify_console_api_key))
     app_id, state, error = "", "observed", ""
     try:
+        proto = target_protocol(reference, request.get("target", {}).get("id")) if not consumer else None
         candidate_knowledge.active(settings, scope)
         observed_connection = console._call(
             scope[2], "/console/api/datasets/external-knowledge-api/" + request["connection_id"]
@@ -238,7 +262,9 @@ def run(context, path, reference, payload):
             else:
                 template = model(settings)
                 self_service_prepare.model_credentials(console, scope[2], template)
-                ensure_node_provider(console, scope[2], request["gateway_url"], reconcile=True)
+                ensure_node_provider(
+                    console, scope[2], request["gateway_url"], reconcile=True, declared_tools=proto["tools"]
+                )
                 providers = console._call(scope[2], "/console/api/workspaces/current/tool-providers?type=api")
                 matches = [p for p in providers if p.get("name") == "cpms-node"]
                 if len(matches) != 1:
@@ -268,8 +294,8 @@ def run(context, path, reference, payload):
                     resources["operation_id"],
                     {
                         "name": resources["name"],
-                        "prompt": operator_agent.sop(),
-                        "tools": [t.name for t in operator_tools.tools()],
+                        "prompt": proto["sop"],
+                        "tools": [t.name for t in proto["tools"]],
                     },
                     {"model": template},
                     resources["provider_id"],
@@ -284,9 +310,11 @@ def run(context, path, reference, payload):
             ).get("data"):
                 raise SetupRefused("ENVIRONMENT_TASK_OBSERVATION_REQUIRED")
         else:
-            ensure_node_provider(console, scope[2], request["gateway_url"], verify_only=True)
+            ensure_node_provider(
+                console, scope[2], request["gateway_url"], verify_only=True, declared_tools=proto["tools"]
+            )
         mc = app.get("model_config") or {}
-        expected_tools = {t.name for t in operator_tools.tools()}
+        expected_tools = {t.name for t in proto["tools"]} if not consumer else set()
         tools = mc.get("agent_mode", {}).get("tools", [])
         template = {} if consumer else model(settings)
         if (
@@ -297,7 +325,7 @@ def run(context, path, reference, payload):
             or app.get("enable_site") is not False
             or not consumer
             and (
-                mc.get("pre_prompt") != operator_agent.sop()
+                mc.get("pre_prompt") != proto["sop"]
                 or {t.get("tool_name") for t in tools} != expected_tools
                 or len(tools) != len(expected_tools)
                 or any(

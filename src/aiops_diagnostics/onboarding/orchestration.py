@@ -164,7 +164,7 @@ def submit(context: Any, identity: tuple[str, str, str], payload: dict[str, Any]
         target_id = proposed_body["deployment_target"]
     _, node_binding = installation.binding(settings, target_id)
 
-    bindings = preparation._bindings(settings, source)
+    bindings = preparation._bindings(settings, source, reference=reference, target_id=target_id)
 
     def _task_id_for(plan_id: str) -> str:
         return (
@@ -187,15 +187,15 @@ def submit(context: Any, identity: tuple[str, str, str], payload: dict[str, Any]
 
     # 先校验是否已存在相同幂等任务、并发在飞任务，以及同计划下是否已有过期主机基线（如前一租户已安装）。
     need_fresh_site = False
-    retrying_cancelled = False
+    retrying_terminal = False
     with drafts._locked(path), gateway_db.initialize(drafts._database(path)) as conn:
         drafts.initialize_tasks(conn)
         existing = conn.execute("SELECT * FROM environment_tasks WHERE id=?", (identifier,)).fetchone()
         if existing is not None:
-            if existing["state"] == "cancelled":
-                # 已终态取消的一键开通任务不再把重跑卡死在 15 分钟计划窗内，自动同摘要续签新计划重试。
+            if existing["state"] in ("cancelled", "blocked"):
+                # 已终态取消或阻塞的一键开通任务不再把重跑卡死在 15 分钟计划窗内，自动同摘要续签新计划重试。
                 need_fresh_site = True
-                retrying_cancelled = True
+                retrying_terminal = True
             else:
                 return tasks._public(dict(existing))
         if conn.execute(
@@ -205,7 +205,7 @@ def submit(context: Any, identity: tuple[str, str, str], payload: dict[str, Any]
             (environment, identifier, ACTION, tenant_id),
         ).fetchone():
             raise tasks.TaskRefused("ENVIRONMENT_TASK_BUSY")
-        if not initial and not retrying_cancelled:
+        if not initial and not retrying_terminal:
             existing_site = conn.execute(
                 "SELECT * FROM environment_tasks WHERE environment=? "
                 "AND COALESCE(json_extract(request,'$.action'),'site-preflight')='site-preflight' "
@@ -231,7 +231,7 @@ def submit(context: Any, identity: tuple[str, str, str], payload: dict[str, Any]
         if need_fresh_site
         else plan
     )
-    if retrying_cancelled:
+    if retrying_terminal:
         identifier = _task_id_for(active_plan["id"])
     prep_payload: dict[str, Any] = {
         "candidate_plan": active_plan["id"],
@@ -644,7 +644,9 @@ def _advance_one(context: Any, path: str, reference: str, identifier: str) -> No
             tasks._authorize(path, identity, row["environment"])
             # 复核输入摘要与依赖绑定未漂移（时间窗到期由同摘要续签处理）。
             tasks._current(path, request, reference, reconciling=True)
-            if request["bindings"] != preparation._bindings(settings, request["consumer_source"]):
+            if request["bindings"] != preparation._bindings(
+                settings, request["consumer_source"], reference=reference, target_id=request["target_id"]
+            ):
                 raise tasks.TaskRefused("ENVIRONMENT_TASK_PLAN_EXPIRED")
             if installation.binding(settings, request["target_id"])[1] != request["node_binding"]:
                 raise tasks.TaskRefused("ENVIRONMENT_TASK_PLAN_EXPIRED")

@@ -11,6 +11,10 @@ import json
 import textwrap
 from typing import Any
 
+from aiops_diagnostics.onboarding.artifacts import INSTALLATION_ERRORS
+
+INSTALLER_ERROR_PREFIX = "AIOPS_INSTALLER_ERROR_CODE="
+
 #: 固定安装归档允许解压的唯一文件白名单。
 ALLOWED_INSTALLER_MEMBERS = {
     "REVISION",
@@ -240,6 +244,70 @@ def run_installer_task(
 ) -> str:
     """核验固定包并展开至 ``remote_dir/installer``，随后以受管 Python 运行 ``task.py``。"""
     allowed = sorted(ALLOWED_INSTALLER_MEMBERS)
+    allowed_codes = list(dict.fromkeys(INSTALLATION_ERRORS.values()))
+    runner = textwrap.dedent(
+        f"""\
+        import os
+        import runpy
+        import sys
+
+        errors = {INSTALLATION_ERRORS!r}
+        codes = {allowed_codes!r}
+        prefix = {INSTALLER_ERROR_PREFIX!r}
+
+        def decode(value):
+            if isinstance(value, bytes):
+                return value.decode("utf-8", "replace")
+            return value if isinstance(value, str) else ""
+
+        def classify(exc):
+            seen, stack = set(), [exc]
+            nested, messages, fallbacks = [], [], []
+            while stack:
+                cur = stack.pop()
+                if cur is None or id(cur) in seen:
+                    continue
+                seen.add(id(cur))
+                has_sub = False
+                for attr in ("stderr", "output", "stdout"):
+                    text = decode(getattr(cur, attr, None))
+                    if text:
+                        nested.append(text)
+                        has_sub = True
+                msg = str(cur)
+                if msg:
+                    (fallbacks if has_sub or hasattr(cur, "cmd") else messages).append(msg)
+                ctx = getattr(cur, "__context__", None)
+                cause = getattr(cur, "__cause__", None)
+                if ctx is not None:
+                    stack.append(ctx)
+                if cause is not None:
+                    stack.append(cause)
+                sub = getattr(cur, "exceptions", None)
+                if sub:
+                    stack.extend(reversed(sub))
+            for text in nested + messages + fallbacks:
+                lower = text.lower()
+                for code in codes:
+                    if code.lower() in lower:
+                        return code
+                for phrase, code in errors.items():
+                    if phrase in lower:
+                        return code
+            return None
+
+        sys.argv = sys.argv[1:]
+        target_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+        sys.path = [target_dir] + [p for p in sys.path if p not in ("", target_dir)]
+        try:
+            runpy.run_path(sys.argv[0], run_name="__main__")
+        except Exception as exc:
+            code = classify(exc)
+            if code:
+                sys.stderr.write(prefix + code + "\\n")
+            sys.exit(1)
+        """
+    )
     return textwrap.dedent(
         f"""\
         import hashlib
@@ -285,10 +353,34 @@ def run_installer_task(
             else "/usr/bin/python3"
         )
         r = subprocess.run(
-            [py] + {arguments!r},input={json.dumps(spec)!r},stdout=subprocess.PIPE,
+            [py, "-c", {runner!r}] + {arguments!r},input={json.dumps(spec)!r},stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,universal_newlines=True,
         )
+        if r.returncode:
+            allowed_codes = {allowed_codes!r}
+            prefix = {INSTALLER_ERROR_PREFIX!r}
+            code = None
+            for line in r.stderr.splitlines():
+                for candidate in allowed_codes:
+                    if line == prefix + candidate:
+                        code = candidate
+                        break
+                if code:
+                    break
+            if not code:
+                combined = (r.stderr + "\\n" + r.stdout).lower()
+                for candidate in allowed_codes:
+                    if candidate.lower() in combined:
+                        code = candidate
+                        break
+            if not code:
+                for phrase, candidate in {INSTALLATION_ERRORS!r}.items():
+                    if phrase in combined:
+                        code = candidate
+                        break
+            if code:
+                print(prefix + code, file=sys.stderr)
+            sys.exit(r.returncode)
         sys.stdout.write(r.stdout)
-        sys.exit(r.returncode)
         """
     )

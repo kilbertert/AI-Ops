@@ -24,7 +24,6 @@ from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import candidate_knowledge, drafts, plans, registry, tasks
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
 from aiops_diagnostics.onboarding import operator_prep as environment_operator
-from aiops_diagnostics.operator import operator_agent, operator_tools
 from aiops_diagnostics.operator.ops_provider import ensure_node_provider
 
 
@@ -109,6 +108,9 @@ def _applications(settings, payload, *, allow_renewal=False):
 
 def render(settings, payload, node_file, *, allow_renewal=False):
     plan, draft, apps = _applications(settings, payload, allow_renewal=allow_renewal)
+    proto = environment_operator.target_protocol(
+        settings.environment_onboarding_file, draft["deployment_target"]
+    )
     node, node_digest = _private_json(node_file)
     if (
         set(node) != {"environment", "config_file", "manifest_file", "proxy_base_url"}
@@ -137,7 +139,7 @@ def render(settings, payload, node_file, *, allow_renewal=False):
         request, result = resource["request"], resource["result"]
         scope = (draft["id"], payload["tenant_id"], request["workspace_id"], request["knowledge_base_id"])
         expected_binding = (
-            environment_operator.binding(settings)
+            environment_operator._binding(settings, proto)
             if entry == "operator"
             else environment_consumer.binding(settings, request["consumer_source"])
         )
@@ -164,15 +166,15 @@ def render(settings, payload, node_file, *, allow_renewal=False):
             tools = mc.get("agent_mode", {}).get("tools", [])
             if (
                 app.get("mode") != "agent-chat"
-                or mc.get("pre_prompt") != operator_agent.sop()
+                or mc.get("pre_prompt") != proto["sop"]
                 or mc.get("model", {}).get("name") != model["name"]
                 or mc.get("model", {}).get("provider") != model["provider"]
                 or mc.get("agent_mode", {}).get("enabled") is not True
                 or mc.get("agent_mode", {}).get("strategy") != "function_call"
                 or mc.get("agent_mode", {}).get("max_iteration") != 10
                 or mc.get("model", {}).get("completion_params") != model["completion_params"]
-                or len(tools) != len(operator_tools.tools())
-                or {t.get("tool_name") for t in tools} != set(operator_tools.names())
+                or len(tools) != len(proto["tools"])
+                or {t.get("tool_name") for t in tools} != {t.name for t in proto["tools"]}
                 or _declared_dataset_ids(mc)
                 or any(
                     t.get("provider_id") != request["resources"]["provider_id"]
@@ -182,20 +184,22 @@ def render(settings, payload, node_file, *, allow_renewal=False):
                 )
             ):
                 raise ValueError("runtime operator application changed")
-            ensure_node_provider(console, scope[2], draft["gateway_url"], verify_only=True)
+            ensure_node_provider(
+                console, scope[2], draft["gateway_url"], verify_only=True, declared_tools=proto["tools"]
+            )
     options = dict(model["completion_params"])
     options["stop_sequences"] = options.pop("stop", [])
     manifest = {
-        "schema": operator_agent.SCHEMA,
+        "schema": proto["schema"],
         "name": "operator-" + draft["id"],
-        "history_policy": operator_agent.HISTORY_POLICY,
+        "history_policy": proto["history_policy"],
         "model": {key: template["model"][key] for key in ("provider_key", "adapter_key", "endpoint")}
         | {"model_key": model["name"]},
         "model_options": options,
-        "system_messages": [operator_agent.sop() + "\n" + operator_agent.INSTRUCTIONS],
+        "system_messages": [proto["sop"] + "\n" + proto["instructions"]],
         "tools": [
             dict(name=t.name, description=t.description, input_schema=t.input_schema())
-            for t in operator_tools.tools()
+            for t in proto["tools"]
         ],
     }
     execution_manifest.from_text(json.dumps(manifest))

@@ -5,7 +5,9 @@ import io
 import json
 import tarfile
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from importlib.resources import files
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +39,13 @@ def prepared(tmp_path, monkeypatch):
             dict(environment=ADMIN[0], tenant_id=ADMIN[1], user_id="second", environments=["*"]),
         ],
     )
+    wheel = io.BytesIO()
+    with zipfile.ZipFile(wheel, "w") as package:
+        for name in ("operator_agent.py", "operator_sop.md", "operator_tools.json"):
+            package.writestr(
+                "aiops_diagnostics/operator/" + name,
+                files("aiops_diagnostics.operator").joinpath(name).read_bytes(),
+            )
     targets = []
     for env in ("a", "b"):
         draft = dict(
@@ -67,7 +76,7 @@ def prepared(tmp_path, monkeypatch):
                             version="1.0.0+" + revision[:12],
                         )
                     ).encode(),
-                    "wheelhouse/aiops_diagnostics-1.0.0-py3-none-any.whl": b"fixture wheel",
+                    "wheelhouse/aiops_diagnostics-1.0.0-py3-none-any.whl": wheel.getvalue(),
                 },
             ),
             (

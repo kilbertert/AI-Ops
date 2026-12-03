@@ -10,7 +10,7 @@ from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import candidate_preparation as preparation
 from aiops_diagnostics.onboarding import context as management
 from aiops_diagnostics.onboarding import drafts, plans, runtime, tasks
-from aiops_diagnostics.onboarding.artifacts import candidate_files, runtime_files
+from aiops_diagnostics.onboarding.artifacts import INSTALLATION_ERRORS, candidate_files, runtime_files
 from aiops_diagnostics.onboarding.context import COLD_ACTION
 
 ACTION = "candidate-install"
@@ -59,7 +59,13 @@ def current(context, conn, identifier, *, fresh=False):
     if (
         parent["cancel"]
         or parent["state"] != "observed"
-        or parent_request["bindings"] != preparation._bindings(settings, parent_request["consumer_source"])
+        or parent_request["bindings"]
+        != preparation._bindings(
+            settings,
+            parent_request["consumer_source"],
+            reference=reference,
+            target_id=request["target"]["id"],
+        )
         or binding(settings, request["target"]["id"])[1] != request["node_binding"]
         # attempted 只证导出落盘；dispatched 才是远端可能 apply 的分界（authorize 翻转
         # 先于远端执行）。未派发即远端零副作用，过期/取消必须终态化而非永远观察；
@@ -99,7 +105,13 @@ def current_cold(context, conn, identifier, *, fresh=False):
         or parent_request.get("action") != preparation.ACTION
         or parent_request.get("initial_installation") is not True
         or parent_request["children"].get(COLD_ACTION) != row["id"]
-        or parent_request["bindings"] != preparation._bindings(settings, parent_request["consumer_source"])
+        or parent_request["bindings"]
+        != preparation._bindings(
+            settings,
+            parent_request["consumer_source"],
+            reference=reference,
+            target_id=request["target"]["id"],
+        )
         or fresh
         and parent_request["plan"]["expires_at"] <= time.time()
     ):
@@ -386,6 +398,15 @@ def dispatch(context, payload):
                 if result["state"] == "reconcile"
                 else result["state"]
             )
+            if (
+                state == "blocked"
+                and result.get("error_code") == "ENVIRONMENT_INSTALLATION_OBSERVATION_REQUIRED"
+            ):
+                previous = (row["error"], json.loads(row["result"]).get("error_code"))
+                for code in previous:
+                    if code in INSTALLATION_ERRORS.values():
+                        result = {**result, "error_code": code}
+                        break
             conn.execute(
                 "UPDATE environment_tasks SET state=?,result=?,owner='',lease_until=0,error=?,updated_at=? "
                 "WHERE id=?",

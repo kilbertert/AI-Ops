@@ -24,7 +24,7 @@ from gateway.test_environment_tasks import ADMIN, create, prepared, receipt  # n
 def candidate_chain(consumer_app, monkeypatch):  # noqa: F811
     fixture, _, settings, *_ = consumer_app[0]
     settings.operator_profiles_file = "synthetic"
-    monkeypatch.setattr(environment_operator, "binding", lambda *_: "operator-binding")
+    monkeypatch.setattr(environment_operator, "_binding", lambda *args, **kwargs: "operator-binding")
     # The existing consumer fixture provides real synthetic HTTP KB/connection and Console.
     context = SimpleNamespace(settings=settings)
     # The reused source fixture prepared its KB before switching to the shared

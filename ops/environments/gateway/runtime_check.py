@@ -208,5 +208,35 @@ if __name__ == "__main__":
             )
         print(json.dumps(output))
     except Exception as exc:
-        print(json.dumps({"result": "refused", "error_type": type(exc).__name__}))
+        code = None
+        try:
+            from aiops_diagnostics.onboarding.artifacts import (
+                INSTALLATION_ERRORS,
+                installation_error_code,
+            )
+
+            matched = installation_error_code(exc)
+            if matched in INSTALLATION_ERRORS.values():
+                code = matched
+        except Exception:
+            text = str(exc).lower()
+            for phrase, candidate in (
+                ("runtime operator protocol mismatch", "ENVIRONMENT_INSTALLATION_PROTOCOL_MISMATCH"),
+                (
+                    "candidate installation cannot replace an active tenant",
+                    "ENVIRONMENT_INSTALLATION_ACTIVE_TENANT_PROTECTED",
+                ),
+                (
+                    "candidate cannot replace active tenant",
+                    "ENVIRONMENT_INSTALLATION_ACTIVE_TENANT_PROTECTED",
+                ),
+                ("baseline changed", "ENVIRONMENT_INSTALLATION_BASELINE_CHANGED"),
+            ):
+                if phrase in text:
+                    code = candidate
+                    break
+        payload = {"result": "refused", "error_type": type(exc).__name__}
+        if code:
+            payload["error_code"] = code
+        print(json.dumps(payload))
         raise SystemExit(1) from None

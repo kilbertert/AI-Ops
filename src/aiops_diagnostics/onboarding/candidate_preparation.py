@@ -22,7 +22,7 @@ STEPS = (
 )
 
 
-def _bindings(settings, source):
+def _bindings(settings, source, *, reference=None, target_id=None):
     return {
         "workspace": plans._digest(
             {
@@ -38,7 +38,7 @@ def _bindings(settings, source):
         "knowledge": environment_management.knowledge_binding(settings),
         "knowledge_target": environment_management.knowledge_binding(settings, target_only=True),
         "connection": connection_binding(settings),
-        "operator": environment_operator.binding(settings),
+        "operator": environment_operator.binding(settings, reference=reference, target_id=target_id),
         "consumer": environment_consumer.binding(settings, source),
     }
 
@@ -68,7 +68,6 @@ def submit(context, identity, payload, source, *, onboard_parent=None, onboard_r
     ):
         raise SetupRefused("SETUP_KNOWLEDGE_CONFIG_REQUIRED")
     path, reference = environment_management._path(context), settings.environment_onboarding_file
-    bindings = _bindings(settings, source)
     plan = plans.read(path, identity, payload["candidate_plan"], reference)
     # 「包含初装」只能显式声明；此时首个子任务是受管冷装而非只读预检。
     initial = payload.get("initial_installation") is True
@@ -78,6 +77,9 @@ def submit(context, identity, payload, source, *, onboard_parent=None, onboard_r
         )
         if not any(t["id"] == payload["tenant_id"] for t in json.loads(draft["body"])["tenants"]):
             raise tasks.TaskRefused("ENVIRONMENT_TASK_TENANT_INVALID")
+    bindings = _bindings(
+        settings, source, reference=reference, target_id=json.loads(draft["body"])["deployment_target"]
+    )
     site = None if initial else tasks.submit(path, identity, payload["candidate_plan"], reference)
     environment = plan["environment"]
     with drafts._locked(path), gateway_db.connection(drafts._database(path), write=True) as conn:
@@ -230,7 +232,9 @@ def authorize_parent(conn, path, reference, identifier, settings):
         raise tasks.TaskRefused("ENVIRONMENT_TASK_CANCELLED")
     tasks._authorize(path, tuple(request["identity"]), row["environment"])
     tasks._current(path, request, reference)
-    if request["bindings"] != _bindings(settings, request["consumer_source"]):
+    if request["bindings"] != _bindings(
+        settings, request["consumer_source"], reference=reference, target_id=request["target"]["id"]
+    ):
         raise tasks.TaskRefused("ENVIRONMENT_TASK_PLAN_EXPIRED")
     return request
 
@@ -357,7 +361,15 @@ def _advance_one(context, path, reference, identifier):
                 "",
             ),
             target_binding=bindings["knowledge_target"] if action == "knowledge-prepare" else "",
-            candidate_parent=(identifier, _bindings(context.settings, request["consumer_source"])),
+            candidate_parent=(
+                identifier,
+                _bindings(
+                    context.settings,
+                    request["consumer_source"],
+                    reference=reference,
+                    target_id=request["target"]["id"],
+                ),
+            ),
         )
     except (ValueError, RuntimeError, OSError) as exc:
         with drafts._locked(path), gateway_db.connection(drafts._database(path), write=True) as conn:

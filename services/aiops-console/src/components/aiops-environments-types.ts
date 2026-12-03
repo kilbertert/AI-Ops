@@ -28,6 +28,23 @@ export type ConsumerSource = {
   app_id: string
   name: string
   version_no: number
+  tenant_id?: string
+  tenant_name?: string
+  agent_id?: string
+}
+
+export function formatConsumerSourceLabel(source: ConsumerSource): string {
+  const rawName = (source.name || '').trim()
+  const isInternalUuidName = /^consumer-[0-9a-f-]{16,}$/i.test(rawName)
+  if (isInternalUuidName) {
+    return source.tenant_name
+      ? `${source.tenant_name} · 智能客服模板 (v${source.version_no})`
+      : `标准智能客服模板 (v${source.version_no})`
+  }
+  if (source.tenant_name && rawName && !rawName.includes(source.tenant_name)) {
+    return `${source.tenant_name} · ${rawName} (v${source.version_no})`
+  }
+  return `${rawName || '智能客服模板'} · v${source.version_no}`
 }
 
 export type OverviewCapability = {
@@ -222,39 +239,78 @@ export const publicationPhases: Record<string, string> = {
 export const taskLabels: Record<string, string> = {
   queued: '等待执行',
   running: '执行中',
-  reconcile: '待核对',
+  reconcile: '核对中',
   observed: '已完成',
-  blocked: '检查受阻',
+  blocked: '执行受阻',
   cancelled: '已取消',
   expired: '已过期',
 }
 
 export const preparationSteps: Record<string, string> = {
-  'site-install': '空机初装',
-  'site-preflight': '现场预检',
-  'workspace-prepare': '工作区',
-  'knowledge-prepare': '知识资源',
-  'knowledge-connect': '知识连接',
-  'operator-prepare': '管家候选',
-  'consumer-prepare': '客服候选',
+  'site-install': '服务器初始化',
+  'site-preflight': '目标环境连通核验',
+  'workspace-prepare': '创建租户工作区',
+  'knowledge-prepare': '初始化知识库',
+  'knowledge-connect': '连接知识检索服务',
+  'operator-prepare': '初始化管家智能体',
+  'consumer-prepare': '初始化客服智能体',
 }
 
 export const taskActionLabels: Record<string, string> = {
   ...preparationSteps,
   'tenant-onboard': '一键开通',
-  'environment-publish': '正式开通',
-  'candidate-prepare': '候选准备',
-  'candidate-install': '停用候选安装',
-  'candidate-register': '候选运行登记',
-  'candidate-validate': '业务技术验证',
-  'host-verify': '主机身份验收',
+  'environment-publish': '正式启用',
+  'candidate-prepare': '初始化智能体与知识库',
+  'candidate-install': '同步环境服务配置',
+  'candidate-register': '注册租户运行路由',
+  'candidate-validate': '连通性与能力自检',
+  'host-verify': '主机身份核验',
 }
 
 export const onboardingStageLabels: Record<string, string> = {
-  'candidate-prepare': '资源准备',
-  'candidate-install': '停用安装',
-  'candidate-register': '运行登记',
-  'candidate-validate': '技术验证',
+  'candidate-prepare': '初始化智能体与知识库',
+  'candidate-install': '同步环境服务配置',
+  'candidate-register': '注册租户运行路由',
+  'candidate-validate': '连通性与能力自检',
+}
+
+const taskErrorDescriptions: Record<string, string> = {
+  ENVIRONMENT_INSTALLATION_PROTOCOL_MISMATCH:
+    '目标环境的管家工具与本次配置不兼容，安装未通过。请核对目标版本后重试。',
+  ENVIRONMENT_INSTALLATION_OBSERVATION_REQUIRED:
+    '尚未确认目标环境的安装结果。请在「运行与排查」核对原任务，先不要再次安装。',
+  ENVIRONMENT_INSTALLATION_HEALTH_FAILED:
+    '目标网关未通过健康检查。请先检查服务状态和端口。',
+  ENVIRONMENT_INSTALLATION_ACTIVE_TENANT_PROTECTED:
+    '检测到该租户已在运行中，系统已拦截覆盖操作以保护现网服务。',
+  ENVIRONMENT_INSTALLATION_BASELINE_CHANGED:
+    '目标主机运行基线在执行期间发生变化，需要重新核对后才能继续。',
+  ENVIRONMENT_INSTALLATION_RECOVERY_REQUIRED:
+    '目标主机存在未完成的恢复标记，正在自动对账确认中；如持续未恢复，请在「运行与排查」核对主机状态。',
+  ENVIRONMENT_INSTALLATION_CONFIG_REQUIRED:
+    '当前环境尚未配置目标主机安装引用，请先完善环境连接配置或使用「5 步自助开通向导」。',
+  ENVIRONMENT_TASK_PLAN_EXPIRED:
+    '本次开通校验窗口已过期或环境配置已更新，需要重新核对计划。',
+  ENVIRONMENT_TASK_BUSY:
+    '当前环境已有正在执行的开通或发布任务，请等待当前任务完成后再试。',
+  ENVIRONMENT_TASK_OBSERVATION_REQUIRED:
+    '前置资源或主机核验未完成，请先核对目标主机和资源状态。',
+  ENVIRONMENT_MANAGEMENT_FORBIDDEN:
+    '当前账号缺少该环境的开通管理权限，请联系平台管理员确认授权。',
+  SETUP_CONSUMER_PLUGIN_FAILED:
+    '客服知识库插件授权校验未通过，请稍后重试或在「运行与排查」检查知识服务连通性。',
+  SETUP_SOURCE_NOT_AVAILABLE:
+    '未找到可用的标准客服模板，请先在控制环境发布至少一个客服应用版本。',
+  SETUP_SOURCE_CHANGED:
+    '所选客服模板版本已更新，请重新点击「一键开通」加载最新版本。',
+}
+
+export function describeTaskError(errorCode?: string): string {
+  if (!errorCode) return '执行未通过校验。请展开技术详情核对失败阶段。'
+  return (
+    taskErrorDescriptions[errorCode] ||
+    '开通未完成。请展开技术详情查看失败阶段和错误码。'
+  )
 }
 
 export const initialInstallationLabels: Record<string, string> = {
