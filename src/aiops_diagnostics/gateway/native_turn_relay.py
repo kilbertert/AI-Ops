@@ -41,9 +41,12 @@ def pilot_tool_key(tool_secret: str, peer_secret: str) -> str:
     return hmac.digest(tool_secret.encode(), b"aiops-native-tool/v1:" + peer_secret.encode(), "sha256").hex()
 
 
-def refused(code: str, status: int = 403) -> ChatRunUnavailable:
+def refused(code: str, http_status: int = 403) -> ChatRunUnavailable:
     return ChatRunUnavailable(
-        code, "原生回合委派不可用", http_status=status, retryable=(status == 429 or status >= 500)
+        code,
+        "原生回合委派不可用",
+        http_status=http_status,
+        retryable=(http_status == 429 or http_status >= 500),
     )
 
 
