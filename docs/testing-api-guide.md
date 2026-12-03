@@ -385,6 +385,10 @@ GET R02轮询同一analysis_id（常见前缀为an_，必须从返回值复制�
 
 `period_type` 可选 `daily`、`weekly`、`monthly`；两端必须带时区，窗口为正且不超过 93 天。不传站点时使用当前授权范围。202 只表示受理：复制 `report_id`，按 `retry_after_ms` 轮询 R04，遇终态停止。成功时 `result` 保持向后兼容的顶层枪口时间可用率与真实无故障订单率（分母为零时对应比率为 null），并附带 `sections`（四段式结构化报告：全局概览、六大标准根因分布、分场站未恢复故障与无阈值持续失联盘点、亚健康预警与固件/型号稳定性洞察）、`ai_diagnosis_status`（`completed` / `skipped_no_anomalies` / `skipped_customer_edge` / `degraded_model_unavailable` / `degraded_timeout_or_budget`）、`ai_diagnosis_trace` 与确定性 `report_markdown`。模型降级或边缘节点无外联模型凭据时仍完整保留 Stage-1 客观指标与四段报告。
 
+核对运营结论时，从 `sections.overview` 读取 `status_banner`（取证状态）、`plain_summary_lines`（三句摘要）与 `dispatch_priorities`（建议清单）。P0 优先上门处理未恢复故障或持续失联；P1 优先检查枪头和现场信号；P2 跟踪反复报错、重连，周报和月报另查设备可用却零订单的站点。这是派单建议，不会创建工单。
+
+`site_operations` 按严重度列出全部场站；未恢复故障的 `error_code_display` 同时显示内置字典译名和原码，`spare_parts_tag` 提示备件准备。模型不可用时，已知故障仍有字典解释，纯离线或冲突码不猜原因。`quality_insights.stability_assessment.ledger_governance` 给出台账缺失、品牌误填及故障桩占比最高的批次。上述字段为增量：既有指标、四段键名、摘要卡、导出对象和 Excel 四个工作表名称不变。
+
 R03 的可选 `export_format` 为 `docx` 或 `xlsx`；传入时先登记下载中心，未配置则只提供直接下载。窗口尚未开始返回 `422 INVALID_TIME_WINDOW`。
 R04 的 `summary_card` 包含四项指标，周期未完结时显示 `cutoff_note`。报告完成与文件中心投递是两个状态：`export.status=generating` 时继续查询，不重复建单；`failed` 或 `direct_only` 时仍可用 `export.file_download_urls` 直接下载。
 需要另行投递时，R05 传 `{"format":"xlsx"}`（默认 `docx`）；R06 通过 `?format=docx` 或 `?format=xlsx` 下载。两者均要求当前管家身份，未完成返回 409，报告不存在或权限范围变化返回 404。

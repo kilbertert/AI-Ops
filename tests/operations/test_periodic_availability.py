@@ -209,3 +209,110 @@ def test_sample_prefers_ambiguous_reason_and_scrubs_embedded_json():
     samples = r["abnormal_order_samples"]
     assert len(samples) == 30 and samples[0]["order_no"] == "o-31"
     assert "private-value" not in str(samples)
+
+
+def test_stop_codes_count_all_effective_orders_not_just_samples():
+    orders = [
+        dict(DEVICE, status=2, order_no=f"o-{i}", stopped_reason_content="启动失败 [0xBB]") for i in range(33)
+    ]
+    orders += [
+        dict(DEVICE, status=3, stopped_reason_code=187, order_count=2),
+        dict(DEVICE, status=2, stopped_reason_code="?", stopped_reason_content="提示：充电无流"),
+        dict(DEVICE, status=3, stopped_reason_code="OTHER"),
+        dict(DEVICE, status=2, stopped_reason_code=187, stopped_reason_content="余额不足"),
+        dict(DEVICE, status=1, stopped_reason_code=187),
+    ]
+    r = report(
+        assets=[dict(DEVICE, child_device_id="g", protocol="OCPP1.6")],
+        offline=[dict(outage(12, 30), device_id="other", protocol="YKC1.6")],
+        orders=orders,
+    )
+    site = r["sites"][0]
+    assert len(r["abnormal_order_samples"]) == 30
+    assert site["abnormal_stop_codes"] == {"187": 35, "69": 1, "OTHER": 1}
+    assert site["device_protocols"] == {"d": "OCPP1.6", "other": "YKC1.6"}
+
+
+def test_complete_health_inventory_keeps_bounded_baseline_views():
+    assets = [dict(DEVICE, device_id=str(i), firmware_version=f"fw-{i}") for i in range(32)]
+    faults = [dict(fault(t, t + 1), device_id=str(i)) for i in range(32) for t in (2, 4, 6)]
+    r = report(assets=assets, faults=faults)
+    assert len(r["full_sub_health_candidates"]) == 32
+    assert r["sub_health_candidates"] == r["full_sub_health_candidates"][:30]
+    assert len(r["full_stability_slices"]["firmware_version"]) == 32
+    assert r["stability_slices"]["firmware_version"] == r["full_stability_slices"]["firmware_version"][:20]
+
+
+def test_hints_include_only_observed_codes_and_respect_device_protocol():
+    from aiops_diagnostics.operator.periodic_availability_attribution import build_baseline_packet
+
+    r = report(
+        assets=[dict(DEVICE, child_device_id="a", protocol="OCPP1.6")],
+        faults=[dict(fault(i, None), error_code=c) for i, c in enumerate(("1", "0x01", "0x01", "X"))],
+        orders=[dict(DEVICE, status=2, stopped_reason_content="[187]")],
+    )
+    r["full_sub_health_candidates"] = [dict(DEVICE, top_error_codes=["WeakSignal"])]
+    hints = build_baseline_packet(r)["dictionary_hints"]
+    by_code = {h["code"]: h for h in hints}
+    assert len(hints) == 3 and by_code.keys() == {"0x01", "187", "WeakSignal"}
+    assert by_code["0x01"]["default_category"] == "hardware_fault"
+    assert by_code["WeakSignal"]["recommended_tools"] == ["evidence_site_spatial"]
+    assert by_code["187"]["event_source"] == "order_stop"
+
+    # 同义码与重复协议应去重，且不同复合掩码仍受 40 条提示上限约束。
+    r["sites"][0]["abnormal_stop_codes"] = {"187": 2, "0xBB": 1, "0x0BB": 1}
+    dedup_hints = build_baseline_packet(r)["dictionary_hints"]
+    assert sum(1 for h in dedup_hints if h["event_source"] == "order_stop") == 1
+
+    many = report(faults=[dict(fault(i, None), error_code=f"0x{i:x}") for i in range(1, 45)])
+    assert len(build_baseline_packet(many)["dictionary_hints"]) == 40
+
+
+def test_clean_periodic_text_preserves_sk_identifiers_and_punctuation_adjacent_ids():
+    from aiops_diagnostics.operator.periodic_availability import clean_periodic_text
+
+    assert clean_periodic_text("SK-20260701123456", key="device_code") == "SK-20260701123456"
+    assert clean_periodic_text("深圳蛇口SK-01充电站", key="site_name") == "深圳蛇口SK-01充电站"
+    assert clean_periodic_text("sk-1234567890abcdef", key="device_code") == "REDACTED"
+    oid = "ORD-2026070112345678"
+    did = "1823456789012345678"
+    assert clean_periodic_text(f"订单:{oid} 失败", preserve=(oid,)) == f"订单:{oid} 失败"
+    assert clean_periodic_text(f"Check {oid}.", preserve=(oid,)) == f"Check {oid}."
+    assert clean_periodic_text(f"device_id:{did}", preserve=(did,)) == f"device_id:{did}"
+    assert clean_periodic_text(f"桩-{did}", preserve=(did,)) == f"桩-{did}"
+    assert (
+        clean_periodic_text(f"token={oid} Bearer {oid}", preserve=(oid,)) == "token=REDACTED Bearer REDACTED"
+    )
+
+
+def test_named_order_id_survives_sample_and_model_packet_without_whitelisting_its_digits():
+    from aiops_diagnostics.operator.periodic_availability_attribution import build_baseline_packet
+
+    order = "ORD-1234567890123456"
+    unknown = "1234567890123456"
+    phone = "13800138000"
+    secret = "ghp_not_an_order"
+    url = "https://localhost/hidden"
+    r = report(
+        orders=[
+            dict(
+                DEVICE,
+                status=2,
+                order_no=order,
+                child_device_id="SN-" + phone,
+                stopped_reason_code=url,
+                stopped_reason_content=f"已核对 {order}，账号 {unknown}，电话 {phone}；token={order} {url}",
+            ),
+            dict(DEVICE, status=2, order_no=secret, stopped_reason_code=phone, child_device_id=phone),
+        ]
+    )
+    assert r["sites"][0]["abnormal_stop_codes"] == {"[URL_REDACTED]": 1, "REDACTED": 1}
+    for source in (r, build_baseline_packet(r)):
+        rows = {s["order_no"]: s for s in source["abnormal_order_samples"]}
+        assert rows.keys() == {order, "REDACTED"}
+        assert rows[order]["child_device_id"] == "SN-" + phone
+        assert rows["REDACTED"]["child_device_id"] == "REDACTED"
+        body = rows[order]["stopped_reason_content"]
+        assert body.count(order) == 1
+        assert unknown not in body.replace(order, "") and phone not in body
+        assert "token=REDACTED" in body and url not in str(rows)

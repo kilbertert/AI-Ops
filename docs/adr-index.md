@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 155 份核心架构决策**（其中 154 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 157 份核心架构决策**（其中 156 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -142,7 +142,7 @@
 | [ADR-0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md) | 确立「保留 Dify 受控管理面 + P1–P4 运行时简化」总纲，重构认知入口与三份 SOP 对齐，设立 `MIN_SERVICEABLE_CALLBACK_VERSION=6` 并退役 `legacy_callbacks.py` 与 `consumer_intent.py` | 已采纳 |
 | [ADR-0393](adr/0393-consumer-caller-location-nearby-sites-and-station-support.md) | 接入 C 端 `longitude`/`latitude` 请求头三态 fail-closed 解析，提供 `GET /v1/sites?scope=nearby` 与 C 端 `nearby_sites` / `support` 就近场站及站场客服聚合（兼容既有 `own_orders`、冻结 5 工具指纹、Schema v4 与跨主机单跳签名端点及边缘 Nginx 白名单转发，仅保真已核验场站标识与公开电话） | 已采纳 |
 
-## 五、管家端 (Operator / CPMS) 与运行追踪（19 份）
+## 五、管家端 (Operator / CPMS) 与运行追踪（20 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -165,6 +165,7 @@
 | [ADR-0401](adr/0401-operator-tool-contract-disclosure-and-sop-baseline.md) | 零改动 `operator_tools.json` 字节下以伴生模块 `operator_tool_docs.py` + 双向漂移锁向管理台透传全量 13 工具脱敏入参/出参中文契约，补齐 `operator_sop.md` 商城 6 大清分规则并透传只读 `default_sop` 官方基准与前置工具一键补选 | 已采纳 |
 | [ADR-0402](adr/0402-environment-scoped-operator-tool-truth-and-day2-toolpack-sync.md) | 按目标环境模板与远端 `execution_node_capabilities` 如实收口管家工具可勾选边界（防误选与 ADR-0188 校验对齐，不阻断旧环境 SOP 编辑），并在 Day-2 客户机升级中闭环同步 `operator-manifest.json`（含回滚）与 `41` 侧共享执行节点/回调白名单 | 已采纳 |
 | [ADR-0403](adr/0403-periodic-availability-report-shortcut-and-dual-surface-export.md) | 周期报告由管家快捷动作采集时间窗，摘要与双格式文件复用同一报告；PC 下载中心与移动端按权限分别交付 | 已采纳 |
+| [ADR-0404](adr/0404-periodic-report-fault-dictionary-and-actionable-ops-layout.md) | 周期报告以设备字典补足默认归因，按场站派单优先级展示全量明细与台账治理建议 | 已采纳 |
 
 ## 六、多环境开通、版本发布与容器分发（22 份）
 
@@ -193,7 +194,7 @@
 | [ADR-0381](adr/0381-automate-tool-ingress-sync-and-declare-tool-schema-probes.md) | 回调 Nginx 通过 `include .../lua-*.conf;` 物理隔离宿主私有 Lua，Day-2 升级自动同步并原子回滚逐工具精确白名单 `aiops-tool-ingress.conf`，并在零改动 `operator_tools.json` 字节下声明全量 13 工具 `TOOL_SCHEMA_PROBES` 与只读 `toolpack_preflight` 动作 | 已采纳 |
 | [ADR-0382](adr/0382-in-flight-graceful-drain-control-plane-oci-mode-and-release-prep.md) | 客户机升级与 `41` 部署默认增加只读在飞任务优雅排空门（超时 fail-closed 不中断旧容器，支持显式 `force_drain` 与紧急回滚直通），新增 `41` 控制面受控 OCI 容器同构单元与 `deploy-41.sh --oci-image`（永久禁止网页自升级），并收口单命令版本准备工具 `prepare_release.py` | 已采纳 |
 
-## 七、仓库治理、测试分层、CI 与归档规则（17 份）
+## 七、仓库治理、测试分层、CI 与归档规则（21 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -223,7 +224,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0403`**。新增 ADR **必须从 `0404` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0404`**。新增 ADR **必须从 `0405` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

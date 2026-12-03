@@ -127,7 +127,7 @@ def test_wall_clock_and_per_round_limits():
 
 
 def test_packet_caps_and_fallback_for_unseen_clusters():
-    baseline = report(faults=[dict(fault(0, None), error_code=str(i)) for i in range(35)])
+    baseline = report(faults=[dict(fault(0, None), error_code=f"UNMAPPED_{i}") for i in range(35)])
     packet = ai.build_baseline_packet(baseline)
     assert len(packet["fault_clusters"]) == len(packet["unrecovered_hardware_faults"]) == 30
     assert "abnormal_orders_by_device" not in packet["sites"][0]
@@ -416,3 +416,175 @@ def test_attribution_accepts_backticks_in_json_string(fenced):
     _, out = run(lambda **kw: ModelTurnResult(payload), max_rounds=1)
     assert out.status == "completed"
     assert out.global_summary == summary
+
+
+@pytest.mark.parametrize("status", ["skipped_customer_edge", "degraded_model_unavailable"])
+def test_dictionary_evidence_and_conservation_without_model(status):
+    from copy import deepcopy
+
+    codes = ("0x01", "0x02", "0x2000", "404", "0x800", "0x2001")
+    baseline = report(
+        faults=[dict(fault(i, None), error_code=code) for i, code in enumerate(codes)],
+        offline=[outage(0, None)],
+        orders=[dict(DEVICE, status=2, order_count=4)],
+    )
+    frozen = deepcopy(baseline)
+    result = assemble_periodic_report(baseline, ai.AttributionOutcome(status))
+    sections = result["sections"]
+    assert frozen == baseline
+    for k in frozen.keys() - {"phase", "ai_diagnosis_status"}:
+        assert result[k] == frozen[k]
+    by_code = {f["error_code"]: f for f in sections["site_operations"][0]["unrecovered_hardware_faults"]}
+    for code, cat in zip(
+        codes, ["hardware_fault"] * 2 + ["site_common_cause"] * 2 + ["insufficient_evidence"] * 2, strict=True
+    ):
+        assert by_code[code]["category"] == cat and code in by_code[code]["error_code_display"]
+    records = sections["root_cause_distribution"]["cluster_attributions"]
+    for item in records:
+        if "error_code" in item:
+            assert item["category"] == by_code[item["error_code"]]["category"]
+            if item["category"] != "insufficient_evidence":
+                assert item["evidence_chain"][0].startswith("标准故障字典映射：")
+        else:
+            assert item["category"] == "insufficient_evidence" and not item["evidence_chain"]
+    rows = sections["root_cause_distribution"]["categories"]
+    assert sum(r["event_count"] for r in rows) == baseline["effective_abnormal_events"] == 7
+    assert sum(r["affected_abnormal_orders"] for r in rows) == baseline["effective_abnormal_orders"] == 4
+    assert status in sections["overview"]["status_banner"]
+    guidance = sections["overview"]["dispatch_priorities"]["P0"][0]["spare_parts_guidance"]
+    assert all(s in guidance for s in ("【无需备件】", "急停", "【需带备件】", "整流模块", "最长"))
+
+
+@pytest.mark.parametrize(("period", "idle_flag"), [("daily", False), ("weekly", True), ("monthly", True)])
+def test_dispatch_zero_order_dead_site_first_and_idle_only_in_long_windows(period, idle_flag):
+    sites = [
+        dict(DEVICE, site_id=str(i), site_name=name, device_id=f"d{i}", child_device_id="a", type=1)
+        for i, name in enumerate(("平稳站", "难充站", "全站失联", "抽风站"))
+    ]
+    baseline = report(
+        assets=[dict(d, pile_brand="oCpp1.6") for d in sites],
+        orders=[
+            dict(sites[1], status=2, stopped_reason_content="[187]"),
+            dict(sites[1], status=1, order_count=99),
+        ],
+        offline=[{**outage(-7200, None), **sites[2]}],
+        faults=[
+            {**fault(i, i + 1), **sites[3], "error_code": "404" if i == 1 else "0x2000"} for i in range(50)
+        ],
+    )
+    baseline["period_type"] = period
+    sections = assemble_periodic_report(baseline, ai.AttributionOutcome("skipped_customer_edge"))["sections"]
+    ops = sections["site_operations"]
+    assert len(ops) == 4 and [s["site_name"] for s in ops[:2]] == ["全站失联", "难充站"]
+    assert "瘫痪" in ops[0]["site_summary"] and "3.0 小时" in ops[0]["site_summary"]
+    queue = sections["overview"]["dispatch_priorities"]
+    assert [r["site_name"] for r in queue["P1"]] == ["难充站"] and "不要盲目" in queue["P1"][0]["action"]
+    p2 = {r["site_name"]: r for r in queue["P2"]}
+    assert ("平稳站" in p2) == idle_flag
+    assert "高危抽风" in p2["抽风站"]["reason"] and "接地线" in p2["抽风站"]["action"]
+    q = sections["quality_insights"]
+    warning = q["sub_health_warnings"][0]
+    assert warning["site_name"] == "抽风站" and warning["risk_pattern_label"] == "频繁报错自愈"
+    assert "原代码：404" in warning["top_error_codes_display"] and "电压波动" in warning["advice"]
+    ledger = "".join(q["stability_assessment"]["ledger_governance"])
+    assert all(
+        key in ledger for key in ("固件版本", "设备型号", "桩品牌", "100.0%", "4 台", "故障桩占比最高")
+    )
+    assert "补录" in "".join(q["next_period_priorities"]) and "补录" in "".join(
+        q["stability_assessment"]["insights"]
+    )
+
+
+def test_verified_model_overrides_dictionary_only_with_evidence():
+    baseline = report(
+        faults=[dict(fault(0, None), error_code="0x01"), dict(fault(1, None), error_code="0x02")]
+    )
+    out = ai.AttributionOutcome(
+        "completed",
+        cluster_attributions=[
+            {"cluster_id": "FC-001", "category": "site_common_cause", "evidence_chain": ["同站供电记录证实"]},
+            {"cluster_id": "FC-002", "category": "single_device_network", "evidence_chain": []},
+        ],
+        unrecovered_fault_notes={"FC-001": "已核对同站记录。"},
+        unrecovered_fault_categories={"UF-002": "single_device_network"},
+    )
+    result = assemble_periodic_report(baseline, out)["sections"]
+    first, second = result["root_cause_distribution"]["cluster_attributions"]
+    assert first["category"] == "site_common_cause" and second["category"] == "hardware_fault"
+    f1, f2 = result["site_operations"][0]["unrecovered_hardware_faults"]
+    assert f1["category"] == "site_common_cause" and f1["diagnosis_note"] == "已核对同站记录。"
+    assert f2["category"] == "hardware_fault" and "整流模块" in f2["diagnosis_note"]
+
+
+def test_report_projects_only_safe_text_without_touching_baseline():
+    from copy import deepcopy
+
+    code = "PILE-202612031234567890"
+    baseline = report(
+        faults=[
+            dict(
+                fault(0, None),
+                device_code=code,
+                error_reason="联系 13800138000 https://localhost/download token=hidden",
+            )
+        ]
+    )
+    before = deepcopy(baseline)
+    out = ai.AttributionOutcome("completed", global_summary=f"请复查桩 {code}，电话 13900139000。")
+    result = assemble_periodic_report(baseline, out)
+    assert baseline == before
+    for rendered in (str(result["sections"]), result["report_markdown"]):
+        assert code in rendered and "localhost/download" not in rendered
+        assert all(value not in rendered for value in ("hidden", "13800138000", "13900139000"))
+
+
+def test_full_inventory_reaches_markdown_and_governance_beyond_prompt_limits():
+    assets = [
+        dict(DEVICE, device_id=f"D{i:02}", device_code=f"桩{i:02}", firmware_version=f"批次{i:02}")
+        for i in range(35)
+    ]
+    faults = [{**fault(t, t + 1), **d, "error_code": "0x02"} for d in assets for t in (0, 2, 4)]
+    result = assemble_periodic_report(
+        report(assets=assets, faults=faults), ai.AttributionOutcome("skipped_customer_edge")
+    )
+    quality = result["sections"]["quality_insights"]
+    assert (
+        len(quality["sub_health_warnings"]) == 35
+        and len(quality["stability_assessment"]["slices"]["firmware_version"]) == 35
+    )
+    assert all(name in result["report_markdown"] for name in ("桩34", "批次34"))
+    assert all(
+        c["category"] == "hardware_fault"
+        for c in result["sections"]["root_cause_distribution"]["cluster_attributions"]
+    )
+
+
+def test_p0_dispatch_queue_matches_severity_order_and_ai_cluster_propagates_to_ch2():
+    busy = {"device_id": "d1", "device_code": "P-BUSY", "site_id": "10", "site_name": "高单量单故障站"}
+    dead = {"device_id": "d2", "device_code": "P-DEAD", "site_id": "20", "site_name": "全站瘫痪零单站"}
+    baseline = report(
+        assets=[dict(busy, child_device_id="g1", type=1), dict(dead, child_device_id="g2", type=1)],
+        orders=[dict(busy, order_no=f"OD{i:014d}", status=2) for i in range(5)],
+        faults=[dict(fault(0, None), **busy, child_device_id="g1", error_code="0x01")],
+        offline=[dict(outage(-30 * 86400, None), **dead)],
+    )
+    out = ai.AttributionOutcome(
+        "completed",
+        cluster_attributions=[
+            {
+                "cluster_id": "FC-001",
+                "category": "site_common_cause",
+                "summary": "同站停电联动触发急停保护。",
+                "evidence_chain": ["evidence_site_spatial 确认同站多桩同期失电"],
+            }
+        ],
+    )
+    result = assemble_periodic_report(baseline, out)
+    site_names = [s["site_name"] for s in result["sections"]["site_operations"]]
+    p0_names = [item["site_name"] for item in result["sections"]["overview"]["dispatch_priorities"]["P0"]]
+    assert site_names == ["全站瘫痪零单站", "高单量单故障站"]
+    assert p0_names == ["全站瘫痪零单站", "高单量单故障站"]
+    busy_site = next(s for s in result["sections"]["site_operations"] if s["site_id"] == "10")
+    uf = busy_site["unrecovered_hardware_faults"][0]
+    assert uf["category"] == "site_common_cause"
+    assert uf["diagnosis_note"] == "同站停电联动触发急停保护。"
