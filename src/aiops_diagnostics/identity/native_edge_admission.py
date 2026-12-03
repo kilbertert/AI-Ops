@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from aiops_diagnostics.common.deployment_environment import ENVIRONMENT_PATTERN
 from aiops_diagnostics.common.environment_registry import EnvironmentRegistry
-from aiops_diagnostics.common.scalar_rules import unique_json_object
+from aiops_diagnostics.common.scalar_rules import REFERENCE_PATTERN, unique_json_object
 from aiops_diagnostics.identity.gateway_admission import Admission, request_digest
 
 PATH = "/v1/internal/native-turns"
@@ -27,7 +27,7 @@ class NativeTurnRef(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     environment: Annotated[str, StringConstraints(pattern=ENVIRONMENT_PATTERN.pattern)]
-    tenant_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+    tenant_id: Annotated[str, StringConstraints(pattern=f"^{REFERENCE_PATTERN.pattern}$")]
     entry: Literal["consumer", "operator"]
     run_id: Annotated[str, StringConstraints(pattern=r"^run_[A-Za-z0-9_-]{43}$")]
     scope_fingerprint: Fingerprint
