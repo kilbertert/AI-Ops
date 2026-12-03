@@ -2534,7 +2534,7 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
             ),
         )
         spec = _consumer_spec(kb_ids=("kb-own",))
-        v1 = context.agent_manager.store.publish(
+        legacy = context.agent_manager.store.publish(
             agent.agent_id,
             "TENANT-A",
             agent.revision,
@@ -2555,8 +2555,16 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
                         "environment": "env-a",
                     },
                 },
-                "agent_spec": spec.to_dict(),
             },
+            published_by="fixture",
+        )
+        store = context.agent_manager.store
+        draft = store.fork_draft(agent.agent_id, "TENANT-A", store.get(agent.agent_id, "TENANT-A").revision)
+        v1 = store.publish(
+            agent.agent_id,
+            "TENANT-A",
+            draft.revision,
+            {**legacy.snapshot, "agent_spec": spec.to_dict()},
             published_by="fixture",
         )
         routes = ChatRouteBindingStore(env["db"])
@@ -2649,24 +2657,68 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
         assert r_still_native.engine == "native"
         assert r_still_native.revision == r_native.revision
 
-        # 4. 经同一 HTTP 端点秒级回滚回 dify（且 Dify 保留 photo_enabled=True）
-        to_dify = env["client"].post(
-            "/v1/dify/management/version",
-            headers=headers,
-            json={
-                "app_id": app_id,
-                "revision": r_native.revision,
-                "version_no": v1.version_no,
-                "engine": "dify",
-            },
-        )
-        assert to_dify.status_code == 200, to_dify.text
-        r_dify = routes.get("env-a", "TENANT-A", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
-        assert r_dify is not None and r_dify.engine == "dify"
+        route = r_native
+        for version, engine, expected in (
+            (v1.version_no, None, "native"),  # 双格式普通恢复保持原生
+            (None, None, "native"),  # 撤回及明确恢复同一版
+            (v1.version_no, None, "native"),
+            (legacy.version_no, None, "dify"),  # 纯旧格式仍可还原
+            (v1.version_no, None, "dify"),  # 未显式切换的旧路线不自动迁移
+            (v1.version_no, "native", "native"),
+            (v1.version_no, "dify", "dify"),  # 显式回退仍恢复图片等旧格式能力
+        ):
+            payload = {"app_id": app_id, "revision": route.revision, "version_no": version}
+            if engine is not None:
+                payload["engine"] = engine
+            restored = env["client"].post("/v1/dify/management/version", headers=headers, json=payload)
+            assert restored.status_code == 200, restored.text
+            route = routes.get("env-a", "TENANT-A", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
+            assert (route.active, route.engine) == (version is not None, expected)
+            if version is not None:
+                assert route.agent_version_no == version
         dify_binding = chat_execution.binding_for_key(
             settings, f"{chat_execution.SCENARIO_CONSUMER_SERVICE}:env-a:TENANT-A"
         )
         assert dify_binding is not None and dify_binding.photo_enabled is True
+
+
+def test_operator_version_selection_preserves_engine_and_honors_explicit_rollback(tmp_path, monkeypatch):
+    from operations.test_operator_cpms import APP, enable_operator_studio, environment
+
+    from execution.test_node_capabilities import record_ready
+
+    with environment(tmp_path, monkeypatch) as f:
+        headers = enable_operator_studio(f, monkeypatch, tmp_path)
+        service = f["ctx"].self_service
+        service.store.register(
+            app_id=APP,
+            tenant_id="TENANT-A",
+            workspace_id="workspace",
+            agent_name="operator-node",
+            profile_id="default",
+            actor="fixture",
+            environment="env-a",
+        )
+        record_ready(f["db"], f["target"].config_file)
+        route = service.route("TENANT-A")
+        version = route.agent_version_no
+        for target_version, engine, expected in (
+            (version, None, "node"),
+            (version, "native", "native"),
+            (version, None, "native"),
+            (None, None, "native"),
+            (version, None, "native"),
+            (version, "node", "node"),
+        ):
+            payload = {"app_id": APP, "revision": route.revision, "version_no": target_version}
+            if engine is not None:
+                payload["engine"] = engine
+            response = f["client"].post("/v1/dify/management/version", headers=headers, json=payload)
+            assert response.status_code == 200, response.text
+            route = service.route("TENANT-A")
+            assert route.engine == expected
+            assert route.active == (target_version is not None)
+            assert bool(route.node_config_file) == (expected == "node")
 
 
 def test_trial_binding_prefers_active_native_operator_route_over_legacy_node_profile(tmp_path: Path) -> None:

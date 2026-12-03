@@ -102,3 +102,9 @@ Feature: 平台在Dify开通管家，租户在自己工作区管理
       When 运营点击发布到客户端客服
       Then 页面显示具体编排拒绝原因和CONSUMER_FLOW_INVALID
       And 正式指针与已发布版本不变
+  Rule: 恢复应用版本与切换执行引擎是两个选择
+    Scenario: 原生租户选择同时支持两种引擎的历史版本
+      Given 本地租户的客服或管家已经在使用 native，目标版本同时含 AgentSpec 与旧格式
+      When 在管理台选择该版本且未指定其他引擎
+      Then 应用恢复指定版本且继续使用 native
+      And 明确指定兼容旧引擎仍能回退，不会被普通发布逻辑吞掉
