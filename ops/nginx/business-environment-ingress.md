@@ -64,7 +64,7 @@ Gateway自身在下一请求重查启停状态，入口尚未重载不应绕过�
 
 ## 原生回合：每个 TLS 宿主只增加自己负责的一条路径
 
-普通工具入口和用户入口都不会安装这两个路径。试点获批后，用受管的实际对端 IPv4 和本机 Gateway 地址生成**单独**的 server 扩展文件。例如，在控制面生成：
+共享业务代理明确拒绝整个原生回合命名空间；普通工具入口和用户入口也不会安装这两个路径。试点获批后，用受管的实际对端 IPv4 和本机 Gateway 地址生成**单独**的 server 扩展文件。例如，在控制面生成：
 
 ```sh
 python tools/content/render_node_callback.py --native-turn-ingress control-plane \
