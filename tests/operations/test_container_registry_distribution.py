@@ -585,9 +585,19 @@ def test_oci_upgrade_rollback_and_guards_via_host_agent(
     assert rb_done["to_version"] == f"1.43.22+{rev22[:12]}"
 
 
-@pytest.mark.parametrize("native,existing", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "native,existing,requested_tenant",
+    [
+        (False, False, ""),
+        (False, True, ""),
+        (True, False, ""),
+        (True, True, "tenant"),
+        (True, False, "tenant"),
+        (True, False, "other"),
+    ],
+)
 def test_oci_cold_install_and_onboard_calls_host_agent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, existing: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, existing: bool, requested_tenant: str
 ) -> None:
     from operations.test_onboarding_v21_wizard_worker import _operator_seed
 
@@ -681,6 +691,8 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
         assert payload["native_seed_contract"] == int(native)
         return {
             "ok": True,
+            "environment": "jiejia",
+            "tenant_id": "tenant",
             "config_path": "/bundle/template.env",
             "config_sha256": hashes["/bundle/template.env"],
             "runtime_bundle_path": "/bundle/runtime-bundle.tar",
@@ -689,18 +701,23 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
             "nginx_auth_sha256": hashes["/bundle/nginx-user-ingress-auth.conf"],
         }
 
-    out = wizard_worker._step_cold_install_and_onboard(
+    args = (
         repo,
         "41",
         prepare,
         {
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
-            "tenant_id": "tenant",
+            "tenant_id": requested_tenant,
             "local_port": 8788,
         },
-        pinned_host=_Pin(),
     )
+    if requested_tenant == "other":
+        with pytest.raises(ValueError, match="ENVIRONMENT_SEED_BUNDLE_MISMATCH"):
+            wizard_worker._step_cold_install_and_onboard(*args, pinned_host=_Pin())
+        assert subcmds == ["probe"]
+        return
+    out = wizard_worker._step_cold_install_and_onboard(*args, pinned_host=_Pin())
     assert out["ok"] is True
     assert out["runtime_mode"] == "docker"
     assert out["image_digest"] == digest

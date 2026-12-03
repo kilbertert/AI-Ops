@@ -550,7 +550,7 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                 ):
                     raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
                 try:
-                    node_publication.require_operator_snapshot(
+                    node_publication.check_operator_snapshot(
                         etc_root / f"aiops-access-{env}" / "runtime" / "operator-manifest.json",
                         snapshot.get("node_manifest"),
                         snapshot["agent_spec"],

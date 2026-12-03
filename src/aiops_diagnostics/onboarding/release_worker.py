@@ -988,6 +988,16 @@ def run_oci_cold_install_and_onboard(
     if not isinstance(bundle, dict) or not bundle.get("ok"):
         raise ValueError("CONTROL_PLANE_PREPARE_BUNDLE_FAILED")
 
+    resolved_tenant = bundle.get("tenant_id")
+    requested_tenant = str(job_req.get("tenant_id") or "").strip()
+    if (
+        bundle.get("environment") != env
+        or not isinstance(resolved_tenant, str)
+        or not resolved_tenant.strip()
+        or (requested_tenant and requested_tenant != resolved_tenant)
+    ):
+        raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH")
+
     stage_remote = f"/var/backups/aiops-wizard-stage-{env}"
     with tempfile.TemporaryDirectory(prefix="aiops-oci-cold-") as tmpdir:
         tmp = Path(tmpdir)
@@ -1012,7 +1022,7 @@ def run_oci_cold_install_and_onboard(
             out.write_bytes(raw_bytes)
             out.chmod(0o600)
 
-        _check_seed_archive(tmp / "runtime-bundle.tar", env, job_req.get("tenant_id", ""), int(native_seed))
+        _check_seed_archive(tmp / "runtime-bundle.tar", env, resolved_tenant, int(native_seed))
         q_stage = shlex.quote(stage_remote)
         pinned_host.run_cmd(f"rm -rf {q_stage} && mkdir -p {q_stage} && chmod 700 {q_stage}")
         for fname in ("template.env", "runtime-bundle.tar", "nginx-user-ingress-auth.conf"):

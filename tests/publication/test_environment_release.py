@@ -181,6 +181,24 @@ def test_import_rechecks_target_after_remote_knowledge_read(prepared, monkeypatc
         ).fetchone()
 
 
+def test_import_keeps_legacy_operator_description_without_inheriting_native_spec(prepared):
+    ctx, doc = prepared
+
+    def snapshot():
+        version = release.import_versions(ctx, doc)["operator"]
+        return ctx.agent_manager.store.version(
+            version["agent_id"], doc["tenant_id"], version["version_no"]
+        ).snapshot
+
+    first = snapshot()
+    assert first["agent_spec"]["entry"] == "operator"
+    changed = json.loads(first["node_manifest"])
+    changed["tools"][0]["description"] = "此前发布的节点说明"
+    doc["apps"]["operator"]["manifest"] = json.dumps(changed)
+    current = snapshot()
+    assert current["node_manifest"] == doc["apps"]["operator"]["manifest"] and "agent_spec" not in current
+
+
 def test_import_refuses_truthy_non_boolean_capability(prepared):
     ctx, doc = prepared
     doc["apps"]["consumer"]["settings"]["live_order_status"] = "false"

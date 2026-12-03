@@ -211,7 +211,7 @@ def _apply_operator_tools(body: dict[str, Any], allowed: Sequence[str]) -> None:
             raise ValueError("CPMS tool parameters must match the declaration")
 
 
-def require_operator_snapshot(template_path: Path, text: str, spec: dict) -> None:
+def check_operator_snapshot(template_path: Path, text: str, spec: dict, *, legacy_import=False) -> bool:
     """用目标的现行模型/工具模板复验清单；请求只能决定正文与工具子集。"""
     from aiops_diagnostics.publication.agent_spec import AgentSpec, compile_operator_manifest_to_spec
 
@@ -222,8 +222,15 @@ def require_operator_snapshot(template_path: Path, text: str, spec: dict) -> Non
     _, expected = _load_manifest_template(template_path)
     _apply_operator_tools(expected, declared.allowed_tools)
     expected["system_messages"] = actual["system_messages"]
-    if expected != actual:
-        raise ValueError("operator publication conflicts with target manifest")
+    if expected == actual:
+        return True
+    if legacy_import:
+        # 旧发布只约束授权工具与参数，允许说明文字不同；它仍可用 node，不生成原生规范。
+        for selected, received in zip(expected["tools"], actual["tools"], strict=True):
+            selected["description"] = received["description"]
+        if expected == actual:
+            return False
+    raise ValueError("operator publication conflicts with target manifest")
 
 
 def compile_native_operator_manifest(target: NodeTarget, prompt: str, tools: Sequence[str]) -> str:
@@ -373,8 +380,14 @@ def publish_frozen(manager, admin, binding, workspace_id, text, config, *, remot
     )
     with lease as conn:
         frozen = operator_snapshot(text, (manager.allowed_models or ()) if remote_template else None)
-        if remote_template and "agent_spec" in frozen:
-            require_operator_snapshot(Path(remote_template), text, frozen["agent_spec"])
+        if (
+            remote_template
+            and "agent_spec" in frozen
+            and not check_operator_snapshot(
+                Path(remote_template), text, frozen["agent_spec"], legacy_import=True
+            )
+        ):
+            del frozen["agent_spec"]
         agent = next((a for a in manager.list(admin, connection=conn) if a.name == binding.agent_name), None)
         if agent is None:
             manager._validate_config(config, enforce_model=True)
