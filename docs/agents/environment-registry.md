@@ -131,7 +131,7 @@ ADR0280安装器可按[成套配置手册](../../ops/environments/gateway/instal
 正常控制台会话经过原同源桥/Origin/CSRF与后端活动令牌交换、公司身份交叉核对后，使用：
 
 - `GET /v1/dify/management/environment-drafts`：获授权生效摘要、草稿与附带的只读总览（`overview`），不返回config_ref/管理员/凭据正文。
-- `GET /v1/dify/management/environment-overview`：获授权环境的只读运行总览（租户工作区/双端应用/知识授权/三项能力技术验证与节点状态），经同源桥 `environment-overview` 动作转发；控制环境读取 `execution_node_capabilities` 实时心跳与工具摘要兼容，远端环境在受管任务回执与发版台账之间采用较新的有效记录，展示当时的版本与探活结果。两者都没有时显示「待观察」；刷新页面不会探测远端，这一栏也不表示使用哪种推理引擎（ADR-0335）。
+- `GET /v1/dify/management/environment-overview`：获授权环境的只读运行总览（租户工作区/双端应用/知识授权/三项能力技术验证与节点状态），经同源桥 `environment-overview` 动作转发；控制环境读取 `execution_node_capabilities` 实时心跳与工具摘要兼容，远端环境在受管任务回执与发版台账之间采用较新的有效记录，展示当时的版本与探活结果。比较版本时只看实际报告版本的回执时间；后续主机身份核验不会刷新版本时间。两者都没有时显示「待观察」；刷新页面不会探测远端，这一栏也不表示使用哪种推理引擎（ADR-0335）。
 - `POST`同路径：`{"revision":0,"registry_revision":1,"draft":{...}}`，首次草稿revision为0。
 - 同源桥动作分别为`environment-drafts`、`environment-overview`和`environment-draft-save`；服务鉴权仍必需。
 

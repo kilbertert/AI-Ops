@@ -1239,6 +1239,22 @@ def test_overview_remote_node_receipt_precedence_between_tasks_and_release_probe
         }
     ]
 
+    host_check = dict(legacy_tasks[0], updated_at=1300)
+    for probe_time, expected_version, expected_time in [
+        (1200, "2.0.0", 1200),
+        (900, "1.40.4+9c1b35a57d84", 1100),
+    ]:
+        (row,) = overview._build_remote_node_receipts(
+            "jiejia",
+            [host_check, legacy_tasks[1]],
+            {"current_version": "2.0.0", "last_probed_at": probe_time},
+        )
+        assert (row["version"], row["observed_at"], row["remote_hostname"]) == (
+            expected_version,
+            expected_time,
+            "ecs-jiejia",
+        )
+
     # 同动作也可能有更新的排队/过期空任务，不能盖过上一次实际回执。
     for state in ("queued", "running", "expired"):
         pending = {"id": "next", "action": "site-install", "state": state, "updated_at": 1300, "result": {}}

@@ -513,18 +513,21 @@ def _build_remote_node_receipts(
         bool(evidence["service_user_present"]) if "service_user_present" in evidence else None
     )
 
-    # 按时间倒序选最新含版本号的观察/安装回执，避免新 preflight 时间戳配旧 install 版本号。
-    version = ""
-    version_candidates = sorted(
-        (t for t in (install_task, preflight_task) if t is not None),
-        key=lambda t: float(t.get("updated_at") or 0.0),
-        reverse=True,
+    # 一个节点只有一个版本观测时间；较新的主机验收不能给旧版本续期。
+    version_candidates = tasks if release_receipt else observing
+    version_task = max(
+        (
+            t
+            for t in version_candidates
+            if t.get("action") in {"candidate-install", "site-install", "site-preflight"}
+            and isinstance(t.get("result"), dict)
+            and isinstance(t["result"].get("version"), str)
+            and t["result"]["version"]
+        ),
+        key=lambda t: _finite_timestamp(t.get("updated_at")),
+        default=None,
     )
-    for candidate in version_candidates:
-        res = candidate.get("result")
-        if isinstance(res, dict) and isinstance(res.get("version"), str) and res["version"]:
-            version = res["version"]
-            break
+    version = version_task["result"]["version"] if version_task else ""
 
     installation = ""
     confirmed_install = _find_latest(
@@ -543,6 +546,9 @@ def _build_remote_node_receipts(
             installation = raw_inst
 
     primary = max(observing, key=lambda t: float(t.get("updated_at") or 0.0))
+    compare_versions = release_receipt is not None and bool(release_receipt["version"])
+    if compare_versions and version_task is not None:
+        primary = version_task
     states = {str(t["state"]) for t in observing}
     if "blocked" in states:
         status = "blocked"
@@ -556,7 +562,9 @@ def _build_remote_node_receipts(
         status = "unobserved"
 
     observed_at = _finite_timestamp(primary.get("updated_at"))
-    if release_receipt is not None and release_receipt["observed_at"] > observed_at:
+    if release_receipt is not None and (
+        (compare_versions and version_task is None) or release_receipt["observed_at"] > observed_at
+    ):
         release_receipt.update(
             node_id=remote_hostname or env_id,
             remote_hostname=remote_hostname,
