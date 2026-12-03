@@ -118,6 +118,7 @@ SETTING_SOURCES: dict[str, SettingSource] = {
     "environment_onboarding_file": SettingSource("AIOPS_GATEWAY_ENVIRONMENT_ONBOARDING_FILE"),
     "environment_installation_file": SettingSource("AIOPS_GATEWAY_ENVIRONMENT_INSTALLATION_FILE"),
     "environment_task_key": SettingSource("AIOPS_GATEWAY_ENVIRONMENT_TASK_KEY"),
+    "native_relay_file": SettingSource("AIOPS_GATEWAY_NATIVE_RELAY_FILE"),
     "company_gateway_trust_file": SettingSource("AIOPS_GATEWAY_COMPANY_GATEWAY_TRUST_FILE"),
     "consumer_order_chat_enabled": SettingSource(
         "AIOPS_GATEWAY_CONSUMER_ORDER_CHAT_ENABLED", kind="bool", default=False
@@ -246,6 +247,7 @@ class GatewayServerSettings:
     environment_installation_file: str = ""
     environment_task_key: str = field(default="", repr=False)
     company_gateway_trust_file: str = ""
+    native_relay_file: str = ""
     _environment_registry: object = field(default=None, init=False, repr=False)
     consumer_order_chat_enabled: bool = False
     execution_environment: str = ""

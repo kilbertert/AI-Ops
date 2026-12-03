@@ -540,6 +540,21 @@ def run_consumer_native_turn(
     """装配并执行一轮 C 端中心原生 ``ScopedAgentRunner``。"""
     spec = AgentSpec.from_dict(binding.agent_spec)
     resolved_guard = guard or consumer_agent.live_turn_guard(caller, binding)
+    inputs = dict(
+        qa_id=qa_id,
+        question=question,
+        language=language,
+        selected_order=selected_order,
+        caller_location=caller_location,
+        conversation_context=conversation_context,
+        conversation_id=conversation_id,
+        turn_no=turn_no,
+    )
+    relay = getattr(runtime, "native_edge_relay", None)
+    if relay is not None:
+        return relay.dispatch(
+            runtime, run, spec, caller, resolved_guard, inputs, events=qa_events, cancelled=cancel_check
+        )
     provider, api_key = resolve_native_model_transport(runtime, spec)
     executor = (
         tool_executor
@@ -560,17 +575,10 @@ def run_consumer_native_turn(
         runtime=runtime,
         caller=caller,
         run=run,
-        qa_id=qa_id,
-        question=question,
-        language=language,
-        selected_order=selected_order,
-        caller_location=caller_location,
-        conversation_context=conversation_context,
-        qa_events=qa_events,
         agent_run_store=runtime.agent_run_store,
+        qa_events=qa_events,
         cancel_check=cancel_check,
-        conversation_id=conversation_id,
-        turn_no=turn_no,
+        **inputs,
     )
 
 
@@ -603,7 +611,9 @@ def run_operator_native_turn(
 ) -> RunnerResult:
     """装配并执行一轮管家端中心原生 ``ScopedAgentRunner``（零 5 跳回旋镖 + 零二次模型审查）。"""
     spec = trial_spec if trial_spec is not None else AgentSpec.from_dict(binding.agent_spec)
-    provider, api_key = resolve_native_model_transport(runtime, spec)
+    relay = getattr(runtime, "native_edge_relay", None)
+    if relay is None:
+        provider, api_key = resolve_native_model_transport(runtime, spec)
     task = ActiveTask(
         caller,
         binding,
@@ -650,13 +660,43 @@ def run_operator_native_turn(
             _, _, prior_orders = offline_tool.selectors(offline_tool.prior_data(service, task))
             observed_orders = tuple(sorted(prior_orders))
 
+        from aiops_diagnostics.publication.agent_content import operator_agent_brief
+
+        inputs = dict(
+            qa_id=qa_id,
+            question=question,
+            language=language,
+            selected_order=selected_order,
+            active_order=task.active_order,
+            history_messages=history_messages,
+            attachments=task.attachments,
+            agent_brief=operator_agent_brief(language, agent_id),
+            conversation_id=conversation_turn[0] if conversation_turn else None,
+            turn_no=conversation_turn[2] if conversation_turn else None,
+            attempt_no=attempt_no,
+            history_runs=tuple(task.history_runs),
+            observed_orders=observed_orders,
+        )
+        verifier = operator_deterministic_verifier(service, task)
+        if relay is not None:
+            return relay.dispatch(
+                runtime,
+                run,
+                spec,
+                caller,
+                guard,
+                inputs,
+                events=qa_events,
+                cancelled=cancel_check,
+                verifier=verifier,
+                secrets=(bearer, task.grant),
+            )
         executor = (
             tool_executor
             or getattr(runtime, "_native_operator_tool_executor", None)
             or OperatorNativeToolExecutor(service=service, task=task)
         )
         step_fn = model_step or getattr(runtime, "_native_model_step", None) or chat_tool_step
-        from aiops_diagnostics.publication.agent_content import operator_agent_brief
 
         runner = ScopedAgentRunner(
             spec=spec,
@@ -667,29 +707,17 @@ def run_operator_native_turn(
             model_step=step_fn,
             answer_renderer=render_operator_native_answer,
             secret_values=(bearer, task.grant),
-            deterministic_verifier=operator_deterministic_verifier(service, task),
+            deterministic_verifier=verifier,
             step_title_resolver=operator_step_title,
         )
         return runner.run(
             runtime=runtime,
             caller=caller,
             run=run,
-            qa_id=qa_id,
-            question=question,
-            language=language,
-            selected_order=selected_order,
-            active_order=task.active_order,
-            history_messages=history_messages,
-            attachments=task.attachments,
-            qa_events=qa_events,
             agent_run_store=runtime.agent_run_store,
+            qa_events=qa_events,
             cancel_check=cancel_check,
-            agent_brief=operator_agent_brief(language, agent_id),
-            conversation_id=conversation_turn[0] if conversation_turn else None,
-            turn_no=conversation_turn[2] if conversation_turn else None,
-            attempt_no=attempt_no,
-            history_runs=tuple(task.history_runs),
-            observed_orders=observed_orders,
+            **inputs,
         )
     finally:
         with service.lock:

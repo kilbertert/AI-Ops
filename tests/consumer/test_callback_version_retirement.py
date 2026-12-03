@@ -416,13 +416,20 @@ def test_remote_app_bundle_rejects_restoring_non_v6_consumer_version(
     monkeypatch.setattr(
         remote_app_management,
         "run_remote_app_command",
-        lambda context, env, action, body: {
-            "ok": True,
-            "revision": route.revision + 1,
-            "state": "active",
-            "version_no": v_bad.version_no,
-            "callback_version": target_version,
-        },
+        lambda context, env, action, body: (
+            {
+                "ok": True,
+                "route": {"app_id": app_id, "engine": "dify", "revision": route.revision, "state": "active"},
+            }
+            if action == "app-state"
+            else {
+                "ok": True,
+                "revision": route.revision + 1,
+                "state": "active",
+                "version_no": v_bad.version_no,
+                "callback_version": target_version,
+            }
+        ),
     )
     with pytest.raises(SetupConflict, match=expected_code):
         remote_app_management.remote_change_version(

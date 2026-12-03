@@ -95,7 +95,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         def _synthesize_terminal(current_qa: dict[str, Any], seq_num: int) -> str:
             status_val = str(current_qa["status"])
             shaped = api._assistant_question_response(current_qa, language)
-            if status_val == QUESTION.cancelled:
+            if status_val == "cancelled":
                 return qa_events.format_sse_frame(
                     "run_cancelled",
                     {"seq": seq_num, "status": "cancelled", "elapsed_ms": 0},
@@ -150,7 +150,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 suppress_body = qa_status in QUESTION.interrupted or qa_status == QUESTION.expired
                 for item in batch:
                     cursor = item["seq"]
-                    if suppress_body and item["event"] in {"message_delta", "message_replace", "citations"}:
+                    if suppress_body and item["event"] in qa_events.STREAMED_BODY_TYPES:
                         continue
                     yield qa_events.format_sse_frame(item["event"], item["data"], event_id=item["seq"])
                     if item["event"] in qa_events.TERMINAL_EVENT_TYPES:
@@ -171,11 +171,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                     suppress_tail = tail_status in QUESTION.interrupted or tail_status == QUESTION.expired
                     for item in tail:
                         cursor = item["seq"]
-                        if suppress_tail and item["event"] in {
-                            "message_delta",
-                            "message_replace",
-                            "citations",
-                        }:
+                        if suppress_tail and item["event"] in qa_events.STREAMED_BODY_TYPES:
                             continue
                         yield qa_events.format_sse_frame(item["event"], item["data"], event_id=item["seq"])
                         if item["event"] in qa_events.TERMINAL_EVENT_TYPES:
@@ -187,6 +183,8 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                         )
                         for item in tail_after_wait:
                             cursor = item["seq"]
+                            if suppress_tail and item["event"] in qa_events.STREAMED_BODY_TYPES:
+                                continue
                             yield qa_events.format_sse_frame(
                                 item["event"], item["data"], event_id=item["seq"]
                             )

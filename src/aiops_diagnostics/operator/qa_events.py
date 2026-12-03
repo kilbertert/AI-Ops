@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,7 +23,9 @@ from aiops_diagnostics.operator.operator_agent import _SOURCE_LABELS
 
 EVENT_RETENTION_DAYS = 7
 SSE_HEARTBEAT_SECONDS = 15.0
-TERMINAL_EVENT_TYPES = frozenset({"message_done", "run_cancelled", "run_failed"})
+STREAMED_BODY_TYPES = ("message_delta", "message_replace", "citations")
+INTERRUPTED_EVENT_TYPES = frozenset({"run_cancelled", "run_failed"})
+TERMINAL_EVENT_TYPES = INTERRUPTED_EVENT_TYPES | {"message_done"}
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _BEARER_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
@@ -235,12 +237,28 @@ class QAEventStore:
         with self._connection(write=True) as conn:
             self._maybe_expire(conn, now, force=force_cleanup)
             row = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM assistant_qa_events WHERE qa_id = ?",
+                "SELECT seq, event_type FROM assistant_qa_events WHERE qa_id = ? ORDER BY seq DESC LIMIT 1",
                 (qa_id,),
             ).fetchone()
-            next_seq = int(row["max_seq"])
+            next_seq = int(row["seq"]) if row else 0
+            previous = row["event_type"] if row else None
             for event_type, payload in events:
+                if previous in INTERRUPTED_EVENT_TYPES or (
+                    previous == "message_done" and event_type in INTERRUPTED_EVENT_TYPES
+                ):
+                    if event_type not in INTERRUPTED_EVENT_TYPES:
+                        raise ValueError("interrupted QA stream is closed")
+                    # 两个终止来源可以同时看到“暂无终态”；第一份原因和游标为准。
+                    saved = conn.execute(
+                        "SELECT payload_json FROM assistant_qa_events WHERE qa_id=? AND seq=?",
+                        (qa_id, next_seq),
+                    ).fetchone()
+                    if previous in INTERRUPTED_EVENT_TYPES:
+                        self.purge_streamed_deltas(qa_id, connection=conn)
+                    created.append({"seq": next_seq, "event": previous, "data": json.loads(saved[0])})
+                    continue
                 next_seq += 1
+                previous = event_type
                 body = {"seq": next_seq, **payload}
                 conn.execute(
                     """
@@ -255,6 +273,10 @@ class QAEventStore:
                         now_text,
                     ),
                 )
+                if event_type in INTERRUPTED_EVENT_TYPES:
+                    # 先按旧最大序号写终态，再于同一事务删除草稿，已发出的 SSE 游标不会跳过终态。
+                    self.purge_streamed_deltas(qa_id, connection=conn)
+                    created = [e for e in created if e["event"] not in STREAMED_BODY_TYPES]
                 created.append({"seq": next_seq, "event": event_type, "data": body})
         self._notify(qa_id)
         return created
@@ -330,9 +352,38 @@ class QAEventStore:
             ).fetchone()
         return row is not None
 
-    def purge_streamed_deltas(self, qa_id: str) -> int:
+    def close_interrupted_previews(self, run_prefix: str) -> None:
+        """实际 Gateway 启动恢复后，收拢没有工作线程再补终帧的原生草稿。"""
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT qa_id, status, error_code FROM assistant_questions AS q
+                WHERE status IN ('failed','cancelled','expired') AND internal_run_id LIKE ?
+                    AND EXISTS (SELECT 1 FROM assistant_qa_events e WHERE e.qa_id=q.qa_id
+                               AND e.event_type IN ('message_delta','message_replace','citations'))
+                    AND NOT EXISTS (SELECT 1 FROM assistant_qa_events e WHERE e.qa_id=q.qa_id
+                                    AND e.event_type='message_done')
+                """,
+                (run_prefix + "%",),
+            ).fetchall()
+        for row in rows:
+            status = row["status"]
+            payload = {"status": status, "elapsed_ms": 0}
+            if status != "cancelled":
+                code = row["error_code"] or "QA_FAILED"
+                payload.update(
+                    error_code=code,
+                    error={
+                        "code": code,
+                        "message": code,
+                        "retryable": code != "OPERATOR_MODEL_QUOTA_EXHAUSTED",
+                    },
+                )
+            self.append(row["qa_id"], "run_cancelled" if status == "cancelled" else "run_failed", payload)
+
+    def purge_streamed_deltas(self, qa_id: str, *, connection: sqlite3.Connection | None = None) -> int:
         """运行失败或取消时清除未通过终局复核的流式正文片段，防止断线重放泄漏已撤权事实。"""
-        with self._connection(write=True) as conn:
+        with nullcontext(connection) if connection is not None else self._connection(write=True) as conn:
             cursor = conn.execute(
                 """
                 DELETE FROM assistant_qa_events

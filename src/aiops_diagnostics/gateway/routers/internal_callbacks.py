@@ -131,6 +131,9 @@ def _is_releasable_run(record: AgentRun | None) -> bool:
 def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     del deps
     selected_settings = context.settings
+    from aiops_diagnostics.gateway import native_turn_control
+
+    native_turn_control.register(app, context)
 
     @app.post("/v1/internal/remote-tools/execute")
     async def remote_tool_execute(request: Request) -> JSONResponse:
