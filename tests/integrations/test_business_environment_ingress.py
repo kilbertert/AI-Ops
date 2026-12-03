@@ -31,11 +31,11 @@ def catalogue(a="http://127.0.0.1:1", b="http://127.0.0.1:2"):
     }
 
 
-def request(port, key=None, **extra):
+def request(port, key=None, *, path="/v1/assistant/questions", **extra):
     headers = {"Authorization": "Bearer same-user-jwt", **extra}
     if key is not None:
         headers["X-AIOps-Environment-Key"] = key
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/assistant/questions", b"{}", headers=headers)
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", b"{}", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read())
@@ -121,6 +121,9 @@ def test_real_nginx_routes_only_by_exact_trusted_key(nginx, upstreams):
         {"environment": "A"},
     )
     assert request(port, "b" * 64) == (200, {"environment": "B"})
+    for path in ("/v1/internal/native-turns", "/v1/internal/native-turns/callback"):
+        assert request(port, "a" * 64, path=path)[0] == 404
+    assert [r[0] for r in seen] == ["A", "B"]
     for key in (None, "unknown", "A" * 64, "a" * 64 + ", " + "b" * 64):
         assert request(port, key)[0] == 403
     # 实际重复头不能取首个有效值；nginx把它们合并后不得匹配凭据。
