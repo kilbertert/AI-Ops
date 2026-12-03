@@ -305,7 +305,9 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         caller: ScopeContext = Depends(deps.authenticated_shortcut_caller),  # noqa: B008
     ) -> dict[str, Any]:
         try:
-            shortcut = context.shortcut_manager.update(caller, shortcut_id, payload.model_dump(), scope=scope)
+            shortcut = context.shortcut_manager.update(
+                caller, shortcut_id, payload.model_dump(exclude_unset=True), scope=scope
+            )
         except ShortcutError as exc:
             raise _shortcut_error(exc) from exc
         return shortcut.to_dict()

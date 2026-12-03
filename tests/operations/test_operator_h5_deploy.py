@@ -68,7 +68,13 @@ def test_real_nginx_preserves_bearer_and_restricts_routes(tmp_path):
         qa = "qa_" + "a" * 32
         file_id = "file_" + "b" * 32
         conv_id = "conv_" + "c" * 32
+        reports = "/v1/site-ops/availability-reports"
+        report = reports + "/par_" + "f" * 32
         allowed = [
+            ("POST", reports),
+            ("GET", report),
+            ("GET", report + "/file"),
+            ("POST", report + "/export"),
             ("GET", "/v1/faq/recommendations"),
             ("GET", "/v1/faq/catalog"),
             ("GET", "/v1/shortcuts"),
@@ -92,6 +98,13 @@ def test_real_nginx_preserves_bearer_and_restricts_routes(tmp_path):
             ("DELETE", f"/v1/conversations/{conv_id}"),
         ]
         denied = [
+            ("GET", reports),
+            ("POST", report),
+            ("POST", report + "/file"),
+            ("GET", report + "/export"),
+            ("GET", report[:-1]),
+            ("GET", report + "f/file"),
+            ("POST", reports + "/par_invalid/export"),
             ("POST", "/v1/shortcuts"),
             ("POST", "/v1/assistant/agents"),
             ("GET", "/v1/assistant/questions"),

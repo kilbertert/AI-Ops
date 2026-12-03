@@ -46,9 +46,18 @@ order_no是可选的明确选单；无单问题也进入Java的SOP模型循环�
 需要订单事实时才提议并授权对象，监测为空须提示缺证，不能推断设备正常。
 首次POST可自动创建conversation_id，后续普通提问复用该ID，新对话清空；历史不能替代当前权限和实时取数。
 
+## 运维周期可用报告：同一份报告，两种下载入口
+
+点击已发布的 `periodic_availability_report` 或任何 `requires_period: true` 的动作时，打开周/月日期选择器，不发送聊天问题。按业务时区把含结束日的日期转为左闭右开区间 `[startDate 00:00+TZ, endDate+1d 00:00+TZ)`；未选场站时省略 `site_ids`，使用全部管辖场站。弹窗默认 .docx，可切换 .xlsx。
+
+向 `POST /v1/site-ops/availability-reports` 提交周期和窗口；PC 需要自动投递时同时传 `export_format`。用返回的 `report_id` 轮询，完成后在聊天框展示 `summary_card.metrics` 的枪口时间可用率、真实无故障订单率、有效异常订单数及待处置资产数。保留空值“—”与 `cutoff_note`，不要按前端当前时间重算。
+
+- **PC**：当 `export.notify_file_center` 为真，调用一次 `notifyAndOpenFileCenter(-1)` 打开 `importRecords` 导出列表。仍在生成时继续轮询（若报告终态为 `failed`/`expired` 或服务重启恢复，后端会自动收敛 `export.status` 为 `failed`）；文件投递失败不等于报告失败，需要重试投递或换格式时才调用 `POST .../{report_id}/export`。注：报告文件名与标题日期段沿用落库 UTC 窗口起止日，未完结周期会显式附带截止时刻。
+- **移动端 H5/App**：带同一管家身份请求 `GET /v1/site-ops/availability-reports/{report_id}/file?format=docx|xlsx`，按附件响应保存。不缓存文件地址，不向外部浏览器透传令牌。旧客户端误把动作发到助手时，根据 `clarification.submit_url` 打开日期选择器。
+
 ## 页面与配置
 
-快捷动作读取服务端列表，按jump_path导航、requires_order打开选择器，不把固定按钮当完整目录。
+快捷动作读取服务端列表，按 `jump_path` 导航、`requires_order` 弹选单器、`requires_period` 弹周期可用报告选择器，不把固定按钮当完整目录。
 新建/切换对话后迟到响应不能写回旧气泡；取消只操作当前作业。公司源码修改按公司流程构建发布，
 不得从开发候选目录直接覆盖正式静态文件。
 Dify试用使用运营个人会话与独立凭据交换，不等同App密码登录；没有有效会话时不能运行旧Python替身。
@@ -164,10 +173,11 @@ GET  https://api.mall.qushiyun.com/v1/shortcuts
 
 | 字段 | 前端行为 |
 |---|---|
-| `jump_path` 有值 | **本地跳转**，不发请求（管家端三个动作都是 `null`，所以都属下面的"提示动作"） |
-| `jump_path` 为 `null` | **提示动作**：点击后带着 `code` 调助手入口（见 §3） |
+| `jump_path` 有值 | **本地跳转**，不发请求（管家端三个动作都是 `null`） |
+| `requires_period: true` | 点击后**打开周期可用报告选择器**（周/月日期范围 + 可选场站 + `.docx`/`.xlsx` 格式，直接提交 `POST /v1/site-ops/availability-reports`，不发聊天问答；见上文“运维周期可用报告”） |
 | `requires_order: true` | 点击后**先弹订单选择器**（见下方"主流程与兜底"） |
-| `target_agent_version` | 管家端三个动作的平台行都是 `null`，**不要**据此做任何绑定假设 |
+| 其余（三者均空/假） | **提示动作**：点击后带着 `code` 调助手入口（见 §3） |
+| `target_agent_version` | 管家端动作的平台行都是 `null`，**不要**据此做任何绑定假设 |
 
 > `question_template` 可直接预填输入框；`label`/`description` 已按 `Accept-Language` 本地化
 > （当前支持 zh/en/de/fr/es/pt，缺失语言回退 zh）。
@@ -281,7 +291,7 @@ POST /v1/assistant/questions
 ## 5. 前端需要做的（清单）
 
 - [ ] 进管家端的页面带上 `X-Business-Entry: operator`（或由 BFF 按入口注入）。
-- [ ] 动作列表按 `jump_path` / `requires_order` 两个字段决定点击行为，**不要**硬编码 `code` 列表。
+- [ ] 动作列表按 `jump_path` / `requires_order` / `requires_period` 三个字段决定点击行为，**不要**硬编码 `code` 列表。
 - [ ] 订单检测：`requires_order: true` 时**点击即弹选择器**（主流程）；同时**处理**后端
       返回的 `clarification` + `missing_fields`（兜底）—— 两者共用同一个选择器组件。
 - [ ] 显式带 `order_no` 得到 `404` 时，提示"订单不存在或无权查看"，**不重试**。

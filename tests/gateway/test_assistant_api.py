@@ -300,6 +300,52 @@ def _publish_shortcut(client: TestClient, body: dict) -> dict:
     return shortcut
 
 
+def test_period_shortcuts_return_picker_contract_without_starting_a_job(tmp_path: Path, monkeypatch) -> None:
+    from operator_support import (
+        OPERATOR_HEADERS,
+        Connection,
+        PublisherContext,
+        assistant_app,
+        operator_caller,
+    )
+
+    from aiops_diagnostics.publication.shortcut_lifecycle import ShortcutManager, ShortcutStore
+
+    client, runtime = assistant_app(
+        tmp_path,
+        monkeypatch,
+        operator_caller(monkeypatch, sites={"SHOP-1": ("SITE-1",)}),
+        Connection(),
+        published_entries=(),
+    )
+    manager = ShortcutManager(ShortcutStore(tmp_path / "gateway.db"))
+    ctx = PublisherContext()
+    # 旧版已发布行只有稳定 code；自定义按钮只有布尔标记。两种都必须在模型分流前返回。
+    for code, requires_period in (("periodic_availability_report", False), ("site_weekly", True)):
+        fields = {"intent": "knowledge", "labels": {"zh": "周期报告"}, "requires_period": requires_period}
+        draft = manager.store.find_by_code(ctx.effective_tenant_id, "operator", code)
+        if draft is None:
+            draft = manager.create(ctx, fields | {"code": code, "business_entry": "operator"})
+        else:
+            draft = manager.update(ctx, draft.shortcut_id, fields | {"expected_revision": draft.revision})
+        manager.publish(ctx, draft.shortcut_id, expected_revision=draft.revision)
+        resp = client.post(
+            "/v1/assistant/questions",
+            headers=OPERATOR_HEADERS,
+            json={"question": "帮我检查订单", "shortcut_code": code},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["Cache-Control"] == "no-store"
+        body = resp.json()
+        assert body["type"] == "clarification" and body["shortcut_code"] == code
+        assert body["missing_fields"] == ["period_type", "window_start", "window_end"]
+        assert body["export_formats"] == ["docx", "xlsx"]
+        assert body["default_export_format"] == "docx"
+        assert body["submit_url"] == "/v1/site-ops/availability-reports"
+        assert body["message"]
+    assert runtime.questions == runtime.diagnoses == []
+
+
 def test_jump_shortcut_at_entry_returns_clarification_and_creates_no_job(tmp_path: Path) -> None:
     """A jump action belongs to the client, not the assistant entry. If a
     client sends one here anyway (it was supposed to navigate), the answer

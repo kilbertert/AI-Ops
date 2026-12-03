@@ -40,6 +40,9 @@ from aiops_diagnostics.publication.shortcut_models import (
     OPERATIONS_REVIEW_CODE as OPERATIONS_REVIEW_CODE,
 )
 from aiops_diagnostics.publication.shortcut_models import (
+    PERIODIC_REPORT_CODE as PERIODIC_REPORT_CODE,
+)
+from aiops_diagnostics.publication.shortcut_models import (
     PLATFORM_ROLES as PLATFORM_ROLES,
 )
 from aiops_diagnostics.publication.shortcut_models import (
@@ -164,6 +167,7 @@ class ShortcutManager:
             _code(payload.get("code")),
             intent=fields["intent"],
             requires_order=fields["requires_order"],
+            requires_period=fields["requires_period"],
             sort_order=fields["sort_order"],
             labels=fields["labels"],
             descriptions=fields["descriptions"],
@@ -216,6 +220,8 @@ class ShortcutManager:
         fields = self._validated_fields(
             {
                 **payload,
+                "business_entry": current.business_entry,
+                "requires_period": payload.get("requires_period", current.requires_period),
                 "jump_path": payload.get("jump_path") or current.jump_path,
                 # Same "absent means leave it alone" rule as jump_path, and for
                 # the same reason: the HTTP model defaults to None, so an
@@ -235,6 +241,7 @@ class ShortcutManager:
             int(payload.get("expected_revision") or 0),
             intent=fields["intent"],
             requires_order=fields["requires_order"],
+            requires_period=fields["requires_period"],
             sort_order=fields["sort_order"],
             labels=fields["labels"],
             descriptions=fields["descriptions"],
@@ -287,6 +294,7 @@ class ShortcutManager:
             stable_code,
             intent=platform.intent,
             requires_order=platform.requires_order,
+            requires_period=platform.requires_period,
             sort_order=platform.sort_order,
             labels=platform.labels,
             descriptions=platform.descriptions,
@@ -340,6 +348,7 @@ class ShortcutManager:
             draft.revision,
             intent=fields["intent"],
             requires_order=fields["requires_order"],
+            requires_period=fields["requires_period"],
             sort_order=fields["sort_order"],
             labels=fields["labels"],
             descriptions=fields["descriptions"],
@@ -411,6 +420,16 @@ class ShortcutManager:
         jump_path = _jump_path(payload.get("jump_path"))
         image_url = _image_url(payload.get("image_url"))
         kind = str(payload.get("kind") or BUTTON_KIND)
+        requires_period = payload.get("requires_period", False)
+        if not isinstance(requires_period, bool):
+            raise ShortcutValidationError("requires_period must be a boolean")
+        if requires_period:
+            if _entry(payload.get("business_entry")) != "operator" or kind != BUTTON_KIND:
+                raise ShortcutValidationError("requires_period is only allowed for operator buttons")
+            if requires_order or jump_path is not None:
+                raise ShortcutValidationError("requires_period conflicts with requires_order or jump_path")
+            if question_templates and "zh" not in question_templates:
+                raise ShortcutValidationError("question_templates must include zh copy")
         if kind not in SHORTCUT_KINDS:
             raise ShortcutValidationError("kind is invalid")
         if kind == BANNER_KIND and jump_path is None:
@@ -440,9 +459,12 @@ class ShortcutManager:
             # carries both must still be rollback-able, so this is enforced in
             # _reject_new_conflicts rather than here.
             raise ShortcutValidationError("jump_path and target_agent_version are mutually exclusive")
+        if requires_period and target is not None:
+            raise ShortcutValidationError("requires_period and target_agent_version are mutually exclusive")
         return {
             "intent": intent,
             "requires_order": requires_order,
+            "requires_period": requires_period,
             "sort_order": sort_order,
             "labels": labels,
             "descriptions": descriptions,

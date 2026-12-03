@@ -195,7 +195,7 @@ def test_remote_uses_customer_database(managed, tmp_path, monkeypatch, env):
 def test_shortcuts_cross_real_bridge(bridge, upstream):
     for action, path, fields in (
         ("shortcuts", "", {}),
-        ("shortcut-save", "/save", SAVE),
+        ("shortcut-save", "/save", {**SAVE, "requires_period": True}),
         (
             "shortcut-action",
             "/action",
@@ -209,6 +209,7 @@ def test_shortcuts_cross_real_bridge(bridge, upstream):
         assert [c["body"] for c in upstream.calls if c["path"] == PATH + path] == [body]
     for bad in (
         {"action": "shortcuts", "code": "injected"},
+        {"action": "shortcut-save", **SAVE, "requires_period": "true"},
         {"action": "shortcut-save", **SAVE, "labels": {"zh": False}},
         {"action": "shortcut-save", **SAVE, "labels": {"zh": "a" * 501}},
         {

@@ -139,8 +139,10 @@ curl -i --max-time 30 "$BASE_URL/v1/assistant/questions/$QA_ID" \
 | H02 | `GET /v1/health-report-jobs/{job_id}` | 健康报告轮询 | 200，report在完成后可用 |
 | R01 | `POST /v1/standard/analyses` | 管家站点时间窗聚合；独立能力 | 202，analysis_id |
 | R02 | `GET /v1/standard/analyses/{analysis_id}` | 聚合报告轮询 | 200，card/result/status |
-| R03 | `POST /v1/site-ops/availability-reports` | 管家创建周期可用报告 | 202，返回 report_id |
-| R04 | `GET /v1/site-ops/availability-reports/{report_id}` | 同一主体和权限范围轮询周期报告 | 200，完成后从 result 读取四段式周期可用报告与 Markdown |
+| R03 | `POST /v1/site-ops/availability-reports` | 管家创建周期可用报告，可指定 export_format | 202，返回 report_id |
+| R04 | `GET /v1/site-ops/availability-reports/{report_id}` | 同一主体和权限范围轮询周期报告 | 200，完成后读取 summary_card、export 与四段式 result |
+| R05 | `POST /v1/site-ops/availability-reports/{report_id}/export` | 投递到公司下载中心 | 200，返回台账编号与通知标记 |
+| R06 | `GET /v1/site-ops/availability-reports/{report_id}/file` | 直接下载报告 | 200，返回二进制附件 |
 
 A04/C01/D04的limit范围1–200、默认50。历史索引不保证包含仍可交付正文，要用详情接口重验；
 不要只看列表有旧记录就断言权限/TTL绕过。删除会话不是取消在飞任务，也不是删除公司业务订单。
@@ -293,8 +295,8 @@ curl -i --max-time 30 "$BASE_URL/v1/faq/answer" \
 
 ### 6.2 快捷动作
 
-`GET /v1/shortcuts`返回code、language、intent、requires_order、label、description、question_template、jump_path等。
-不写死数量和code：jump_path有值时由App导航，不POST提问；requires_order=true先选择可见订单。
+`GET /v1/shortcuts`返回code、language、intent、requires_order、requires_period、label、description、question_template、jump_path等。
+不写死数量和code：jump_path有值时由App导航，不POST提问；requires_period=true先弹出周期可用报告日期/格式选择器并提交`/v1/site-ops/availability-reports`；requires_order=true先选择可见订单。
 测试订单检测示例：
 
 ```json
@@ -372,7 +374,7 @@ POST返回analysis_id/kind/card/site_ids/window_start/window_end/rule_version/la
 GET R02轮询同一analysis_id（常见前缀为an_，必须从返回值复制）；该接口无独立cancel，不把analysis_id传给其他资源的cancel。
 它使用独立聚合规则/数据源，不是Java两项CPMS工具。代码存在不等于目标环境的卡片已完整验收。
 
-### 8.3 周期可用报告 R03/R04
+### 8.3 周期可用报告 R03–R06
 
 用管家个人 Bearer 提交 R03，例如：
 
@@ -382,6 +384,10 @@ GET R02轮询同一analysis_id（常见前缀为an_，必须从返回值复制�
 ```
 
 `period_type` 可选 `daily`、`weekly`、`monthly`；两端必须带时区，窗口为正且不超过 93 天。不传站点时使用当前授权范围。202 只表示受理：复制 `report_id`，按 `retry_after_ms` 轮询 R04，遇终态停止。成功时 `result` 保持向后兼容的顶层枪口时间可用率与真实无故障订单率（分母为零时对应比率为 null），并附带 `sections`（四段式结构化报告：全局概览、六大标准根因分布、分场站未恢复故障与无阈值持续失联盘点、亚健康预警与固件/型号稳定性洞察）、`ai_diagnosis_status`（`completed` / `skipped_no_anomalies` / `skipped_customer_edge` / `degraded_model_unavailable` / `degraded_timeout_or_budget`）、`ai_diagnosis_trace` 与确定性 `report_markdown`。模型降级或边缘节点无外联模型凭据时仍完整保留 Stage-1 客观指标与四段报告。
+
+R03 的可选 `export_format` 为 `docx` 或 `xlsx`；传入时先登记下载中心，未配置则只提供直接下载。窗口尚未开始返回 `422 INVALID_TIME_WINDOW`。
+R04 的 `summary_card` 包含四项指标，周期未完结时显示 `cutoff_note`。报告完成与文件中心投递是两个状态：`export.status=generating` 时继续查询，不重复建单；`failed` 或 `direct_only` 时仍可用 `export.file_download_urls` 直接下载。
+需要另行投递时，R05 传 `{"format":"xlsx"}`（默认 `docx`）；R06 通过 `?format=docx` 或 `?format=xlsx` 下载。两者均要求当前管家身份，未完成返回 409，报告不存在或权限范围变化返回 404。
 
 使用批量验证工具的周期报告 HTTP 模式时，JSON 回执的每个样本会保留已受理的 `report_id` 和已完成报告的 `ai_diagnosis_status`（不可用时为 `null`），不复制报告正文。样本的 `poll_timeout` 表示客户端未在等待预算内看到终态，不代表服务端任务失败；应使用原 `report_id` 和同一授权范围继续轮询，不要重复提交。
 

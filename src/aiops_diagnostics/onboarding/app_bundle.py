@@ -648,6 +648,7 @@ class ShortcutSave(BaseModel):
     kind: Literal["button", "banner"] = "button"
     intent: str = Field(min_length=1, max_length=32)
     requires_order: bool = False
+    requires_period: bool = False
     jump_path: str | None = Field(None, max_length=512, pattern=r"^/(?:[^/\\\s][^\\\s]*)?$")
     image_url: str | None = Field(None, max_length=512)
     sort_order: int = Field(default=100, ge=0, le=9999)

@@ -25,6 +25,7 @@ from operator_support import (
     Connection,
     Runtime,
     assistant_app,
+    operator_caller,
 )
 
 from aiops_diagnostics.common.i18n import CLARIFICATION_MESSAGES, SUPPORTED_LANGUAGES
@@ -32,6 +33,7 @@ from aiops_diagnostics.conversation.clarification import (
     CLARIFICATION_CODES,
     CLARIFY_ACCOUNT_HAS_NO_SITES,
     CLARIFY_ORDER_NOT_YOURS,
+    CLARIFY_PERIOD_REQUIRED,
     MESSAGE_KEY_BY_CODE,
     MISSING_FIELDS_BY_CODE,
     missing_fields_for,
@@ -109,3 +111,31 @@ class _RecordingRuntime(Runtime):
     ) -> None:
         del context, kwargs
         self.route_metrics.append({"route_type": route_type, "outcome": outcome, "error_code": error_code})
+
+
+def test_period_picker_uses_registered_language_fields_and_metric(tmp_path, monkeypatch):
+    runtime = _RecordingRuntime()
+    client, _ = assistant_app(
+        tmp_path,
+        monkeypatch,
+        operator_caller(monkeypatch, sites={"SHOP-1": ("SITE-1",)}),
+        Connection(),
+        runtime=runtime,
+    )
+    key = MESSAGE_KEY_BY_CODE[CLARIFY_PERIOD_REQUIRED]
+    for language in SUPPORTED_LANGUAGES:
+        response = client.post(
+            "/v1/assistant/questions",
+            headers={**_HEADERS, "Accept-Language": language},
+            json={"question": "报告", "shortcut_code": "periodic_availability_report"},
+        )
+        assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+        body = response.json()
+        assert body["code"] == CLARIFY_PERIOD_REQUIRED
+        assert body["language"] == language
+        assert body["message"] == CLARIFICATION_MESSAGES[language][key]
+        assert body["missing_fields"] == ["period_type", "window_start", "window_end"]
+    assert runtime.route_metrics == [
+        {"route_type": "clarification", "outcome": "completed", "error_code": CLARIFY_PERIOD_REQUIRED}
+    ] * len(SUPPORTED_LANGUAGES)
+    assert not runtime.questions and not runtime.diagnoses

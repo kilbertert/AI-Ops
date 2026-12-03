@@ -70,6 +70,7 @@ class ShortcutStore:
                         code,
                         intent=spec["intent"],
                         requires_order=spec["requires_order"],
+                        requires_period=spec.get("requires_period", False),
                         sort_order=spec["sort_order"],
                         labels=spec["labels"],
                         descriptions=spec["descriptions"],
@@ -91,6 +92,7 @@ class ShortcutStore:
         *,
         intent: str,
         requires_order: bool,
+        requires_period: bool = False,
         sort_order: int,
         labels: dict[str, str],
         descriptions: dict[str, str],
@@ -104,6 +106,7 @@ class ShortcutStore:
         shortcut_id = "sct_" + uuid.uuid4().hex
         now = format_stored_time(now_utc())
         payload = {
+            "requires_period": requires_period,
             "labels": labels,
             "descriptions": descriptions,
             "question_templates": question_templates,
@@ -243,6 +246,7 @@ class ShortcutStore:
         *,
         intent: str,
         requires_order: bool,
+        requires_period: bool = False,
         sort_order: int,
         labels: dict[str, str],
         descriptions: dict[str, str],
@@ -257,6 +261,7 @@ class ShortcutStore:
         # which is the implicit-input shape the explicit column exists to end.
         now = format_stored_time(now_utc())
         payload = {
+            "requires_period": requires_period,
             "labels": labels,
             "descriptions": descriptions,
             "question_templates": question_templates,
@@ -431,6 +436,7 @@ def _shortcut_from_row(row: sqlite3.Row) -> Shortcut:
         code=str(row["code"]),
         intent=str(row["intent"]),
         requires_order=bool(row["requires_order"]),
+        requires_period=fields.get("requires_period", False),
         sort_order=int(row["sort_order"]),
         status=str(row["status"]),
         revision=int(row["revision"]),

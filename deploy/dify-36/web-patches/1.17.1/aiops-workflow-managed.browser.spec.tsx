@@ -370,6 +370,7 @@ it('saves translated navigation and publishes and disables it in the remote app'
       if (body.action === 'shortcuts')
         return Response.json({
           shortcuts,
+          business_entry: 'operator',
           supported_languages: languages,
           remote_managed: true,
           environment: 'edge-a',
@@ -377,7 +378,7 @@ it('saves translated navigation and publishes and disables it in the remote app'
         })
       if (body.action === 'shortcut-save') {
         shortcuts = [
-          { ...body, shortcut_id: 'sc_remote', status: 'draft', revision: 1, published_version: null },
+          { ...shortcuts[0], ...body, shortcut_id: 'sc_remote', status: 'draft', revision: 1, published_version: null },
         ]
         return Response.json({ shortcut: shortcuts[0] })
       }
@@ -426,6 +427,20 @@ it('saves translated navigation and publishes and disables it in the remote app'
     descriptions: {},
     question_templates: {},
   })
+  await click('编辑')
+  await click('周期报告')
+  await expect.element(screen.getByText(/可选场站与 .docx\/.xlsx 导出格式/)).toBeVisible()
+  await expect.element(screen.getByLabelText('页面路径')).not.toBeInTheDocument()
+  await expect.element(screen.getByLabelText(/^提示词/)).not.toBeInTheDocument()
+  await click('保存草稿')
+  expect(calls.filter(c => c.action === 'shortcut-save').at(-1)).toMatchObject({
+    requires_period: true, requires_order: false, question_templates: {}, jump_path: null,
+  })
+  await click('编辑')
+  await expect.element(screen.getByRole('button', { name: '周期报告' })).toHaveAttribute('aria-pressed', 'true')
+  await click('选择订单')
+  await click('保存草稿')
+  expect(calls.filter(c => c.action === 'shortcut-save').at(-1)).toMatchObject({ requires_period: false, requires_order: true })
   await click('发布生效')
   await click('停用')
   await expect.element(screen.getByText('已停用', { exact: true })).toBeVisible()

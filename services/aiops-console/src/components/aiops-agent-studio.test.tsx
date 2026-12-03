@@ -176,7 +176,7 @@ describe('AgentStudio', () => {
         case 'operator-studio': return Response.json(baseOperatorStudio)
         case 'shortcuts':
           reads.push(body)
-          return Response.json({ shortcuts: [row], supported_languages: languages })
+          return Response.json({ shortcuts: [row], supported_languages: languages, business_entry: 'operator' })
         case 'shortcut-save':
           writes.push(body)
           if (conflict) {
@@ -266,12 +266,27 @@ describe('AgentStudio', () => {
     expect(screen.getByText('已配 11/11 语')).toBeTruthy()
     await click('保存草稿')
     expect(writes[2]).toMatchObject({ expected_revision: 7, requires_order: false, jump_path: null, intent: 'knowledge', labels: names, question_templates: prompts })
+    expect(writes[2]).not.toHaveProperty('requires_period')
+    await click('编辑')
+    await click('周期报告')
+    expect(screen.queryByLabelText(/^提示词/)).toBeNull()
+    expect(screen.queryByLabelText('页面路径')).toBeNull()
+    expect(screen.getByText(/周.月日期范围、可选场站与 .docx\/.xlsx 导出格式/)).toBeTruthy()
+    await click('保存草稿')
+    expect(writes[3]).toMatchObject({
+      requires_period: true, requires_order: false, question_templates: {}, jump_path: null,
+    })
+    await click('编辑')
+    expect(screen.getByRole('button', { name: '周期报告' }).getAttribute('aria-pressed')).toBe('true')
+    await click('选择订单')
+    await click('保存草稿')
+    expect(writes[4]).toMatchObject({ requires_period: false, requires_order: true })
     await click('发布生效')
     await click('停用')
     expect(await screen.findByText('已停用', { exact: true })).toBeTruthy()
     await click('恢复启用')
     expect(await screen.findByText('已发布', { exact: true })).toBeTruthy()
-    expect(writes.slice(3)).toEqual([
+    expect(writes.slice(5)).toEqual([
       { action: 'shortcut-action', app_id, shortcut_action: 'publish', shortcut_id: 'sc_1', expected_revision: 7 },
       { action: 'shortcut-action', app_id, shortcut_action: 'disable', shortcut_id: 'sc_1', expected_revision: 8 },
       { action: 'shortcut-action', app_id, shortcut_action: 'restore', code: 'diagnose' },

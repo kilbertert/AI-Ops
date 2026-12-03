@@ -4,7 +4,7 @@ import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Textarea } from './ui/textarea'
 
-const behaviorLabels = { order: '选择订单', jump: '页面导航', prompt: '预设提示词' } as const
+const behaviorLabels = { order: '选择订单', jump: '页面导航', prompt: '预设提示词', periodic_report: '周期报告' } as const
 type Behavior = keyof typeof behaviorLabels
 const languageNames: Record<string, string> = {
   zh: '简体中文',
@@ -44,6 +44,7 @@ const blankDraft: DraftFields = {
   question_templates: {},
 }
 function behaviorOf(row: Shortcut): Behavior {
+  if (row.requires_period) return 'periodic_report'
   return row.jump_path ? 'jump' : row.requires_order ? 'order' : 'prompt'
 }
 function hasCopy(values: Record<string, string>) {
@@ -203,6 +204,7 @@ export function ShortcutsEditor({ appId, disabled = false }: { appId: string; di
           <ShortcutForm
             initial={edit === 'new' ? null : edit}
             languages={data.supported_languages}
+            operator={data.business_entry === 'operator'}
             disabled={disabled || busy}
             cancel={() => {
               setEdit(null)
@@ -289,12 +291,14 @@ export function ShortcutsEditor({ appId, disabled = false }: { appId: string; di
 
 function ShortcutForm({
   initial,
+  operator,
   languages,
   disabled,
   cancel,
   save,
 }: {
   initial: Shortcut | null
+  operator: boolean
   languages: string[]
   disabled: boolean
   cancel: () => void
@@ -340,11 +344,12 @@ function ShortcutForm({
       intent: draft.intent,
       sort_order: Number(sort),
       requires_order: mode === 'order',
+      ...(mode === 'periodic_report' || initial?.requires_period ? { requires_period: mode === 'periodic_report' } : {}),
       jump_path: mode === 'jump' ? path.trim() : null,
       image_url: draft.kind === 'banner' ? imageUrl.trim() || null : null,
       labels: cleanCopy(draft.labels),
       descriptions: cleanCopy(draft.descriptions),
-      question_templates: mode === 'jump' ? {} : cleanCopy(draft.question_templates),
+      question_templates: mode === 'prompt' || mode === 'order' ? cleanCopy(draft.question_templates) : {},
     })
   }
 
@@ -414,7 +419,7 @@ function ShortcutForm({
             key={key}
             size="small"
             variant={mode === key ? 'primary' : 'secondary'}
-            disabled={draft.kind === 'banner' && key !== 'jump'}
+            disabled={(draft.kind === 'banner' && key !== 'jump') || (key === 'periodic_report' && !operator)}
             aria-pressed={mode === key}
             onClick={() => {
               setError('')
@@ -429,6 +434,9 @@ function ShortcutForm({
           </Button>
         ))}
       </div>
+      {mode === 'periodic_report' && (
+        <p className="system-xs-regular text-text-tertiary">仅管家端支持，点击后弹出周/月日期范围、可选场站与 .docx/.xlsx 导出格式</p>
+      )}
       {mode === 'order' && (
         <p className="system-xs-regular text-text-tertiary">
           用户点击后先选择订单，客户端会自动附带所选订单号发送给助手；下方「选单后默认提问」可留空，或填写自然语言提问（无需写订单号占位符）。
@@ -467,7 +475,7 @@ function ShortcutForm({
       </div>
       <div role="tabpanel" aria-label={languageNames[lang]} className="grid gap-2">
         {copyKeys
-          .filter((field) => field !== 'question_templates' || mode !== 'jump')
+          .filter((field) => field !== 'question_templates' || mode === 'prompt' || mode === 'order')
           .map((field) => (
             <label key={field}>
               {copyFieldLabel(field, mode, lang)}

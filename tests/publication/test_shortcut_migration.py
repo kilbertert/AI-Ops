@@ -86,3 +86,23 @@ def test_publish_failure_removes_platform_draft(tmp_path: Path, monkeypatch: pyt
         migrate_shortcuts(manager, _context())
     assert store.find_by_code("__platform__", "consumer", "case_exploration") is None
     assert store.find_by_code("tenant-a", "consumer", "case_exploration") is not None
+
+
+def test_migration_preserves_custom_period_action(tmp_path: Path) -> None:
+    store = ShortcutStore(tmp_path / "gateway.db")
+    manager = ShortcutManager(store)
+    tenant = type("Ctx", (), {"effective_tenant_id": "tenant-a", "roles": {"ROLE_AGENT_ADMIN"}})()
+    row = manager.create(
+        tenant,
+        {
+            "code": "custom_report",
+            "business_entry": "operator",
+            "intent": "knowledge",
+            "labels": {"zh": "周报"},
+            "requires_period": True,
+        },
+    )
+    manager.publish(tenant, row.shortcut_id, expected_revision=row.revision)
+    migrate_shortcuts(manager, _context())
+    platform = store.find_by_code("__platform__", "operator", "custom_report")
+    assert platform is not None and platform.public("zh")["requires_period"] is True

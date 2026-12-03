@@ -35,11 +35,13 @@ MISSING_ORDER_NO = "order_no"
 #: language" — a member of `missing_fields`, not a `CLARIFY_*` code, because the
 #: client does react to it by re-asking in another language.
 MISSING_LANGUAGE = "language"
+_PERIOD_FIELDS = ("period_type", "window_start", "window_end")
 
 #: The assistant entry is not where this request belongs (a clicked jump action).
 CLARIFY_WRONG_ENTRY = "CLARIFY_WRONG_ENTRY"
 #: An order-bound request arrived with no recognisable order number.
 CLARIFY_ORDER_REQUIRED = "CLARIFY_ORDER_REQUIRED"
+CLARIFY_PERIOD_REQUIRED = "CLARIFY_PERIOD_REQUIRED"
 #: A money question needs context the request did not carry.
 CLARIFY_CONTEXT_REQUIRED = "CLARIFY_CONTEXT_REQUIRED"
 #: An order was named and the caller may not see it.
@@ -54,7 +56,7 @@ CLARIFY_LANGUAGE_UNROUTABLE = "CLARIFY_LANGUAGE_UNROUTABLE"
 
 #: The context names `missing_fields` may carry, including the legacy
 #: `"context"` spelling the money-question table has always used.
-MISSING_FIELD_NAMES = frozenset({MISSING_ORDER_NO, MISSING_CONTEXT, MISSING_LANGUAGE})
+MISSING_FIELD_NAMES = frozenset({MISSING_ORDER_NO, MISSING_CONTEXT, MISSING_LANGUAGE, *_PERIOD_FIELDS})
 
 #: Every code a clarification reply may carry. The registry is what keeps the set
 #: closed: a test asserts each code is produced by some branch AND that the
@@ -63,6 +65,7 @@ MISSING_FIELD_NAMES = frozenset({MISSING_ORDER_NO, MISSING_CONTEXT, MISSING_LANG
 CLARIFICATION_CODES = (
     CLARIFY_WRONG_ENTRY,
     CLARIFY_ORDER_REQUIRED,
+    CLARIFY_PERIOD_REQUIRED,
     CLARIFY_CONTEXT_REQUIRED,
     CLARIFY_ORDER_NOT_YOURS,
     CLARIFY_ACCOUNT_HAS_NO_SITES,
@@ -75,6 +78,7 @@ CLARIFICATION_CODES = (
 MISSING_FIELDS_BY_CODE: dict[str, tuple[str, ...]] = {
     CLARIFY_WRONG_ENTRY: (),
     CLARIFY_ORDER_REQUIRED: (MISSING_ORDER_NO,),
+    CLARIFY_PERIOD_REQUIRED: _PERIOD_FIELDS,
     CLARIFY_CONTEXT_REQUIRED: (MISSING_CONTEXT,),
     CLARIFY_ORDER_NOT_YOURS: (),
     CLARIFY_ACCOUNT_HAS_NO_SITES: (),
@@ -87,6 +91,7 @@ MISSING_FIELDS_BY_CODE: dict[str, tuple[str, ...]] = {
 MESSAGE_KEY_BY_CODE: dict[str, str] = {
     CLARIFY_WRONG_ENTRY: "wrong_entry",
     CLARIFY_ORDER_REQUIRED: MISSING_ORDER_NO,
+    CLARIFY_PERIOD_REQUIRED: "report_period",
     CLARIFY_CONTEXT_REQUIRED: MISSING_CONTEXT,
     CLARIFY_ORDER_NOT_YOURS: "not_yours",
     CLARIFY_ACCOUNT_HAS_NO_SITES: "account_no_sites",

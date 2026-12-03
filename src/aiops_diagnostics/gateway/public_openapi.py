@@ -78,11 +78,23 @@ OPERATIONS = {
         "查询周期可用报告",
         "PeriodicReport",
     ),
+    ("post", "/v1/site-ops/availability-reports/{report_id}/export"): (
+        "管家分析",
+        "投递至下载中心",
+        "PeriodicExport",
+    ),
+    ("get", "/v1/site-ops/availability-reports/{report_id}/file"): (
+        "管家分析",
+        "下载周期报告文件",
+        "PeriodicFile",
+    ),
     ("post", "/v1/standard/analyses"): ("管家分析", "创建站点时间窗分析", "Analysis"),
     ("get", "/v1/standard/analyses/{analysis_id}"): ("管家分析", "查询站点分析报告", "Analysis"),
 }
 
 OPERATOR_ONLY_PATHS = {
+    "/v1/site-ops/availability-reports/{report_id}/export",
+    "/v1/site-ops/availability-reports/{report_id}/file",
     "/v1/site-ops/availability-reports",
     "/v1/site-ops/availability-reports/{report_id}",
     "/v1/assistant/agents",
@@ -249,12 +261,45 @@ def _schemas() -> dict[str, Any]:
             reference_id=string,
         ),
         "Analysis": analysis,
+        "PeriodicExport": _object(**download_task["properties"], report_id=string, file_download_url=string),
         "PeriodicReport": {
             **_object(
                 **job,
                 report_id=string,
                 period_type={"enum": ["daily", "weekly", "monthly"]},
                 kind={"const": "periodic_availability"},
+                export=_object(
+                    available_formats={"type": "array", "items": string},
+                    default_format=string,
+                    status=string,
+                    format=string,
+                    notify_file_center={"type": "boolean"},
+                    download_center_record_id={"type": ["string", "null"]},
+                    file_name={"type": ["string", "null"]},
+                    file_download_urls=_object(docx=string, xlsx=string),
+                ),
+                summary_card=_object(
+                    report_id=string,
+                    period_type=string,
+                    window_start=string,
+                    window_end=string,
+                    effective_end={"type": ["string", "null"]},
+                    is_partial_window={"type": "boolean"},
+                    cutoff_note={"type": ["string", "null"]},
+                    site_count={"type": "integer"},
+                    ai_diagnosis_status={"type": ["string", "null"]},
+                    metrics=_object(
+                        **{
+                            k: {"type": "object"}
+                            for k in (
+                                "device_time_availability",
+                                "true_fault_free_order_rate",
+                                "effective_abnormal_orders",
+                                "pending_action_assets",
+                            )
+                        }
+                    ),
+                ),
                 site_ids={"type": ["array", "null"], "items": string},
                 window_start={"type": "string", "format": "date-time"},
                 window_end={"type": "string", "format": "date-time"},
@@ -290,6 +335,10 @@ def _schemas() -> dict[str, Any]:
             type={"type": "string", "const": "clarification"},
             code=string,
             message=string,
+            shortcut_code=string,
+            submit_url=string,
+            default_export_format=string,
+            export_formats={"type": "array", "items": string},
             missing_fields={"type": "array", "items": string},
         ),
         "FAQ": _object(question_id=string, question=string, answer=string, format=string, language=string),
@@ -449,6 +498,16 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
                 ),
                 "content": {"text/event-stream": {"schema": {"type": "string"}}},
             }
+        elif name == "PeriodicFile":
+            from aiops_diagnostics.operator.periodic_report_export import DOCX_CONTENT_TYPE, XLSX_CONTENT_TYPE
+
+            responses["200"] = {
+                "description": "受控二进制文件",
+                "content": {
+                    mime: {"schema": {"type": "string", "format": "binary"}}
+                    for mime in (DOCX_CONTENT_TYPE, XLSX_CONTENT_TYPE)
+                },
+            }
         elif name == "FilePreview":
             responses["200"] = {
                 "description": "规范化后的图片缩略图（JPEG 二进制流）",
@@ -491,6 +550,9 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
                 if name in {"QA", "Health", "Analysis", "PeriodicReport"}
                 else "成功响应",
             )
+        if name in {"PeriodicFile", "PeriodicExport"}:
+            responses["404"] = _response("ErrorEnvelope", "报告不存在或已无权读取")
+            responses["409"] = _response("ErrorEnvelope", "报告尚未完成")
         operation["responses"] = responses
         if path.startswith("/v1/standard/analyses") or path in OPERATOR_ONLY_PATHS:
             operation["security"] = [{"OperatorBearer": []}]

@@ -1202,6 +1202,9 @@ def test_shortcut_bundle_rechecks_registered_app_and_entry(tmp_path):
 
     draft = call("save", code="test", intent="knowledge", labels={"zh": "帮助"})["shortcut"]
     assert draft in call("list")["shortcuts"]
+    period = call("save", code="period", intent="knowledge", labels={"zh": "周期报告"}, requires_period=True)
+    assert period["shortcut"]["requires_period"] is True
+    assert period["shortcut"] in call("list")["shortcuts"]
     for bad in (
         {"business_entry": "consumer"},
         {"tenant_id": "other"},
