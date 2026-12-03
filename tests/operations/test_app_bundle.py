@@ -79,25 +79,22 @@ def _call(env_dirs: dict[str, Any], subcmd: str, payload: dict[str, Any]) -> dic
 
 
 @pytest.mark.parametrize("include_spec", [True, False], ids=["native-capable", "legacy"])
-@pytest.mark.parametrize("revoke_kb", [False, True], ids=["live-order", "knowledge"])
-def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_spec, revoke_kb):
+@pytest.mark.parametrize(
+    "revocation", ["live-order", "tenant-kb", "app-kb", "missing-app-kbs", "invalid-app-kbs"]
+)
+def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_spec, revocation):
     from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
 
     d = _prepare_target_host(tmp_path)
     store = SelfServiceStore(d["db_path"])
     ids = dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["con_uuid"], entry="consumer")
     flags = dict(live_order_status=True, live_billing_record=False)
+    targets = {**flags, "knowledge_base_ids": [d["kb_id"], "other-kb"]}
     store.register(
-        **ids, workspace_id=d["workspace_id"], agent_name="con", profile_id="", actor="grant", targets=flags
+        **ids, workspace_id=d["workspace_id"], agent_name="con", profile_id="", actor="grant", targets=targets
     )
     grant = dict(environment=d["env"], tenant_id=d["tenant_id"], knowledge_base_id=d["kb_id"], actor="grant")
     _call(d, "app-knowledge-grant", {**grant, "allowed": True})
-    before = _call(d, "app-state", ids)
-    assert json.loads(before["app"]["targets_json"]) == flags
-    if revoke_kb:
-        _call(d, "app-knowledge-grant", {**grant, "allowed": False})
-    else:
-        store.set_targets(d["con_uuid"], {**flags, "live_order_status": False})
     content = dict(tenant_id=d["tenant_id"], environment=d["env"])
     spec = AgentSpec(
         entry="consumer",
@@ -108,30 +105,54 @@ def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_sp
         allowed_tools=default_consumer_tools(**flags),
         **flags,
     )
-    result = _call(
-        d,
-        "app-publish",
-        {
-            **ids,
-            "workspace_id": d["workspace_id"],
-            "agent_name": "con",
-            "workflow_id": "wf",
-            "expected_revision": 0,
-            "actor": "test",
-            "snapshot": {
-                "consumer_service": {**flags, "content": content, "knowledge_base_ids": [d["kb_id"]]},
-                **({"agent_spec": spec.to_dict()} if include_spec else {}),
-            },
-            "targets_json": {**flags, "knowledge_base_ids": [d["kb_id"]]},
+    payload = {
+        **ids,
+        "workspace_id": d["workspace_id"],
+        "agent_name": "con",
+        "workflow_id": "wf",
+        "expected_revision": 0,
+        "actor": "test",
+        "snapshot": {
+            "consumer_service": {**flags, "content": content, "knowledge_base_ids": [d["kb_id"]]},
+            **({"agent_spec": spec.to_dict()} if include_spec else {}),
         },
-    )
+        "targets_json": {**flags, "knowledge_base_ids": [d["kb_id"]]},
+    }
+    assert _call(d, "app-publish", payload)["version_no"] == 1
+    before = _call(d, "app-state", ids)
+    assert before["checks_native_consumer_publish"] is True
+    expected_targets = targets
+    if revocation == "tenant-kb":
+        _call(d, "app-knowledge-grant", {**grant, "allowed": False})
+    else:
+        if revocation == "missing-app-kbs":
+            expected_targets = flags
+        elif revocation == "invalid-app-kbs":
+            expected_targets = {**flags, "knowledge_base_ids": {"invalid": d["kb_id"]}}
+        elif revocation == "app-kb":
+            expected_targets = {**flags, "knowledge_base_ids": ["other-kb"]}
+        else:
+            expected_targets = {**targets, "live_order_status": False}
+        store.set_targets(d["con_uuid"], expected_targets)
+    result = _call(d, "app-publish", {**payload, "expected_revision": before["route"]["revision"]})
+    after = _call(d, "app-state", ids)
+    assert json.loads(after["app"]["targets_json"]) == expected_targets
+    if revocation in ("app-kb", "missing-app-kbs", "invalid-app-kbs"):
+        assert d["kb_id"] in after["granted_knowledge_base_ids"]
+        if not include_spec:
+            assert result["ok"] and result["version_no"] == 2
+            return
     assert result == (
-        {"ok": False, "refused": "CONSUMER_FLOW_INVALID"}
-        if revoke_kb
-        else {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+        {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+        if revocation == "live-order"
+        else {"ok": False, "refused": "CONSUMER_FLOW_INVALID"}
     )
-    assert _call(d, "app-state", ids)["route"] is None
-    assert json.loads(store.app(d["con_uuid"])["targets_json"])["live_order_status"] is revoke_kb
+    assert after["route"] == before["route"] and after["snapshot"] == before["snapshot"]
+    assert _call(d, "app-versions", {**ids, "agent_name": "con"})["versions"] == [1]
+    assert (
+        type(before["native_consumer_publish_contract"]) is int
+        and before["native_consumer_publish_contract"] == 2
+    )
 
 
 def test_legacy_publish_preserves_existing_registration_twice(tmp_path):
@@ -182,6 +203,7 @@ def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_pat
     assert st0["granted_knowledge_base_ids"] == []
     assert st0["operator_manifest_template"]["model"]["model_key"] == "deepseek-v4-1-flash-261017"
     assert st0["channel_observed"] is False
+    assert "native_consumer_publish_contract" not in st0
 
     # 2. UUID 管家首次发布 V1 + 迭代 V2
     pub1 = _call(
