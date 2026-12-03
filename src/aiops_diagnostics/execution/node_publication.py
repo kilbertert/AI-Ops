@@ -434,7 +434,8 @@ def advance(
             new_snap = None
     effective_engine = "node"
     if (
-        previous is not None
+        outcome.action != "restored"
+        and previous is not None
         and previous.active
         and previous.engine == "native"
         and previous.agent_id == outcome.agent_id
@@ -469,7 +470,8 @@ def advance(
             return
         raise NodeRouteConflict("node route retracted")
     if (
-        previous is not None
+        outcome.action != "restored"
+        and previous is not None
         and not previous.active
         and previous.agent_id == outcome.agent_id
         and previous.app_id == binding.app_id
