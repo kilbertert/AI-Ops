@@ -61,3 +61,16 @@ Authorization保持原样：**来源凭据只证明代理路径，用户身份�
 不再接受gateway_url；地址只从登记取。未知环境、重复凭据或已启用环境缺密钥均拒绝。
 停用环境不会生成上游；全部停用时生成只拒绝请求的入口。重新加载nginx并回读登记版本后才算入口生效。
 Gateway自身在下一请求重查启停状态，入口尚未重载不应绕过该检查。
+
+## 原生回合：每个 TLS 宿主只增加自己负责的一条路径
+
+普通工具入口和用户入口都不会安装这两个路径。试点获批后，用受管的实际对端 IPv4 和本机 Gateway 地址生成**单独**的 server 扩展文件。例如，在控制面生成：
+
+```sh
+python tools/content/render_node_callback.py --native-turn-ingress control-plane \
+  --gateway "$LOCAL_GATEWAY_URL" --allow-source "$CUSTOMER_EDGE_IP" --out "$PILOT_CONF"
+```
+
+客户边缘用 `--native-turn-ingress customer-edge`，来源换为受控的控制面出口。中心仅接 `POST /v1/internal/native-turns`（正文 1 KiB）；边缘仅接 `POST /v1/internal/native-turns/callback`（1 MiB）。用户的 Cookie、Bearer 和 third-session 不属于这个协议。代理转发的专用身份分别为 `X-AIOps-Native-Assertion`、`X-AIOps-Native-Peer`；边缘原有 `remote-tools/execute` 片段也须使用能透传后者的版本，原工具签名仍必需。
+
+私有网桥只允许用于中心已有的本机 Gateway。渲染器限制地址形状，部署者还须在目标机核实地址确属本机服务，并核实实际 TCP 来源是已登记对端，不能用共享代理或 X-Forwarded-For 替代对端。生成文件不代表安装；只向已批准的 TLS vhost 投递受管制品，先保存旧 include、验证配置，再独立切换。当前其余用户入口、CORS、Dify 管理均不需要改动。回退时先停止试点派发并排空，再撤下本次扩展、恢复已有工具片段及对应受管配置。
