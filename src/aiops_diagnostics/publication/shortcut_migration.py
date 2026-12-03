@@ -66,6 +66,7 @@ def migrate_shortcuts(
                     "code": code,
                     "intent": source.intent,
                     "requires_order": source.requires_order,
+                    "requires_period": source.requires_period,
                     "sort_order": source.sort_order,
                     "labels": source.labels,
                     "descriptions": source.descriptions,

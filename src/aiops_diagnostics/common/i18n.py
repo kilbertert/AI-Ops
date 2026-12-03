@@ -377,6 +377,7 @@ QA_FALLBACK_MESSAGES: dict[str, dict[str, str]] = {
 # surface.
 CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
     "zh": {
+        "report_period": "请选择报告周期和日期范围。你也可以指定场站和导出格式。",
         "order_no": "请先选择需要检测的订单后，我才能继续处理。",
         "context": "请补充订单或设备等必要信息后，我才能继续处理。",
         "wrong_entry": "请点击页面上的快捷按钮进入对应页面。",
@@ -386,15 +387,19 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "zh-Hant": {
+        "report_period": "請選擇報告週期和日期範圍。你也可以指定場站和匯出格式。",
         "order_no": "請先選擇需要檢測的訂單後，我才能繼續處理。",
         "context": "請補充訂單或裝置等必要資訊後，我才能繼續處理。",
         "wrong_entry": "請點選頁面上的快捷按鈕進入對應頁面。",
-        "not_yours": "這個訂單不屬於目前帳號，我無法為它做檢測。請從訂單清單中選擇自己的訂單後再試。",
+        "not_yours": "這個訂單不屬於當前賬號，我無法為它做檢測。請從訂單列表裡選擇自己的訂單後再試。",
         "account_no_sites": (
-            "目前帳號還沒有綁定任何門店或站點，因此看不到訂單。請聯繫管理員為該帳號補上門店綁定。"
+            "當前賬號還沒有繫結任何門店或站點，所以看不到訂單。請聯絡管理員為該賬號補上門店繫結。"
         ),
     },
     "en": {
+        "report_period": (
+            "Choose the report period and date range. You can also select sites and an export format."
+        ),
         "order_no": "Please select the order you want checked before I can continue.",
         "context": "Please provide the order or device details before I can continue.",
         "wrong_entry": "Please use the shortcut button on the page to open the relevant screen.",
@@ -408,6 +413,9 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "de": {
+        "report_period": (
+            "Wählen Sie Berichtszeitraum und Datumsbereich. Standorte und Exportformat sind optional."
+        ),
         "order_no": "Bitte wählen Sie zuerst den zu prüfenden Auftrag aus, damit ich fortfahren kann.",
         "context": "Bitte geben Sie die Auftrags- oder Gerätedaten an, damit ich fortfahren kann.",
         "wrong_entry": "Bitte öffnen Sie die entsprechende Seite über die Schaltfläche auf der Seite.",
@@ -422,6 +430,9 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "fr": {
+        "report_period": (
+            "Choisissez la période du rapport et les dates. Les sites et le format d’export sont facultatifs."
+        ),
         "order_no": "Veuillez d'abord sélectionner la commande à vérifier pour que je puisse continuer.",
         "context": (
             "Veuillez fournir les informations de commande ou d'appareil pour que je puisse continuer."
@@ -437,6 +448,9 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "es": {
+        "report_period": (
+            "Elija el período y las fechas del informe. También puede elegir los sitios y el formato."
+        ),
         "order_no": "Seleccione primero el pedido que desea revisar para que yo pueda continuar.",
         "context": "Facilite los datos del pedido o del dispositivo para que yo pueda continuar.",
         "wrong_entry": "Utilice el botón de la página para abrir la pantalla correspondiente.",
@@ -450,6 +464,9 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "pt": {
+        "report_period": (
+            "Escolha o período e as datas do relatório. Também pode selecionar os locais e o formato."
+        ),
         "order_no": "Selecione primeiro o pedido que deseja verificar para que eu possa continuar.",
         "context": "Forneça os dados do pedido ou do dispositivo para que eu possa continuar.",
         "wrong_entry": "Utilize o botão da página para abrir o ecrã correspondente.",
@@ -463,6 +480,7 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "vi": {
+        "report_period": "Chọn kỳ báo cáo và khoảng ngày. Bạn cũng có thể chọn trạm và định dạng xuất.",
         "order_no": "Vui lòng chọn đơn hàng cần kiểm tra trước khi tôi tiếp tục.",
         "context": "Vui lòng cung cấp thông tin đơn hàng hoặc thiết bị để tôi tiếp tục.",
         "wrong_entry": "Vui lòng dùng nút trên trang để mở màn hình tương ứng.",
@@ -476,6 +494,9 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "mn": {
+        "report_period": (
+            "Тайлангийн мөчлөг болон огнооны хүрээг сонгоно уу. Мөн станц, файлын формат сонгож болно."
+        ),
         "order_no": "Үргэлжлүүлэхийн тулд эхлээд шалгах захиалгаа сонгоно уу.",
         "context": "Үргэлжлүүлэхийн тулд захиалга эсвэл төхөөрөмжийн мэдээллийг өгнө үү.",
         "wrong_entry": "Холбогдох хуудсыг хуудасны товчоор нээнэ үү.",
@@ -489,6 +510,7 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "th": {
+        "report_period": "เลือกงวดรายงานและช่วงวันที่ คุณสามารถเลือกสถานีและรูปแบบไฟล์ได้ด้วย",
         "order_no": "กรุณาเลือกคำสั่งซื้อที่ต้องการตรวจสอบก่อน เพื่อให้ฉันดำเนินการต่อได้",
         "context": "กรุณาให้ข้อมูลคำสั่งซื้อหรืออุปกรณ์ เพื่อให้ฉันดำเนินการต่อได้",
         "wrong_entry": "กรุณาใช้ปุ่มบนหน้าเพื่อเปิดหน้าจอที่เกี่ยวข้อง",
@@ -498,6 +520,7 @@ CLARIFICATION_MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
     "km": {
+        "report_period": "សូមជ្រើសរើសរយៈពេលរបាយការណ៍ និងចន្លោះកាលបរិច្ឆេទ។ អ្នកក៏អាចជ្រើសរើសស្ថានីយ និងទម្រង់ឯកសារបានដែរ។",
         "order_no": "សូមជ្រើសរើសការបញ្ជាទិញដែលត្រូវពិនិត្យជាមុនសិន ដើម្បីឱ្យខ្ញុំបន្តបាន",
         "context": "សូមផ្តល់ព័ត៌មានការបញ្ជាទិញ ឬឧបករណ៍ ដើម្បីឱ្យខ្ញុំបន្តបាន",
         "wrong_entry": "សូមប្រើប៊ូតុងនៅលើទំព័រ ដើម្បីបើកអេក្រង់ដែលពាក់ព័ន្ធ",
@@ -540,8 +563,8 @@ DIAGNOSIS_ERROR_MESSAGES: dict[str, dict[str, str]] = {
     },
     "zh-Hant": {
         "model_quota": "模型服務額度不足，請聯絡管理員補充額度後重試。",
-        "dependency": "模型或執行依賴無法使用，請聯絡管理員檢查服務。",
-        "model_output": "模型未傳回完整有效的回答，請重試；持續失敗請聯絡管理員。",
+        "dependency": "模型或執行依賴不可用，請聯絡管理員檢查服務。",
+        "model_output": "模型未返回完整有效的回答，請重試；持續失敗請聯絡管理員。",
         "out_of_scope": "該訂單不在當前授權範圍內。",
         "failed": "本次診斷未能完成，請稍後重試。",
         "expired": "本次診斷已超時，請重新發起。",

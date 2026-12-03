@@ -74,6 +74,7 @@ _SHORTCUT_FIELDS = frozenset(
         "kind",
         "intent",
         "requires_order",
+        "requires_period",
         "sort_order",
         "jump_path",
         "image_url",
@@ -492,6 +493,7 @@ def _valid_shortcut(action: str, payload: dict) -> bool:
     if (
         payload.get("kind", "button") not in ("button", "banner")
         or type(payload.get("requires_order", False)) is not bool
+        or type(payload.get("requires_period", False)) is not bool
     ):
         return False
     sort = payload.get("sort_order", 100)

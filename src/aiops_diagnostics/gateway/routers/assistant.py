@@ -22,6 +22,7 @@ from aiops_diagnostics.consumer.presentation import (
 )
 from aiops_diagnostics.conversation.clarification import (
     CLARIFY_ORDER_REQUIRED,
+    CLARIFY_PERIOD_REQUIRED,
     CLARIFY_WRONG_ENTRY,
 )
 from aiops_diagnostics.data.sources import SourceError
@@ -40,9 +41,11 @@ from aiops_diagnostics.identity.order_identity import extract_order_identifier
 from aiops_diagnostics.identity.scope_context import ScopeContext, ScopeError
 from aiops_diagnostics.operator import attachments as attachments_module
 from aiops_diagnostics.operator import operator_cpms
+from aiops_diagnostics.operator.periodic_report_export import DEFAULT_EXPORT_FORMAT, EXPORT_FORMATS
 from aiops_diagnostics.publication import agent_content
 from aiops_diagnostics.publication.shortcut_lifecycle import (
     OPERATIONS_REVIEW_CODE,
+    PERIODIC_REPORT_CODE,
     ShortcutError,
 )
 
@@ -66,6 +69,21 @@ def _check_shortcut_guards(
     except ShortcutError:
         shortcut = None
     if shortcut is not None and shortcut.status == "published":
+        if shortcut.requires_period or payload.shortcut_code == PERIODIC_REPORT_CODE:
+            return shortcut, {
+                **api._clarification(
+                    context,
+                    caller,
+                    decision,
+                    code=CLARIFY_PERIOD_REQUIRED,
+                    question=payload.question,
+                    language=language,
+                ),
+                "shortcut_code": shortcut.code,
+                "export_formats": list(EXPORT_FORMATS),
+                "default_export_format": DEFAULT_EXPORT_FORMAT,
+                "submit_url": "/v1/site-ops/availability-reports",
+            }
         if shortcut.jump_path:
             return shortcut, api._clarification(
                 context,
@@ -395,6 +413,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
 
         shortcut, guarded = _check_shortcut_guards(context, api, caller, decision, payload, language)
         if guarded is not None:
+            response.headers["Cache-Control"] = "no-store"
             return guarded
 
         resolved_attachments: list[dict[str, Any]] = []

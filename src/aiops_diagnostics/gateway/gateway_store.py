@@ -302,6 +302,46 @@ class GatewayStore:
             ).fetchone()
         return _standard_diagnosis_from_row(row)
 
+    def get_periodic_export_meta(self, report_id: str) -> dict[str, Any]:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT question FROM async_jobs WHERE diagnosis_id=? AND kind='periodic_availability'",
+                (report_id,),
+            ).fetchone()
+        return json.loads(row[0]) if row and row[0] else {}
+
+    def update_periodic_export_meta(
+        self,
+        report_id: str,
+        *,
+        status: str,
+        format: str,
+        download_center_record_id: str | None = None,
+        file_name: str | None = None,
+        expected_record_id: str | None = None,
+    ) -> dict[str, Any]:
+        meta = {
+            "status": status,
+            "format": format,
+            "notify_file_center": status == "ready",
+            "download_center_record_id": download_center_record_id,
+            "file_name": file_name,
+        }
+        with self._connection(write=True) as connection:
+            if expected_record_id is not None:
+                row = connection.execute(
+                    "SELECT question FROM async_jobs WHERE diagnosis_id=? AND kind='periodic_availability'",
+                    (report_id,),
+                ).fetchone()
+                current = json.loads(row[0]) if row and row[0] else {}
+                if current.get("download_center_record_id") != expected_record_id:
+                    return current
+            connection.execute(
+                "UPDATE async_jobs SET question=? WHERE diagnosis_id=? AND kind='periodic_availability'",
+                (json.dumps(meta, ensure_ascii=False), report_id),
+            )
+        return meta
+
     def record_publish_audit(
         self,
         *,
@@ -1095,6 +1135,24 @@ class GatewayStore:
                 error_code=DIAGNOSIS_RESTART_ERROR_CODE,
                 error_message=DIAGNOSIS_RESTART_ERROR_MESSAGE,
             )
+        with self._connection(write=True) as connection:
+            generating_rows = connection.execute(
+                "SELECT diagnosis_id, question FROM async_jobs "
+                "WHERE kind='periodic_availability' AND question != ''"
+            ).fetchall()
+            for row in generating_rows:
+                try:
+                    meta = json.loads(row["question"])
+                except ValueError:
+                    continue
+                if isinstance(meta, dict) and meta.get("status") == "generating":
+                    meta["status"] = "failed"
+                    meta["notify_file_center"] = False
+                    connection.execute(
+                        "UPDATE async_jobs SET question=? "
+                        "WHERE diagnosis_id=? AND kind='periodic_availability'",
+                        (json.dumps(meta, ensure_ascii=False), str(row["diagnosis_id"])),
+                    )
         self.recover_assistant_questions()
         # The conversations those jobs belonged to are still holding their
         # generation slots, and nothing will complete those turns: the worker

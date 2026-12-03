@@ -19,6 +19,10 @@ from aiops_diagnostics.operator.periodic_availability_attribution import (
 from aiops_diagnostics.operator.periodic_availability_report import assemble_periodic_report
 
 
+class InvalidPeriodicWindowError(ValueError):
+    pass
+
+
 def compute_report(
     runtime: Any,
     caller: ScopeContext,
@@ -32,14 +36,14 @@ def compute_report(
     scope = resolve_query_scope(caller)
     sites = intersect_sites(site_ids, scope.site_ids) if scope.user_id is None else ()
     current = now_utc()
+    if window_start >= current:
+        raise InvalidPeriodicWindowError("报告时间窗尚未开始")
     window = dict(period_type=period_type, window_start=window_start, window_end=window_end, as_of=current)
     if sites == ():
         report = build_report(assets=[], orders=[], faults=[], offline=[], **window)
         report["reason_code"] = "SCOPE_EMPTY"
         outcome = AttributionOutcome("skipped_no_anomalies")
     else:
-        if window_start.astimezone(current.tzinfo) >= current:
-            raise ValueError("报告时间窗尚未开始")
         with scoped_mysql_source(runtime.diagnostic_settings, scope) as mysql:
             rows = read_baseline(mysql, sites, window_start, window_end)
             report = build_report(**rows, **window)

@@ -35,6 +35,11 @@ from aiops_diagnostics.gateway.gateway_store import (
 )
 from aiops_diagnostics.identity.scope_context import ScopeContext
 from aiops_diagnostics.operator import operator_cpms
+from aiops_diagnostics.operator.periodic_report_export import (
+    DEFAULT_EXPORT_FORMAT,
+    EXPORT_FORMATS,
+    build_periodic_summary_card,
+)
 from aiops_diagnostics.publication import agent_content
 
 _LOGGER = logging.getLogger("aiops.gateway")
@@ -54,6 +59,7 @@ _HISTORY_LIMIT_MESSAGES = {
 
 #: 只有本切片的端点拒绝中间层缓存：它们是**按人**的授权结果，不是公共资源。
 NO_STORE_PATH_PREFIXES = (
+    "/v1/site-ops/availability-reports",
     "/v1/conversations",
     "/v1/assistant/questions",
     "/v1/dify/ops/",
@@ -388,3 +394,31 @@ def _analysis_job_response(job: dict[str, Any], language: str) -> dict[str, Any]
         "updated_at": job.get("updated_at"),
         "completed_at": job.get("completed_at"),
     }
+
+
+def periodic_file_url(report_id: str, fmt: str) -> str:
+    return f"/v1/site-ops/availability-reports/{report_id}/file?format={fmt}"
+
+
+def _periodic_report_response(job: dict[str, Any], language: str) -> dict[str, Any]:
+    body = _analysis_job_response(job, language)
+    body["report_id"] = body.pop("analysis_id")
+    body["period_type"] = body.pop("card")
+    export = {
+        "available_formats": list(EXPORT_FORMATS),
+        "default_format": DEFAULT_EXPORT_FORMAT,
+        **(job.get("export") or {}),
+    }
+    if body["status"] in {DIAGNOSIS.failed, DIAGNOSIS.expired} and export.get("status") == "generating":
+        export["status"] = "failed"
+        export["notify_file_center"] = False
+    if body["status"] == "completed":
+        export["file_download_urls"] = {
+            fmt: periodic_file_url(body["report_id"], fmt) for fmt in EXPORT_FORMATS
+        }
+        if body["result"] is not None:
+            body["summary_card"] = build_periodic_summary_card(
+                **{k: body[k] for k in ("report_id", "period_type", "window_start", "window_end", "result")}
+            )
+    body["export"] = export
+    return body

@@ -184,6 +184,7 @@ class PeriodicAvailabilityReportRequest(BaseModel):
     """运营枪口在指定周期的可用性；两端时间都必须包含时区。"""
 
     model_config = ConfigDict(extra="forbid")
+    export_format: Literal["docx", "xlsx"] | None = None
     period_type: Literal["daily", "weekly", "monthly"]
     window_start: AwareDatetime
     window_end: AwareDatetime
@@ -205,6 +206,11 @@ class PeriodicAvailabilityReportRequest(BaseModel):
         if not timedelta(0) < self.window_end - self.window_start <= timedelta(days=93):
             raise ValueError("report window must be positive and at most 93 days")
         return self
+
+
+class PeriodicReportExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    format: Literal["docx", "xlsx"] = "docx"
 
 
 MANAGED_APP_ID_PATTERN = r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$"
@@ -426,6 +432,7 @@ class ShortcutFieldsRequest(BaseModel):
 
     intent: str = Field(min_length=1, max_length=32)
     requires_order: bool = False
+    requires_period: bool = Field(default=False, strict=True)
     sort_order: int = Field(default=100, ge=0, le=9999)
     labels: dict[str, str] = Field(min_length=1, max_length=6)
     descriptions: dict[str, str] = Field(default_factory=dict, max_length=6)

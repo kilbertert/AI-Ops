@@ -108,8 +108,8 @@ def test_the_two_entries_share_one_definition_of_the_execution_fields() -> None:
     assert operator["smart_diagnosis"]["labels"]["zh"] == "订单检测"
 
 
-def test_operator_entry_holds_the_two_actions_and_nothing_else() -> None:
-    """operator 内容域的动作复用既有 code，且只此两个（#427 的订单检测 + #721 的运维巡检）。
+def test_operator_entry_holds_only_the_three_operator_actions() -> None:
+    """operator 入口只提供订单检测、周期报告和运维巡检。
 
     「订单检测」是 `smart_diagnosis`：`requires_order` 为真（靠订单守卫弹澄清），
     **不能**绑智能体版本——生命周期校验只允许宣传类意图绑定，绑了连草稿都存不进去。
@@ -122,7 +122,7 @@ def test_operator_entry_holds_the_two_actions_and_nothing_else() -> None:
     """
     specs = dict(_BUNDLED_SHORTCUTS)["operator"]
 
-    assert set(specs) == {"smart_diagnosis", "operations_review"}
+    assert set(specs) == {"smart_diagnosis", "periodic_availability_report", "operations_review"}
     order = specs["smart_diagnosis"]
     assert order["intent"] == "order_issue"
     assert order["requires_order"] is True
@@ -130,12 +130,12 @@ def test_operator_entry_holds_the_two_actions_and_nothing_else() -> None:
     assert order.get("jump_path") is None
 
 
-def test_operator_entry_lists_the_two_actions_after_the_publish(
+def test_operator_entry_lists_the_three_actions_after_publish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """发布后，`operator` 入口列出「订单检测」「运维巡检」。
+    """发布后，`operator` 入口列出「订单检测」「运维周期可用报告」「运维巡检」。
 
-    排序按 `sort_order`：订单检测 20 → 运维巡检 30。第二条是 #721 加的，
+    排序按 `sort_order`：订单检测 20 → 周期报告 25 → 运维巡检 30。最后一条是 #721 加的，
     它排最后是刻意的 —— 巡检是**周期性**动作，不像前一条围绕当前这一单/这一次对话。
     「客户案例」2026-11-14 退役后不再出现。
     """
@@ -148,6 +148,7 @@ def test_operator_entry_lists_the_two_actions_after_the_publish(
     assert body["type"] == "shortcut_list"
     assert [item["code"] for item in body["shortcuts"]] == [
         "smart_diagnosis",
+        "periodic_availability_report",
         "operations_review",
     ]
     assert all(item["target_agent_version"] is None for item in body["shortcuts"])
@@ -157,6 +158,7 @@ def test_operator_entry_lists_the_two_actions_after_the_publish(
     # 按钮文案是产品内容：管家端叫「订单检测」，与消费者侧「智能检测」不同名。
     assert {item["code"]: item["label"] for item in body["shortcuts"]} == {
         "smart_diagnosis": "订单检测",
+        "periodic_availability_report": "运维周期可用报告",
         "operations_review": "运维巡检",
     }
     # 每个受支持语言都拿到自己的文案，而不是悄悄回落到 zh（41 live, 2026-09-18
@@ -164,6 +166,7 @@ def test_operator_entry_lists_the_two_actions_after_the_publish(
     english = client.get("/v1/shortcuts", headers={**_OPERATOR_HEADERS, "Accept-Language": "en"}).json()
     assert {item["code"]: item["label"] for item in english["shortcuts"]} == {
         "smart_diagnosis": "Order Diagnosis",
+        "periodic_availability_report": "Periodic Availability Report",
         "operations_review": "Operations Review",
     }
 

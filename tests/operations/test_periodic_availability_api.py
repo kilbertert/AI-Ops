@@ -22,14 +22,14 @@ BODY = {"period_type": "weekly", **WINDOW}
 
 class _Resolver(BaseResolver):
     def resolve(self, token, **kwargs):
-        context = super().resolve("token" if token == "other" else token, **kwargs)
+        context = super().resolve("token" if token in ("other", "revoked") else token, **kwargs)
         subject = replace(context.subject, b_user_id="B-2") if token == "other" else context.subject
         return replace(
             context,
             caller=subject,
             subject=subject,
             scope_fingerprint="",
-            data_scope=DataScope(type="organ", site_ids=("S-1",)),
+            data_scope=DataScope(type="organ", site_ids=() if token == "revoked" else ("S-1",)),
         )
 
 
@@ -163,3 +163,162 @@ def test_consumer_denied_and_only_operator_bearer_documented(client):
 )
 def test_invalid_request_is_rejected(client, invalid):
     assert client.post(PATH, json={**BODY, **invalid}, headers=_headers()).status_code == 422
+
+
+def test_future_window_rejected_before_start(client, monkeypatch):
+    from datetime import UTC, datetime
+
+    start = datetime.now(UTC) + timedelta(days=1)
+    runtime = client.app.state.gateway.runtime
+    monkeypatch.setattr(
+        runtime, "start_periodic_availability_report", lambda *a, **k: pytest.fail("不应建单")
+    )
+    r = client.post(
+        PATH,
+        headers=_headers(),
+        json={
+            **BODY,
+            "window_start": start.isoformat(),
+            "window_end": (start + timedelta(days=1)).isoformat(),
+        },
+    )
+    assert r.status_code == 422 and r.json()["error"]["code"] == "INVALID_TIME_WINDOW"
+
+
+@pytest.mark.parametrize("failure", ["", "compute", "reserve", "upload", "direct_only"])
+def test_export_delivery_lifecycle(client, monkeypatch, failure):
+    from io import BytesIO
+    from unittest.mock import Mock
+    from zipfile import ZipFile
+
+    gateway = client.app.state.gateway
+    center = Mock(download_export_type=10086)
+    monkeypatch.setattr(gateway, "download_center", center)
+    center.is_configured.return_value = failure != "direct_only"
+    center.save_import_record.return_value = "f-1"
+    center.upload_file.return_value = "https://private.example/secret"
+    center.upload_and_register_export.return_value = (center.upload_file.return_value, "f-2")
+    if failure == "reserve":
+        center.save_import_record.side_effect = OSError()
+    if failure == "upload":
+        center.upload_file.side_effect = OSError()
+
+    def compute(*a, **kw):
+        if failure == "compute":
+            raise RuntimeError("source unavailable")
+        return {"ai_diagnosis_status": "completed", "sites": []}
+
+    monkeypatch.setattr(runner, "compute_report", compute)
+    created = client.post(PATH, headers=_headers(), json={**BODY, "export_format": "xlsx"})
+    assert created.status_code == 202, created.text
+    rid = created.json()["report_id"]
+    resource = f"{PATH}/{rid}"
+    report = _poll(client, rid)
+    until = time.monotonic() + 3
+    while report["export"]["status"] == "generating" and time.monotonic() < until:
+        time.sleep(0.01)
+        report = client.get(resource, headers=_headers()).json()
+    assert report["status"] == ("failed" if failure == "compute" else "completed")
+    assert report["export"]["status"] == ({"": "ready", "direct_only": "direct_only"}.get(failure, "failed"))
+    if failure != "direct_only":
+        args = center.save_import_record.call_args.kwargs
+        assert (args["state"], args["direction"], args["export_type"]) == (0, -1, 10086)
+    if failure in ("upload", "compute"):
+        wait_until = time.monotonic() + 3
+        while not center.update_import_record.called and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        assert center.update_import_record.call_args.kwargs["state"] == 3
+    if not failure:
+        assert (
+            center.update_import_record.call_args.kwargs["result_detail"] == center.upload_file.return_value
+        )
+        assert report["export"]["notify_file_center"] is True
+    assert "storage_url" not in repr(report) and center.upload_file.return_value not in repr(report)
+    for suffix, method in (("file", "get"), ("export", "post")):
+        call = getattr(client, method)
+        kwargs = {"json": {}} if method == "post" else {}
+        for token in ("other", "revoked"):
+            r = call(
+                resource + "/" + suffix, headers={**_headers(), "Authorization": f"Bearer {token}"}, **kwargs
+            )
+            assert r.status_code == 404
+        if failure == "compute":
+            assert call(resource + "/" + suffix, headers=_headers(), **kwargs).status_code == 409
+    if failure == "compute":
+        return
+    assert len(report["summary_card"]["metrics"]) == 4
+    for fmt, url in report["export"]["file_download_urls"].items():
+        r = client.get(url, headers=_headers())
+        assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
+        assert "filename*=UTF-8''" in r.headers["Content-Disposition"]
+        with ZipFile(BytesIO(r.content)) as z:
+            assert {"docx": "word/document.xml", "xlsx": "xl/workbook.xml"}[fmt] in z.namelist()
+    r = client.post(resource + "/export", headers=_headers(), json={"format": "docx"})
+    assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
+    assert r.json()["download_center_record_id"] == "f-2" and r.json()["direction"] == -1
+    assert "https://" not in r.text and "storage_url" not in r.text
+    assert gateway.store.get_periodic_export_meta(rid)["download_center_record_id"] == "f-2"
+
+
+def test_periodic_export_recovery_cas_and_terminal_downgrade(client) -> None:
+    store = client.app.state.gateway.store
+    scope_fp = _Resolver().resolve("token", required_scope="operator").scope_fingerprint
+    job = store.create_analysis_job(
+        scope_fp,
+        kind="periodic_availability",
+        card="weekly",
+        rule_version="periodic-availability-v1",
+        tenant_id="T-1",
+        site_ids=None,
+        window_start=BODY["window_start"],
+        window_end=BODY["window_end"],
+    )
+    rid = job["diagnosis_id"]
+    store.update_periodic_export_meta(
+        rid, status="generating", format="docx", download_center_record_id="rec-bg"
+    )
+    # Manual export supersedes rec-bg with rec-manual; stale background CAS must not clobber it.
+    store.update_periodic_export_meta(
+        rid, status="ready", format="xlsx", download_center_record_id="rec-manual", file_name="manual.xlsx"
+    )
+    after_stale = store.update_periodic_export_meta(
+        rid,
+        status="failed",
+        format="docx",
+        download_center_record_id="rec-bg",
+        expected_record_id="rec-bg",
+    )
+    assert after_stale["download_center_record_id"] == "rec-manual"
+    assert after_stale["status"] == "ready"
+
+    # Restart recovery converges stuck 'generating' export meta even on an already-completed job.
+    store.update_standard_diagnosis(rid, status="completed", result={"sites": []})
+    store.update_periodic_export_meta(
+        rid, status="generating", format="docx", download_center_record_id="rec-stuck"
+    )
+    store.recover_interrupted_jobs()
+    recovered = store.get_periodic_export_meta(rid)
+    assert recovered["status"] == "failed"
+    assert recovered["notify_file_center"] is False
+
+    # Terminal failed/expired job view fail-closes any leftover generating export state.
+    job2 = store.create_analysis_job(
+        scope_fp,
+        kind="periodic_availability",
+        card="weekly",
+        rule_version="periodic-availability-v1",
+        tenant_id="T-1",
+        site_ids=None,
+        window_start=BODY["window_start"],
+        window_end=BODY["window_end"],
+    )
+    rid2 = job2["diagnosis_id"]
+    store.update_periodic_export_meta(
+        rid2, status="generating", format="docx", download_center_record_id="rec-exp"
+    )
+    store.update_standard_diagnosis(rid2, status="expired", error_code="DIAGNOSIS_EXPIRED")
+    polled = client.get(f"{PATH}/{rid2}", headers=_headers())
+    assert polled.status_code == 200
+    assert polled.json()["status"] == "expired"
+    assert polled.json()["export"]["status"] == "failed"
+    assert polled.json()["export"]["notify_file_center"] is False

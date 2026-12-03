@@ -469,6 +469,8 @@ def test_id_prefix_shape_guard_rejects_malformed_and_suffixed(ingress) -> None:
         "/v1/health-report-jobs/nothrj_0123456789abcdef0123456789abcdef",
         "/v1/standard/analyses/",
         "/v1/standard/analyses/an_0123",
+        "/v1/site-ops/availability-reports/par_0123/file",
+        "/v1/site-ops/availability-reports/par_0123456789abcdef0123456789abcdef/file/extra",
         "/v1/standard/analyses/notan_0123456789abcdef0123456789abcdef",
         "/v1/standard/analyses/an_0123456789abcdef0123456789abcdef/",
     ]:

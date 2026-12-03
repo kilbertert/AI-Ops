@@ -649,6 +649,7 @@ def test_store_seed_bundled_is_idempotent(tmp_path: Path) -> None:
         ("consumer", "report_fault"),
         ("consumer", "smart_diagnosis"),
         ("operator", "operations_review"),
+        ("operator", "periodic_availability_report"),
         ("operator", "smart_diagnosis"),
     }
     # The kind is explicit on the row, not inferred from which fields are set.
@@ -656,6 +657,15 @@ def test_store_seed_bundled_is_idempotent(tmp_path: Path) -> None:
     assert kinds[("consumer", "battery_report")] == "banner"
     assert kinds[("consumer", "report_fault")] == "button"
     assert all(kind == "button" for key, kind in kinds.items() if key != ("consumer", "battery_report"))
+    report = next(row for row in first if row.code == "periodic_availability_report")
+    assert (
+        set(report.labels)
+        == set(report.descriptions)
+        == {"zh", "zh-Hant", "vi", "mn", "th", "km", "en", "de", "fr", "es", "pt"}
+    )
+    assert report.sort_order == 25 and report.intent == "knowledge"
+    assert report.requires_period and not report.requires_order and not report.question_templates
+    assert report.public("en")["requires_period"] is True
     # Second run creates nothing.
     assert store.seed_bundled(_Ctx(), manager) == []  # type: ignore[arg-type]
 
@@ -1114,6 +1124,9 @@ def test_bundled_seed_copy_covers_every_supported_language() -> None:
         for code, spec in specs.items():
             assert spec["labels"]["zh"].strip(), f"{entry}/{code}: seed has no zh label"
             for field in ("labels", "descriptions", "question_templates"):
+                if spec.get("requires_period") and field == "question_templates":
+                    assert spec.get(field) in (None, {})
+                    continue
                 if field not in spec:
                     continue
                 copy = spec.get(field) or {}
@@ -1678,3 +1691,40 @@ def test_starters_prefer_active_chat_route_bindings_without_dify_app_registry(tm
     zh_retracted = client.get("/v1/assistant/starters", headers=headers).json()
     assert zh_retracted["opening"] == AGENT_STARTERS.opening["zh"]
     assert zh_retracted["opening_source"] == "artifact"
+
+
+def test_period_selector_validation_and_update(tmp_path: Path) -> None:
+    import pytest
+
+    from aiops_diagnostics.publication.shortcut_lifecycle import ShortcutManager, ShortcutValidationError
+
+    manager = ShortcutManager(ShortcutStore(tmp_path / "gateway.db"))
+    ctx = _Caller().resolve("service", required_scope="aiops:shortcuts:manage")
+    payload = {
+        "code": "custom_report",
+        "business_entry": "operator",
+        "intent": "knowledge",
+        "labels": {"zh": "报告"},
+        "requires_period": True,
+    }
+    for invalid in (
+        {"requires_period": 1},
+        {"requires_period": "true"},
+        {"business_entry": "consumer"},
+        {"kind": "banner", "jump_path": "/page"},
+        {"jump_path": "/page"},
+        {"requires_order": True},
+        {"intent": "case_exploration", "target_agent_version": "agt_12345678#v1"},
+        {"question_templates": {"en": "report"}},
+    ):
+        with pytest.raises(ShortcutValidationError):
+            manager.create(ctx, payload | invalid)
+    report = manager.create(ctx, payload)
+    assert report.to_dict()["requires_period"] is True
+    update = {"intent": "knowledge", "labels": {"zh": "周报"}, "expected_revision": report.revision}
+    with pytest.raises(ShortcutValidationError):
+        manager.update(ctx, report.shortcut_id, update | {"requires_order": True})
+    edited = manager.update(ctx, report.shortcut_id, update)
+    assert edited.requires_period
+    snapshot = manager.publish(ctx, edited.shortcut_id, expected_revision=edited.revision)
+    assert snapshot.snapshot["requires_period"] is True

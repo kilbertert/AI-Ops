@@ -96,6 +96,7 @@ SHORTCUT_INTENTS = frozenset(
 #: what the client hard-wires behaviour to, which is why it is also listed in
 #: ``STABLE_CODES``.
 OPERATIONS_REVIEW_CODE = "operations_review"
+PERIODIC_REPORT_CODE = "periodic_availability_report"
 SHORTCUT_STATUSES = frozenset({"draft", "published", "disabled"})
 PLATFORM_SCOPE = "platform"
 TENANT_SCOPE = "tenant"
@@ -107,7 +108,9 @@ PLATFORM_TENANT_ID = SHORTCUT_PLATFORM_SCOPE
 SHORTCUT_SCOPES = frozenset({PLATFORM_SCOPE, TENANT_SCOPE})
 PLATFORM_ROLES = frozenset({"ROLE_PLATFORM_ADMIN"})
 # Stable codes the frontend may hard-wire behavior to (order picker etc.).
-STABLE_CODES = frozenset({"case_exploration", "smart_diagnosis", "report_fault", OPERATIONS_REVIEW_CODE})
+STABLE_CODES = frozenset(
+    {"case_exploration", "smart_diagnosis", "report_fault", OPERATIONS_REVIEW_CODE, PERIODIC_REPORT_CODE}
+)
 
 # Product default for the fault-reporting jump action. The path is an
 # in-app route, so it is not localized: one path per action, not per language.
@@ -344,6 +347,38 @@ _BUNDLED_SHORTCUTS: tuple[tuple[str, dict[str, dict[str, Any]]], ...] = (
     (
         "operator",
         {
+            PERIODIC_REPORT_CODE: {
+                "intent": "knowledge",
+                "sort_order": 25,
+                "requires_order": False,
+                "requires_period": True,
+                "labels": {
+                    "zh": "运维周期可用报告",
+                    "zh-Hant": "運維週期可用報告",
+                    "vi": "Báo cáo mức độ sẵn sàng định kỳ",
+                    "mn": "Бэлэн байдлын тогтмол тайлан",
+                    "th": "รายงานความพร้อมใช้งานตามรอบ",
+                    "km": "របាយការណ៍ភាពអាចប្រើប្រាស់បានតាមកាលកំណត់",
+                    "en": "Periodic Availability Report",
+                    "de": "Periodischer Verfügbarkeitsbericht",
+                    "fr": "Rapport périodique de disponibilité",
+                    "es": "Informe periódico de disponibilidad",
+                    "pt": "Relatório periódico de disponibilidade",
+                },
+                "descriptions": {
+                    "zh": "选择日期范围，生成场站可用性周报或月报",
+                    "zh-Hant": "選擇日期範圍，生成場站可用性週報或月報",
+                    "vi": "Chọn khoảng ngày để tạo báo cáo tuần hoặc tháng về mức độ sẵn sàng của trạm",
+                    "mn": "Хугацаа сонгож станцын бэлэн байдлын долоо хоног, сарын тайлан гаргана",
+                    "th": "เลือกช่วงวันที่เพื่อสร้างรายงานความพร้อมใช้งานของสถานีรายสัปดาห์หรือรายเดือน",
+                    "km": "ជ្រើសរើសចន្លោះថ្ងៃដើម្បីបង្កើតរបាយការណ៍ភាពអាចប្រើប្រាស់បានរបស់ស្ថានីយប្រចាំសប្ដាហ៍ ឬខែ",
+                    "en": "Choose a date range for a weekly or monthly station availability report",
+                    "de": "Zeitraum für einen Wochen- oder Monatsbericht zur Stationsverfügbarkeit wählen",
+                    "fr": "Sélectionnez les dates du rapport hebdomadaire ou mensuel des stations",
+                    "es": "Elija las fechas del informe semanal o mensual de disponibilidad",
+                    "pt": "Escolha as datas para o relatório semanal ou mensal de disponibilidade",
+                },
+            },
             # `case_exploration`（「客户案例」）removed here AND from the consumer
             # entry on 2026-11-14 — the product retired the command entirely.
             # History: added with #427, removed 2026-10-16 (#803/ADR-0031),
@@ -386,7 +421,7 @@ _BUNDLED_SHORTCUTS: tuple[tuple[str, dict[str, dict[str, Any]]], ...] = (
                 },
                 "descriptions": {
                     "zh": "查看本运营商站点最近的整体运行情况",
-                    "zh-Hant": "檢視本運營商站點最近的整體運行情況",
+                    "zh-Hant": "檢視本運營商站點最近的整體執行情況",
                     "vi": "Xem tình hình vận hành tổng thể gần đây của các trạm thuộc đơn vị bạn",
                     "mn": "Өөрийн станцуудын сүүлийн ерөнхий ажиллагааг харах",
                     "th": "ดูภาพรวมการดำเนินงานล่าสุดของสถานีในสังกัดคุณ",
@@ -481,6 +516,7 @@ class Shortcut:
     created_at: str
     updated_at: str
     scope: str = TENANT_SCOPE
+    requires_period: bool = False
 
     def served_language(self, language: str) -> str:
         """The language this row's copy can actually be served in.
@@ -538,6 +574,7 @@ class Shortcut:
             "language": self.served_language(language),
             "intent": self.intent,
             "requires_order": self.requires_order,
+            "requires_period": self.requires_period,
             "sort_order": self.sort_order,
             "label": self._localized_field(self.labels, language),
             "description": self._localized_field(self.descriptions, language),
@@ -608,6 +645,7 @@ class Shortcut:
             "business_entry": self.business_entry,
             "intent": self.intent,
             "requires_order": self.requires_order,
+            "requires_period": self.requires_period,
             "sort_order": self.sort_order,
             "status": self.status,
             "revision": self.revision,

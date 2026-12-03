@@ -681,6 +681,7 @@ def test_a_company_token_reaches_the_operator_actions_and_order_diagnosis(
     assert listed.status_code == 200
     assert [item["code"] for item in listed.json()["shortcuts"]] == [
         "smart_diagnosis",
+        "periodic_availability_report",
         "operations_review",
     ]
     assert inside.status_code == 200

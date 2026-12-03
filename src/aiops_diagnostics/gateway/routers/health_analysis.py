@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, status
+from fastapi import Depends, FastAPI, Response, status
 
-from aiops_diagnostics.common.scalar_rules import format_stored_time
+from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
 from aiops_diagnostics.conversation.faq import PLATFORM_OPERATOR
 from aiops_diagnostics.gateway.dependencies import GatewayDeps, request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
+from aiops_diagnostics.gateway.response_views import periodic_file_url
 from aiops_diagnostics.gateway.schemas import (
     HealthReportJobRequest,
     OperationsAnalysisRequest,
     PeriodicAvailabilityReportRequest,
+    PeriodicReportExportRequest,
 )
 from aiops_diagnostics.identity.scope_context import ScopeContext
+from aiops_diagnostics.operator.download_center import DownloadCenterError
+from aiops_diagnostics.operator.periodic_availability_runner import InvalidPeriodicWindowError
+from aiops_diagnostics.operator.periodic_report_export import render_periodic_availability_report
 
 
 def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
@@ -133,6 +139,8 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
         language: str = Depends(request_language),  # noqa: B008
     ) -> dict[str, Any]:
+        if payload.window_start >= now_utc():
+            raise StandardAPIError(422, "INVALID_TIME_WINDOW", "报告时间窗尚未开始")
         try:
             job = context.runtime.start_periodic_availability_report(
                 caller,
@@ -141,7 +149,14 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 window_start=payload.window_start,
                 window_end=payload.window_end,
                 language=language,
+                **(
+                    {"export_format": payload.export_format, "download_center": context.download_center}
+                    if payload.export_format
+                    else {}
+                ),
             )
+        except InvalidPeriodicWindowError as exc:
+            raise StandardAPIError(422, "INVALID_TIME_WINDOW", "报告时间窗尚未开始") from exc
         except (ValueError, RuntimeError) as exc:
             raise api._runtime_unavailable("PERIODIC_REPORT_UNAVAILABLE", "report unavailable", exc) from exc
         return api._periodic_report_response(job, language)
@@ -152,10 +167,78 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
         language: str = Depends(request_language),  # noqa: B008
     ) -> dict[str, Any]:
+        return api._periodic_report_response(scoped_report(caller, report_id), language)
+
+    def scoped_report(caller, report_id):
         try:
             job = context.runtime.get_periodic_availability_report(caller, report_id)
         except (ValueError, RuntimeError) as exc:
             raise api._runtime_unavailable("PERIODIC_REPORT_UNAVAILABLE", "report unavailable", exc) from exc
         if job is None:
             raise StandardAPIError(status.HTTP_404_NOT_FOUND, "PERIODIC_REPORT_NOT_FOUND", "report not found")
-        return api._periodic_report_response(job, language)
+        return job
+
+    def report_file(caller, report_id, fmt):
+        job = scoped_report(caller, report_id)
+        if job["status"] != "completed" or job.get("result") is None:
+            raise StandardAPIError(409, "REPORT_NOT_READY", "周期报告尚未完成")
+        return render_periodic_availability_report(
+            report_id=report_id,
+            period_type=job["card"],
+            window_start=job["window_start"],
+            window_end=job["window_end"],
+            result=job["result"],
+            fmt=fmt,
+        )
+
+    @app.post("/v1/site-ops/availability-reports/{report_id}/export")
+    def export_report(
+        report_id: str,
+        payload: PeriodicReportExportRequest,
+        response: Response,
+        caller: ScopeContext = Depends(operator_caller),  # noqa: B008
+    ) -> dict[str, Any]:
+        name, mime, data = report_file(caller, report_id, payload.format)
+        user_id = str(caller.subject.b_user_id or "")
+        try:
+            _, record_id = context.download_center.upload_and_register_export(
+                tenant_id=caller.effective_tenant_id,
+                user_id=user_id,
+                username=user_id or "operator",
+                file_name=name,
+                file_bytes=data,
+                content_type=mime,
+            )
+        except DownloadCenterError as exc:
+            raise StandardAPIError(exc.http_status, exc.code, exc.message, retryable=exc.retryable) from exc
+        meta = context.store.update_periodic_export_meta(
+            report_id,
+            status="ready",
+            format=payload.format,
+            download_center_record_id=record_id,
+            file_name=name,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "report_id": report_id,
+            "direction": -1,
+            **meta,
+            "file_download_url": periodic_file_url(report_id, payload.format),
+        }
+
+    @app.get("/v1/site-ops/availability-reports/{report_id}/file")
+    def download_report(
+        report_id: str,
+        format: Literal["docx", "xlsx"] = "docx",
+        caller: ScopeContext = Depends(operator_caller),  # noqa: B008
+    ) -> Response:
+        name, mime, data = report_file(caller, report_id, format)
+        disposition = f"attachment; filename=report.{format}; filename*=UTF-8''{quote(name, safe='')}"
+        return Response(
+            content=data,
+            media_type=mime,
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": disposition,
+            },
+        )

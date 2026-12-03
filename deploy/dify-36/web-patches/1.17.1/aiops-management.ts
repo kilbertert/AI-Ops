@@ -265,6 +265,7 @@ type ShortcutFields = {
   kind: 'button' | 'banner'
   intent: string
   requires_order: boolean
+  requires_period?: boolean
   jump_path: string | null
   image_url: string | null
   sort_order: number

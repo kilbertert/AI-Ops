@@ -57,6 +57,7 @@ from aiops_diagnostics.knowledge.knowledge_retrieval import (
 )
 from aiops_diagnostics.knowledge.tenant_scope import namespace_for
 from aiops_diagnostics.operator import ops_analysis_runner, periodic_availability_runner
+from aiops_diagnostics.operator.download_center import DownloadCenterClient
 from aiops_diagnostics.operator.ops_analysis import (
     OPERATIONS_CARD_FAILURE_RATE,
     OPERATIONS_CARDS,
@@ -65,6 +66,7 @@ from aiops_diagnostics.operator.ops_analysis import (
     RULE_VERSION as OPS_ANALYSIS_RULE_VERSION,
 )
 from aiops_diagnostics.operator.periodic_availability import RULE_VERSION as PERIODIC_RULE_VERSION
+from aiops_diagnostics.operator.periodic_report_export import render_periodic_availability_report
 from aiops_diagnostics.publication.agent_lifecycle import VIEW_ROLES, AgentStore
 
 _LOGGER = logging.getLogger("aiops.gateway_runtime")
@@ -273,6 +275,8 @@ class GatewayRuntime:
         window_start: datetime,
         window_end: datetime,
         language: str = DEFAULT_LANGUAGE,
+        export_format: str | None = None,
+        download_center: DownloadCenterClient | None = None,
     ) -> dict[str, Any]:
         job = self.store.create_analysis_job(
             context.scope_fingerprint,
@@ -286,6 +290,28 @@ class GatewayRuntime:
             language=language,
         )
         report_id = job["diagnosis_id"]
+        record_id = None
+        if export_format:
+            export_status = "direct_only"
+            if download_center and download_center.is_configured():
+                user_id = str(context.subject.b_user_id or "")
+                try:
+                    record_id = download_center.save_import_record(
+                        tenant_id=context.effective_tenant_id,
+                        user_id=user_id,
+                        username=user_id or "operator",
+                        file_name=f"运维周期报告.{export_format}",
+                        export_type=download_center.download_export_type,
+                        direction=-1,
+                        state=0,
+                        result="正在生成运维周期报告",
+                    )
+                    export_status = "generating"
+                except Exception:
+                    export_status = "failed"
+            job["export"] = self.store.update_periodic_export_meta(
+                report_id, status=export_status, format=export_format, download_center_record_id=record_id
+            )
         try:
             future = self._executor.submit(
                 self._execute_periodic_report,
@@ -296,6 +322,9 @@ class GatewayRuntime:
                 window_start,
                 window_end,
                 language,
+                download_center,
+                export_format,
+                record_id,
             )
         except RuntimeError:
             self._end_analysis_job(
@@ -305,6 +334,7 @@ class GatewayRuntime:
                 error_code="PERIODIC_REPORT_FAILED",
                 started_ms=time.monotonic(),
             )
+            self._fail_periodic_export(context, report_id, download_center, export_format, record_id)
             raise
         self._futures[report_id] = future
         future.add_done_callback(lambda _: self._futures.pop(report_id, None))
@@ -319,10 +349,14 @@ class GatewayRuntime:
         window_start: datetime,
         window_end: datetime,
         language: str = DEFAULT_LANGUAGE,
+        download_center: DownloadCenterClient | None = None,
+        export_format: str | None = None,
+        record_id: str | None = None,
     ) -> None:
         started = time.monotonic()
         try:
             if not self.store.update_standard_diagnosis(report_id, status="running"):
+                self._fail_periodic_export(context, report_id, download_center, export_format, record_id)
                 return
             result = periodic_availability_runner.compute_report(
                 self,
@@ -342,15 +376,87 @@ class GatewayRuntime:
                 error_message=type(exc).__name__,
                 started_ms=started,
             )
+            self._fail_periodic_export(context, report_id, download_center, export_format, record_id)
             return
         self._end_analysis_job(report_id, context.effective_tenant_id, result=result, started_ms=started)
+
+        if not (download_center and export_format and record_id):
+            return
+        try:
+            job = self.get_periodic_availability_report(context, report_id)
+            if not job or job["status"] != "completed":
+                self._fail_periodic_export(context, report_id, download_center, export_format, record_id)
+                return
+            name, mime, data = render_periodic_availability_report(
+                report_id=report_id,
+                period_type=period_type,
+                window_start=job["window_start"],
+                window_end=job["window_end"],
+                result=result,
+                fmt=export_format,
+            )
+            tenant_id = context.effective_tenant_id
+            url = download_center.upload_file(
+                tenant_id=tenant_id,
+                file_name=name,
+                file_bytes=data,
+                content_type=mime,
+                directory=f"aiops/export/{now_utc():%Y%m}/",
+            )
+            download_center.update_import_record(
+                tenant_id=tenant_id,
+                record_id=record_id,
+                export_type=download_center.download_export_type,
+                direction=-1,
+                state=1,
+                file_name=name,
+                result="导出成功",
+                result_detail=url,
+                success_count=1,
+            )
+        except Exception:
+            self._fail_periodic_export(context, report_id, download_center, export_format, record_id)
+            return
+        self.store.update_periodic_export_meta(
+            report_id,
+            status="ready",
+            format=export_format,
+            download_center_record_id=record_id,
+            file_name=name,
+            expected_record_id=record_id,
+        )
+
+    def _fail_periodic_export(self, context, report_id, center, fmt, record_id) -> None:
+        if not (center and record_id):
+            return
+        with contextlib.suppress(Exception):
+            center.update_import_record(
+                tenant_id=context.effective_tenant_id,
+                record_id=record_id,
+                export_type=center.download_export_type,
+                direction=-1,
+                state=3,
+                fail_count=1,
+                result="导出失败",
+            )
+        with contextlib.suppress(Exception):
+            self.store.update_periodic_export_meta(
+                report_id,
+                status="failed",
+                format=fmt,
+                download_center_record_id=record_id,
+                expected_record_id=record_id,
+            )
 
     def get_periodic_availability_report(
         self, context: ScopeContext, report_id: str
     ) -> dict[str, Any] | None:
-        return self.store.get_async_job(
+        job = self.store.get_async_job(
             report_id, context.scope_fingerprint, allowed_prefixes=(PERIODIC_REPORT_ID_PREFIX,)
         )
+        if job:
+            job["export"] = self.store.get_periodic_export_meta(report_id)
+        return job
 
     def start_operations_analysis(
         self,
