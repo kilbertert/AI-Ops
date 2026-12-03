@@ -182,6 +182,83 @@ def test_legacy_publish_preserves_existing_registration_twice(tmp_path):
         assert json.loads(store.app(d["con_uuid"])["targets_json"]) == targets
 
 
+@pytest.mark.parametrize(
+    "case", ["model-changed", "tool-removed", "forged-spec", "native-route", "retracted"]
+)
+def test_operator_target_checks_actual_manifest_and_route_on_publish(tmp_path, case):
+    from aiops_diagnostics.execution import execution_manifest, node_publication
+    from aiops_diagnostics.operator import operator_tools
+
+    d = _prepare_target_host(tmp_path)
+    ids = dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["op_uuid"], entry="operator")
+    store = SelfServiceStore(d["db_path"])
+    store.register(**ids, workspace_id=d["workspace_id"], agent_name="op", profile_id="edge", actor="fixture")
+    path = d["etc_root"] / f"aiops-access-{d['env']}/runtime/operator-manifest.json"
+    tool = operator_tools.tools()[0]
+    template = json.loads(path.read_text()) | {
+        "name": "operator",
+        "schema": execution_manifest.OPERATOR_SCHEMA,
+        "history_policy": execution_manifest.FIXED_HISTORY_POLICY,
+        "tools": [dict(name=tool.name, description=tool.description, input_schema=tool.input_schema())],
+    }
+    path.write_text(json.dumps(template))
+    path.chmod(0o600)
+    st = _call(d, "app-state", ids)
+    assert st["native_operator_publish_contract"] == 1
+    target = node_publication.NodeTarget(
+        entry="operator",
+        app_id=d["op_uuid"],
+        environment=d["env"],
+        tenant_id=d["tenant_id"],
+        manifest_file=str(path),
+        config_file="",
+    )
+    text = node_publication.compile_native_operator_manifest(target, "新管家提示", [tool.name])
+    snapshot = node_publication.operator_snapshot(text, {template["model"]["model_key"]})
+    payload = dict(
+        **ids,
+        workspace_id=d["workspace_id"],
+        agent_name="op",
+        expected_revision=0,
+        actor="test",
+        snapshot=snapshot,
+    )
+    assert _call(d, "app-publish", payload)["ok"]
+    if case == "model-changed":
+        template["model"]["model_key"] = "another-model"
+        path.write_text(json.dumps(template))
+    elif case == "tool-removed":
+        template["tools"] = []
+        path.write_text(json.dumps(template))
+    elif case == "forged-spec":
+        snapshot["agent_spec"]["model"] = "another-model"
+    else:
+        routes = ChatRouteBindingStore(d["db_path"])
+        route = routes.get(d["env"], d["tenant_id"], "operator", "operator_order_diagnosis")
+        key = {k: getattr(route, k) for k in ("environment", "tenant_id", "entry", "scenario")}
+        if case == "native-route":
+            routes.publish(
+                **key,
+                engine="native",
+                app_id=route.app_id,
+                agent_id=route.agent_id,
+                agent_version_no=route.agent_version_no,
+                expected_revision=route.revision,
+            )
+        else:
+            routes.retract(**key, expected_revision=route.revision)
+        payload["snapshot"] = {"node_manifest": text}  # 旧控制面只会发送此字段
+    before = _call(d, "app-state", ids)
+    result = _call(d, "app-publish", dict(payload, expected_revision=before["route"]["revision"]))
+    if case in ("native-route", "retracted"):
+        assert result == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+    else:
+        assert result == {"ok": False, "refused": "SETUP_EXECUTOR_INCOMPATIBLE"}
+    assert _call(d, "app-state", ids) == before
+    with store.connection(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_versions").fetchone()[0] == 1
+
+
 def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_path: Path) -> None:
     """5 条子命令全链路：UUID 与 native-* app_id、消费端 0600 密钥、撤回/恢复、知识授权与渠道观测。"""
     d = _prepare_target_host(tmp_path)

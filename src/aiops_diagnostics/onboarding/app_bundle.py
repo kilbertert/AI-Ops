@@ -26,7 +26,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
-from aiops_diagnostics.common.private_files import write_private_text
+from aiops_diagnostics.common.private_files import PrivatePathError, write_private_text
 from aiops_diagnostics.common.scalar_rules import REFERENCE_PATTERN
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 from aiops_diagnostics.dify import (
@@ -36,6 +36,7 @@ from aiops_diagnostics.dify import (
     SelfServiceStore,
     SetupConflict,
 )
+from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.execution.agent_runs import AgentRunStore
 from aiops_diagnostics.execution.chat_route_bindings import (
     ENGINE_DIFY,
@@ -294,6 +295,7 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
                 caps = {key: body.get(key) for key in ("tools_sha256", "tool_contract", "schemas")}
                 caps.update(node_id=row[0], observed_at=row[2])
         extra["node_capabilities"] = caps
+        extra["native_operator_publish_contract"] = 1
 
     if entry == "consumer":
         extra["checks_native_consumer_publish"] = True
@@ -344,7 +346,6 @@ def _check_consumer_spec(existing_app, snapshot, targets, env, tenant_id, worksp
 
 
 def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
-    _ = etc_root
     env = validate_environment(payload.get("environment"))
     tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_PUBLISH")
     app_id = validate_app_id(payload.get("app_id"), error_code="INVALID_APP_PUBLISH")
@@ -391,6 +392,10 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                 raise _BundleRollback(
                     {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": current_rev}
                 )
+
+            if route_row and (not route_row.active or route_row.engine == "native"):
+                # 恢复与切换执行引擎都有独立契约，普通重发不得接管正式指针。
+                raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
 
             if existing_app is not None and entry == "consumer":
                 current = _parse_targets(existing_app["targets_json"], error_code="INVALID_APP_PUBLISH")
@@ -538,6 +543,20 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                 )
             except SetupConflict as exc:
                 raise _BundleRollback({"ok": False, "conflict": str(exc)}) from None
+            if entry == "operator" and "agent_spec" in snapshot:
+                if not existing_app or (existing_app["environment"], existing_app["workspace_id"]) != (
+                    env,
+                    workspace_id,
+                ):
+                    raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
+                try:
+                    node_publication.require_operator_snapshot(
+                        etc_root / f"aiops-access-{env}" / "runtime" / "operator-manifest.json",
+                        snapshot.get("node_manifest"),
+                        snapshot["agent_spec"],
+                    )
+                except (ValueError, TypeError, KeyError, OSError, PrivatePathError) as exc:
+                    raise _BundleRollback({"ok": False, "refused": "SETUP_EXECUTOR_INCOMPATIBLE"}) from exc
             if should_write_key:
                 write_private_text(key_path, key_content.strip() + "\n")
                 key_written = True

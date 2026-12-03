@@ -18,6 +18,7 @@ import json
 import re
 import shlex
 import subprocess
+import tarfile
 import tempfile
 import time
 from collections.abc import Callable
@@ -901,6 +902,34 @@ def _release_supports_native_seed(root, revision):
     )
 
 
+def _check_seed_archive(path, env, tenant, contract):
+    """只读 tar 内实际要执行的种子，而不是信任 producer 的 ok 或镜像声明。"""
+    with tarfile.open(path, "r:") as archive:
+        entries = [entry for entry in archive if entry.name == "runtime/gateway-seed.json"]
+        if len(entries) != 1 or not entries[0].isfile() or not 0 < entries[0].size <= 1024 * 1024:
+            raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH")
+        seed = json.loads(archive.extractfile(entries[0]).read())
+    if (
+        not isinstance(seed, dict)
+        or (seed.get("environment"), seed.get("tenant_id"), seed.get("native_seed_contract"))
+        != (env, tenant, contract)
+        or type(seed.get("native_seed_contract")) is not int
+    ):
+        raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH")
+    from aiops_diagnostics.onboarding.wizard_target_seed import WizardProvisionError, checked_consumer_seed
+
+    try:
+        checked_consumer_seed(seed)
+    except (KeyError, TypeError, ValueError, WizardProvisionError) as exc:
+        raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH") from exc
+    if contract == 1:
+        for field, kind in (("native_operator_model", str), ("consumer_agent_spec", dict)):
+            if field not in seed or (seed[field] is not None and not isinstance(seed[field], kind)):
+                raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH")
+    elif "consumer_agent_spec" in seed or "native_operator_model" in seed:
+        raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH")
+
+
 def run_oci_cold_install_and_onboard(
     root: Path,
     central_target: str,
@@ -924,6 +953,9 @@ def run_oci_cold_install_and_onboard(
     if not probe.get("docker_available"):
         raise ValueError("ENVIRONMENT_DOCKER_REQUIRED")
 
+    if probe.get("existing_seed_state") is not False:
+        raise ValueError("ENVIRONMENT_EXISTING_RUNTIME_REQUIRES_MANAGED_UPGRADE")
+
     releases = release_governance.collect_git_annotated_releases(root, limit=30)
     target_rel = next((r for r in releases if r.get("revision") == revision), None) or (
         releases[0] if releases else None
@@ -938,13 +970,11 @@ def run_oci_cold_install_and_onboard(
     image_digest = str(image_desc["image_digest"])
     container_registry.validate_image_ref(image_ref)
     native_seed = _release_supports_native_seed(root, target_rel["revision"])
-    if not native_seed and probe.get("existing_seed_state") is not False:
-        raise ValueError("ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED")
     registry_cfg = _read_registry_config_from_central(read_central_fn, root, central_target)
 
     bundle = request(
         {
-            "wizard_job": "prepare_bundle",
+            "wizard_job": "prepare_checked_bundle",
             "native_seed_contract": int(native_seed),
             "environment": env,
             "api_domain": job_req["api_domain"],
@@ -982,6 +1012,7 @@ def run_oci_cold_install_and_onboard(
             out.write_bytes(raw_bytes)
             out.chmod(0o600)
 
+        _check_seed_archive(tmp / "runtime-bundle.tar", env, job_req.get("tenant_id", ""), int(native_seed))
         q_stage = shlex.quote(stage_remote)
         pinned_host.run_cmd(f"rm -rf {q_stage} && mkdir -p {q_stage} && chmod 700 {q_stage}")
         for fname in ("template.env", "runtime-bundle.tar", "nginx-user-ingress-auth.conf"):

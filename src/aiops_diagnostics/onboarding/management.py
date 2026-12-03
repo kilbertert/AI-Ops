@@ -733,8 +733,10 @@ def register(app, context, session_dependency):
                         failed_step=str(payload.get("failed_step") or ""),
                         steps_payload=payload.get("steps"),
                     )
-                if job_op == "prepare_bundle":
+                if job_op == "prepare_checked_bundle":
                     return wizard_provision.prepare_control_plane_bundle(context, reg_path, payload)
+                if job_op == "prepare_bundle":
+                    raise environment_tasks.TaskRefused("ENVIRONMENT_WIZARD_WORKER_UPGRADE_REQUIRED")
                 if job_op == "connect_consumer_plugin":
                     return wizard_provision.connect_consumer_plugin(context, reg_path, payload)
                 if job_op == "activate_registry":

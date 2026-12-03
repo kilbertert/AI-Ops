@@ -1134,6 +1134,20 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         wizard_provision.seed_target_gateway_db(db, seed_doc)
     assert ChatRouteBindingStore(db).all() == routes
 
+    # 已经安装新规范后，不可让一次旧的准备回执移除规范或推迟到安装中途报错。
+    route_before = ChatRouteBindingStore(db).all()
+    legacy_seed = {
+        key: value
+        for key, value in seed_doc.items()
+        if key not in ("native_seed_contract", "consumer_agent_spec", "native_operator_model")
+    }
+    assert wizard_provision.seed_target_gateway_db(db, legacy_seed)["ok"]
+    assert ChatRouteBindingStore(db).all() == route_before
+    malformed = {**legacy_seed, "native_seed_contract": 1}
+    with pytest.raises(wizard_provision.WizardProvisionError, match="ENVIRONMENT_INCOMPLETE_NATIVE_SEED"):
+        wizard_provision.seed_target_gateway_db(db, malformed)
+    assert ChatRouteBindingStore(db).all() == route_before
+
 
 def test_seed_target_gateway_db_populates_workspace_and_apps(tmp_path: Path) -> None:
     from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces

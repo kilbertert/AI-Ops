@@ -242,6 +242,57 @@ def consumer_seed_settings(seed_doc):
     }
 
 
+def checked_consumer_seed(seed_doc):
+    """在安装写盘前和种库事务前使用同一套规范/作用域检查。"""
+    for key in (
+        "environment",
+        "tenant_id",
+        "workspace_id",
+        "operator_app_id",
+        "consumer_app_id",
+        "operator_manifest_text",
+        "consumer_kb_id",
+        "agent_runs_path",
+        "key_dir",
+    ):
+        if not isinstance(seed_doc.get(key), str) or not seed_doc[key].strip():
+            raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
+    con_app_id = seed_doc["consumer_app_id"]
+    con_workflow_id = str(seed_doc.get("consumer_workflow_id") or "")
+    if seed_doc.get("native_seed_contract") == NATIVE_SEED_CONTRACT and not con_workflow_id:
+        raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
+    consumer_kb_id = seed_doc["consumer_kb_id"]
+    settings = consumer_seed_settings(seed_doc)
+    consumer_snapshot = {"app_id": con_app_id, "workflow_id": con_workflow_id, "consumer_service": settings}
+    if (
+        seed_doc.get("native_seed_contract") == NATIVE_SEED_CONTRACT
+        and not {"consumer_agent_spec", "native_operator_model"} <= seed_doc.keys()
+    ):
+        raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
+    if seed_doc.get("consumer_agent_spec") is not None:
+        spec = AgentSpec.from_dict(seed_doc["consumer_agent_spec"])
+        if (
+            spec.entry != "consumer"
+            or spec.knowledge_base_ids != (consumer_kb_id,)
+            or spec.content_snapshot != settings["content"]
+            or (spec.live_order_status and not settings["live_order_status"])
+            or (spec.live_billing_record and not settings["live_billing_record"])
+            or spec.allowed_tools
+            != default_consumer_tools(
+                live_order_status=spec.live_order_status, live_billing_record=spec.live_billing_record
+            )
+        ):
+            raise WizardProvisionError("ENVIRONMENT_CONSUMER_SPEC_MISMATCH")
+        consumer_snapshot["agent_spec"] = spec.to_dict()
+
+    model = seed_doc.get("native_operator_model")
+    if model is not None:
+        spec = node_publication.operator_snapshot(seed_doc["operator_manifest_text"], (model,))
+        if "agent_spec" not in spec:
+            raise WizardProvisionError("ENVIRONMENT_OPERATOR_SPEC_MISMATCH")
+    return consumer_snapshot
+
+
 def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dict[str, Any]:
     """在目标客户机使用安装好的当前版 schema 初始化并写入双端正式路由绑定。"""
     db = Path(db_path).expanduser().resolve()
@@ -258,23 +309,8 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
     agent_runs_path = str(seed_doc["agent_runs_path"])
     key_dir = str(seed_doc["key_dir"])
 
-    settings = consumer_seed_settings(seed_doc)
-    consumer_snapshot = {"app_id": con_app_id, "workflow_id": con_workflow_id, "consumer_service": settings}
-    if "consumer_agent_spec" in seed_doc:
-        spec = AgentSpec.from_dict(seed_doc["consumer_agent_spec"])
-        if (
-            spec.entry != "consumer"
-            or spec.knowledge_base_ids != (consumer_kb_id,)
-            or spec.content_snapshot != settings["content"]
-            or (spec.live_order_status and not settings["live_order_status"])
-            or (spec.live_billing_record and not settings["live_billing_record"])
-            or spec.allowed_tools
-            != default_consumer_tools(
-                live_order_status=spec.live_order_status, live_billing_record=spec.live_billing_record
-            )
-        ):
-            raise WizardProvisionError("ENVIRONMENT_CONSUMER_SPEC_MISMATCH")
-        consumer_snapshot["agent_spec"] = spec.to_dict()
+    consumer_snapshot = checked_consumer_seed(seed_doc)
+    settings = consumer_snapshot["consumer_service"]
 
     _ensure_workspace_record(db, tenant_id, env, workspace_id, "wizard-worker")
     grants = KnowledgeGrants(db)
@@ -346,14 +382,12 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
                 if old.updated_by not in ("wizard-worker", "") or previous == snapshot:
                     continue
                 if (
-                    not operator
+                    previous.get("agent_spec") is not None
                     and seed_doc.get("native_seed_contract") != NATIVE_SEED_CONTRACT
-                    and "consumer_agent_spec" not in seed_doc
-                    and previous.get("workflow_id") == con_workflow_id
-                    and previous.get("consumer_service") == settings
                 ):
-                    # 旧控制面重跑没有原生字段，不移除同一已发布客服版本的规范。
-                    continue
+                    if {k: v for k, v in previous.items() if k != "agent_spec"} == snapshot:
+                        continue
+                    raise WizardProvisionError("ENVIRONMENT_WIZARD_WORKER_UPGRADE_REQUIRED")
                 agent = agents.get(old.agent_id, tenant_id, connection=conn)
                 if agent.status == "published":
                     agent = agents.fork_draft(agent.agent_id, tenant_id, agent.revision, connection=conn)

@@ -198,7 +198,7 @@ def import_versions(context, document):
                 row["workspace_id"],
                 app["manifest"],
                 config,
-                remote=True,
+                remote_template=target.manifest_file,
             )
         else:
             remote = for_application(context.runtime, row["tenant_id"], row["app_id"])

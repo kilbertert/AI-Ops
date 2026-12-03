@@ -65,3 +65,5 @@ Gateway在一次性数据根真启动，Dify桥及页面驱动真实HTTP；远�
 ## PUB-EDGE-NATIVE：准备双端原生版本
 
 临时根运行 `uv run pytest tests/dify/test_remote_app_management.py tests/publication/test_environment_release.py tests/operations/test_onboarding_v21_wizard_worker.py tests/operations/test_container_registry_distribution.py`。检查日常发布的草稿/正式内容漂移、实际落库的工具与知识范围、提交前撤权、重复种库与撤回、未批准模型、按目标制品选择旧空机/已有数据/新制品三个组合。旧接收器的负向只允许读态请求；不使用生产案例、真实模型或生产注册表。首次开通或导入不直接切 `native`。
+
+使用临时根追加 `uv run pytest tests/operations/test_app_bundle.py tests/dify/test_remote_app_management.py tests/operations/test_container_registry_distribution.py`：在 `app-state` 与 `app-publish` 之间修改实际管家模板模型或移除工具，确认目标返回拒绝且既有版本不变。旧生产者不识别 `prepare_checked_bundle` 时不得执行旧 `prepare_bundle`；种子包协议或范围与选择不符时不得开始主机写入。现役目录不是冷装恢复入口，分别检查已有正式 unit/密钥/配置/数据库拒绝。原 Dify 管理和未迁移的旧格式发布继续使用原路由。

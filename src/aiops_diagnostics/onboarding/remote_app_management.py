@@ -237,6 +237,12 @@ def _native_models(context):
     return getattr(getattr(context, "agent_manager", None), "allowed_models", ()) or ()
 
 
+def _remote_operator_snapshot(text, state, context):
+    if state.get("native_operator_publish_contract") == 1 and state.get("app"):
+        return node_publication.operator_snapshot(text, _native_models(context))
+    return {"node_manifest": text}
+
+
 def template_tool_names(template: dict) -> list[str]:
     return [str(t["name"]) for t in (template.get("tools") or []) if isinstance(t, dict) and t.get("name")]
 
@@ -273,7 +279,7 @@ def remote_publish_operator_studio(
     )
     route = state.get("route") or {}
     current_rev = int(route["revision"]) if route else 0
-    if current_rev != revision or route.get("engine") == "native":
+    if current_rev != revision or route.get("engine") == "native" or route.get("state") == "retracted":
         # 当前边缘写协议仍会选旧引擎，不能以普通发布覆盖已迁移的路由。
         raise SetupConflict("SETUP_ROUTE_CHANGED")
 
@@ -332,9 +338,7 @@ def remote_publish_operator_studio(
                 "agent_name": row.get("agent_name") or f"operator-{env}",
                 "expected_revision": revision,
                 "actor": caller.user_id,
-                "snapshot": node_publication.operator_snapshot(
-                    manifest_text, _native_models(service.context)
-                ),
+                "snapshot": _remote_operator_snapshot(manifest_text, state, service.context),
                 "workflow_id": "",
                 "agent_config": agent_config,
                 "targets_json": "{}",
@@ -522,7 +526,7 @@ def remote_publish(
     )
     route = state.get("route") or {}
     current_rev = int(route["revision"]) if route else 0
-    if current_rev != revision or route.get("engine") == "native":
+    if current_rev != revision or route.get("engine") == "native" or route.get("state") == "retracted":
         # 当前边缘写协议仍会选旧引擎，不能以普通发布覆盖已迁移的路由。
         raise SetupConflict("SETUP_ROUTE_CHANGED")
 
@@ -595,9 +599,7 @@ def remote_publish(
                     "agent_name": row.get("agent_name") or f"operator-{env}",
                     "expected_revision": revision,
                     "actor": caller.user_id,
-                    "snapshot": node_publication.operator_snapshot(
-                        manifest_text, _native_models(service.context)
-                    ),
+                    "snapshot": _remote_operator_snapshot(manifest_text, state, service.context),
                     "workflow_id": "",
                     "agent_config": agent_config,
                     "targets_json": "{}",
@@ -806,6 +808,8 @@ def remote_change_version(
     row: dict[str, Any],
     revision: int,
     version: int | None = None,
+    *,
+    engine: str | None = None,
 ) -> dict[str, Any]:
     from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
 
@@ -813,6 +817,25 @@ def remote_change_version(
     tenant_id = str(row["tenant_id"])
     app_id = str(row["app_id"])
     entry = str(row["entry"])
+    if engine is not None:
+        state = _check_remote_outcome(
+            run_remote_app_command(
+                service.context,
+                env,
+                "app-state",
+                {
+                    "environment": env,
+                    "tenant_id": tenant_id,
+                    "app_id": app_id,
+                    "entry": entry,
+                },
+            )
+        )
+        route = state.get("route") or {}
+        if route.get("revision") != revision or route.get("app_id") != app_id:
+            raise SetupConflict("SETUP_ROUTE_CHANGED")
+        if route.get("engine") != engine:
+            raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
     outcome = _check_remote_outcome(
         run_remote_app_command(
             service.context,

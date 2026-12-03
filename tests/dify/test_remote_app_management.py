@@ -75,6 +75,8 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
         json.dumps(manifest_template, ensure_ascii=False), encoding="utf-8"
     )
 
+    (runtime_dir / "operator-manifest.json").chmod(0o600)
+
     store = SelfServiceStore(db_path)
     store.register(
         app_id=op_app_id,
@@ -559,6 +561,25 @@ def test_cross_env_workspace_and_remote_publish_isolation(tmp_path: Path, monkey
     # 乐观锁过期 revision 拒绝
     with pytest.raises(SetupConflict, match="SETUP_ROUTE_CHANGED"):
         svc.publish(jiejia_system, seeded["op_app_id"], revision=1, expected_draft=draft_fingerprint(new_mc))
+
+
+def test_explicit_remote_rollback_rejects_unchanged_native_engine_before_write():
+    from aiops_diagnostics.onboarding import remote_app_management
+
+    seen = []
+
+    def run(env, cmd, payload):
+        seen.append(cmd)
+        assert cmd == "app-state"
+        return {"ok": True, "route": {"app_id": "op", "revision": 2, "engine": "native"}}
+
+    service = SimpleNamespace(context=SimpleNamespace(remote_app_runner=run))
+    row = dict(environment="customer", tenant_id="t", entry="operator", app_id="op", workspace_id="ws")
+    with pytest.raises(SetupConflict, match="NATIVE_REMOTE_UNSUPPORTED"):
+        remote_app_management.remote_change_version(
+            service, SimpleNamespace(user_id="actor"), row, 2, 1, engine="node"
+        )
+    assert seen == ["app-state"]
 
 
 @pytest.mark.parametrize("capabilities", [{}, {"checks_native_consumer_publish": True}])
@@ -1071,5 +1092,5 @@ def test_remote_publish_checks_environment_before_writing(monkeypatch):
     with pytest.raises(self_service_identity.SetupRefused, match="SETUP_EXECUTOR_INCOMPATIBLE"):
         remote_app_management.remote_publish_operator_studio(*args, selected)
     assert len(writes) == 1
-    assert writes[0]["agent_spec"]["allowed_tools"] == selected
-    assert "new SOP" in writes[0]["agent_spec"]["system_prompt"]
+    assert "agent_spec" not in writes[0]
+    assert [t["name"] for t in json.loads(writes[0]["node_manifest"])["tools"]] == selected

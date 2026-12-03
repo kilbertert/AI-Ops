@@ -305,13 +305,21 @@ def _wait_for_drain(
 
 
 def _existing_seed_state(env):
+    """冷装只写空的项目运行根；仅暂存目录或拉取镜像用的 docker-config 不算运行状态。"""
+    opt, etc, var = _opt_root(env), _etc_root(env), _var_root(env)
     return any(
-        p.exists()
+        p.exists() or p.is_symlink()
         for p in (
-            _opt_root(env) / "installed.json",
-            _opt_root(env) / "container.env",
-            _var_root(env) / "gateway/gateway.db",
-            _var_root(env) / "gateway.db",
+            opt / "installed.json",
+            opt / "container.env",
+            _systemd_unit(env),
+            etc / "production.env",
+            etc / "runtime",
+            etc / "registry",
+            etc / "nginx-user-ingress-auth.conf",
+            var / "gateway",
+            var / "gateway.db",
+            var / "keys",
         )
     )
 
@@ -760,8 +768,8 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     stage = Path(str(payload["stage_dir"]))
 
     seed_contract = payload.get("native_seed_contract")
-    if seed_contract == 0 and _existing_seed_state(env):
-        raise RuntimeError("ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED")
+    if _existing_seed_state(env):
+        raise RuntimeError("ENVIRONMENT_EXISTING_RUNTIME_REQUIRES_MANAGED_UPGRADE")
     version_check = "import aiops_diagnostics; print(aiops_diagnostics.__version__)"
     if seed_contract == 1:
         version_check = (

@@ -714,6 +714,7 @@ def prepare_control_plane_bundle(
         + [{"id": tenant_id, "enabled": True}],
     )
     seed_doc = {
+        "native_seed_contract": seed_contract,
         "environment": env,
         "tenant_id": tenant_id,
         "workspace_id": workspace_id,
@@ -735,18 +736,17 @@ def prepare_control_plane_bundle(
             settings.dify_console_base_url, con_app_id, settings.dify_console_api_key, workspace_id
         )
         frozen_workflow = workflow_content(DifyDslClient(source).export_dsl(workflow_id=con_workflow_id))
-        seed_doc["native_seed_contract"] = seed_contract
         allowed_models = getattr(getattr(context, "agent_manager", None), "allowed_models", ())
-        if node_model["model_key"] in allowed_models:
-            seed_doc["native_operator_model"] = node_model["model_key"]
+        seed_doc["native_operator_model"] = (
+            node_model["model_key"] if node_model["model_key"] in allowed_models else None
+        )
         fields = consumer_spec_fields(
             frozen_workflow,
             wizard_target_seed.consumer_seed_settings(seed_doc),
             [{"knowledge_base_id": consumer_kb_id, "audience": "customer"}],
             allowed_models,
         )
-        if fields:
-            seed_doc["consumer_agent_spec"] = fields["agent_spec"]
+        seed_doc["consumer_agent_spec"] = fields.get("agent_spec")
 
     runtime_tar = wdir / "runtime-bundle.tar"
     files_to_pack: dict[str, bytes] = {
