@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 157 份核心架构决策**（其中 156 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 158 份核心架构决策**（其中 157 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -91,7 +91,7 @@
 | [ADR-0389](adr/0389-complete-console-host-inversion-and-unify-studio-entry.md) | 完成前端主入口彻底反转：登录与 `/aiops` 默认归流 `/aiops/studio`（每租户固定双槽位 + 跨租户下钻前置切工作区），拆分服务端 `platform_account` 与 `environments` 双能力门禁，精简 Dify 侧栏、封堵 `/app/<id>/configuration` 管家假发布并保留超管 `/apps?raw=1` 与 `:10009` 应急回环 | 已采纳 |
 | [ADR-0394](adr/0394-managed-publish-shortcuts-and-remote-sync.md) | 在 `aiops-console` Studio 与 Dify Web「受管发布」抽屉双端补齐快捷指令（选单/导航/预设提示词 + 11 语国际化 + 草稿/发布/停用/恢复）编辑，本机直调 `ShortcutManager`、远端客户节点经 ADR-0380 钉扎 SSH + `app-shortcuts` 单点写入并 Fail-Closed 拦截旧节点 | 已采纳 |
 
-## 三、Gateway、Schema、执行节点与电池健康（22 份）
+## 三、Gateway、Schema、执行节点与电池健康（23 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -117,6 +117,7 @@
 | [ADR-0385](adr/0385-unified-declarative-agent-spec-and-scoped-agent-runner.md) | 保留 31 条 Dify 管理/知识面与 Schema v4 零改动，引入双端统一声明式 `AgentSpec`、`model_request.chat_tool_step` 工具循环原语与中心受控原生 `ScopedAgentRunner`（`engine="native"` 按租户显式启用、秒级回滚与跨主机签名只读边界） | 已采纳 |
 | [ADR-0386](adr/0386-gateway-dual-role-configuration-profiles.md) | 引入 Gateway 双角色配置 Profile（`AIOPS_GATEWAY_ROLE`：`compat`/`control-plane`/`customer-edge`）与只读 `GatewayRoleProfile` 启动期 fail-closed 边界（默认 `compat` 100% 兼容现役，`customer-edge` 强制零中心管理凭据与零模型 API Key），完成四阶段运行时简化与全仓文档/规格树终态收口 | 已采纳 |
 | [ADR-0387](adr/0387-customer-edge-signed-remote-tool-endpoint-and-managed-role-units.md) | 上线客户边缘单跳签名只读工具服务端点 `POST /v1/internal/remote-tools/execute`（四道门禁、全载荷 HMAC-SHA256、`ScopeContext` 信封、出口脱敏与 `aiops-tool-ingress.conf` 自动白名单），并在受管 OCI/本机 `systemd` 单元显式固化 `AIOPS_GATEWAY_ROLE`（`customer-edge` / `control-plane`） | 已采纳 |
+| [ADR-0405](adr/0405-native-tenant-concurrency-quota-and-fair-queueing.md) | 原生问答与草稿预览共用独立推理池：按租户限并发、轮转排队，满队列返回 429，等待超时释放名额 | 已采纳 |
 
 ## 四、C 端客服 (WF01) 与知识库（19 份）
 
@@ -224,7 +225,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0404`**。新增 ADR **必须从 `0405` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0405`**。新增 ADR **必须从 `0406` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

@@ -1,4 +1,4 @@
-"""Dify / 节点草稿试运行作业执行器与并发闸。
+"""Dify、节点与原生草稿试运行作业执行器与并发闸。
 
 从 `gateway_runtime.py` 拆出，独立承载试运行并发闸、范围构造、取消与终态落库，
 不与常规聊天或健康/分析执行路径混杂。
@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
+from aiops_diagnostics.execution.chat_execution import ENGINE_NATIVE
 from aiops_diagnostics.gateway import metrics_store as metrics_dims
 from aiops_diagnostics.gateway.gateway_store import ACTIVE_DIAGNOSIS_STATUSES
 from aiops_diagnostics.identity.capability import CAPABILITY_ASSERTED
@@ -75,6 +77,9 @@ def start_trial(
         trial_id = str(trial["diagnosis_id"])
         runtime._trial_jobs.add(trial_id)
         runtime._trial_contexts[trial_id] = (resolved_context, draft, order_no, language)
+        if getattr(draft, "engine", "") == ENGINE_NATIVE:
+            _submit_native_trial(runtime, trial_id, resolved_context)
+            return trial
         future = runtime._executor.submit(runtime._execute_trial, trial_id)
         runtime._futures[trial_id] = future
         future.add_done_callback(lambda _: runtime._futures.pop(trial_id, None))
@@ -82,10 +87,51 @@ def start_trial(
     return trial
 
 
+def _submit_native_trial(runtime: Any, trial_id: str, caller: ScopeContext) -> None:
+    handoff = threading.Event()
+    runtime._trial_handoffs[trial_id] = handoff
+
+    def run() -> None:
+        handoff.set()
+        try:
+            runtime._execute_trial(trial_id)
+        finally:
+            runtime._release_trial(trial_id)
+
+    def finish_before_start(status: str, code: str | None = None) -> None:
+        # 轮询看到终态后可以立即再试，不必等原生推理池空闲。
+        try:
+            with runtime._trial_lock:
+                runtime._release_trial(trial_id)
+                runtime.store.update_standard_diagnosis(trial_id, status=status, error_code=code)
+        finally:
+            handoff.set()
+
+    try:
+        runtime._native_dispatcher.submit(
+            tenant_id=caller.effective_tenant_id,
+            job_id=trial_id,
+            fn=run,
+            on_queue_timeout=lambda: finish_before_start("failed", "NATIVE_QUEUE_TIMEOUT"),
+            on_cancelled_before_start=lambda: finish_before_start("cancelled"),
+        )
+    except Exception:
+        runtime._release_trial(trial_id)
+        handoff.set()
+        # 未准入就没有可返回的试运行 ID，也没有已经执行的草稿可审计。
+        with runtime.store._connection(write=True) as connection:
+            connection.execute(
+                "DELETE FROM async_jobs WHERE diagnosis_id = ? AND kind = 'trial' AND status = 'queued'",
+                (trial_id,),
+            )
+        raise
+
+
 def release_trial(runtime: Any, trial_id: str) -> None:
     with runtime._trial_lock:
         runtime._trial_jobs.discard(trial_id)
         runtime._trial_contexts.pop(trial_id, None)
+        runtime._trial_handoffs.pop(trial_id, None)
 
 
 def cancel_trial(runtime: Any, context: ScopeContext, trial_id: str) -> dict[str, Any] | None:
@@ -95,6 +141,19 @@ def cancel_trial(runtime: Any, context: ScopeContext, trial_id: str) -> dict[str
     trial = runtime.get_trial(context, trial_id)
     if trial is None or trial["status"] not in ACTIVE_DIAGNOSIS_STATUSES:
         return trial
+    with runtime._trial_lock:
+        entry = runtime._trial_contexts.get(trial_id)
+        handoff = runtime._trial_handoffs.get(trial_id)
+    native = entry is not None and getattr(entry[1], "engine", "") == ENGINE_NATIVE
+    if native:
+        removed = runtime._native_dispatcher.cancel(trial_id)
+        if handoff is not None:
+            handoff.wait()
+        if removed:
+            return runtime.get_trial(context, trial_id)
+        latest = runtime.get_trial(context, trial_id)
+        if latest is None or latest["status"] not in ACTIVE_DIAGNOSIS_STATUSES:
+            return latest
     DataGrantStore(runtime.store.path).revoke_for_qa(trial_id)
     run = runtime.dify_run_store.by_qa(trial_id)
     if run:

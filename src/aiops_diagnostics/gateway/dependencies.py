@@ -30,6 +30,7 @@ from aiops_diagnostics.dify import (
     DifyIdentity,
     debug_dify_identity,
 )
+from aiops_diagnostics.execution.tenant_scheduler import TenantQueueRejected
 from aiops_diagnostics.gateway import request_observation
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
@@ -134,6 +135,9 @@ def install_exception_handlers(app: FastAPI, api: Any) -> None:
     @app.exception_handler(StandardAPIError)
     async def standard_api_error_handler(request: Request, exc: StandardAPIError) -> JSONResponse:
         request_observation.mark_refused(request, exc.code)
+        headers = api._no_store_headers(request)
+        if exc.retry_after_seconds is not None and exc.retry_after_seconds >= 1:
+            headers.update({"Retry-After": str(int(exc.retry_after_seconds)), "Cache-Control": "no-store"})
         return JSONResponse(
             status_code=exc.status_code,
             content={
@@ -143,7 +147,20 @@ def install_exception_handlers(app: FastAPI, api: Any) -> None:
                     "retryable": exc.retryable,
                 }
             },
-            headers=api._no_store_headers(request),
+            headers=headers,
+        )
+
+    @app.exception_handler(TenantQueueRejected)
+    async def native_queue_rejected_handler(request: Request, exc: TenantQueueRejected) -> JSONResponse:
+        return await standard_api_error_handler(
+            request,
+            StandardAPIError(
+                exc.http_status,
+                exc.code,
+                str(exc),
+                retryable=True,
+                retry_after_seconds=exc.retry_after_seconds,
+            ),
         )
 
     @app.exception_handler(RequestValidationError)
