@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -337,19 +336,7 @@ def publish_native_operator(
     return publish_frozen(manager, admin, binding, workspace_id, text, config)
 
 
-def operator_snapshot(text: str, allowed_models) -> dict[str, Any]:
-    """只从本次冻结的 manifest 派生原生规范；旧节点专用格式保留原快照。"""
-    from aiops_diagnostics.publication.agent_spec import AgentSpecError, compile_operator_manifest_to_spec
-
-    snapshot: dict[str, Any] = {"node_manifest": text}
-    with contextlib.suppress(AgentSpecError):
-        spec = compile_operator_manifest_to_spec(text)
-        if allowed_models is None or spec.model in allowed_models:
-            snapshot["agent_spec"] = spec.to_dict()
-    return snapshot
-
-
-def publish_frozen(manager, admin, binding, workspace_id, text, config, *, remote=False):
+def publish_frozen(manager, admin, binding, workspace_id, text, config):
     """已核冻结manifest沿原不可变版本提交；不访问Console、不提前切route。"""
     execution_manifest.from_text(text)
     agent = next((a for a in manager.list(admin) if a.name == binding.agent_name), None)
@@ -363,9 +350,21 @@ def publish_frozen(manager, admin, binding, workspace_id, text, config, *, remot
         if agent.published_version
         else {"name": agent.name, "description": agent.description, **agent.config.to_dict()}
     )
-    frozen = operator_snapshot(text, (manager.allowed_models or ()) if remote else None)
+    compiled_spec_dict: dict[str, Any] | None = None
+    try:
+        from aiops_diagnostics.publication.agent_spec import (
+            AgentSpecError,
+            compile_operator_manifest_to_spec,
+        )
+
+        compiled_spec_dict = compile_operator_manifest_to_spec(text).to_dict()
+    except AgentSpecError:
+        compiled_spec_dict = None
+    needs_native_spec_backfill = compiled_spec_dict is not None and not isinstance(
+        previous.get("agent_spec"), dict
+    )
     if (
-        previous.get("agent_spec") == frozen.get("agent_spec")
+        not needs_native_spec_backfill
         and previous.get("node_manifest") == text
         and previous.get("app_id") == binding.app_id
         and previous.get("workspace_id") == workspace_id
@@ -380,12 +379,14 @@ def publish_frozen(manager, admin, binding, workspace_id, text, config, *, remot
             agent_id=agent.agent_id,
         )
     snapshot = {
-        **{k: v for k, v in previous.items() if k != "agent_spec"},
-        **frozen,
+        **previous,
         "kind": "node-sop",
+        "node_manifest": text,
         "app_id": binding.app_id,
         "workspace_id": workspace_id,
     }
+    if compiled_spec_dict is not None:
+        snapshot["agent_spec"] = compiled_spec_dict
     # 既有 AgentConfig 继续服务其他入口；节点 SOP 与统一 AgentSpec 独立保存在同一不可变版本中。
     config_from_snapshot(snapshot)
     draft = (

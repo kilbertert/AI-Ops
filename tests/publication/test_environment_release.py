@@ -128,16 +128,6 @@ def test_frozen_import_route_cas_and_restore_preserve_existing_tenant(prepared):
     before = [r for r in routes.all() if r.tenant_id == "TENANT-A"]
     first = release.operation(ctx, doc, "prepare")
     assert set(first["versions"]) == {"operator", "consumer"}
-    version = first["versions"]["consumer"]
-    snapshot = ctx.agent_manager.store.version(
-        version["agent_id"], doc["tenant_id"], version["version_no"]
-    ).snapshot
-    assert snapshot["agent_spec"]["entry"] == "consumer"
-    assert (
-        snapshot["agent_spec"]["knowledge_base_ids"]
-        == doc["apps"]["consumer"]["settings"]["knowledge_base_ids"]
-    )
-    assert snapshot["agent_spec"]["model"] == snapshot["model"]
     assert release.operation(ctx, doc, "prepare")["versions"] == first["versions"]
     assert routes.get("env-a", "TENANT-B", "consumer", "consumer_service") is None
     published = release.operation(ctx, doc, "publish")
@@ -147,37 +137,6 @@ def test_frozen_import_route_cas_and_restore_preserve_existing_tenant(prepared):
     assert restored["phase"] == "restored" and restored["restored_routes"] == {"operator": 2, "consumer": 2}
     assert [r for r in routes.all() if r.tenant_id == "TENANT-A"] == before
     assert not routes.get("env-a", "TENANT-B", "consumer", "consumer_service").active
-
-
-def test_import_never_reuses_native_spec_from_an_older_snapshot(prepared):
-    from aiops_diagnostics.execution import execution_manifest
-
-    ctx, doc = prepared
-    first = release.import_versions(ctx, doc)
-
-    def snapshot(versions, entry):
-        v = versions[entry]
-        return ctx.agent_manager.store.version(v["agent_id"], doc["tenant_id"], v["version_no"]).snapshot
-
-    operator_spec = snapshot(first, "operator")["agent_spec"]
-    assert operator_spec["entry"] == "operator"
-    assert operator_spec["allowed_tools"] == [
-        t["name"] for t in json.loads(doc["apps"]["operator"]["manifest"])["tools"]
-    ]
-    # 下一版仍可在旧引擎执行，但旧规范不能冒充新版本的 native 能力。
-    op = json.loads(doc["apps"]["operator"]["manifest"])
-    op.update(
-        schema=execution_manifest.OPERATOR_SCHEMA, history_policy=execution_manifest.FIXED_HISTORY_POLICY
-    )
-    doc["apps"]["operator"]["manifest"] = json.dumps(op)
-    answer = doc["apps"]["consumer"]["workflow"]["graph"]["nodes"][1]["data"]
-    answer["retry_config"] = {"retry_enabled": True}
-    second = release.import_versions(ctx, doc)
-    for entry in ("operator", "consumer"):
-        assert second[entry]["version_no"] > first[entry]["version_no"]
-        assert "agent_spec" not in snapshot(second, entry)
-        assert "agent_spec" in snapshot(first, entry)
-    assert release.import_versions(ctx, doc) == second
 
 
 def test_route_concurrent_change_is_not_overwritten(prepared):

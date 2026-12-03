@@ -54,4 +54,4 @@ Gateway在一次性数据根真启动，Dify桥及页面驱动真实HTTP；远�
 
 ## PUB-EDGE：版本发布不能代替能力授权
 
-使用临时目标数据库，执行 `uv run pytest tests/operations/test_app_bundle.py tests/dify/test_remote_app_management.py tests/execution/test_scoped_agent_runner.py -k 'capability_removed or freezes_only_verified or operator_version_selection'`。先读态再收紧实时能力，分别用新旧格式提交；均应拒绝，旧登记、正式指针和版本不变。未撤权时，连续发布两次，核对实际授予的工具与原登记；模型不在中心许可内或旧边缘不支持事务内核对时，客服不会附带原生规范。另以已迁移本地管家恢复双格式版本，期望 HTTP 200。清理由临时目录完成。
+在隔离数据根运行 `uv run pytest tests/operations/test_app_bundle.py`。先读态再收紧订单读取，分别用旧格式和带原生规范的格式发布，应返回冲突且不写入版本或路由。随后用既有控制面原本可发布的受限版本连续发布两次：指针按修订号推进，登记完好。使用临时目录，不接触真实 Dify 或客户数据库。

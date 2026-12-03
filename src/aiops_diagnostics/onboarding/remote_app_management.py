@@ -22,6 +22,8 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from aiops_diagnostics.common.private_files import write_private_text
 from aiops_diagnostics.consumer import consumer_documents, consumer_publication
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants, audience, require_owned
@@ -40,7 +42,6 @@ from aiops_diagnostics.execution import node_publication
 from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
 from aiops_diagnostics.onboarding import app_bundle, host_enrollment
 from aiops_diagnostics.onboarding import self_service_identity as auth
-from aiops_diagnostics.onboarding.release import consumer_spec_fields
 from aiops_diagnostics.operator import operator_tools
 from aiops_diagnostics.publication.shortcut_models import (
     ShortcutForbidden,
@@ -233,10 +234,6 @@ def remote_app_summary(service: Any, row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _native_models(context):
-    return getattr(getattr(context, "agent_manager", None), "allowed_models", ()) or ()
-
-
 def template_tool_names(template: dict) -> list[str]:
     return [str(t["name"]) for t in (template.get("tools") or []) if isinstance(t, dict) and t.get("name")]
 
@@ -331,9 +328,7 @@ def remote_publish_operator_studio(
                 "agent_name": row.get("agent_name") or f"operator-{env}",
                 "expected_revision": revision,
                 "actor": caller.user_id,
-                "snapshot": node_publication.operator_snapshot(
-                    manifest_text, _native_models(service.context)
-                ),
+                "snapshot": {"node_manifest": manifest_text},
                 "workflow_id": "",
                 "agent_config": agent_config,
                 "targets_json": "{}",
@@ -543,9 +538,8 @@ def remote_publish(
             raise auth.SetupRefused("SETUP_EXECUTOR_UNAVAILABLE")
 
         with tempfile.TemporaryDirectory(prefix="aiops-remote-manifest-") as tmp:
-            tpl_file = write_private_text(
-                Path(tmp) / "operator-manifest.json", json.dumps(template, ensure_ascii=False)
-            )
+            tpl_file = Path(tmp) / "operator-manifest.json"
+            tpl_file.write_text(json.dumps(template, ensure_ascii=False), encoding="utf-8")
             target = node_publication.NodeTarget(
                 app_id=app_id,
                 tenant_id=tenant_id,
@@ -590,9 +584,7 @@ def remote_publish(
                     "agent_name": row.get("agent_name") or f"operator-{env}",
                     "expected_revision": revision,
                     "actor": caller.user_id,
-                    "snapshot": node_publication.operator_snapshot(
-                        manifest_text, _native_models(service.context)
-                    ),
+                    "snapshot": {"node_manifest": manifest_text},
                     "workflow_id": "",
                     "agent_config": agent_config,
                     "targets_json": "{}",
@@ -622,8 +614,8 @@ def remote_publish(
     from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
     from aiops_diagnostics.onboarding import self_service_prepare as prepare
 
-    client = DifyDslClient(source)
-    workflow = workflow_content(client.export_dsl())
+    document = yaml.safe_load(DifyDslClient(source).export_dsl())
+    workflow = workflow_content(yaml.safe_dump(document, allow_unicode=True))
     if not consumer_documents.enabled(workflow):
         raise auth.SetupRefused("SETUP_CONSUMER_CONTENT_REQUIRED")
     if expected_draft is not None and expected_draft != consumer_publication.workflow_of(workflow):
@@ -653,10 +645,10 @@ def remote_publish(
     app_detail = service.console._call(workspace_id, f"/console/api/apps/{app_id}")
     workflow_id = str((app_detail.get("workflow") or {}).get("id") or "")
     if not workflow_id:
+        draft_wf = service.console._call(workspace_id, f"/console/api/apps/{app_id}/workflows/draft")
+        workflow_id = str((draft_wf or {}).get("id") or "")
+    if not workflow_id:
         raise auth.SetupRefused("DIFY_ROUTE_NOT_ADVANCED")
-    frozen = workflow_content(client.export_dsl(workflow_id=workflow_id))
-    if frozen != workflow:
-        raise SetupConflict("SETUP_DRAFT_CHANGED")
 
     key_content = ""
     if service.settings.chat_dify_key_dir:
@@ -671,21 +663,12 @@ def remote_publish(
         if key_path.is_file():
             key_content = key_path.read_text(encoding="utf-8").strip()
 
-    flags = consumer_publication.flags_of(frozen)
-    # 版本继承登记的能力上限；图只能收窄本版读取，不能把开关写回登记成为下一版的授权。
-    ceilings = [json.loads(row.get("targets_json") or "{}")]
-    if remote_app := state.get("app"):
-        ceilings.append(json.loads(remote_app.get("targets_json") or "{}"))
-    ceilings.extend(
-        target
-        for target in (state.get("consumer_targets") or {}).get("targets", [])
-        if (target.get("environment"), target.get("tenant_id"), target.get("app_id"))
-        == (env, tenant_id, app_id)
-    )
+    flags = consumer_publication.flags_of(workflow)
     targets = {
         "knowledge_base_ids": selected_kb_ids,
-        **{key: all(limit.get(key) is True for limit in ceilings) for key in flags},
-        "photo_enabled": False,
+        "live_order_status": bool(flags.get("live_order_status", True)),
+        "live_billing_record": bool(flags.get("live_billing_record", True)),
+        "photo_enabled": bool(flags.get("photo_enabled", False)),
     }
     consumer_snapshot = {
         "consumer_service": {
@@ -699,16 +682,10 @@ def remote_publish(
                 "mode": "documents",
             },
             "knowledge_base_ids": selected_kb_ids,
-            **{key: enabled and targets[key] for key, enabled in flags.items()},
+            "live_order_status": targets["live_order_status"],
+            "live_billing_record": targets["live_billing_record"],
         }
     }
-    # 旧边缘会原样保存新字段，却没有事务内撤权复核；继续发布 Chatflow，不交付 native 规范。
-    if remote_app and state.get("checks_native_consumer_publish") is True:
-        consumer_snapshot.update(
-            consumer_spec_fields(
-                frozen, consumer_snapshot["consumer_service"], owned, _native_models(service.context)
-            )
-        )
     con_model_name = (
         str((app_detail.get("model_config") or {}).get("model", {}).get("name") or "")
         or "deepseek-v4-1-flash-261017"

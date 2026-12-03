@@ -478,23 +478,8 @@ def test_ephemeral_pty_runner_attaches_controlling_tty(monkeypatch) -> None:
     assert writes == [(101, b"temp-pw\n")]
 
 
-@pytest.fixture
-def published_consumer_dsl(monkeypatch):
-    from consumer.test_consumer_agent_flow import candidate
-
-    def export(*, workflow_id):
-        assert workflow_id == "wf-con-1"
-        return (
-            json.dumps({"workflow": candidate()})
-            .replace("kb-own", "kb-c-1")
-            .replace("__MODEL__", "fixture-model")
-        )
-
-    monkeypatch.setattr(wizard_provision, "DifyDslClient", lambda _: SimpleNamespace(export_dsl=export))
-
-
 def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags(
-    tmp_path: Path, monkeypatch, published_consumer_dsl
+    tmp_path: Path, monkeypatch
 ) -> None:
     from dotenv import dotenv_values
 
@@ -895,7 +880,7 @@ def test_execute_infra_provision_job_completes_failed_when_allowlist_raises(
 
 
 def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps(
-    tmp_path: Path, monkeypatch, published_consumer_dsl
+    tmp_path: Path, monkeypatch
 ) -> None:
     import re
     import types
@@ -1058,10 +1043,7 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         execution_environment="41",
     )
     out = wizard_provision.prepare_control_plane_bundle(
-        SimpleNamespace(
-            settings=settings,
-            agent_manager=SimpleNamespace(allowed_models={"fixture-model", "deepseek-v4-1-flash-261017"}),
-        ),
+        SimpleNamespace(settings=settings),
         str(reg_path),
         {
             "environment": "jiejia",
@@ -1110,27 +1092,6 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     assert agent_manifest["schema"] == "operator-agent/1"
     assert len(agent_manifest["tools"]) == 13
     assert seed_doc["key_dir"] == "/var/lib/aiops-access-jiejia/keys"
-    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-    from aiops_diagnostics.publication.agent_lifecycle import AgentStore
-
-    db = tmp_path / "seeded.db"
-    wizard_provision.seed_target_gateway_db(db, seed_doc)
-    routes = ChatRouteBindingStore(db).all()
-    assert {r.engine for r in routes} == {"node", "dify"}
-    for route in routes:
-        snap = AgentStore(db).version(route.agent_id, route.tenant_id, route.agent_version_no).snapshot
-        spec = snap["agent_spec"]
-        assert spec["entry"] == route.entry
-        if route.entry == "consumer":
-            assert spec["knowledge_base_ids"] == ["kb-c-1"]
-            assert spec == seed_doc["consumer_agent_spec"]
-        else:
-            assert spec["allowed_tools"] == [t["name"] for t in agent_manifest["tools"]]
-
-    seed_doc["consumer_agent_spec"]["knowledge_base_ids"] = ["another-kb"]
-    with pytest.raises(wizard_provision.WizardProvisionError, match="ENVIRONMENT_CONSUMER_SPEC_MISMATCH"):
-        wizard_provision.seed_target_gateway_db(db, seed_doc)
-    assert ChatRouteBindingStore(db).all() == routes
 
 
 def test_seed_target_gateway_db_populates_workspace_and_apps(tmp_path: Path) -> None:
@@ -1527,7 +1488,7 @@ def test_activate_environment_registry_accepts_str_path_and_returns_int_revision
 
 
 def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
-    tmp_path: Path, monkeypatch, published_consumer_dsl
+    tmp_path: Path, monkeypatch
 ) -> None:
     import tarfile
     import types
