@@ -120,14 +120,22 @@ def _operator_references(turn, scope, orders, observed, inferred, messages):
         assets.update(devices | sites)
     candidates = set(inferred)
     for text in (turn.inputs["question"], *(m["content"] for m in messages)):
-        candidates.update(item for item in _ASSET_CANDIDATE.findall(text) if len(item) <= 80)
+        candidates.update(
+            trimmed
+            for item in _ASSET_CANDIDATE.findall(text)
+            if (trimmed := item.strip(":.")) and len(trimmed) <= 80
+        )
         candidates.update(LONG_ACCOUNT.findall(text))
     candidates -= orders | observed | assets
     if len(candidates | observed | orders) > 64:
         raise ChatRunUnavailable("NATIVE_RELAY_INPUT_LIMIT", "原生回合上下文超出试点限制", http_status=413)
 
     diag = getattr(turn.runtime, "diagnostic_settings", None)
-    if not getattr(getattr(diag, "mysql", None), "host", ""):
+    mysql = getattr(diag, "mysql", None)
+    has_mysql = bool(
+        getattr(mysql, "host", "") and getattr(mysql, "user", "") and getattr(mysql, "password", "")
+    )
+    if not has_mysql:
         if observed & revoked_orders:
             raise ChatRunUnavailable(
                 "OPERATOR_SCOPE_CHANGED", "历史观测订单不在当前可见范围", http_status=403
@@ -164,10 +172,20 @@ def _operator_references(turn, scope, orders, observed, inferred, messages):
 
 
 def _identifier_spans(text: str, tokens: set[str]) -> tuple[tuple[int, int], ...]:
-    # 扫描完整 token：连字符、点、冒号和下划线都是标识符的一部分。
+    # 扫描完整 token：连字符、点、冒号和下划线都是标识符的一部分；首尾句读冒号/句点不吞掉合法标识符。
     if not tokens:
         return ()
-    return tuple(m.span() for m in _ID_RUN.finditer(text) if m[0] in tokens)
+    spans = []
+    for m in _ID_RUN.finditer(text):
+        raw = m[0]
+        if raw in tokens:
+            spans.append(m.span())
+            continue
+        trimmed = raw.strip(":.")
+        if trimmed and trimmed in tokens:
+            lead = len(raw) - len(raw.lstrip(":."))
+            spans.append((m.start() + lead, m.start() + lead + len(trimmed)))
+    return tuple(spans)
 
 
 def redact_relay_text(value, preserve, *, masked=(), preserve_phones=()):
@@ -175,7 +193,18 @@ def redact_relay_text(value, preserve, *, masked=(), preserve_phones=()):
 
     def clean_gap(text):
         if masked:
-            text = _ID_RUN.sub(lambda m: "REDACTED" if m[0] in masked else m[0], text)
+
+            def _mask_run(m):
+                raw = m[0]
+                if raw in masked:
+                    return "REDACTED"
+                trimmed = raw.strip(":.")
+                if trimmed and trimmed in masked:
+                    lead = len(raw) - len(raw.lstrip(":."))
+                    return raw[:lead] + "REDACTED" + raw[lead + len(trimmed) :]
+                return raw
+
+            text = _ID_RUN.sub(_mask_run, text)
         return redact_text(text, preserve_phones=preserve_phones)
 
     allowed = {item for item in preserve if item in value and _RELAY_TOKEN.fullmatch(item)}
@@ -261,7 +290,11 @@ def turn_inputs(turn):
             order_checks = set()
             masked = set(inferred)
             for text in (local["question"], *(m["content"] for m in messages)):
-                masked.update(item for item in _ASSET_CANDIDATE.findall(text) if len(item) <= 80)
+                masked.update(
+                    trimmed
+                    for item in _ASSET_CANDIDATE.findall(text)
+                    if (trimmed := item.strip(":.")) and len(trimmed) <= 80
+                )
         else:
             verified_assets, order_checks, masked = _operator_references(
                 turn, op_scope, orders, observed, inferred, messages

@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from execution.test_scoped_agent_runner import _provider
 
-from aiops_diagnostics.common.config import Settings
+from aiops_diagnostics.common.config import MySQLSettings, Settings
 from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
 from aiops_diagnostics.common.private_files import write_private_text
 from aiops_diagnostics.data.sources import MySQLSource, SourceError
@@ -220,6 +220,10 @@ _DEVICE, _SITE, _ORDER, _FOREIGN, _DEVICE2, _SITE2, _ORDER2 = (str(7700000000000
 _CODE = "2608251500001234"
 
 
+def _mysql_settings():
+    return Settings(mysql=MySQLSettings(host="127.0.0.1", user="ro", password="ro"))
+
+
 @pytest.fixture
 def asset_tables(tmp_path, monkeypatch):
     db = tmp_path / "assets.sqlite"
@@ -277,7 +281,8 @@ def asset_tables(tmp_path, monkeypatch):
     ],
 )
 def test_claim_checks_assets_in_question_and_history(asset_tables, monkeypatch, scope):
-    authorizer = ScopedOrderAuthorizer(Settings())
+    settings = _mysql_settings()
+    authorizer = ScopedOrderAuthorizer(settings)
     monkeypatch.setattr(authorizer, "can_access", lambda *_: pytest.fail("不得刷新冻结的站点范围"))
     checked = []
     caller = _operator_scope()
@@ -286,7 +291,7 @@ def test_claim_checks_assets_in_question_and_history(asset_tables, monkeypatch, 
         caller=replace(
             caller, subject=replace(caller.subject, user_type="1"), data_scope=scope, scope_fingerprint=""
         ),
-        runtime=SimpleNamespace(diagnostic_settings=Settings(), _order_authorizer=authorizer),
+        runtime=SimpleNamespace(diagnostic_settings=settings, _order_authorizer=authorizer),
         guard=SimpleNamespace(authorize_order=lambda rt, oid: checked.append(oid)),
         inputs={
             "question": f"离线 {_DEVICE} {_FOREIGN}，另查 {_ORDER}",
@@ -311,7 +316,7 @@ def test_first_claim_preserves_only_whole_visible_gun_code(asset_tables, sites):
     turn = SimpleNamespace(
         spec=SimpleNamespace(entry="operator"),
         caller=_operator_scope(site_ids=sites),
-        runtime=SimpleNamespace(diagnostic_settings=Settings()),
+        runtime=SimpleNamespace(diagnostic_settings=_mysql_settings()),
         guard=SimpleNamespace(authorize_order=lambda *_: pytest.fail("设备码不应调用 CPMS")),
         inputs={
             "question": (
@@ -334,7 +339,7 @@ def test_empty_operator_scope_masks_bare_ids_without_lookups(monkeypatch, mysql)
     turn = SimpleNamespace(
         spec=SimpleNamespace(entry="operator"),
         caller=_operator_scope(site_ids=()),
-        runtime=SimpleNamespace(diagnostic_settings=Settings() if mysql else None),
+        runtime=SimpleNamespace(diagnostic_settings=_mysql_settings() if mysql else None),
         guard=SimpleNamespace(
             service=object(), task=object(), authorize_order=lambda *_: pytest.fail("空范围不查 CPMS")
         ),
@@ -430,7 +435,7 @@ def test_claim_asset_scope_fails_closed(asset_tables, monkeypatch, failure):
     turn = SimpleNamespace(
         spec=SimpleNamespace(entry="operator"),
         caller=_operator_scope(),
-        runtime=SimpleNamespace(diagnostic_settings=Settings()),
+        runtime=SimpleNamespace(diagnostic_settings=_mysql_settings()),
         guard=SimpleNamespace(authorize_order=lambda *_: pytest.fail("不应调用 CPMS")),
         inputs={
             "question": _DEVICE,
@@ -459,6 +464,7 @@ def test_operator_relay_settles_authorized_tool_evidence(pair, asset_tables, mon
 
     caller = _operator_scope(site_ids=(_SITE, _SITE2))
     service, runtime = pair.edge.operator_cpms, pair.edge.runtime
+    monkeypatch.setattr(runtime.diagnostic_settings.mysql, "user", "ro")
     runtime.set_order_authorizer(ScopedOrderAuthorizer(runtime.diagnostic_settings))
     bearer = "edge-only-secret-12345678"
     detail = {"deviceId": _DEVICE, "deviceCode": _CODE, "childDeviceCode": _CODE + "-1"}
@@ -1261,3 +1267,27 @@ def test_redact_relay_text_redacts_non_phone_labeled_pii_even_when_phone_preserv
     assert "电话 13800138111" in result
     assert "卡号=REDACTED" in result
     assert "VIN=REDACTED" in result
+
+
+def test_operator_projection_default_empty_mysql_credentials_falls_back_to_cpms():
+    checked = []
+    turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=_operator_scope(site_ids=(_SITE,)),
+        runtime=SimpleNamespace(diagnostic_settings=Settings()),
+        guard=SimpleNamespace(authorize_order=lambda _rt, oid: checked.append(oid)),
+        inputs={"question": f"请查订单:{_ORDER}."},
+    )
+    projected = native_turn_projection.turn_inputs(turn)
+    assert checked == [_ORDER]
+    assert projected["question"] == f"请查订单:{_ORDER}."
+
+
+def test_redact_relay_text_preserves_authorized_ids_adjacent_to_colon_and_period():
+    from aiops_diagnostics.gateway.native_turn_projection import redact_relay_text
+
+    text = f"订单:{_ORDER}，另一处 {_ORDER}.，含标点单号:ORD-2026.10:01.，卡号:{_ORDER}，近似:{_ORDER}-9."
+    result = redact_relay_text(text, {_ORDER, "ORD-2026.10:01"}, masked={f"{_ORDER}-9"})
+    assert result == (
+        f"订单:{_ORDER}，另一处 {_ORDER}.，含标点单号:ORD-2026.10:01.，卡号=REDACTED，近似:REDACTED."
+    )
