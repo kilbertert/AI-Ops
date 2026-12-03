@@ -66,10 +66,18 @@ def require_consumer_scope(row, env, tenant, workspace, settings):
         raise ValueError("consumer content scope mismatch")
     ceiling = json.loads(row["targets_json"])
     for key in ("live_order_status", "live_billing_record", "photo_enabled"):
+        if key in settings and type(settings[key]) is not bool:
+            raise ValueError("invalid consumer capability")
         if settings.get(key) is True and ceiling.get(key) is not True:
             raise ValueError("consumer capability is no longer registered")
-    selected = set(settings["knowledge_base_ids"])
-    if not selected <= set(ceiling.get("knowledge_base_ids") or ()):
+    selected = settings.get("knowledge_base_ids")
+    permitted = ceiling.get("knowledge_base_ids")
+    if (
+        not isinstance(selected, list)
+        or not isinstance(permitted, list)
+        or not all(isinstance(k, str) and k for k in selected + permitted)
+        or not set(selected) <= set(permitted)
+    ):
         raise ValueError("consumer knowledge is no longer authorized")
 
 

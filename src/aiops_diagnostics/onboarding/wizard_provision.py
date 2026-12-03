@@ -537,17 +537,26 @@ def prepare_control_plane_bundle(
             actor=actor,
             settings={"knowledge_base_ids": [consumer_kb_id], **con_flags},
         )
-        store_ctrl.register(
-            app_id=op_app_id,
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            agent_name=f"operator-{env}",
-            profile_id="",
-            actor=actor,
-            entry="operator",
-            environment=env,
-            connection=conn,
-        )
+        operator_row = store_ctrl.app(op_app_id, connection=conn)
+        if operator_row and (
+            operator_row["environment"],
+            operator_row["tenant_id"],
+            operator_row["workspace_id"],
+            operator_row["entry"],
+        ) != (env, tenant_id, workspace_id, "operator"):
+            raise WizardProvisionError("ENVIRONMENT_SEED_APP_MISMATCH")
+        if operator_row is None:
+            store_ctrl.register(
+                app_id=op_app_id,
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                agent_name=f"operator-{env}",
+                profile_id="",
+                actor=actor,
+                entry="operator",
+                environment=env,
+                connection=conn,
+            )
     delegated = knowledge_delegation.issue(settings, env, tenant_id, con_app_id, consumer_kb_id)
     self_service_prepare.consumer_models(console, workspace_id, con_doc, {"model": con_model})
     console.install_plugins(workspace_id, self_service_prepare.consumer_plugins(con_doc))

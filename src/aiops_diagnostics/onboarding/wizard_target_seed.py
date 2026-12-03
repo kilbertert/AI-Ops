@@ -220,6 +220,12 @@ def _upsert_control_registry(
 
 def consumer_seed_settings(seed_doc):
     flags = seed_doc.get("consumer_flags") or {}
+    if not isinstance(flags, dict) or any(
+        type(flags[k]) is not bool
+        for k in ("live_order_status", "live_billing_record", "photo_enabled")
+        if k in flags
+    ):
+        raise WizardProvisionError("ENVIRONMENT_CONSUMER_SPEC_MISMATCH")
     return {
         "callback_version": 6,
         "photo_enabled": bool(flags.get("photo_enabled", False)),
@@ -299,17 +305,18 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
             op_row["entry"],
         ) != (env, tenant_id, workspace_id, "operator"):
             raise WizardProvisionError("ENVIRONMENT_SEED_APP_MISMATCH")
-        store.register(
-            app_id=op_app_id,
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            agent_name=f"operator-{env}",
-            profile_id=f"operator-{env}",
-            actor="wizard-worker",
-            entry="operator",
-            environment=env,
-            connection=conn,
-        )
+        if op_row is None:
+            store.register(
+                app_id=op_app_id,
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                agent_name=f"operator-{env}",
+                profile_id=f"operator-{env}",
+                actor="wizard-worker",
+                entry="operator",
+                environment=env,
+                connection=conn,
+            )
         for entry in ("operator", "consumer"):
             operator = entry == "operator"
             scenario = "operator_order_diagnosis" if operator else "consumer_service"

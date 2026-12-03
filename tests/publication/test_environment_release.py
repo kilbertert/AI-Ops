@@ -181,6 +181,13 @@ def test_import_rechecks_target_after_remote_knowledge_read(prepared, monkeypatc
         ).fetchone()
 
 
+def test_import_refuses_truthy_non_boolean_capability(prepared):
+    ctx, doc = prepared
+    doc["apps"]["consumer"]["settings"]["live_order_status"] = "false"
+    with pytest.raises(ValueError, match="invalid consumer capability"):
+        release.import_versions(ctx, doc)
+
+
 def test_import_rejects_operator_tool_removed_from_target_template(prepared):
     from aiops_diagnostics.execution import node_publication
 
