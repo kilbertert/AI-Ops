@@ -297,6 +297,7 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
 
     if entry == "consumer":
         extra["checks_native_consumer_publish"] = True
+        extra["native_consumer_publish_contract"] = 2
     return {
         **extra,
         "ok": True,
@@ -406,6 +407,15 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                 selected_ids = settings.get("knowledge_base_ids", [])
                 if not isinstance(selected_ids, list) or not all(isinstance(k, str) for k in selected_ids):
                     raise AppBundleError("INVALID_APP_PUBLISH")
+                if "agent_spec" in snapshot:
+                    app_ids = current.get("knowledge_base_ids")
+                    if (
+                        not isinstance(app_ids, list)
+                        or any(not isinstance(k, str) or not SAFE_ID.fullmatch(k) for k in app_ids)
+                        or len(set(app_ids)) != len(app_ids)
+                        or not set(selected_ids).issubset(app_ids)
+                    ):
+                        raise _BundleRollback({"ok": False, "refused": "CONSUMER_FLOW_INVALID"})
                 if selected_ids:
                     granted = {
                         r[0]
