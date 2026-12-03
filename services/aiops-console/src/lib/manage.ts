@@ -76,6 +76,7 @@ export const messages: Record<string, string> = {
   SETUP_SOURCE_NOT_CONSUMER: '所选来源不是客户端客服编排，请换一份来源',
   SETUP_DRAFT_CHANGED: '草稿已被修改，请刷新确认后重新发布',
   SETUP_SOURCE_CHANGED: '来源正式版本已变化，请刷新后重新选择',
+  NATIVE_RELAY_NOT_IN_PILOT: '当前环境和租户未通过原生试点校验，原引擎未变。请联系平台管理员核对控制面和边缘的试点配置',
   REMOTE_CHANGE_UNCONFIRMED: '未确认远端路由是否已更新，请先刷新版本和引擎，不要重复提交',
   SETUP_ROUTE_CHANGED: '正式版本已变化，请刷新确认后重新发布',
   SETUP_EXECUTOR_UNAVAILABLE: '执行组件尚未就绪，请稍后重试或联系平台管理员',

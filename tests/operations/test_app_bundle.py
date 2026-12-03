@@ -23,6 +23,7 @@ from aiops_diagnostics.gateway import gateway_schema
 from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
 from aiops_diagnostics.onboarding import app_bundle, remote_app_management, self_service_identity
 from aiops_diagnostics.publication.agent_lifecycle import AgentStore
+from aiops_diagnostics.publication.agent_spec import AgentSpec
 
 
 def _prepare_target_host(tmp_path: Path, env: str = "jiejia") -> dict[str, Any]:
@@ -83,7 +84,7 @@ def _call(env_dirs: dict[str, Any], subcmd: str, payload: dict[str, Any]) -> dic
     "revocation", ["live-order", "tenant-kb", "app-kb", "missing-app-kbs", "invalid-app-kbs"]
 )
 def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_spec, revocation):
-    from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
+    from aiops_diagnostics.publication.agent_spec import default_consumer_tools
 
     d = _prepare_target_host(tmp_path)
     store = SelfServiceStore(d["db_path"])
@@ -118,7 +119,7 @@ def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_sp
         },
         "targets_json": {**flags, "knowledge_base_ids": [d["kb_id"]]},
     }
-    assert _call(d, "app-publish", payload)["version_no"] == 1
+    assert _call(d, "app-publish", {**payload, "key_content": "fixture-app-key"})["version_no"] == 1
     before = _call(d, "app-state", ids)
     assert before["checks_native_consumer_publish"] is True
     expected_targets = targets
@@ -171,6 +172,7 @@ def test_legacy_publish_preserves_existing_registration_twice(tmp_path):
                 **ids,
                 "workspace_id": d["workspace_id"],
                 "agent_name": "con",
+                "key_content": "" if revision else "fixture-app-key",
                 "workflow_id": "wf",
                 "expected_revision": revision,
                 "actor": "test",
@@ -265,7 +267,7 @@ def migrated_route(tmp_path, request, monkeypatch):
 
     from aiops_diagnostics.common.private_files import write_private_text
     from aiops_diagnostics.execution import execution_manifest, node_publication
-    from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
+    from aiops_diagnostics.publication.agent_spec import default_consumer_tools
 
     photo = request.param == "photo"
     entry = "consumer" if photo else request.param
@@ -446,6 +448,233 @@ def migrated_route(tmp_path, request, monkeypatch):
     )
 
 
+@pytest.fixture
+def pilot_route(migrated_route, tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from aiops_diagnostics.common.private_files import write_private_text
+
+    f = migrated_route
+    assert _call(
+        f.d, "app-rollback-engine", dict(f.payload, expected_revision=3, version_no=1, engine=f.engine)
+    )["ok"]
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key_file = write_private_text(
+        tmp_path / "relay.pem",
+        private_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        ).decode(),
+    )
+    cfg = dict(
+        environment=f.d["env"],
+        tenant_id=f.d["tenant_id"],
+        issuer="pilot",
+        kid="test",
+        control_url="https://localhost:9443",
+        private_key_file=str(key_file),
+        callback_secret="c" * 40,
+    )
+    cfg_file = write_private_text(tmp_path / "relay.json", json.dumps(cfg))
+    monkeypatch.setenv("AIOPS_GATEWAY_NATIVE_RELAY_FILE", str(cfg_file))
+    monkeypatch.setenv("AIOPS_GATEWAY_ROLE", "customer-edge")
+    monkeypatch.setenv("AIOPS_GATEWAY_INTERNAL_TOKEN_SECRET", "i" * 40)
+    return f, cfg_file, cfg
+
+
+@pytest.fixture
+def managed_pilot(pilot_route, tmp_path):
+    from contextlib import nullcontext
+
+    from aiops_diagnostics.common.private_files import write_private_text
+
+    f, _, edge = pilot_route
+    cfg = {
+        "environment": f.d["env"],
+        "tenant_id": f.d["tenant_id"],
+        "trust_file": "pilot-trust",
+        "callback_secret": edge["callback_secret"],
+        "operator_spec": "0" * 64,
+        "consumer_spec": "0" * 64,
+        f.entry + "_spec": AgentSpec.from_dict(f.dual["agent_spec"]).fingerprint(),
+    }
+    config = write_private_text(tmp_path / "control.json", json.dumps(cfg))
+    commands, audits = [], []
+
+    def send(env, cmd, payload):
+        commands.append(cmd)
+        result = _call(f.d, cmd, payload)
+        # 维护旧端没有前向提升合同，仍可回退和恢复。
+        if cmd == "app-state" and result["route"]["engine"] == "native":
+            result.pop("native_route_promotion_contract")
+        return result
+
+    svc = SimpleNamespace(
+        settings=SimpleNamespace(role="control-plane", native_relay_file=str(config)),
+        lock=nullcontext(),
+        authorize_app=lambda *a: f.payload,
+        is_remote_app=lambda row: True,
+        context=SimpleNamespace(
+            remote_app_runner=send,
+            agent_manager=SimpleNamespace(allowed_models={f.dual["agent_spec"]["model"]}),
+            store=SimpleNamespace(record_publish_audit=lambda **kw: audits.append(kw)),
+        ),
+    )
+    return f, svc, commands, audits
+
+
+def test_remote_promote_rollback_and_repromote(managed_pilot):
+    from aiops_diagnostics.onboarding.managed_apps import SelfService
+
+    f, svc, commands, audits = managed_pilot
+    for rev, engine, version, command in [
+        (4, "native", 2, "app-promote-native"),
+        (5, f.engine, 1, "app-rollback-engine"),
+        (6, "native", 2, "app-promote-native"),
+        (7, "native", 2, "app-restore-native"),
+    ]:
+        commands.clear()
+        result = SelfService.change_version(
+            svc, SimpleNamespace(user_id="tester"), f.ids["app_id"], rev, version, engine=engine
+        )
+        route = f.routes.get(*f.route_key)
+        assert commands == ["app-state", command, "app-state"]
+        assert audits[-1]["action"] == ("promoted" if command == "app-promote-native" else "restored")
+        assert result["engine"] == route.engine == engine
+        assert result["version_no"] == route.agent_version_no == audits[-1]["version_no"] == version
+        assert result["revision"] == route.revision == rev + 1 and route.active
+        if engine == "native":
+            assert (route.node_config_file, route.workflow_key_ref) == ("", "")
+    assert len(audits) == 4
+    assert _call(f.d, "app-versions", f.ids)["versions"] == [2, 1]
+
+
+@pytest.mark.parametrize("migrated_route", ["consumer"], indirect=True)
+def test_promotion_matches_approved_spec_not_just_approved_model(managed_pilot):
+    f, svc, commands, audits = managed_pilot
+    changed = {**f.dual["agent_spec"], "system_prompt": "另一份合法提示词"}
+    assert (
+        _call(
+            f.d,
+            "app-publish",
+            dict(f.payload, snapshot={**f.dual, "agent_spec": changed}, expected_revision=4),
+        )["version_no"]
+        == 3
+    )
+    before = _call(f.d, "app-state", f.ids)
+    args = svc, SimpleNamespace(user_id="tester"), f.payload, before["route"]["revision"]
+    with pytest.raises(self_service_identity.SetupRefused, match="AGENT_SPEC_INVALID"):
+        remote_app_management.remote_change_version(*args, 3, engine="native")
+    assert commands == ["app-state", "app-promote-native"] and not audits
+    assert _call(f.d, "app-state", f.ids) == before
+    outcome = remote_app_management.remote_change_version(*args, 2, engine="native")
+    assert outcome["engine"] == "native" and audits[0]["version_no"] == 2
+
+
+@pytest.mark.parametrize("migrated_route", ["operator"], indirect=True)
+@pytest.mark.parametrize("bad", ["role", "missing", "tenant", "environment", "old-edge", "boolean-contract"])
+def test_promotion_preflight_refusal_before_edge_write(managed_pilot, bad):
+    f, svc, commands, audits = managed_pilot
+    cfg_file = Path(svc.settings.native_relay_file)
+    before = _call(f.d, "app-state", f.ids)
+    if bad in ("old-edge", "boolean-contract"):
+
+        def old_edge(env, cmd, payload):
+            commands.append(cmd)
+            assert cmd == "app-state" and before["native_route_maintenance_contract"] == 2
+            state = dict(before)
+            state.pop("native_route_promotion_contract")
+            if bad == "boolean-contract":
+                state["native_route_promotion_contract"] = True
+            return state
+
+        svc.context.remote_app_runner = old_edge
+        code = "ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"
+    else:
+        code = "NATIVE_RELAY_NOT_IN_PILOT"
+        if bad == "role":
+            svc.settings.role = "customer-edge"
+        elif bad == "missing":
+            svc.settings.native_relay_file = ""
+        else:
+            cfg = json.loads(cfg_file.read_text())
+            cfg["tenant_id" if bad == "tenant" else "environment"] = "other"
+            cfg_file.write_text(json.dumps(cfg))
+    with pytest.raises(self_service_identity.SetupRefused, match=code):
+        remote_app_management.remote_change_version(
+            svc, SimpleNamespace(user_id="tester"), f.payload, 4, 2, engine="native"
+        )
+    assert commands == ["app-state"] and not audits
+    assert _call(f.d, "app-state", f.ids) == before
+
+
+@pytest.mark.parametrize("migrated_route", ["consumer"], indirect=True)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "missing-file",
+        "tenant",
+        "environment",
+        "role",
+        "key",
+        "shared-secret",
+        "no-fingerprint",
+        "bad-fingerprint",
+        "no-spec",
+        "model",
+        "missing-rollback-key",
+        "wrong-engine",
+        "no-version",
+    ],
+)
+def test_promotion_refuses_without_changing_legacy_route(pilot_route, monkeypatch, bad):
+    f, cfg_file, cfg = pilot_route
+    before = _call(f.d, "app-state", f.ids)
+    payload = dict(
+        f.payload,
+        expected_revision=4,
+        engine="native",
+        version_no=2,
+        allowed_models=[f.dual["agent_spec"]["model"]],
+        approved_spec_fingerprint=AgentSpec.from_dict(f.dual["agent_spec"]).fingerprint(),
+    )
+    expected = {"refused": "NATIVE_RELAY_NOT_IN_PILOT"}
+    if bad == "missing-file":
+        cfg_file.unlink()
+    elif bad in ("tenant", "environment"):
+        cfg["tenant_id" if bad == "tenant" else "environment"] = "different"
+        cfg_file.write_text(json.dumps(cfg))
+    elif bad == "role":
+        monkeypatch.setenv("AIOPS_GATEWAY_ROLE", "control-plane")
+    elif bad == "key":
+        Path(cfg["private_key_file"]).write_text("not a signing key")
+    elif bad == "shared-secret":
+        monkeypatch.setenv("AIOPS_GATEWAY_INTERNAL_TOKEN_SECRET", cfg["callback_secret"])
+    elif bad in ("no-fingerprint", "bad-fingerprint"):
+        if bad == "no-fingerprint":
+            payload.pop("approved_spec_fingerprint")
+        else:
+            payload["approved_spec_fingerprint"] = "Z" * 64
+        expected = {"refused": "AGENT_SPEC_INVALID"}
+    elif bad in ("no-spec", "model"):
+        if bad == "no-spec":
+            payload["version_no"] = 1
+        else:
+            payload["allowed_models"] = ["other"]
+        expected = {"refused": "AGENT_SPEC_INVALID"}
+    elif bad == "missing-rollback-key":
+        (Path(os.environ["AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR"]) / f"{f.ids['app_id']}.key").unlink()
+        expected = {"refused": "SETUP_EXECUTOR_UNAVAILABLE"}
+    else:
+        if bad == "wrong-engine":
+            payload["engine"] = f.engine
+        else:
+            payload["version_no"] = None
+        expected = {"conflict": "INVALID_ROUTE_ENGINE"}
+    assert _call(f.d, "app-promote-native", payload) == {"ok": False, **expected}
+    assert _call(f.d, "app-state", f.ids) == before
+
+
 def test_native_republish_and_explicit_rollback_managed_roundtrip(migrated_route):
     from contextlib import nullcontext
 
@@ -526,7 +755,6 @@ def test_remote_transition_refusal_preserves_state(migrated_route, bad):
 
 
 def test_emergency_rollback_fences_only_matching_active_native_run(migrated_route):
-    from aiops_diagnostics.publication.agent_spec import AgentSpec
 
     f = migrated_route
     current = f.routes.get(*f.route_key)
@@ -951,22 +1179,20 @@ def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_pat
     assert key_file.read_text(encoding="utf-8") == "app-secret-key-xyz\n"
     assert (os.stat(key_file).st_mode & 0o777) == 0o600
 
-    con_native_pub = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["native_con"],
-            "workspace_id": "",
-            "entry": "consumer",
-            "agent_name": f"consumer-{d['native_con']}",
-            "expected_revision": 1,
-            "actor": "mgr-1",
-            "snapshot": {"consumer_service": {"callback_version": 6}},
-            "workflow_id": "wf-101",
-        },
-    )
+    replacement = {
+        "environment": d["env"],
+        "tenant_id": d["tenant_id"],
+        "app_id": d["native_con"],
+        "workspace_id": "",
+        "entry": "consumer",
+        "agent_name": f"consumer-{d['native_con']}",
+        "expected_revision": 1,
+        "actor": "mgr-1",
+        "snapshot": {"consumer_service": {"callback_version": 6}},
+        "workflow_id": "wf-101",
+    }
+    assert _call(d, "app-publish", replacement) == {"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"}
+    con_native_pub = _call(d, "app-publish", {**replacement, "key_content": "replacement-app-key"})
     assert con_native_pub["ok"] is True and con_native_pub["revision"] == 2
 
     # 6. 知识库授权与撤销

@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, Header, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
 from aiops_diagnostics.dify import (
@@ -75,7 +75,14 @@ class MemberRequest(WorkspaceRequest):
 
 class PublishRequest(AppRequest):
     revision: int = Field(ge=0)
-    draft: str = Field(pattern=r"^[a-f0-9]{64}$")
+    draft: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    from_published: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def require_one_source(self):
+        if self.from_published != (self.draft is None):
+            raise ValueError("提供草稿指纹或指定 from_published=true，不能同时选择两种来源")
+        return self
 
 
 class VersionRequest(AppRequest):
@@ -341,7 +348,11 @@ def register(app, context, api=None):
     @app.post("/v1/dify/management/publish")
     def publish(payload: PublishRequest, session=Depends(session)):  # noqa: B008 - FastAPI dependency
         return service.publish(
-            auth.identity(context, session), payload.app_id, payload.revision, payload.draft
+            auth.identity(context, session),
+            payload.app_id,
+            payload.revision,
+            payload.draft,
+            from_published=payload.from_published,
         )
 
     @app.post("/v1/dify/management/versions")

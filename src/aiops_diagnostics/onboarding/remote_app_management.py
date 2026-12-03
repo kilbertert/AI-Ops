@@ -22,7 +22,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from aiops_diagnostics.common.private_files import write_private_text
+from aiops_diagnostics.common.private_files import PrivatePathError, write_private_text
 from aiops_diagnostics.consumer import consumer_documents, consumer_publication
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants, audience, require_owned
 from aiops_diagnostics.dify import (
@@ -36,12 +36,13 @@ from aiops_diagnostics.dify import (
 from aiops_diagnostics.dify import (
     declared_dataset_ids as _declared_dataset_ids,
 )
-from aiops_diagnostics.execution import node_publication
+from aiops_diagnostics.execution import execution_manifest, node_publication
 from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchUnavailable
 from aiops_diagnostics.onboarding import app_bundle, host_enrollment
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding.release import consumer_spec_fields
 from aiops_diagnostics.operator import operator_tools
+from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
 from aiops_diagnostics.publication.shortcut_models import (
     ShortcutForbidden,
     ShortcutNotFound,
@@ -586,18 +587,52 @@ def draft_fingerprint(mc: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+def _require_remote_spec(snapshot):
+    try:
+        return AgentSpec.from_dict(snapshot.get("agent_spec"))
+    except AgentSpecError as exc:
+        raise SetupConflict("AGENT_SPEC_INVALID") from exc
+
+
+def _published_operator_snapshot(state, context):
+    current = state.get("snapshot")
+    text = current.get("node_manifest") if isinstance(current, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise SetupConflict("SETUP_VERSION_MISMATCH")
+    try:
+        execution_manifest.from_text(text)
+    except ValueError as exc:
+        raise auth.SetupRefused("SETUP_EXECUTOR_INCOMPATIBLE") from exc
+    snapshot = _remote_operator_snapshot(text, state, context)
+    spec = _require_remote_spec(snapshot)
+    try:
+        with tempfile.TemporaryDirectory(prefix="aiops-remote-manifest-") as tmp:
+            template = write_private_text(
+                Path(tmp) / "operator-manifest.json", json.dumps(state.get("operator_manifest_template"))
+            )
+            node_publication.check_operator_snapshot(template, text, snapshot["agent_spec"])
+    except (ValueError, KeyError, TypeError, OSError, PrivatePathError) as exc:
+        raise auth.SetupRefused("SETUP_EXECUTOR_INCOMPATIBLE") from exc
+    return snapshot, spec
+
+
 def remote_publish(
     service: Any,
     caller: Any,
     row: dict[str, Any],
     revision: int,
     expected_draft: str | None = None,
+    *,
+    from_published: bool = False,
 ) -> dict[str, Any]:
     env = str(row["environment"])
     tenant_id = str(row["tenant_id"])
     app_id = str(row["app_id"])
     workspace_id = str(row["workspace_id"])
     entry = str(row["entry"])
+
+    if from_published and expected_draft is not None:
+        raise SetupConflict("SETUP_DRAFT_CHANGED")
 
     state = _check_remote_outcome(
         run_remote_app_command(
@@ -613,58 +648,80 @@ def remote_publish(
         current_rev != revision
         or route.get("state") == "retracted"
         or (
+            from_published
+            and (
+                route.get("state") != "active"
+                or route.get("app_id") != app_id
+                or route.get("engine") not in ("native", "node" if entry == "operator" else "dify")
+            )
+        )
+        or (
             route.get("engine") == "native"
             and (not _maintenance_contract(state) or route.get("app_id") != app_id)
         )
     ):
         raise SetupConflict("SETUP_ROUTE_CHANGED")
 
-    if entry == "consumer" and state.get("native_consumer_publish_contract") != 2:
+    if entry == "consumer" and (
+        state.get("native_consumer_publish_contract") != 2
+        or (
+            from_published
+            and route.get("engine") == "dify"
+            and state.get("preserves_dify_workflow_key_ref") is not True
+        )
+    ):
         raise auth.SetupRefused("ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE")
 
-    source = DifyDslSource(
-        service.settings.dify_console_base_url,
-        app_id,
-        service.settings.dify_console_api_key,
-        workspace_id,
-    )
+    def dify_source():
+        return DifyDslSource(
+            service.settings.dify_console_base_url,
+            app_id,
+            service.settings.dify_console_api_key,
+            workspace_id,
+        )
 
+    fingerprint = None
     if entry == "operator":
-        doc = service.console._call(workspace_id, "/console/api/apps/" + app_id)
-        mc = doc["model_config"]
-        if _declared_dataset_ids(mc):
-            raise auth.SetupRefused("SETUP_KNOWLEDGE_NOT_SUPPORTED")
-        if expected_draft is not None and expected_draft != draft_fingerprint(mc):
-            raise SetupConflict("SETUP_DRAFT_CHANGED")
         template = state.get("operator_manifest_template")
-        if not isinstance(template, dict) or not template:
-            raise auth.SetupRefused("SETUP_EXECUTOR_UNAVAILABLE")
-
-        with tempfile.TemporaryDirectory(prefix="aiops-remote-manifest-") as tmp:
-            tpl_file = write_private_text(
-                Path(tmp) / "operator-manifest.json", json.dumps(template, ensure_ascii=False)
-            )
-            target = node_publication.NodeTarget(
-                app_id=app_id,
-                tenant_id=tenant_id,
-                environment=env,
-                entry="operator",
-                config_file=f"/etc/aiops-access-{env}/runtime/agent-runs.json",
-                manifest_file=str(tpl_file),
-            )
-            try:
-                manifest_text = node_publication.candidate(
-                    source,
-                    target,
-                    operator_preview={"pre_prompt": mc["pre_prompt"], "tools": mc["agent_mode"]["tools"]},
+        if from_published:
+            snapshot, spec = _published_operator_snapshot(state, service.context)
+            fingerprint, prompt = spec.fingerprint(), node_publication.business_prompt(spec.system_prompt)
+        else:
+            doc = service.console._call(workspace_id, "/console/api/apps/" + app_id)
+            mc = doc["model_config"]
+            if _declared_dataset_ids(mc):
+                raise auth.SetupRefused("SETUP_KNOWLEDGE_NOT_SUPPORTED")
+            if expected_draft is not None and expected_draft != draft_fingerprint(mc):
+                raise SetupConflict("SETUP_DRAFT_CHANGED")
+            if not isinstance(template, dict) or not template:
+                raise auth.SetupRefused("SETUP_EXECUTOR_UNAVAILABLE")
+            with tempfile.TemporaryDirectory(prefix="aiops-remote-manifest-") as tmp:
+                tpl_file = write_private_text(
+                    Path(tmp) / "operator-manifest.json", json.dumps(template, ensure_ascii=False)
                 )
-            except ValueError as exc:
-                raise auth.SetupRefused(str(exc)) from exc
+                target = node_publication.NodeTarget(
+                    app_id=app_id,
+                    tenant_id=tenant_id,
+                    environment=env,
+                    entry="operator",
+                    config_file=f"/etc/aiops-access-{env}/runtime/agent-runs.json",
+                    manifest_file=str(tpl_file),
+                )
+                try:
+                    manifest_text = node_publication.candidate(
+                        dify_source(),
+                        target,
+                        operator_preview={"pre_prompt": mc["pre_prompt"], "tools": mc["agent_mode"]["tools"]},
+                    )
+                except ValueError as exc:
+                    raise auth.SetupRefused(str(exc)) from exc
+            snapshot = _remote_operator_snapshot(manifest_text, state, service.context)
+            prompt = str(mc.get("pre_prompt") or "")
 
         model_key = str((template.get("model") or {}).get("model_key") or "deepseek-v4-1-flash-261017")
         agent_config = {
             "agent_type": "operations",
-            "prompt": str(mc.get("pre_prompt") or ""),
+            "prompt": prompt,
             "knowledge_base_ids": [],
             "model": model_key,
             "output_contract": "diagnosis-v1",
@@ -687,7 +744,7 @@ def remote_publish(
                 "agent_name": row.get("agent_name") or f"operator-{env}",
                 "expected_revision": revision,
                 "actor": caller.user_id,
-                "snapshot": _remote_operator_snapshot(manifest_text, state, service.context),
+                "snapshot": snapshot,
                 "workflow_id": "",
                 "agent_config": agent_config,
                 "targets_json": "{}",
@@ -707,6 +764,7 @@ def remote_publish(
         )
         return {
             **({"engine": outcome["engine"]} if "engine" in outcome else {}),
+            **({"spec_fingerprint": fingerprint} if from_published else {}),
             "version_no": int(outcome["version_no"]),
             "action": str(outcome.get("action") or "published"),
             "app_id": app_id,
@@ -717,8 +775,13 @@ def remote_publish(
     from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
     from aiops_diagnostics.onboarding import self_service_prepare as prepare
 
-    client = DifyDslClient(source)
-    workflow = workflow_content(client.export_dsl())
+    workflow_id = str(route.get("workflow_id") or "").strip()
+    if from_published and not workflow_id:
+        raise SetupConflict("SETUP_VERSION_MISMATCH")
+    client = DifyDslClient(dify_source())
+    workflow = workflow_content(
+        client.export_dsl(workflow_id=workflow_id) if from_published else client.export_dsl()
+    )
     if not consumer_documents.enabled(workflow):
         raise auth.SetupRefused("SETUP_CONSUMER_CONTENT_REQUIRED")
     if expected_draft is not None and expected_draft != consumer_publication.workflow_of(workflow):
@@ -757,7 +820,12 @@ def remote_publish(
             agent_name=row["agent_name"],
             company_user_id=caller.user_id,
         )
-        raise ConsumerFlowError(str(exc) + "；请核对当前应用草稿的选库，本次提示词与选库未发布") from exc
+        hint = (
+            "请核对正式工作流的选库，本次未冻结版本"
+            if from_published
+            else "请核对当前应用草稿的选库，本次提示词与选库未发布"
+        )
+        raise ConsumerFlowError(f"{exc}；{hint}") from exc
 
     flags = consumer_publication.flags_of(workflow)
     # 版本继承登记的能力上限；图只能收窄本版读取，不能把开关写回登记成为下一版的授权。
@@ -790,35 +858,39 @@ def remote_publish(
     if route.get("engine") == "native" and not consumer_snapshot.get("agent_spec"):
         raise SetupConflict("AGENT_SPEC_INVALID")
 
-    # 先在 36 Dify 发布工作流，再写客户机运行路由
-    service.console._call(
-        workspace_id, f"/console/api/apps/{app_id}/workflows/publish", method="POST", body={}
-    )
-    app_detail = service.console._call(workspace_id, f"/console/api/apps/{app_id}")
-    workflow_id = str((app_detail.get("workflow") or {}).get("id") or "")
-    if not workflow_id:
-        raise auth.SetupRefused("DIFY_ROUTE_NOT_ADVANCED")
-    frozen = workflow_content(client.export_dsl(workflow_id=workflow_id))
-    if frozen != workflow:
-        raise SetupConflict("SETUP_DRAFT_CHANGED")
-
     key_content = ""
-    if service.settings.chat_dify_key_dir:
-        key_ref = ensure_service_key(
-            service.console,
-            service.settings.chat_dify_key_dir,
-            workspace_id,
-            app_id,
-            database=service.settings.database_file,
+    if from_published:
+        spec = _require_remote_spec(consumer_snapshot)
+        fingerprint, con_model_name = spec.fingerprint(), spec.model
+    else:
+        # 先在 36 Dify 发布工作流，再写客户机运行路由
+        service.console._call(
+            workspace_id, f"/console/api/apps/{app_id}/workflows/publish", method="POST", body={}
         )
-        key_path = Path(key_ref)
-        if key_path.is_file():
-            key_content = key_path.read_text(encoding="utf-8").strip()
+        app_detail = service.console._call(workspace_id, f"/console/api/apps/{app_id}")
+        workflow_id = str((app_detail.get("workflow") or {}).get("id") or "")
+        if not workflow_id:
+            raise auth.SetupRefused("DIFY_ROUTE_NOT_ADVANCED")
+        frozen = workflow_content(client.export_dsl(workflow_id=workflow_id))
+        if frozen != workflow:
+            raise SetupConflict("SETUP_DRAFT_CHANGED")
 
-    con_model_name = (
-        str((app_detail.get("model_config") or {}).get("model", {}).get("name") or "")
-        or "deepseek-v4-1-flash-261017"
-    )
+        if service.settings.chat_dify_key_dir:
+            key_ref = ensure_service_key(
+                service.console,
+                service.settings.chat_dify_key_dir,
+                workspace_id,
+                app_id,
+                database=service.settings.database_file,
+            )
+            key_path = Path(key_ref)
+            if key_path.is_file():
+                key_content = key_path.read_text(encoding="utf-8").strip()
+
+        con_model_name = (
+            str((app_detail.get("model_config") or {}).get("model", {}).get("name") or "")
+            or "deepseek-v4-1-flash-261017"
+        )
     agent_config = {
         "agent_type": "customer",
         "prompt": "",
@@ -865,6 +937,7 @@ def remote_publish(
     )
     return {
         **({"engine": outcome["engine"]} if "engine" in outcome else {}),
+        **({"spec_fingerprint": fingerprint} if from_published else {}),
         "version_no": int(outcome["version_no"]),
         "action": str(outcome.get("action") or "published"),
         "app_id": app_id,
@@ -892,6 +965,22 @@ def remote_versions(service: Any, caller: Any, row: dict[str, Any]) -> list[int]
     return [int(v) for v in (outcome.get("versions") or [])]
 
 
+def _approved_promotion_fingerprint(settings, env, tenant_id, entry):
+    from aiops_diagnostics.gateway import native_turn_relay
+
+    try:
+        if settings.role != "control-plane" or not settings.native_relay_file:
+            raise ValueError("pilot control plane required")
+        cfg = native_turn_relay.read_config(
+            settings.native_relay_file, {"trust_file", "operator_spec", "consumer_spec"}
+        )
+        if (cfg["environment"], cfg["tenant_id"]) != (env, tenant_id):
+            raise ValueError("pilot scope mismatch")
+        return cfg[f"{entry}_spec"]
+    except (ValueError, OSError, PrivatePathError) as exc:
+        raise auth.SetupRefused("NATIVE_RELAY_NOT_IN_PILOT") from exc
+
+
 def remote_change_version(
     service: Any,
     caller: Any,
@@ -907,8 +996,7 @@ def remote_change_version(
     tenant_id = str(row["tenant_id"])
     app_id = str(row["app_id"])
     entry = str(row["entry"])
-    rollback = False
-    strict_native = False
+    command = None
     if version is not None or engine is not None:
         state = _check_remote_outcome(
             run_remote_app_command(
@@ -926,20 +1014,20 @@ def remote_change_version(
         route = state.get("route") or {}
         if route.get("revision") != revision or route.get("app_id") != app_id:
             raise SetupConflict("SETUP_ROUTE_CHANGED")
-        if engine is None and route.get("engine") == "native":
-            if route.get("state") != "active" or not _maintenance_contract(state):
-                raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
-            strict_native = True
-        if engine is not None and route.get("engine") != engine:
-            if (
-                route.get("engine") != "native"
-                or route.get("state") != "active"
-                or version is None
-                or engine != ("node" if entry == "operator" else "dify")
-                or not _maintenance_contract(state)
-            ):
-                raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
-            rollback = True
+        legacy = "dify" if entry == "consumer" else "node"
+        current_engine = route.get("engine")
+        if current_engine == "native" and engine in (None, "native"):
+            command = "app-restore-native"
+        elif current_engine == legacy and engine == "native":
+            command = "app-promote-native"
+        elif current_engine == "native" and engine == legacy:
+            command = "app-rollback-engine"
+        elif engine is not None and current_engine != engine:
+            raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
+        if command and (
+            route.get("state") != "active" or version is None or not _maintenance_contract(state)
+        ):
+            raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
     payload = {
         "environment": env,
         "tenant_id": tenant_id,
@@ -951,17 +1039,22 @@ def remote_change_version(
         "actor": caller.user_id,
         "min_callback_version": MIN_SERVICEABLE_CALLBACK_VERSION,
     }
-    if rollback or strict_native:
-        if strict_native:
+    if command:
+        effective = engine or "native"
+        if command == "app-promote-native":
+            contract = state.get("native_route_promotion_contract")
+            if type(contract) is not int or contract != 1:
+                raise auth.SetupRefused("ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE")
+            payload["approved_spec_fingerprint"] = _approved_promotion_fingerprint(
+                service.settings, env, tenant_id, entry
+            )
+        if effective == "native":
             payload["allowed_models"] = sorted(_native_models(service.context))
             if not payload["allowed_models"]:
                 raise SetupConflict("AGENT_SPEC_INVALID")
-        else:
-            payload["engine"] = engine
-        effective = "native" if strict_native else engine
-        outcome = _write_transition(
-            service.context, env, "app-restore-native" if strict_native else "app-rollback-engine", payload
-        )
+        if command != "app-restore-native":
+            payload["engine"] = effective
+        outcome = _write_transition(service.context, env, command, payload)
         _readback_transition(
             service.context, env, payload, outcome, effective, version, route.get("agent_id")
         )
@@ -985,7 +1078,7 @@ def remote_change_version(
         version_no=int(outcome["version_no"]),
     )
     return {
-        **({"engine": effective} if rollback or strict_native else {}),
+        **({"engine": effective} if command else {}),
         "app_id": app_id,
         "entry": entry,
         "revision": int(outcome["revision"]),
