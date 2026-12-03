@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from aiops_diagnostics.common.private_files import write_private_text
+from aiops_diagnostics.dify import load_workflow_key
 from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore, SetupConflict
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
@@ -41,7 +43,7 @@ def _exec_bundle(seeded: dict, subcmd: str, payload: dict) -> dict:
     )
 
 
-def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
+def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia", *, agent_manifest=False):
     etc_root = tmp_path / "etc"
     var_root = tmp_path / "var"
     runtime_dir = etc_root / f"aiops-access-{env}" / "runtime"
@@ -71,11 +73,18 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
         "system_messages": ["旧管家提示词"],
         "tools": [],
     }
-    (runtime_dir / "operator-manifest.json").write_text(
-        json.dumps(manifest_template, ensure_ascii=False), encoding="utf-8"
-    )
+    deployed_template = manifest_template.copy()
+    if agent_manifest:
+        from aiops_diagnostics.operator import operator_tools
 
-    (runtime_dir / "operator-manifest.json").chmod(0o600)
+        tool = operator_tools.tools()[0]
+        declared = dict(name=tool.name, description=tool.description, input_schema=tool.input_schema())
+        manifest_template["tools"] = [declared]
+        deployed_template["tools"] = [{**declared, "editor_label": "仅模板展示"}]
+    write_private_text(
+        runtime_dir / "operator-manifest.json", json.dumps(deployed_template, ensure_ascii=False)
+    )
+    key_path = write_private_text(tmp_path / "legacy-dify-keys" / "consumer.key", "fixture-existing-key")
 
     store = SelfServiceStore(db_path)
     store.register(
@@ -122,7 +131,14 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
             "app_id": op_app_id,
             "workspace_id": ws_id,
             "workflow_id": "",
-            "node_manifest": json.dumps(manifest_template),
+            "node_manifest": json.dumps(
+                manifest_template
+                | (
+                    {"schema": "operator-agent/1", "history_policy": "gateway-conversation/1"}
+                    if agent_manifest
+                    else {}
+                )
+            ),
         },
         "wizard-worker",
     )
@@ -171,7 +187,7 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
         agent_version_no=con_v1.version_no,
         app_id=con_app_id,
         workflow_id="wf-v1",
-        workflow_key_ref=f"/var/lib/aiops-access-{env}/keys/{con_app_id}.key",
+        workflow_key_ref=str(key_path),
         expected_revision=0,
         updated_by="wizard-worker",
     )
@@ -590,6 +606,7 @@ def _activate_native_fixture(d, app, entry):
                 "agent_version_no",
             )
         },
+        workflow_id=r.workflow_id,
         engine="native",
         expected_revision=r.revision,
     )
@@ -637,6 +654,24 @@ def test_remote_consumer_publish_old_wire_refuses_before_any_side_effect(capabil
     ):
         remote_app_management.remote_publish(service, SimpleNamespace(user_id="user"), row, 1)
     assert calls == ["app-state"]
+
+
+def test_consumer_freeze_requires_edge_that_preserves_existing_key():
+    row = dict(environment="edge", tenant_id="tenant", workspace_id="ws", entry="consumer", app_id="app")
+
+    def old_edge(env, cmd, payload):
+        assert cmd == "app-state"
+        return {
+            "ok": True,
+            "route": dict(app_id="app", state="active", engine="dify", revision=1, workflow_id="published"),
+            "native_consumer_publish_contract": 2,
+        }
+
+    service = SimpleNamespace(context=SimpleNamespace(remote_app_runner=old_edge))
+    with pytest.raises(
+        self_service_identity.SetupRefused, match="ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"
+    ):
+        remote_app_management.remote_publish(service, None, row, 1, from_published=True)
 
 
 @pytest.mark.parametrize("case", ["published", "native", "changed", "unapproved-model", "revoked"])
@@ -750,6 +785,199 @@ def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monk
             spec["system_prompt"]
             == flow["graph"]["nodes"][1]["data"]["agent_parameters"]["instruction"]["value"]
         )
+
+
+@pytest.mark.parametrize(
+    ("fields", "valid"),
+    [
+        ({"draft": "a" * 64}, True),
+        ({"from_published": True}, True),
+        ({}, False),
+        ({"draft": None}, False),
+        ({"draft": "bad"}, False),
+        ({"from_published": True, "draft": "a" * 64}, False),
+        ({"from_published": "true"}, False),
+        ({"from_published": 1}, False),
+    ],
+)
+def test_publish_request_requires_exactly_one_source(fields, valid):
+    from pydantic import ValidationError
+
+    from aiops_diagnostics.gateway.routers.dify_management import PublishRequest
+
+    data = dict(app_id="47e64e25-1588-5f4f-b350-97e37963fcc1", revision=1, **fields)
+    if valid:
+        assert PublishRequest(**data).from_published == fields.get("from_published", False)
+    else:
+        with pytest.raises(ValidationError):
+            PublishRequest(**data)
+
+
+@pytest.mark.parametrize(
+    ("entry", "native", "key_error"),
+    [
+        ("consumer", False, None),
+        ("consumer", True, None),
+        ("operator", False, None),
+        ("operator", True, None),
+        ("consumer", False, "missing"),
+        ("consumer", False, "malformed"),
+        ("consumer", False, "empty"),
+    ],
+)
+def test_freeze_from_published_never_uses_workspace_draft(tmp_path, monkeypatch, entry, native, key_error):
+    from contextlib import nullcontext
+
+    from consumer.test_consumer_agent_flow import candidate
+
+    from aiops_diagnostics.publication.agent_spec import AgentSpec
+
+    d = _seed_remote_host_dirs(tmp_path, agent_manifest=True)
+    app_id = d["op_app_id" if entry == "operator" else "con_app_id"]
+    row = SelfServiceStore(d["db_path"]).app(app_id)
+    if native:
+        _activate_native_fixture(d, app_id, entry)
+    before = _exec_bundle(d, "app-state", row)
+    reads, commands, audits = [], [], []
+
+    def export(*, workflow_id):
+        assert entry == "consumer" and workflow_id == before["route"]["workflow_id"] == "wf-v1"
+        reads.append(workflow_id)
+        flow = json.loads(json.dumps(candidate()).replace("kb-own", d["kb_id"]).replace("__MODEL__", "test"))
+        flow["environment_variables"].append({"name": "knowledge_answer_mode", "value": "documents"})
+        return json.dumps({"workflow": flow})
+
+    def no_workspace(*a, **kw):
+        pytest.fail("冻结正式内容不允许读取或发布工作区草稿")
+
+    def send(env, cmd, payload):
+        commands.append(cmd)
+        return _exec_bundle(d, cmd, payload)
+
+    monkeypatch.setattr(remote_app_management, "DifyDslClient", lambda _: SimpleNamespace(export_dsl=export))
+    monkeypatch.setattr(remote_app_management.node_publication, "DifyDslClient", no_workspace)
+    monkeypatch.setattr(
+        remote_app_management, "_list_remote_kb_rows", lambda *args: [{"knowledge_base_id": d["kb_id"]}]
+    )
+    service = SimpleNamespace(
+        lock=nullcontext(),
+        authorize_app=lambda *a: row,
+        is_remote_app=lambda _: True,
+        settings=SimpleNamespace(
+            dify_console_base_url="https://localhost:9443",
+            dify_console_api_key="test",
+            chat_dify_key_dir="unneeded",
+        ),
+        console=SimpleNamespace(_call=no_workspace),
+        context=SimpleNamespace(
+            remote_app_runner=send,
+            store=SimpleNamespace(record_publish_audit=lambda **kw: audits.append(kw)),
+            agent_manager=SimpleNamespace(allowed_models=set()),
+        ),
+    )
+    manager = SimpleNamespace(user_id="admin")
+    # 显式冻结缺少规范时不能像常规草稿发布那样退化为仅旧格式。
+    with pytest.raises(SetupConflict, match="AGENT_SPEC_INVALID"):
+        SelfService.publish(service, manager, app_id, before["route"]["revision"], from_published=True)
+    assert _exec_bundle(d, "app-state", row) == before and commands == ["app-state"] and not audits
+    assert reads == (["wf-v1"] if entry == "consumer" else [])
+    commands.clear()
+    reads.clear()
+    service.context.agent_manager.allowed_models = {"test", "deepseek-v4-1-flash-261017"}
+    if key_error:
+        key_path = Path(before["route"]["workflow_key_ref"])
+        if key_error == "missing":
+            key_path.unlink()
+        elif key_error == "empty":
+            default_key = d["var_root"] / f"aiops-access-{d['env']}" / "keys" / f"{app_id}.key"
+            default_key.parent.mkdir(parents=True, exist_ok=True)
+            default_key.write_text("default-fallback-key\n", encoding="utf-8")
+            default_key.chmod(0o600)
+            with SelfServiceStore(d["db_path"]).connection(write=True) as conn:
+                conn.execute("UPDATE chat_route_bindings SET workflow_key_ref='' WHERE app_id=?", (app_id,))
+            before = _exec_bundle(d, "app-state", row)
+        else:
+            key_path.write_text("bad key")
+        with pytest.raises(self_service_identity.SetupRefused, match="SETUP_EXECUTOR_UNAVAILABLE"):
+            SelfService.publish(service, manager, app_id, before["route"]["revision"], from_published=True)
+        assert commands == ["app-state", "app-publish"] and not audits
+        assert _exec_bundle(d, "app-state", row) == before
+        assert _exec_bundle(d, "app-versions", row)["versions"] == [1]
+        return
+    result = SelfService.publish(service, manager, app_id, before["route"]["revision"], from_published=True)
+    after = _exec_bundle(d, "app-state", row)
+    spec = AgentSpec.from_dict(after["snapshot"]["agent_spec"])
+    assert reads == (["wf-v1"] if entry == "consumer" else [])
+    assert commands == (
+        ["app-state", "app-publish-native", "app-state"] if native else ["app-state", "app-publish"]
+    )
+    assert after["route"]["engine"] == before["route"]["engine"]
+    if entry == "operator":
+        assert after["snapshot"]["node_manifest"] == before["snapshot"]["node_manifest"]
+        assert spec.system_prompt == "旧管家提示词"
+    else:
+        assert after["snapshot"]["workflow_id"] == "wf-v1" and spec.knowledge_base_ids == (d["kb_id"],)
+        if not native:
+            assert after["route"]["workflow_key_ref"] == before["route"]["workflow_key_ref"]
+            assert load_workflow_key(after["route"]["workflow_key_ref"]) == "fixture-existing-key"
+    assert re.fullmatch("[a-f0-9]{64}", result["spec_fingerprint"])
+    assert result["spec_fingerprint"] == spec.fingerprint()
+    assert result["version_no"] == after["route"]["agent_version_no"] == audits[0]["version_no"] == 2
+
+
+@pytest.mark.parametrize(
+    ("entry", "bad", "code"),
+    [
+        ("operator", "draft", "SETUP_DRAFT_CHANGED"),
+        ("operator", "wrong-app", "SETUP_ROUTE_CHANGED"),
+        ("consumer", "retracted", "SETUP_ROUTE_CHANGED"),
+        ("consumer", "workflow", "SETUP_VERSION_MISMATCH"),
+        ("operator", "manifest", "SETUP_VERSION_MISMATCH"),
+        ("operator", "template", "SETUP_EXECUTOR_INCOMPATIBLE"),
+        ("operator", "model", "AGENT_SPEC_INVALID"),
+    ],
+)
+def test_freeze_invalid_source_does_not_publish(tmp_path, entry, bad, code):
+    d = _seed_remote_host_dirs(tmp_path, agent_manifest=True)
+    row = SelfServiceStore(d["db_path"]).app(d["op_app_id" if entry == "operator" else "con_app_id"])
+    state = _exec_bundle(d, "app-state", row)
+    if bad == "wrong-app":
+        state["route"]["app_id"] = "other"
+    elif bad == "retracted":
+        state["route"]["state"] = "retracted"
+    elif bad == "workflow":
+        state["route"]["workflow_id"] = "  "
+    elif bad == "manifest":
+        state["snapshot"] = None
+    elif bad == "template":
+        state["operator_manifest_template"]["model_options"]["max_tokens"] = 7
+
+    def send(env, cmd, payload):
+        assert cmd == "app-state"
+        return state
+
+    svc = SimpleNamespace(
+        context=SimpleNamespace(
+            remote_app_runner=send,
+            agent_manager=SimpleNamespace(
+                allowed_models=[] if bad == "model" else ["deepseek-v4-1-flash-261017"]
+            ),
+        )
+    )
+    with pytest.raises(
+        self_service_identity.SetupRefused if bad == "template" else SetupConflict, match=code
+    ):
+        remote_app_management.remote_publish(
+            svc, None, row, 1, "a" * 64 if bad == "draft" else None, from_published=True
+        )
+
+
+def test_freeze_is_remote_only():
+    from contextlib import nullcontext
+
+    svc = SimpleNamespace(lock=nullcontext(), authorize_app=lambda *a: {}, is_remote_app=lambda _: False)
+    with pytest.raises(SetupConflict, match="NATIVE_REMOTE_UNSUPPORTED"):
+        SelfService.publish(svc, None, "local", 1, from_published=True)
 
 
 def test_legacy_tenant_setup_retired_and_multi_env_login_selector_restored() -> None:

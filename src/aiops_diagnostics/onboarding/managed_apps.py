@@ -847,11 +847,23 @@ class SelfService:
 
     # ── 发布 ──────────────────────────────────────────────────────────
 
-    def publish(self, caller, app_id: str, revision: int, expected_draft=None):
+    def publish(
+        self,
+        caller,
+        app_id: str,
+        revision: int,
+        expected_draft: str | None = None,
+        *,
+        from_published: bool = False,
+    ):
         with self.lock:
             row = self.authorize_app(caller, app_id)
             if self.is_remote_app(row):
-                return remote_app_management.remote_publish(self, caller, row, revision, expected_draft)
+                return remote_app_management.remote_publish(
+                    self, caller, row, revision, expected_draft, from_published=from_published
+                )
+            if from_published:
+                raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
             if row["entry"] == "consumer":
                 from aiops_diagnostics.consumer.agent_contract import ConsumerFlowError
 
@@ -1028,12 +1040,9 @@ class SelfService:
         with self.lock:
             row = self.authorize_app(caller, app_id)
             if self.is_remote_app(row):
-                if engine == "native":
-                    raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
-                if engine is not None:
-                    expected_remote = "dify" if row["entry"] == "consumer" else "node"
-                    if version is None or engine != expected_remote:
-                        raise SetupConflict("INVALID_ROUTE_ENGINE")
+                expected_remote = "dify" if row["entry"] == "consumer" else "node"
+                if engine is not None and (version is None or engine not in ("native", expected_remote)):
+                    raise SetupConflict("INVALID_ROUTE_ENGINE")
                 return remote_app_management.remote_change_version(
                     self, caller, row, revision, version, engine=engine
                 )

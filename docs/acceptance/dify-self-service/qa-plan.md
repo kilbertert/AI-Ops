@@ -68,8 +68,12 @@ Gateway在一次性数据根真启动，Dify桥及页面驱动真实HTTP；远�
 
 使用临时根追加 `uv run pytest tests/operations/test_app_bundle.py tests/dify/test_remote_app_management.py tests/operations/test_container_registry_distribution.py`：在 `app-state` 与 `app-publish` 之间修改实际管家模板模型或移除工具，确认目标返回拒绝且既有版本不变。旧生产者不识别 `prepare_checked_bundle` 时不得执行旧 `prepare_bundle`；种子包协议或范围与选择不符时不得开始主机写入。现役目录不是冷装恢复入口，分别检查已有正式 unit/密钥/配置/数据库拒绝。原 Dify 管理和未迁移的旧格式发布继续使用原路由。
 
+试点冻结（`from_published`）与提升（`engine="native"`）均直连控制面已鉴权管理 API，`dify-console-bridge` 自助桥不透传。冻结时让任何工作区草稿读取或发布调用都令测试失败。客服只允许按当前路由工作流编号导出一次；客服密钥引用须保留原私有路径，文件缺失或损坏时版本与路由均不变；管家核对落库清单与原清单逐字一致，模板附带编辑器元数据不影响判定。对照新版本的 AgentSpec 重算响应中的 `spec_fingerprint`；两种来源同时指定、缺正式来源或模型不合规时，确认未写入版本。
+
 ## PUB-EDGE-ROLLBACK：远端原生续发与显式回退
 
 临时根运行 `uv run pytest tests/operations/test_app_bundle.py tests/dify/test_remote_app_management.py`。从活动 native、可用的双格式版本和原执行器开始，分别驱动客服和管家普通发布与显式恢复，核对两次真实接收后的路由、版本、修订、密钥或节点配置引用。去掉节点心跳或应用私钥，覆盖错误修订、跨工作区、已撤回、无规范与失联，核对事务回滚或单次已提交的明确未确认结果。检查仅本应用同修订可交付的在途原生回合被撤销，已过期、已完成、不同应用或规范保持原样；不接触真实模型或生产。
 
 历史版本不能恢复已撤的照片、实时查询或静态文件选库许可。未指定引擎选择历史版也先读远端状态；active/native 只使用 `app-restore-native`，恢复的模型须仍在中心许可清单。旧端或 retracted/native 的缺省恢复不发写命令。以两个实际历史接收器及已更新目标分别验证，不把普通 `app-change-version` 成功回执当成新动作的证据。
+
+试点前向切换使用同一组临时库测试。为匹配的边缘环境和租户配置测试签名私钥与独立回调凭据，依次显式提升双格式版本、回退到旧版、再次提升。审计应依次为 `promoted`、`restored`、`promoted`；核对每步修订、引擎和版本。旧边缘只有维护合同 v2 时，提升仅允许读态，不发写命令。去掉中继文件、换租户或角色、损坏私钥或复用回调凭据，均应返回 `NATIVE_RELAY_NOT_IN_PILOT` 并保持原路由。对同一许可模型的两份合法规范只批准一个指纹：未批准版本、缺规范或模型不在清单时均不能提升。实网切换选低峰无在途窗口：修订变更后，现行守卫拒绝上一修订未完成的回调；已完成记录与历史版本不改写。

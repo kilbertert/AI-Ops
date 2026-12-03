@@ -88,6 +88,7 @@ SUPPORTED_SUBCMDS = frozenset(
         "app-publish-native",
         "app-rollback-engine",
         "app-restore-native",
+        "app-promote-native",
         "app-versions",
         "app-change-version",
         "app-knowledge-grant",
@@ -315,9 +316,11 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
     if entry == "consumer":
         extra["checks_native_consumer_publish"] = True
         extra["native_consumer_publish_contract"] = 2
+        extra["preserves_dify_workflow_key_ref"] = True
     return {
         **extra,
         "native_route_maintenance_contract": 2,
+        "native_route_promotion_contract": 1,
         "ok": True,
         "environment": env,
         "app": app_row,
@@ -521,6 +524,16 @@ def _handle_app_publish(
 
             if entry == "consumer" and "agent_spec" in snapshot:
                 _check_consumer_spec(existing_app, snapshot, targets, env, tenant_id, workspace_id)
+
+            if entry == "consumer" and not keep_native and not should_write_key:
+                if route_row and route_row.app_id == app_id:
+                    if not route_row.workflow_key_ref:
+                        raise _BundleRollback({"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"})
+                    workflow_key_ref = route_row.workflow_key_ref
+                try:
+                    load_workflow_key(workflow_key_ref)
+                except ValueError as exc:
+                    raise _BundleRollback({"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"}) from exc
 
             agent: Agent | None = None
             if route_row is not None and route_row.app_id == app_id:
@@ -728,6 +741,24 @@ def _rollback_settings(env, db_path):
         raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"}) from exc
 
 
+def _pilot_settings(env, tenant_id, db_path):
+    from aiops_diagnostics.gateway import native_turn_relay
+
+    try:
+        settings = _rollback_settings(env, db_path)
+        if settings.role != "customer-edge" or not settings.native_relay_file:
+            raise ValueError("pilot edge required")
+        cfg = native_turn_relay.read_config(
+            settings.native_relay_file, {"issuer", "kid", "private_key_file", "control_url"}
+        )
+        if (cfg["environment"], cfg["tenant_id"]) != (env, tenant_id):
+            raise ValueError("pilot scope mismatch")
+        native_turn_relay.EdgeRelay(cfg, settings)
+    except Exception as exc:  # noqa: BLE001 - 配置、私钥或运行身份无法核实，一律不切路由。
+        raise _BundleRollback({"ok": False, "refused": "NATIVE_RELAY_NOT_IN_PILOT"}) from exc
+    return settings
+
+
 def _rollback_node_file(settings, db_path: Path, env: str, app: dict, snap: dict) -> str:
     try:
         target = node_publication.managed_target(settings, app["profile_id"], app["app_id"], app["tenant_id"])
@@ -770,7 +801,13 @@ def _rollback_node_file(settings, db_path: Path, env: str, app: dict, snap: dict
 
 
 def _handle_app_change_version(
-    payload: dict[str, Any], *, etc_root: Path, var_root: Path, rollback=False, restore_native=False
+    payload: dict[str, Any],
+    *,
+    etc_root: Path,
+    var_root: Path,
+    rollback=False,
+    restore_native=False,
+    promote_native=False,
 ) -> dict[str, Any]:
     env = validate_environment(payload.get("environment"))
     tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_VERSION_CHANGE")
@@ -820,6 +857,16 @@ def _handle_app_change_version(
                     workspace_id,
                 ):
                     raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
+            elif promote_native:
+                if (
+                    not current.active
+                    or current.engine != (ENGINE_DIFY if entry == "consumer" else ENGINE_NODE)
+                    or payload.get("engine") != ENGINE_NATIVE
+                    or version_no is None
+                ):
+                    raise _BundleRollback({"ok": False, "conflict": "INVALID_ROUTE_ENGINE"})
+                settings = _pilot_settings(env, tenant_id, db_path)
+                next_engine, node_file, key_ref = ENGINE_NATIVE, "", ""
             elif restore_native:
                 if current.engine != ENGINE_NATIVE or not current.active or version_no is None:
                     raise _BundleRollback({"ok": False, "conflict": "NATIVE_REMOTE_UNSUPPORTED"})
@@ -874,7 +921,7 @@ def _handle_app_change_version(
                 if cb_ver != MIN_SERVICEABLE_CALLBACK_VERSION:
                     raise _BundleRollback({"ok": False, "conflict": "CONSUMER_VERSION_UNSUPPORTED"})
 
-            if restore_native:
+            if restore_native or promote_native:
                 app = self_service.app(app_id, connection=conn)
                 if not app or (app["environment"], app["tenant_id"], app["entry"], app["workspace_id"]) != (
                     env,
@@ -883,20 +930,42 @@ def _handle_app_change_version(
                     workspace_id,
                 ):
                     raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
-                if not isinstance(snap.get("agent_spec"), dict):
+                try:
+                    spec = AgentSpec.from_dict(snap.get("agent_spec"))
+                except AgentSpecError as exc:
+                    raise _BundleRollback({"ok": False, "refused": "AGENT_SPEC_INVALID"}) from exc
+                if promote_native and spec.fingerprint() != payload.get("approved_spec_fingerprint"):
+                    # 精确匹配本地生成的 64 位小写 hex 同时拒绝缺失或格式错误的值。
                     raise _BundleRollback({"ok": False, "refused": "AGENT_SPEC_INVALID"})
                 allowed = payload.get("allowed_models")
                 if (
-                    not isinstance(allowed, list)
+                    spec.entry != entry
+                    or not isinstance(allowed, list)
                     or not all(isinstance(m, str) and m for m in allowed)
-                    or snap["agent_spec"].get("model") not in allowed
+                    or spec.model not in allowed
                 ):
                     raise _BundleRollback({"ok": False, "refused": "AGENT_SPEC_INVALID"})
                 if entry == "consumer":
                     frozen = snap["consumer_service"]
                     _check_consumer_access(conn, app, snap, frozen, env, tenant_id, require_app_kb=True)
                     _check_consumer_spec(app, snap, frozen, env, tenant_id, workspace_id)
-                    _check_history_ceiling(etc_root, _rollback_settings(env, db_path), app, frozen)
+                    if not promote_native:
+                        settings = _rollback_settings(env, db_path)
+                    else:
+                        try:
+                            key_dir = Path(settings.chat_dify_key_dir)
+                            if (
+                                not key_dir.is_absolute()
+                                or key_dir.resolve() != key_dir
+                                or not key_dir.is_dir()
+                            ):
+                                raise ValueError("invalid application key directory")
+                            load_workflow_key(key_dir / f"{app_id}.key")
+                        except (ValueError, OSError, PrivatePathError) as exc:
+                            raise _BundleRollback(
+                                {"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"}
+                            ) from exc
+                    _check_history_ceiling(etc_root, settings, app, frozen)
                 else:
                     _check_operator_current(etc_root, env, snap)
 
@@ -962,8 +1031,8 @@ def _handle_app_change_version(
                 "entry": entry,
                 "revision": restored.revision,
                 "state": restored.state,
-                "action": "restored",
-                **({"engine": restored.engine} if rollback or restore_native else {}),
+                "action": "promoted" if promote_native else "restored",
+                **({"engine": restored.engine} if rollback or restore_native or promote_native else {}),
                 "version_no": target_ver,
             }
     except _BundleRollback as exc:
@@ -1182,6 +1251,7 @@ _HANDLERS = {
     "app-publish-native": partial(_handle_app_publish, keep_native=True),
     "app-rollback-engine": partial(_handle_app_change_version, rollback=True),
     "app-restore-native": partial(_handle_app_change_version, restore_native=True),
+    "app-promote-native": partial(_handle_app_change_version, promote_native=True),
     "app-versions": _handle_app_versions,
     "app-change-version": _handle_app_change_version,
     "app-knowledge-grant": _handle_app_knowledge_grant,
