@@ -181,6 +181,8 @@ location = {path} {{
     access_log off;
     error_log /dev/null;
     client_max_body_size {body};
+    client_body_buffer_size {body};
+    proxy_request_buffering on;
     proxy_pass_request_headers off;
     proxy_set_header Content-Type $http_content_type;
     proxy_set_header {header} {variable};

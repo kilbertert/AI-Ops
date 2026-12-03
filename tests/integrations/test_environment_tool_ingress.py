@@ -114,7 +114,7 @@ def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
         config = folder / "nginx.conf"
         config.write_text(
             f"pid {folder}/pid; error_log {folder}/error.log warn; events {{}} "
-            "http { access_log off; server {\n"
+            "http { access_log off; proxy_http_version 1.1; proxy_request_buffering off; server {\n"
             f"listen 127.0.0.1:{port} {'ssl' if tls else ''};\n"
             f"ssl_certificate {cert}; ssl_certificate_key {key};\n"
             "set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;\n"
@@ -171,6 +171,26 @@ def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
             before = len(seen)
             assert call(target, exact, token=None, **{header: "fixture", "X-Extra": "secret-marker"}) == 401
             assert len(seen) == before + 1 and seen[-1][1][header] == "fixture"
+            # 宿主禁用请求缓冲时，试点仍须先验完整分块正文再送上游。
+            conn = http.client.HTTPSConnection(
+                "localhost",
+                int(target.rsplit(":", 1)[1]),
+                context=ssl.create_default_context(cafile=str(cert)),
+            )
+            try:
+                conn.request(
+                    "POST",
+                    exact,
+                    body=iter((b"x" * 512, b"y" * 1024)),
+                    headers={header: "fixture"},
+                    encode_chunked=True,
+                )
+                expected = 413 if role == "control-plane" else 401
+                assert conn.getresponse().status == expected
+                assert len(seen) == before + (1 if role == "control-plane" else 2)
+            finally:
+                conn.close()
+
             assert "X-Extra" not in seen[-1][1] and "Authorization" not in seen[-1][1]
             before = len(seen)
             assert call(target, exact, method="GET", token=None, **{header: "fixture"}) == 405
