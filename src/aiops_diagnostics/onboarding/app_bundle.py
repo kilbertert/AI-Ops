@@ -311,7 +311,7 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
     }
 
 
-def _check_consumer_spec(conn, existing_app, snapshot, targets, env, tenant_id, workspace_id):
+def _check_consumer_spec(existing_app, snapshot, targets, env, tenant_id, workspace_id):
     """app-state 后可撤权或改上限；在版本/路由写事务里以客户机现行登记为准。"""
     if not existing_app or (existing_app["environment"], existing_app["workspace_id"]) != (env, workspace_id):
         raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
@@ -340,16 +340,6 @@ def _check_consumer_spec(conn, existing_app, snapshot, targets, env, tenant_id, 
             settings[flag] and targets.get(flag) is not True
         ):
             raise AppBundleError("AGENT_SPEC_INVALID")
-    granted = {
-        r[0]
-        for r in conn.execute(
-            "SELECT knowledge_base_id FROM consumer_knowledge_grants "
-            "WHERE tenant_id=? AND environment=? AND revoked_at IS NULL",
-            (tenant_id, env),
-        )
-    }
-    if not set(spec.knowledge_base_ids) <= granted:
-        raise _BundleRollback({"ok": False, "refused": "CONSUMER_FLOW_INVALID"})
 
 
 def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
@@ -413,8 +403,23 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                 ):
                     raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
 
+                selected_ids = settings.get("knowledge_base_ids", [])
+                if not isinstance(selected_ids, list) or not all(isinstance(k, str) for k in selected_ids):
+                    raise AppBundleError("INVALID_APP_PUBLISH")
+                if selected_ids:
+                    granted = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT knowledge_base_id FROM consumer_knowledge_grants "
+                            "WHERE tenant_id=? AND environment=? AND revoked_at IS NULL",
+                            (tenant_id, env),
+                        )
+                    }
+                    if not set(selected_ids) <= granted:
+                        raise _BundleRollback({"ok": False, "refused": "CONSUMER_FLOW_INVALID"})
+
             if entry == "consumer" and "agent_spec" in snapshot:
-                _check_consumer_spec(conn, existing_app, snapshot, targets, env, tenant_id, workspace_id)
+                _check_consumer_spec(existing_app, snapshot, targets, env, tenant_id, workspace_id)
 
             agent: Agent | None = None
             if route_row is not None and route_row.app_id == app_id:
