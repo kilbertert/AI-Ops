@@ -508,7 +508,18 @@ def execute_native_agent_qa(
 
     run_id: str | None = None
     cancel_event = threading.Event()
-    registration.interrupt = cancel_event.set
+
+    def interrupt():
+        cancel_event.set()
+        # 边缘正在等待中心响应时，取消也要立即关闭本地重放，不能等上游模型返回。
+        if (
+            getattr(runtime, "native_edge_relay", None) is not None
+            and resolved_qa_events is not None
+            and not resolved_qa_events.has_terminal_event(qa_id)
+        ):
+            resolved_qa_events.append(qa_id, "run_cancelled", {"status": "cancelled", "elapsed_ms": 0})
+
+    registration.interrupt = interrupt
     try:
         spec = trial_spec if trial_spec is not None else AgentSpec.from_dict(binding.agent_spec)
         is_operator = spec.entry == ENTRY_OPERATOR

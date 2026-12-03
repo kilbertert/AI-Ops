@@ -727,3 +727,101 @@ def test_bare_order_is_preserved_only_after_authorization(pair, monkeypatch):
     assert result["status"] == "completed", result.get("error_code")
     assert order in checked and other in checked and phone not in checked
     assert len(claims) == 1 and order in claims[0] and other not in claims[0] and phone not in claims[0]
+
+
+@pytest.mark.parametrize("ending", ["failed", "retracted", "cancelled", "connection-error", "unexpected"])
+def test_interrupted_relay_purges_already_streamed_text(pair, monkeypatch, ending):
+    from aiops_diagnostics.gateway import native_turn_relay as transport
+    from aiops_diagnostics.identity.native_edge_admission import PATH
+
+    written, release = threading.Event(), threading.Event()
+
+    def stream_then_finish(**kw):
+        for _ in range(32):
+            kw["on_delta"]("unverified-edge-draft ")
+        written.set()
+        assert release.wait(8)
+        if ending == "failed":
+            raise RuntimeError("fixture-model-failure")
+        return ModelTurnResult(content="answer after preview")
+
+    if ending in {"connection-error", "unexpected"}:
+        original = transport.post
+
+        def lose_response(base, path, body, headers, **kwargs):
+            response = original(base, path, body, headers, **kwargs)
+            if path == PATH:
+                if ending == "unexpected":
+                    raise RuntimeError("fixture-response-processing-error")
+                raise transport.refused("NATIVE_RELAY_DISCONNECTED", 503)
+            return response
+
+        monkeypatch.setattr(transport, "post", lose_response)
+
+    pair.center.runtime._native_model_step = stream_then_finish
+    runtime = pair.edge.runtime
+    events = QAEventStore(runtime.store.path)
+    qa = runtime.start_native_agent_qa(pair.caller, "先生成草稿，然后注入中止", binding=pair.binding)
+    qid = qa["qa_id"]
+    try:
+        assert written.wait(5)
+        prior = events.list_after(qid)
+        assert "unverified-edge-draft " in events.streamed_text(qid)
+        last_delta = max(e["seq"] for e in prior if e["event"] == "message_delta")
+        if ending == "cancelled":
+            assert runtime.cancel_assistant_qa(pair.caller, qid)["status"] == "cancelled"
+        elif ending == "retracted":
+            b = pair.binding
+            routes = ChatRouteBindingStore(runtime.gateway_settings.database_file)
+            row = routes.get(b.environment, b.tenant_id, b.entry, b.scenario)
+            routes.retract(
+                environment=b.environment,
+                tenant_id=b.tenant_id,
+                entry=b.entry,
+                scenario=b.scenario,
+                expected_revision=row.revision,
+                updated_by="fixture",
+            )
+            runtime.settle_retracted_runs(route=row)
+        if ending in {"cancelled", "retracted"}:
+            assert not events.has_delta_events(qid)
+    finally:
+        release.set()
+
+    for _ in range(180):
+        if not runtime.native_edge_relay.turns and events.has_terminal_event(qid):
+            break
+        time.sleep(0.025)
+    final = events.list_after(qid)
+    assert not events.has_delta_events(qid) and not events.streamed_text(qid)
+    assert "unverified-edge-draft" not in str(final)
+    assert final[0]["event"] == "run_started"
+    replay = events.list_after(qid, last_delta)
+    assert len(replay) == 1 and replay[0]["event"] == (
+        "run_cancelled" if ending in {"cancelled", "retracted"} else "run_failed"
+    )
+    with pytest.raises(ValueError):
+        events.append(qid, "message_delta", {"delta": "late callback"})
+    assert replay == events.list_after(qid, last_delta)
+
+
+def test_gateway_restart_closes_native_preview_without_rewinding_sse_cursor(tmp_path):
+    from aiops_diagnostics.execution.chat_execution import NATIVE_RUN_PREFIX
+    from aiops_diagnostics.gateway.gateway_store import ASSISTANT_QUESTION_RESTART_ERROR_CODE
+
+    _, settings, store = _make_edge_app(tmp_path)
+    caller = _consumer_scope()
+    qa = store.create_assistant_question(
+        caller.scope_fingerprint, "未交付", internal_run_id=NATIVE_RUN_PREFIX + "consumer"
+    )
+    qid = qa["qa_id"]
+    events = QAEventStore(store.path)
+    events.append(qid, "run_started", {"qa_id": qid})
+    for kind in ("message_delta", "message_replace", "citations"):
+        last = events.append(qid, kind, {"delta": "draft-only"})
+    restarted = create_gateway_app(settings=settings, store=store)
+    ledger = restarted.state.gateway.qa_events
+    assert store.get_assistant_question(qid, caller.scope_fingerprint)["status"] == "failed"
+    assert [e["event"] for e in ledger.list_after(qid)] == ["run_started", "run_failed"]
+    (terminal,) = ledger.list_after(qid, last["seq"])
+    assert terminal["data"]["error_code"] == ASSISTANT_QUESTION_RESTART_ERROR_CODE

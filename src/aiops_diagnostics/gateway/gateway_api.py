@@ -487,6 +487,10 @@ def create_gateway_app(
         shortcut_manager,
     )
 
+    from aiops_diagnostics.execution.chat_execution import NATIVE_RUN_PREFIX
+
+    context.qa_events.close_interrupted_previews(NATIVE_RUN_PREFIX)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         yield
