@@ -15,6 +15,20 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.53.0] - 2026-12-03
+
+### Added
+- **原生推理租户级并发配额、公平轮转排队与无状态池接缝（ADR-0405，#1937）**：
+  - **独立原生推理仓壁与租户级公平轮转调度**：新增零第三方依赖的 `execution/tenant_scheduler.py`（`TenantQuotaPolicy`、`NativeInferenceDispatcher` 协议、`InProcessTenantFairScheduler`），将 `engine="native"` 问答与试运行推理循环从通用任务池隔离至独立仓壁，按 `tenant_id` 执行每租户并发上限与轮转公平出队（DRR/SFQ），避免单个高负载租户耗尽网关线程导致其余租户级联饥饿；
+  - **有界背压与 CoDel 排队驻留超时保护**：默认配置 `native_max_workers=8`、`native_tenant_max_concurrent=4`、`native_tenant_max_queued=8`、`native_max_queue_total=32`、`native_queue_timeout_seconds=30.0`（均支持 `AIOPS_GATEWAY_NATIVE_*` 进程环境变量调优，热重载仅允许静态生效，不污染系统配置持久化）；队列满载时快速拒绝并返回符合 RFC 9110 的 `HTTP 429` + `Retry-After`（区分 `TENANT_CONCURRENCY_LIMITED` 与 `NATIVE_QUEUE_FULL`），排队超时的任务在启动前确定性转失败并支持试运行排队期取消；
+  - **无状态推理池演进接缝**：`GatewayRuntime` 仅依赖 `NativeInferenceDispatcher` 协议，后续将原生推理循环从 41 网关剥离至独立无状态工作池时无需重写入口路由与作业编排契约（Schema v4 与 Dify 对外暴露契约零改动）。
+
+### Fixed
+- **环境开通目标制品协议对齐、旧安装器嵌套错误透传与一键开通体验重构（ADR-0406，#1938）**：
+  - **目标制品只读协议提取与 `cpms-node` 幂等收敛**：按目标客户机实际绑定的应用制品（而非控制面最新版本）只读提取管家工具清单与提示词契约并全链路透传，修复跨版本环境工具协议漂移；仅对带托管印章的 Provider 做安全收敛，不放宽边缘安全校验；
+  - **旧安装器嵌套异常捕获与同环境多租户保留**：在不修改磁盘固定安装包与 `SHA256SUMS` 的前提下透传旧安装器嵌套子进程异常并全量脱敏，重试与准备候选时保留同环境其余已启用租户配置；
+  - **一键开通页面重构**：在 `aiops-console` 合并重复租户区块为单一「租户管理」列表，开通/重试前自动刷新计划与可用模板，提供可读中文阶段进度与错误说明，消除已投产 V2.1 环境的虚假草稿与未启用租户误导提示。
+
 ## [1.52.0] - 2026-12-03
 
 ### Added
