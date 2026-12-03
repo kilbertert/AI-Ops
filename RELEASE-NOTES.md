@@ -15,6 +15,14 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.51.0] - 2026-12-03
+
+### Added
+- **充电桩场地运维周期可用报告快捷指令化、双格式导出与双端下载闭环（ADR-0403，#1933）**：
+  - **快捷指令契约与双管理端编辑器扩展**：新增第 4 类互斥快捷指令行为 `requires_period`（`周期报告`），预置 11 语国际化草稿种子 `periodic_availability_report`（默认 `draft`，防前端上线前误触；旧客户端误发至 `/v1/assistant/questions` 时返回 `200 CLARIFY_PERIOD_REQUIRED` 引导弹窗，不触发模型推理），并在 `aiops-console` Studio 与 Dify Web「受管发布」抽屉双端同步支持「周期报告」模式创建、编辑、发布与停用；
+  - **精简 4 指标摘要小卡片与 `.docx` / `.xlsx` 双格式确定性生成**：`POST /v1/site-ops/availability-reports` 新增可选 `export_format`（`docx` 默认 / `xlsx`），基于冻结的报告结果确定性投影 `summary_card`（运营枪时可用率、无真故障订单率、未恢复硬件故障数、持续离线桩数及未完结周期 `cutoff_note` 截断提示）、专业排版 `.docx` 文档与 4 工作表 `.xlsx` 运维台账（统一递归 PII 脱敏并完整保留设备编号、枪号、场站编号与订单号）；
+  - **PC 下载中心异步联动与移动端 H5/App 直下双通道**：新增 `POST /v1/site-ops/availability-reports/{report_id}/export`（手动重试或切换格式并投递公司下载中心 `export_type=10086, direction=-1`，零 `storage_url` 泄露）与 `GET /v1/site-ops/availability-reports/{report_id}/file?format=docx|xlsx`（经实时会话与场站范围复核的受控二进制流下载，`Cache-Control: no-store`），同步更新 `public_openapi.py`、`user_ingress_manifest` 与 Nginx 入口白名单（Schema v4 零迁移）。
+
 ## [1.50.1] - 2026-12-02
 
 ### Fixed
