@@ -79,6 +79,9 @@ def request_digest(scope, body):
 
 
 class Admission:
+    token_type = "aiops-gateway+jwt"
+    audience = "aiops-gateway"
+
     def __init__(self, config_file, environment, database):
         path = Path(config_file)
         validate_private_file(path)
@@ -138,7 +141,7 @@ class Admission:
         header = json.loads(_decode(parts[0]), object_pairs_hook=_object)
         if not isinstance(header, dict) or set(header) != {"alg", "typ", "kid"}:
             raise ValueError("invalid header")
-        if header["alg"] != "RS256" or header["typ"] != "aiops-gateway+jwt":
+        if header["alg"] != "RS256" or header["typ"] != self.token_type:
             raise ValueError("invalid algorithm")
         key = self.keys.get(header["kid"]) if isinstance(header["kid"], str) else None
         if key is None:
@@ -154,7 +157,7 @@ class Admission:
         if (
             claims["iss"] != self.issuer
             or claims["environment"] != self.environment
-            or claims["aud"] != "aiops-gateway"
+            or claims["aud"] != self.audience
             or type(claims["iat"]) is not int
             or type(claims["exp"]) is not int
             or not now - 150 <= claims["iat"] <= now + 30
