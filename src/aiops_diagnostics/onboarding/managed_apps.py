@@ -522,6 +522,30 @@ class SelfService:
             "readiness_reason": readiness_reason,
         }
 
+    def _freeze_active_native_operator(self, route, binding, target, workspace_id, manifest_text):
+        """已迁移应用按冻结的原生规范校验；发布不能替换执行引擎或换绑智能体。"""
+        from aiops_diagnostics.publication.agent_spec import AgentSpecError, compile_operator_manifest_to_spec
+
+        manager = self.context.agent_manager
+        if (route.environment, route.tenant_id, route.entry, route.scenario) != (
+            target.environment,
+            target.tenant_id,
+            target.entry,
+            target.scenario,
+        ) or manager.store.get(route.agent_id, route.tenant_id).name != binding.agent_name:
+            raise SetupConflict("SETUP_ROUTE_CHANGED")
+        try:
+            spec = compile_operator_manifest_to_spec(manifest_text)
+        except AgentSpecError as exc:
+            raise SetupConflict("AGENT_SPEC_INVALID") from exc
+        outcome = node_publication.publish_frozen(
+            manager, admin_context(route.tenant_id), binding, workspace_id, manifest_text, None
+        )
+        frozen = manager.store.version(outcome.agent_id, route.tenant_id, outcome.version_no).snapshot
+        if outcome.agent_id != route.agent_id or frozen.get("agent_spec") != spec.to_dict():
+            raise SetupConflict("AGENT_SPEC_INVALID")
+        return outcome
+
     def publish_operator_studio(
         self, caller, app_id: str, revision: int, prompt: str, tools: list[str]
     ) -> dict:
@@ -556,22 +580,27 @@ class SelfService:
                 if str(exc) == "CPMS tool missing from node template":
                     raise auth.SetupRefused("OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT") from exc
                 raise auth.SetupRefused(str(exc)) from exc
-            from aiops_diagnostics.execution.node_capabilities import require_compatible
-
-            require_compatible(self.settings.database_file, t, json.loads(manifest_text))
             binding = config.app_binding(self.settings, app_id)
-            profile = config.profiles(self.settings)[row["profile_id"]]
-            default_model = str((profile.get("model") or {}).get("name") or "")
-            outcome = node_publication.publish_native_operator(
-                self.context.agent_manager,
-                admin_context(row["tenant_id"]),
-                binding,
-                row.get("workspace_id") or "",
-                t,
-                prompt,
-                tools,
-                default_model=default_model,
-            )
+            if current and current.active and current.engine == "native" and current.app_id == app_id:
+                outcome = self._freeze_active_native_operator(
+                    current, binding, t, row["workspace_id"], manifest_text
+                )
+            else:
+                from aiops_diagnostics.execution.node_capabilities import require_compatible
+
+                require_compatible(self.settings.database_file, t, json.loads(manifest_text))
+                profile = config.profiles(self.settings)[row["profile_id"]]
+                default_model = str((profile.get("model") or {}).get("name") or "")
+                outcome = node_publication.publish_native_operator(
+                    self.context.agent_manager,
+                    admin_context(row["tenant_id"]),
+                    binding,
+                    row.get("workspace_id") or "",
+                    t,
+                    prompt,
+                    tools,
+                    default_model=default_model,
+                )
             node_publication.advance(self.context, outcome, binding, t, revision, register_source=True)
             updated = self.route(row["tenant_id"])
             self.context.store.record_publish_audit(
@@ -867,18 +896,27 @@ class SelfService:
                 row["workspace_id"],
             )
             t = node_publication.managed_target(self.settings, row["profile_id"], app_id, row["tenant_id"])
-            from aiops_diagnostics.execution.node_capabilities import require_compatible
-
-            require_compatible(self.settings.database_file, t, json.loads(Path(t.manifest_file).read_text()))
             binding = config.app_binding(self.settings, app_id)
-            outcome = node_publication.publish(
-                self.context.agent_manager,
-                admin_context(row["tenant_id"]),
-                binding,
-                source,
-                t,
-                operator_preview={"pre_prompt": mc["pre_prompt"], "tools": mc["agent_mode"]["tools"]},
-            )
+            preview = {"pre_prompt": mc["pre_prompt"], "tools": mc["agent_mode"]["tools"]}
+            if current and current.active and current.engine == "native" and current.app_id == app_id:
+                manifest_text = node_publication.candidate(source, t, operator_preview=preview)
+                outcome = self._freeze_active_native_operator(
+                    current, binding, t, row["workspace_id"], manifest_text
+                )
+            else:
+                from aiops_diagnostics.execution.node_capabilities import require_compatible
+
+                require_compatible(
+                    self.settings.database_file, t, json.loads(Path(t.manifest_file).read_text())
+                )
+                outcome = node_publication.publish(
+                    self.context.agent_manager,
+                    admin_context(row["tenant_id"]),
+                    binding,
+                    source,
+                    t,
+                    operator_preview=preview,
+                )
             node_publication.advance(self.context, outcome, binding, t, revision, register_source=True)
             self.context.store.record_publish_audit(
                 app_id=app_id,
