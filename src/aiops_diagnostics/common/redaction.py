@@ -29,6 +29,7 @@ LABELED_PII = re.compile(
     r"(?i)(手机号|手机|电话|phone|mobile|VIN|车架号|卡号|card[_ -]?id|车牌|plate)\s*[:：=]?\s*"
     r"([A-Za-z0-9\u4e00-\u9fff._-]{5,32})"
 )
+_PHONE_LABELS = frozenset({"手机号", "手机", "电话", "phone", "mobile"})
 PHONE_NUMBER = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 VIN_VALUE = re.compile(r"(?<![A-Z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Z0-9])", re.IGNORECASE)
 LONG_ACCOUNT = re.compile(r"(?<!\d)\d{12,20}(?!\d)")
@@ -131,7 +132,10 @@ def redact_text(
 
     def replace_labeled(match: re.Match[str]) -> str:
         candidate = match.group(2)
-        if candidate in preserved or _span_is_preserved(match.start(2), match.end(2), labeled_phone_spans):
+        is_phone_label = match.group(1).lower() in _PHONE_LABELS
+        if candidate in preserved or (
+            is_phone_label and _span_is_preserved(match.start(2), match.end(2), labeled_phone_spans)
+        ):
             return match.group(0)
         return f"{match.group(1)}=REDACTED"
 

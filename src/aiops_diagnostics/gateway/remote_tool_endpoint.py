@@ -38,7 +38,10 @@ from aiops_diagnostics.common.http_auth import (
     TIMESTAMP_HEADER,
     validate_internal_token,
 )
-from aiops_diagnostics.common.redaction import contains_secret, redact_text, redact_url_credentials
+from aiops_diagnostics.common.redaction import (
+    contains_secret,
+    redact_url_credentials,
+)
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
 from aiops_diagnostics.consumer import consumer_agent, consumer_sites
 from aiops_diagnostics.data import offline_source
@@ -65,11 +68,12 @@ from aiops_diagnostics.gateway.gateway_config_groups import (
     GATEWAY_ROLE_CONTROL_PLANE,
 )
 from aiops_diagnostics.gateway.native_agent_runtime import ConsumerNativeToolExecutor
+from aiops_diagnostics.gateway.native_turn_projection import redact_relay_text
 from aiops_diagnostics.gateway.schemas import RemoteToolExecuteRequest
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.identity.query_scope import resolve_query_scope
 from aiops_diagnostics.identity.scope_context import ScopeContext
-from aiops_diagnostics.operator import offline_tool, operator_cpms, order_pricing
+from aiops_diagnostics.operator import cpms_evidence, offline_tool, operator_cpms, order_pricing
 from aiops_diagnostics.operator.cpms_evidence import _declared, operator_scope, tool_inputs
 from aiops_diagnostics.operator.operator_conversation import OperatorRefused
 from aiops_diagnostics.publication.agent_spec import ENTRY_CONSUMER, ENTRY_OPERATOR, AgentSpec
@@ -175,12 +179,24 @@ def _sanitize_remote_payload(
                     "orderNo",
                     "latest_order_no",
                     "tenant_id",
+                    "tenantId",
                     "site_id",
                     "siteId",
+                    "device",
                     "device_id",
+                    "deviceId",
                     "device_code",
+                    "deviceCode",
                     "child_device_id",
+                    "childDeviceId",
                     "child_device_code",
+                    "childDeviceCode",
+                    "txSerialNo",
+                    "skuCode",
+                    "parkFeeTemplateId",
+                    "occupyBillingTemplateId",
+                    "appointmentTemplateId",
+                    "insuranceTemplateId",
                     "retrieved_reference_id",
                 }
                 and isinstance(item, str)
@@ -207,7 +223,7 @@ def _sanitize_remote_payload(
     if isinstance(value, (bytes, bytearray)):
         value = bytes(value).decode("utf-8", errors="replace")
     if isinstance(value, str):
-        return redact_text(value, preserve=preserve, preserve_phones=preserve_phones)
+        return redact_relay_text(value, preserve, preserve_phones=preserve_phones)
     return value
 
 
@@ -271,18 +287,22 @@ def _serialize_tool_result(
         "refusal_code": result.refusal_code,
         "bound_order_no": result.bound_order_no,
     }
-    preserve = tuple(
-        dict.fromkeys(
-            item
-            for item in (
-                caller.effective_tenant_id,
-                *result.order_ids,
-                *result.station_ids,
-                result.bound_order_no,
-            )
-            if isinstance(item, str) and item
+    preserve = {
+        item
+        for item in (
+            caller.effective_tenant_id,
+            *result.order_ids,
+            *result.station_ids,
+            result.bound_order_no,
         )
-    )
+        if isinstance(item, str) and item
+    }
+    refs = (result.evidence_entry or {}).get("offline_references")
+    if isinstance(refs, Mapping):
+        for kind in ("devices", "orders"):
+            for row in refs.get(kind, ()):
+                if isinstance(row, (list, tuple)):
+                    preserve.update(item for item in row if isinstance(item, str) and item)
     preserve_phones: tuple[str, ...] = ()
     if result.tool_name in {"nearby_sites", "support"} and result.status == "found":
         approved_ids: list[str] = []
@@ -299,7 +319,7 @@ def _serialize_tool_result(
                 for value in (contact.get("service_phone"), contact.get("contact_phone")):
                     if isinstance(value, str) and value.strip():
                         approved_phones.append(value.strip())
-        preserve = (*preserve, *approved_ids)
+        preserve.update(approved_ids)
         preserve_phones = tuple(dict.fromkeys(approved_phones))
     raw_encoded = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
     if len(raw_encoded) > MAX_REMOTE_TOOL_RESPONSE_BYTES:
@@ -310,7 +330,7 @@ def _serialize_tool_result(
         )
     sanitized = _sanitize_remote_payload(
         raw_body,
-        preserve=preserve,
+        preserve=tuple(preserve),
         preserve_phones=preserve_phones,
         preserved_urls=_approved_tool_urls(result),
     )
@@ -490,6 +510,15 @@ def _execute_consumer_remote_tool(
     return result
 
 
+def _offline_station_ids(data):
+    station_ids: list[str] = []
+    for group in ("top_devices", "open_incident_list"):
+        for item in (data.get(group) or {}).get("items") or ():
+            if isinstance(item, Mapping) and item.get("site_id"):
+                station_ids.append(str(item["site_id"]))
+    return station_ids
+
+
 def _execute_operator_offline_remote(
     context: Any,
     caller: ScopeContext,
@@ -558,11 +587,6 @@ def _execute_operator_offline_remote(
         raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
 
     projected = order_pricing.project(data, _declared(offline_tool.NAME).evidence_shape)
-    station_ids: list[str] = []
-    for group in ("top_devices", "open_incident_list"):
-        for item in (projected.get(group) or {}).get("items") or ():
-            if isinstance(item, Mapping) and item.get("site_id"):
-                station_ids.append(str(item["site_id"]))
     order_ids = tuple(
         dict.fromkeys(
             str(item["order_no"])
@@ -576,13 +600,14 @@ def _execute_operator_offline_remote(
         "source": _declared(offline_tool.NAME).source,
         "observed_at": format_stored_time(now_utc()),
         "data": projected,
+        "offline_references": refs,
     }
     return ToolExecutionResult(
         tool_name=offline_tool.NAME,
         status="found",
         payload={"status": "found", "tool": offline_tool.NAME, "data": projected},
         order_ids=order_ids,
-        station_ids=tuple(dict.fromkeys(station_ids)),
+        station_ids=tuple(dict.fromkeys(_offline_station_ids(projected))),
         summary_fields={"状态": "found"},
         evidence_entry=evidence_entry,
     )
@@ -615,11 +640,33 @@ def _execute_operator_remote_tool(
                     dict(payload.arguments),
                 )
             except OperatorRefused as exc:
-                return _refusal_result(payload.tool_name, str(exc), f"管家工具被拒绝: {exc}")
+                op_service._note_refusal(active_task, payload.tool_name, exc)
+                code = str(exc)
+                if code in cpms_evidence.FEEDBACK_REFUSALS:
+                    return _refusal_result(payload.tool_name, code, cpms_evidence.FEEDBACK_REFUSALS[code])
+                raise StandardAPIError(
+                    404 if code == "CPMS_SCOPE_MISMATCH" else 403, code, f"管家工具被拒绝: {code}"
+                ) from exc
             try:
                 verify_registered_tenant(context.runtime, caller)
             except ChatRunUnavailable as exc:
                 raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+            data = evidence_entry.get("data")
+            data = data if isinstance(data, Mapping) else {}
+            station_ids = [str(data[key]) for key in ("siteId", "site_id") if data.get(key)]
+            if payload.tool_name == cpms_evidence.SITE_TOOL:
+                station_ids.extend(
+                    str(row["id"])
+                    for row in data.get("records") or ()
+                    if isinstance(row, Mapping) and row.get("id")
+                )
+            if payload.tool_name == offline_tool.NAME:
+                station_ids.extend(_offline_station_ids(data))
+            summary = {
+                label: data[key]
+                for key, label in cpms_evidence.TOOL_SUMMARY_FIELDS.get(payload.tool_name, ())
+                if key in data
+            }
             return ToolExecutionResult(
                 tool_name=payload.tool_name,
                 status="found",
@@ -630,7 +677,8 @@ def _execute_operator_remote_tool(
                     "response": response_payload,
                 },
                 order_ids=(latest_run.order_no,) if latest_run.order_no else (),
-                summary_fields={"状态": "found"},
+                station_ids=tuple(dict.fromkeys(station_ids)),
+                summary_fields=summary or {"状态": "found"},
                 evidence_entry=evidence_entry,
                 bound_order_no=latest_run.order_no or "",
             )
