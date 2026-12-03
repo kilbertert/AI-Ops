@@ -2,9 +2,11 @@
 
 import json
 import socket
+import sqlite3
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -13,11 +15,16 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from execution.test_scoped_agent_runner import _provider
 
+from aiops_diagnostics.common.config import MySQLSettings, Settings
 from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
 from aiops_diagnostics.common.private_files import write_private_text
+from aiops_diagnostics.data.sources import MySQLSource, SourceError
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+from aiops_diagnostics.gateway import native_turn_projection
 from aiops_diagnostics.gateway.gateway_api import create_gateway_app
+from aiops_diagnostics.identity.caller_auth import ScopedOrderAuthorizer
+from aiops_diagnostics.identity.scope_context import DataScope
 from aiops_diagnostics.operator.qa_events import QAEventStore
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
 from aiops_diagnostics.publication.agent_spec import AgentSpec
@@ -68,7 +75,7 @@ def pair(tmp_path):
             entry="operator",
             model=consumer.model,
             system_prompt="只解释能查的项目。",
-            allowed_tools=("cpms_order_detail",),
+            allowed_tools=("cpms_order_detail", "cpms_site_search", "cpms_device_offline"),
             output_contract="diagnosis-v1",
         )
         agents = AgentStore(es.database_file)
@@ -208,55 +215,403 @@ def test_native_consumer_turn_uses_center_and_commits_on_edge(pair):
     assert events.has_delta_events(qa["qa_id"]) and events.has_terminal_event(qa["qa_id"])
 
 
-def test_operator_credentials_and_order_data_remain_on_edge(pair, monkeypatch):
-    from aiops_diagnostics.operator import operator_cpms
+# 合成业务标识；设备编码故意使用纯数字，枪编码含后缀。
+_DEVICE, _SITE, _ORDER, _FOREIGN, _DEVICE2, _SITE2, _ORDER2 = (str(7700000000000000000 + i) for i in range(7))
+_CODE = "2608251500001234"
 
+
+def _mysql_settings():
+    return Settings(mysql=MySQLSettings(host="127.0.0.1", user="ro", password="ro"))
+
+
+@pytest.fixture
+def asset_tables(tmp_path, monkeypatch):
+    db = tmp_path / "assets.sqlite"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript(
+            "CREATE TABLE iot_charging_device (tenant_id TEXT, site_id TEXT, id TEXT, device_code TEXT);"
+            "CREATE TABLE ch_site (tenant_id TEXT, id TEXT);"
+            "CREATE TABLE ch_order_info (tenant_id TEXT, order_no TEXT, device_id TEXT, site_id TEXT);"
+        )
+        conn.executemany(
+            "INSERT INTO iot_charging_device VALUES (?,?,?,?)",
+            [
+                ("T-EDGE", _SITE, _DEVICE, _CODE),
+                ("T-EDGE", _SITE2, _DEVICE2, _CODE + "-1"),
+                ("T-OTHER", _SITE, _FOREIGN, "OTHER"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO ch_site VALUES (?,?)", [("T-EDGE", _SITE), ("T-EDGE", _SITE2), ("T-OTHER", _FOREIGN)]
+        )
+        conn.executemany(
+            "INSERT INTO ch_order_info VALUES (?,?,?,?)",
+            [("T-EDGE", _ORDER, _DEVICE, _SITE), ("T-EDGE", _ORDER2, _DEVICE2, _SITE2)],
+        )
+        conn.commit()
+
+    @contextmanager
+    def cursor(source):
+        with closing(sqlite3.connect(db)) as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            yield SimpleNamespace(
+                execute=lambda sql, args: cur.execute(sql.replace("%s", "?"), args), fetchall=cur.fetchall
+            )
+
+    monkeypatch.setattr(MySQLSource, "_cursor", cursor)
+
+    def get_orders(source, candidate, tenant_id=None):
+        sites = source.scope.site_ids
+        for order, device, site in ((_ORDER, _DEVICE, _SITE), (_ORDER2, _DEVICE2, _SITE2)):
+            if candidate == order and source.scope.tenant_id == "T-EDGE" and (sites is None or site in sites):
+                return [{"order_no": order, "device_id": device, "site_id": site}]
+        return []
+
+    monkeypatch.setattr(MySQLSource, "get_orders", get_orders)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        DataScope(type="all"),
+        DataScope(type="organ", site_ids=(_SITE,)),
+        DataScope(type="organ", site_ids=("OTHER",)),
+        DataScope(type="organ"),
+    ],
+)
+def test_claim_checks_assets_in_question_and_history(asset_tables, monkeypatch, scope):
+    settings = _mysql_settings()
+    authorizer = ScopedOrderAuthorizer(settings)
+    monkeypatch.setattr(authorizer, "can_access", lambda *_: pytest.fail("不得刷新冻结的站点范围"))
+    checked = []
     caller = _operator_scope()
-    service = pair.edge.operator_cpms
-    runtime = pair.edge.runtime
-    order = "ORDER-1234"
+    turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=replace(
+            caller, subject=replace(caller.subject, user_type="1"), data_scope=scope, scope_fingerprint=""
+        ),
+        runtime=SimpleNamespace(diagnostic_settings=settings, _order_authorizer=authorizer),
+        guard=SimpleNamespace(authorize_order=lambda rt, oid: checked.append(oid)),
+        inputs={
+            "question": f"离线 {_DEVICE} {_FOREIGN}，另查 {_ORDER}",
+            "history_messages": [{"role": "assistant", "content": f"站点 {_SITE} 设备编码 {_CODE}"}],
+        },
+    )
+    result = native_turn_projection.turn_inputs(turn)
+    visible = scope.type == "all" or _SITE in scope.site_ids
+    assert checked == ([_ORDER] if visible else [])
+    assert (
+        result["question"]
+        == f"离线 {_DEVICE if visible else 'REDACTED'} REDACTED，另查 {_ORDER if visible else 'REDACTED'}"
+    )
+    assert result["history_messages"][0]["content"] == (
+        f"站点 {_SITE if visible else 'REDACTED'} 设备编码 {_CODE if visible else 'REDACTED'}"
+    )
+
+
+@pytest.mark.parametrize("sites", [(_SITE, _SITE2), (_SITE2,)])
+def test_first_claim_preserves_only_whole_visible_gun_code(asset_tables, sites):
+    gun = _CODE + "-1"
+    turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=_operator_scope(site_ids=sites),
+        runtime=SimpleNamespace(diagnostic_settings=_mysql_settings()),
+        guard=SimpleNamespace(authorize_order=lambda *_: pytest.fail("设备码不应调用 CPMS")),
+        inputs={
+            "question": (
+                f"查设备 {gun} 的离线记录，卡号 {_CODE}，卡号 {gun}，另一设备 {_CODE}-19，父码 {_CODE}"
+            )
+        },
+    )
+    assert native_turn_projection.turn_inputs(turn)["question"] == (
+        f"查设备 {gun} 的离线记录，卡号=REDACTED，卡号=REDACTED，另一设备 REDACTED，"
+        f"父码 {_CODE if _SITE in sites else 'REDACTED'}"
+    )
+
+
+@pytest.mark.parametrize("mysql", [False, True])
+def test_empty_operator_scope_masks_bare_ids_without_lookups(monkeypatch, mysql):
+    monkeypatch.setattr(native_turn_projection, "scoped_mysql_source", lambda *_: pytest.fail("空范围不查询"))
+    monkeypatch.setattr(
+        native_turn_projection.offline_tool, "prior_data", lambda *_: pytest.fail("空范围不读历史资产")
+    )
+    turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=_operator_scope(site_ids=()),
+        runtime=SimpleNamespace(diagnostic_settings=_mysql_settings() if mysql else None),
+        guard=SimpleNamespace(
+            service=object(), task=object(), authorize_order=lambda *_: pytest.fail("空范围不查 CPMS")
+        ),
+        inputs={
+            "question": f"查看 {_DEVICE}",
+            "history_messages": [{"role": "assistant", "content": f"设备 {_DEVICE2} 站点 {_SITE2}"}],
+        },
+    )
+    result = native_turn_projection.turn_inputs(turn)
+    assert result["question"] == "查看 REDACTED"
+    assert result["history_messages"][0]["content"] == "设备 REDACTED 站点 REDACTED"
+    for inputs in ({"question": "订单 ORDER-A"}, {"question": "继续", "observed_orders": [_ORDER]}):
+        turn.inputs = inputs
+        with pytest.raises(chat_execution.ChatRunUnavailable) as error:
+            native_turn_projection.turn_inputs(turn)
+        assert (error.value.http_status, error.value.code) == (403, "OPERATOR_SCOPE_CHANGED")
+
+
+def test_claim_retains_prior_assets_without_treating_them_as_orders():
+    from aiops_diagnostics.operator import offline_tool
+
+    data = {"top_devices": {"items": [{"device_id": _DEVICE, "device_code": _CODE + "-1", "site_id": _SITE}]}}
+    data["order_overlap"] = {
+        "items": [{"order_no": _ORDER2, "site_id": _SITE}, {"order_no": _FOREIGN, "site_id": _SITE}]
+    }
+    snapshot = {"evidence": {offline_tool.NAME: {"data": data}}}
+    store = SimpleNamespace(peek=lambda run_id: SimpleNamespace(snapshot=snapshot))
+    checked = []
+    guard = SimpleNamespace(
+        service=SimpleNamespace(context=SimpleNamespace(agent_run_store=store)),
+        task=SimpleNamespace(history_runs=["prior"], evidence={}, delivered=set()),
+        authorize_order=lambda rt, oid: checked.append(oid),
+    )
+    turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=_operator_scope(site_ids=(_SITE,)),
+        runtime=SimpleNamespace(),
+        guard=guard,
+        inputs={
+            "question": f"设备 {_DEVICE}，这笔单 {_ORDER}",
+            "observed_orders": [_ORDER2, _FOREIGN],
+            "history_messages": [
+                {
+                    "role": "assistant",
+                    "content": f"编码 {_CODE}-1 站点 {_SITE}，卡号 {_CODE}，近似 {_CODE}-19",
+                }
+            ],
+        },
+    )
+    result = native_turn_projection.turn_inputs(turn)
+    assert checked == [_ORDER]
+    assert result["question"] == turn.inputs["question"]
+    assert (
+        result["history_messages"][0]["content"]
+        == f"编码 {_CODE}-1 站点 {_SITE}，卡号=REDACTED，近似 REDACTED"
+    )
+
+    # 无 MySQL 时，未获历史证据确认的引用仍严格走订单授权。
+    checked.clear()
+    turn.inputs = {"question": "继续", "observed_orders": [_ORDER]}
+    native_turn_projection.turn_inputs(turn)
+    assert checked == [_ORDER]
+
+
+@pytest.mark.parametrize(
+    ("observed", "status", "code"),
+    [
+        (["not an identifier"], 400, "NATIVE_RELAY_ORDER_INVALID"),
+        ([f"ORDER-{n}" for n in range(65)], 413, "NATIVE_RELAY_INPUT_LIMIT"),
+    ],
+)
+def test_invalid_observed_orders_rejected_before_lookups(observed, status, code):
+    turn = SimpleNamespace(
+        inputs={"question": "回顾上轮", "observed_orders": observed},
+        spec=SimpleNamespace(entry="operator"),
+        caller=_operator_scope(),
+        runtime=SimpleNamespace(),
+        guard=SimpleNamespace(),
+    )
+    with pytest.raises(chat_execution.ChatRunUnavailable) as error:
+        native_turn_projection.turn_inputs(turn)
+    assert (error.value.http_status, error.value.code) == (status, code)
+
+
+@pytest.mark.parametrize("failure", ["assets", "orders", "limit"])
+def test_claim_asset_scope_fails_closed(asset_tables, monkeypatch, failure):
+    def unavailable(*_, **kw):
+        raise SourceError("test")
+
+    if failure == "assets":
+        monkeypatch.setattr(MySQLSource, "_cursor", unavailable)
+    monkeypatch.setattr(MySQLSource, "get_orders", unavailable)
+    turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=_operator_scope(),
+        runtime=SimpleNamespace(diagnostic_settings=_mysql_settings()),
+        guard=SimpleNamespace(authorize_order=lambda *_: pytest.fail("不应调用 CPMS")),
+        inputs={
+            "question": _DEVICE,
+            "history_messages": [
+                {
+                    "role": "user",
+                    "content": " ".join(str(int(_DEVICE) + i) for i in range(65))
+                    if failure == "limit"
+                    else "",
+                }
+            ],
+        },
+    )
+    with pytest.raises(chat_execution.ChatRunUnavailable) as error:
+        native_turn_projection.turn_inputs(turn)
+    assert (error.value.code, error.value.http_status) == (
+        ("NATIVE_RELAY_INPUT_LIMIT", 413) if failure == "limit" else ("OPERATOR_SCOPE_UNAVAILABLE", 503)
+    )
+
+
+def test_operator_relay_settles_authorized_tool_evidence(pair, asset_tables, monkeypatch):
+    from aiops_diagnostics.data import offline_source
+    from aiops_diagnostics.execution.scoped_agent_runner import SignedRemoteToolExecutor
+    from aiops_diagnostics.gateway import native_turn_relay
+    from aiops_diagnostics.operator import offline_tool, operator_cpms
+
+    caller = _operator_scope(site_ids=(_SITE, _SITE2))
+    service, runtime = pair.edge.operator_cpms, pair.edge.runtime
+    monkeypatch.setattr(runtime.diagnostic_settings.mysql, "user", "ro")
+    runtime.set_order_authorizer(ScopedOrderAuthorizer(runtime.diagnostic_settings))
     bearer = "edge-only-secret-12345678"
-    cpms_calls = []
+    detail = {"deviceId": _DEVICE, "deviceCode": _CODE, "childDeviceCode": _CODE + "-1"}
+    refs = {
+        "devices": [(_DEVICE, _SITE), (_DEVICE2, _SITE2)],
+        "orders": [(_ORDER, _DEVICE, _SITE), (_ORDER2, _DEVICE2, _SITE2)],
+    }
 
     def get(url, token, tenant, **kwargs):
         assert (token, tenant) == (bearer, caller.effective_tenant_id)
-        cpms_calls.append(url)
-        row = {"orderNo": order, "tenantId": tenant, "siteId": "SITE-1", "status": 2}
-        return {"code": 0, "data": {"orderNo": order, "siteId": "SITE-1", "chOrderInfoModel": row}}
+        if "/chSite/page?" in url:
+            row = {"id": _SITE, "name": "测试站", "tenantId": tenant}
+            return {"code": 0, "data": {"records": [row], "current": 1, "size": 50, "total": 1}}
+        if url.endswith("/chSite/" + _SITE):
+            return {"code": 0, "data": {"id": _SITE, "tenantId": tenant}}
+        order = url.rsplit("/", 1)[1]
+        site = {_ORDER: _SITE, _ORDER2: _SITE2}[order]
+        row = {"orderNo": order, "tenantId": tenant, "siteId": site, "status": 2, **detail}
+        return {"code": 0, "data": {"orderNo": order, "siteId": site, "chOrderInfoModel": row}}
+
+    def read(source, sites, start, end, now, *, device_id):
+        assert device_id == "" and sites is None
+        return None, {
+            "top_devices": {"items": [{"device_id": _DEVICE, "site_id": _SITE}]},
+            "open_incident_list": {"items": [{"device_id": _DEVICE2, "site_id": _SITE2}]},
+            "order_overlap": {"items": [{"order_no": _ORDER}, {"order_no": _ORDER2}]},
+            "summary": {"devices": 2},
+            "references": refs,
+        }
 
     monkeypatch.setattr(operator_cpms, "cpms_get", get)
-    calls = []
+    monkeypatch.setattr(offline_source, "read", read)
+    current_checks = []
+    require_current = offline_tool.require_current
+
+    def check_current(owner, task, received):
+        require_current(owner, task, received)
+        current_checks.append(received)
+
+    monkeypatch.setattr(offline_tool, "require_current", check_current)
+    received = {}
+    execute = SignedRemoteToolExecutor.execute
+
+    def capture(self, name, args, *, context):
+        result = execute(self, name, args, context=context)
+        received[name] = result
+        return result
+
+    monkeypatch.setattr(SignedRemoteToolExecutor, "execute", capture)
+    results = []
+    calls = iter(
+        [
+            (offline_tool.NAME, {}),
+            ("cpms_site_search", {}),
+            ("cpms_order_detail", {"order_no": _ORDER}),
+        ]
+    )
 
     def step(**kw):
         assert bearer not in repr(kw["messages"])
-        calls.append(kw["messages"][-1]["role"])
-        if len(calls) == 1:
-            return ModelTurnResult(
-                content="", tool_calls=(ToolCall("o1", "cpms_order_detail", json.dumps({"order_no": order})),)
-            )
-        return ModelTurnResult(content="已核对该订单。")
+        last = kw["messages"][-1]
+        if last["role"] == "tool":
+            results.append(json.loads(last["content"]))
+        else:
+            assert _DEVICE in last["content"] and _FOREIGN not in last["content"]
+        call = next(calls, None)
+        if call:
+            tool, args = call
+            return ModelTurnResult(content="", tool_calls=(ToolCall(tool, tool, json.dumps(args)),))
+        return ModelTurnResult(content="已核对设备和关联订单。")
 
     pair.center.runtime._native_model_step = step
     binding = chat_execution.select_binding(
         pair.edge.settings, caller, scenario="operator_order_diagnosis", entry="operator"
     )
-    assert binding.engine == "native"
-    qa = runtime.start_native_agent_qa(
-        caller,
-        "核对订单 " + order,
-        binding=binding,
-        operator_service=service,
-        bearer=bearer,
-        authorize=lambda: caller,
-        cpms_base_url="https://cpms.example",
-        order_no=order,
-    )
+    scope = caller.scope_fingerprint
+    conversations = runtime.conversation_store
+    cid = conversations.create(
+        scope_fingerprint=scope, business_entry="operator", agent_version_key="agt_00000001#v1"
+    )["conversation_id"]
+
+    def ask(question):
+        turn_no = conversations.begin_turn(cid, scope, kind="qa", question=question)
+        return runtime.start_native_agent_qa(
+            caller,
+            question,
+            binding=binding,
+            operator_service=service,
+            bearer=bearer,
+            authorize=lambda: caller,
+            cpms_base_url="https://localhost:9443",
+            conversation_turn=(cid, scope, turn_no),
+        )
+
+    qa = ask(f"汇总各站离线情况，关注设备 {_DEVICE} 及订单 {_ORDER}，另一个编号 {_FOREIGN}")
     observed = wait_qa(runtime, qa["qa_id"], caller)
     assert observed["status"] == "completed", observed.get("error_code")
+    assert [r.get("status") for r in results] == ["found"] * 3, [
+        (r.get("tool"), r.get("code"), r.get("message")) for r in results
+    ]
+    offline, site, order = [r["data"] for r in results]
+    assert offline["top_devices"]["items"][0]["device_id"] == _DEVICE
+    assert [row["order_no"] for row in offline["order_overlap"]["items"]] == [_ORDER, _ORDER2]
+    assert site["records"][0]["id"] == _SITE
+    assert {k: order[k] for k in detail} == detail
+    assert received[offline_tool.NAME].order_ids == ()
+    assert received[offline_tool.NAME].station_ids == (_SITE, _SITE2)
+    assert received["cpms_order_detail"].order_ids == (_ORDER,)
+    assert received["cpms_site_search"].station_ids == received["cpms_order_detail"].station_ids == (_SITE,)
+    assert received[offline_tool.NAME].summary_fields == {"摘要": {"devices": 2}}
+    assert received["cpms_site_search"].summary_fields == {"站点数": 1}
+    assert received["cpms_order_detail"].summary_fields == {"状态": 2}
+    wire_refs = json.loads(json.dumps(refs))
+    assert current_checks and all(check == wire_refs for check in current_checks)
     run = runtime.agent_run_store.by_qa(qa["qa_id"])
-    assert calls == ["user", "tool"] and cpms_calls
-    assert run.snapshot["evidence"]["cpms_order_detail"]["data"]["orderNo"] == order
+    assert (
+        run.state == "succeeded"
+        and run.snapshot["evidence"][offline_tool.NAME]["offline_references"] == wire_refs
+    )
     assert bearer not in str(run.snapshot) and run.run_id not in service.tasks
+
+    # 真正从首轮快照生成 observed_orders；核验两站，但不把第二站绑定成本轮订单。
+    claims = []
+    project = native_turn_projection.turn_inputs
+
+    def project_followup(turn):
+        inputs = project(turn)
+        claims.append(inputs["observed_orders"])
+        return inputs
+
+    monkeypatch.setattr(native_turn_relay, "turn_inputs", project_followup)
+    pair.center.runtime._native_model_step = lambda **_: ModelTurnResult(content="已核对上轮记录。")
+    followup = wait_qa(runtime, ask("回顾这两个站点的离线记录")["qa_id"], caller)
+    assert followup["status"] == "completed", followup.get("error_code")
+    assert claims == [(_ORDER, _ORDER2)]
+
+    # 同一份历史引用交给已撤掉第二站的调用方，不能出现在 claim 响应里。
+    narrowed = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=_operator_scope(site_ids=(_SITE,)),
+        guard=SimpleNamespace(authorize_order=lambda *_: pytest.fail("历史重叠单不走 CPMS 单单绑定")),
+        runtime=runtime,
+        inputs={"question": "继续", "observed_orders": claims[0]},
+    )
+    with pytest.raises(chat_execution.ChatRunUnavailable) as error:
+        project(narrowed)
+    assert (error.value.http_status, error.value.code) == (403, "OPERATOR_SCOPE_CHANGED")
 
 
 def test_claim_scope_replay_cancel_and_expired_capability(pair):
@@ -825,3 +1180,114 @@ def test_gateway_restart_closes_native_preview_without_rewinding_sse_cursor(tmp_
     assert [e["event"] for e in ledger.list_after(qid)] == ["run_started", "run_failed"]
     (terminal,) = ledger.list_after(qid, last["seq"])
     assert terminal["data"]["error_code"] == ASSISTANT_QUESTION_RESTART_ERROR_CODE
+
+
+def test_operator_projection_no_mysql_rejects_revoked_prior_observed_order(monkeypatch):
+    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+    from aiops_diagnostics.gateway import native_turn_projection
+    from aiops_diagnostics.operator import offline_tool
+
+    vis_dev, rev_dev = "2990000000000000001", "2990000000000000002"
+    vis_ord, rev_ord = "2990000000000000011", "2990000000000000012"
+    prior = [
+        {
+            "top_devices": {
+                "items": [
+                    {"device_id": vis_dev, "device_code": "EVSE-A1", "site_id": "SITE-A"},
+                    {"device_id": rev_dev, "device_code": "EVSE-B1", "site_id": "SITE-B"},
+                ]
+            },
+            "order_overlap": {
+                "items": [
+                    {"order_no": vis_ord, "device_id": vis_dev, "site_id": "SITE-A"},
+                    {"order_no": rev_ord, "device_id": rev_dev, "site_id": "SITE-B"},
+                ]
+            },
+        }
+    ]
+    monkeypatch.setattr(offline_tool, "prior_data", lambda *_: prior)
+    rt = SimpleNamespace(diagnostic_settings=SimpleNamespace(mysql=SimpleNamespace(host="")))
+    caller = _operator_scope(site_ids=("SITE-A",))
+
+    def _deny_order(_rt, _oid):
+        raise ChatRunUnavailable("ORDER_NOT_VISIBLE", "不可见", http_status=404)
+
+    guard = SimpleNamespace(service=object(), task=object(), authorize_order=_deny_order)
+
+    revoked_turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=caller,
+        guard=guard,
+        runtime=rt,
+        inputs={"question": "继续核对", "observed_orders": [rev_ord]},
+    )
+    with pytest.raises(ChatRunUnavailable) as exc:
+        native_turn_projection.turn_inputs(revoked_turn)
+    assert (exc.value.http_status, exc.value.code) == (403, "OPERATOR_SCOPE_CHANGED")
+
+    ok_turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=caller,
+        guard=guard,
+        runtime=rt,
+        inputs={"question": f"对比设备 {vis_dev} 和 {rev_dev}", "observed_orders": [vis_ord]},
+    )
+    projected = native_turn_projection.turn_inputs(ok_turn)
+    assert vis_dev in projected["question"] and rev_dev not in projected["question"]
+
+
+def test_operator_projection_empty_site_scope_masks_alphanumeric_assets_in_history():
+    from aiops_diagnostics.gateway import native_turn_projection
+
+    caller = _operator_scope(site_ids=())
+    gun = _CODE + "-1"
+    turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=caller,
+        guard=SimpleNamespace(authorize_order=lambda *_: pytest.fail("空站点范围不应触发订单授权")),
+        runtime=SimpleNamespace(diagnostic_settings=SimpleNamespace(mysql=SimpleNamespace(host="127.0.0.1"))),
+        inputs={
+            "question": f"查询 {gun}",
+            "history_messages": [{"role": "assistant", "content": f"站点 {_SITE} 枪号 {gun}"}],
+        },
+    )
+    projected = native_turn_projection.turn_inputs(turn)
+    assert projected["question"] == "查询 REDACTED"
+    assert projected["history_messages"] == [{"role": "assistant", "content": "站点 REDACTED 枪号 REDACTED"}]
+
+
+def test_redact_relay_text_redacts_non_phone_labeled_pii_even_when_phone_preserved():
+    from aiops_diagnostics.gateway.native_turn_projection import redact_relay_text
+
+    result = redact_relay_text(
+        "客服电话 13800138111，卡号 13800138111，VIN 13800138111",
+        set(),
+        preserve_phones=("13800138111",),
+    )
+    assert "电话 13800138111" in result
+    assert "卡号=REDACTED" in result
+    assert "VIN=REDACTED" in result
+
+
+def test_operator_projection_default_empty_mysql_credentials_falls_back_to_cpms():
+    checked = []
+    turn = SimpleNamespace(
+        spec=SimpleNamespace(entry="operator"),
+        caller=_operator_scope(site_ids=(_SITE,)),
+        runtime=SimpleNamespace(diagnostic_settings=Settings()),
+        guard=SimpleNamespace(authorize_order=lambda _rt, oid: checked.append(oid)),
+        inputs={"question": f"请查订单:{_ORDER}."},
+    )
+    projected = native_turn_projection.turn_inputs(turn)
+    assert checked == [_ORDER]
+    assert projected["question"] == f"请查订单:{_ORDER}."
+
+
+def test_redact_relay_text_preserves_authorized_ids_adjacent_to_colon_and_period():
+    from aiops_diagnostics.gateway.native_turn_projection import redact_relay_text
+
+    text = f"订单:{_ORDER}，另一处 {_ORDER}.，含标点单号:ORD-2026.10:01.，卡号:{_ORDER}，近似:{_ORDER}-9."
+    result = redact_relay_text(text, {_ORDER, "ORD-2026.10:01"}, masked={f"{_ORDER}-9"})
+    assert result == (
+        f"订单:{_ORDER}，另一处 {_ORDER}.，含标点单号:ORD-2026.10:01.，卡号=REDACTED，近似:REDACTED."
+    )

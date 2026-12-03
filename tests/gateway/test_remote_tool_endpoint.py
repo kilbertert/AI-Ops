@@ -167,9 +167,9 @@ def _make_edge_app(
                         "id": environment,
                         "name": "Jiejia Edge",
                         "enabled": True,
-                        "gateway_url": "https://api.juxichongdian.cn",
-                        "cpms_base_url": "https://api.juxichongdian.cn/charging-pile",
-                        "company_gateway_url": "https://api.juxichongdian.cn",
+                        "gateway_url": "https://localhost:9443",
+                        "cpms_base_url": "https://localhost:9443/charging-pile",
+                        "company_gateway_url": "https://localhost:9443",
                         "config_ref": str(cfg),
                         "tenants": [{"id": tenant_id, "name": "Edge Tenant", "enabled": tenant_enabled}],
                     }
@@ -193,7 +193,7 @@ def _make_edge_app(
         dify_publish_api_key=dify_publish_api_key,
         consumer_chatflow_enabled=True,
         internal_token_secret=internal_secret,
-        charging_status_base_url="https://api.juxichongdian.cn/charging-pile",
+        charging_status_base_url="https://localhost:9443/charging-pile",
     )
     store = GatewayStore(db_file)
     if with_consumer_binding:
@@ -574,7 +574,7 @@ def test_end_to_end_signed_remote_executor_over_real_http(
                 "quality": {},
                 "scope": {"sites": list(sites or ("SITE-1",))},
                 "limitations": "recorded overlap only",
-                "references": [("SITE-1", "DEV-1")],
+                "references": {"devices": [("DEV-1", "SITE-1")], "orders": []},
             },
         ),
     )
@@ -664,6 +664,10 @@ def test_end_to_end_signed_remote_executor_over_real_http(
         res_off = executor.execute("cpms_device_offline", {"site_id": "SITE-1"}, context=b_ctx)
         assert res_off.status == "found"
         assert res_off.station_ids == ("SITE-1",)
+        assert res_off.evidence_entry["offline_references"] == {
+            "devices": [["DEV-1", "SITE-1"]],
+            "orders": [],
+        }
 
         res_off_oob = executor.execute("cpms_device_offline", {"site_id": "SITE-OTHER"}, context=b_ctx)
         assert res_off_oob.status == "refused"
@@ -755,6 +759,69 @@ def test_control_plane_refuses_remote_tool_endpoint_even_with_valid_signature(
     assert resp.status_code == 404
     assert resp.headers.get("Cache-Control") == "no-store"
     assert resp.json()["error"]["code"] == "REMOTE_TOOL_DISABLED"
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["OPERATOR_OFFLINE_UNAVAILABLE", "CPMS_SCOPE_MISMATCH", "OPERATOR_RUN_INACTIVE", "CPMS_UNAVAILABLE"],
+)
+def test_active_operator_refusal_is_recorded_and_returned(monkeypatch, code):
+    from aiops_diagnostics.operator import cpms_evidence, operator_cpms
+    from aiops_diagnostics.operator.operator_conversation import OperatorRefused
+
+    task, noted = object(), []
+    exc = OperatorRefused(code)
+
+    def refuse(*_):
+        raise exc
+
+    monkeypatch.setattr(operator_cpms, "execute_operator_tool", refuse)
+    service = SimpleNamespace(
+        lock=threading.Lock(), tasks={"run": task}, _note_refusal=lambda *args: noted.append(args)
+    )
+    tool = "cpms_order_detail"
+
+    def execute():
+        return remote_tool_endpoint._execute_operator_remote_tool(
+            SimpleNamespace(operator_cpms=service),
+            _operator_scope(),
+            SimpleNamespace(run_id="run", tool_name=tool, arguments={}),
+            local_run=object(),
+        )
+
+    if code in {"OPERATOR_OFFLINE_UNAVAILABLE", "CPMS_SCOPE_MISMATCH"}:
+        result = execute()
+        assert result.refusal_code == code
+        assert result.payload == {
+            "status": "refused",
+            "code": code,
+            "message": cpms_evidence.FEEDBACK_REFUSALS[code],
+        }
+    else:
+        with pytest.raises(remote_tool_endpoint.StandardAPIError) as error:
+            execute()
+        assert (error.value.status_code, error.value.code) == (403, code)
+    assert noted == [(task, tool, exc)]
+
+
+def test_remote_only_preserves_exact_authorized_identifier_spans():
+    prefix = "2608251500001234"
+    gun = prefix + "-1"
+    result = remote_tool_endpoint.ToolExecutionResult(
+        tool_name="cpms_device_offline",
+        status="found",
+        payload={
+            "childDeviceCode": gun,
+            "note": f"{gun}，卡号 {prefix}，{prefix}-19，{prefix}，token={gun}; 卡号 abc-{gun}",
+        },
+        evidence_entry={"offline_references": {"devices": [(gun, "SITE-1")], "orders": []}},
+    )
+    body = remote_tool_endpoint._serialize_tool_result(result, caller=_operator_scope(), secret_values=())
+    assert body["payload"]["childDeviceCode"] == gun
+    assert (
+        body["payload"]["note"]
+        == f"{gun}，卡号=REDACTED，REDACTED-19，REDACTED，token=REDACTED; 卡号=REDACTED"
+    )
 
 
 def test_operator_offline_post_query_tenant_revocation_returns_403(
