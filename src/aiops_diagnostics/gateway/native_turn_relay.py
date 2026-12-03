@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
+import secrets as secure_random
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,20 +14,25 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from aiops_diagnostics.common.bounded_http import ErrorMapping, RequestSpec, request_json
-from aiops_diagnostics.common.caller_location import encode_caller_location_envelope
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.private_files import validate_private_file
 from aiops_diagnostics.common.redaction import contains_secret
 from aiops_diagnostics.common.scalar_rules import unique_json_object
-from aiops_diagnostics.execution.agent_runs import NATIVE_NODE_BUILD, NATIVE_NODE_ID, scope_to_json
+from aiops_diagnostics.execution.agent_runs import NATIVE_NODE_BUILD, NATIVE_NODE_ID
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.run_deliverability import expired
 from aiops_diagnostics.execution.scoped_agent_runner import RunnerResult
-from aiops_diagnostics.identity.native_edge_admission import PATH, NativeTurnRef, signed_request
+from aiops_diagnostics.gateway.native_turn_projection import scope_packet, turn_inputs
+from aiops_diagnostics.identity.native_edge_admission import HEADER, PATH, NativeTurnRef, signed_request
 
 CALLBACK = PATH + "/callback"
 PEER_HEADER = "X-AIOps-Native-Peer"
 LIMIT = 1024 * 1024
+
+
+def claim_credential(peer: str, assertion: str) -> str:
+    # 只有收到这一份签名委派的中心才能发起首次回访；不同 run 的请求不能互换。
+    return peer + "." + hashlib.sha256(assertion.encode("ascii")).hexdigest()
 
 
 def pilot_tool_key(tool_secret: str, peer_secret: str) -> str:
@@ -99,6 +106,7 @@ class EdgeTurn:
             scope_fingerprint=caller.scope_fingerprint,
             spec_fingerprint=spec.fingerprint(),
         )
+        self.lease = secure_random.token_urlsafe(32)
         self.claimed = False
         self.lock = threading.Lock()
         self.evidence_check = None
@@ -120,7 +128,7 @@ class EdgeTurn:
 
     def safe(self, data):
         task = getattr(self.guard, "task", None)
-        protected = (*self.secrets, getattr(task, "bearer", ""), getattr(task, "grant", ""))
+        protected = (*self.secrets, self.lease, getattr(task, "bearer", ""), getattr(task, "grant", ""))
         pending = [data]
         while pending:
             item = pending.pop()
@@ -140,28 +148,15 @@ class EdgeTurn:
                 if self.claimed:
                     raise refused("NATIVE_TURN_ALREADY_CLAIMED", 409)
                 self.claimed = True
-                public_inputs = dict(self.inputs)
-                if "attachments" in public_inputs:
-                    fields = {
-                        "file_id",
-                        "file_name",
-                        "category",
-                        "width",
-                        "height",
-                        "created_at",
-                        "page_count",
-                        "extracted_text",
-                    }
-                    public_inputs["attachments"] = [
-                        {k: v for k, v in a.items() if k in fields} for a in public_inputs["attachments"]
-                    ]
-                return self.safe(
+                claim = self.safe(
                     {
+                        "ref": self.ref.model_dump(),
                         "spec": self.spec.to_dict(),
-                        "scope": scope_to_json(self.caller),
-                        "inputs": public_inputs,
+                        "scope": scope_packet(self.caller),
+                        "inputs": turn_inputs(self),
                     }
                 )
+                return {**claim, "lease": self.lease}
             if not self.claimed:
                 raise refused("NATIVE_TURN_NOT_CLAIMED", 409)
             if op == "check":
@@ -183,6 +178,11 @@ class EdgeTurn:
             elif op == "events":
                 if self.events is not None:
                     for kind, data in self.safe(value["events"]):
+                        if (
+                            not isinstance(data, dict)
+                            or data.get("qa_id", self.inputs["qa_id"]) != self.inputs["qa_id"]
+                        ):
+                            raise refused("NATIVE_RELAY_EVENT_INVALID")
                         if kind not in {"run_started", "step_started", "step_finished", "message_delta"}:
                             raise refused("NATIVE_RELAY_EVENT_INVALID")
                         if kind == "message_delta":
@@ -315,13 +315,24 @@ class EdgeRelay:
         self.lock = threading.Lock()
         self.turns: dict[str, EdgeTurn] = {}
 
-    def lookup(self, peer, ref):
-        if not hmac.compare_digest(self.peer.encode(), peer.encode()):
+    def check_peer(self, presented):
+        return hmac.compare_digest(presented.partition(".")[0].encode(), self.peer.encode())
+
+    def signing_secret(self, presented, tool_secret):
+        if not self.check_peer(presented) or not presented.partition(".")[2]:
+            raise refused("NATIVE_RELAY_PEER_REJECTED", 401)
+        return pilot_tool_key(tool_secret, presented)
+
+    def lookup(self, peer, ref, *, claim=False):
+        if not self.check_peer(peer):
             raise refused("NATIVE_RELAY_PEER_REJECTED", 401)
         with self.lock:
             turn = self.turns.get(ref.run_id)
         if turn is None or turn.ref != ref:
             raise refused("NATIVE_RELAY_SCOPE_MISMATCH")
+        expected = turn.claim_credential if claim else self.peer + "." + turn.lease
+        if not hmac.compare_digest(expected.encode(), peer.encode()):
+            raise refused("NATIVE_RELAY_LEASE_REJECTED", 403)
         return turn
 
     def dispatch(
@@ -329,8 +340,8 @@ class EdgeRelay:
     ):
         if (run.environment, caller.effective_tenant_id) != (self.env, self.tenant) or guard.is_trial:
             raise refused("NATIVE_RELAY_NOT_IN_PILOT")
-        if inputs.get("caller_location") is not None:
-            inputs["caller_location"] = encode_caller_location_envelope(inputs["caller_location"])
+        if inputs.get("attachments"):
+            raise refused("NATIVE_RELAY_ATTACHMENTS_UNSUPPORTED", 422)
         from aiops_diagnostics.gateway.remote_tool_endpoint import _configured_secret_values
 
         turn = EdgeTurn(
@@ -349,6 +360,7 @@ class EdgeRelay:
         )
         turn.check()
         body, headers = signed_request(turn.ref, issuer=self.issuer, kid=self.kid, private_key=self.key)
+        turn.claim_credential = claim_credential(self.peer, headers[HEADER])
         with self.lock:
             if run.run_id in self.turns:
                 raise refused("NATIVE_TURN_ALREADY_CLAIMED", 409)

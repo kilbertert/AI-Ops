@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import re
 import sqlite3
@@ -20,27 +19,27 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from aiops_diagnostics.common.bounded_http import json_body
-from aiops_diagnostics.common.caller_location import decode_caller_location_envelope
 from aiops_diagnostics.common.environment_registry import EnvironmentRegistry, EnvironmentRegistryError
 from aiops_diagnostics.common.model_request import chat_tool_step
 from aiops_diagnostics.common.scalar_rules import unique_json_object
-from aiops_diagnostics.execution.agent_runs import scope_from_json
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.remote_tool_protocol import HttpRemoteToolClient, SignedRemoteToolExecutor
 from aiops_diagnostics.execution.scoped_agent_runner import ScopedAgentRunner
 from aiops_diagnostics.gateway.errors import StandardAPIError
+from aiops_diagnostics.gateway.native_turn_projection import restore_scope
 from aiops_diagnostics.gateway.native_turn_relay import (
     CALLBACK,
     LIMIT,
     PEER_HEADER,
     EdgeRelay,
+    claim_credential,
     pilot_tool_key,
     post,
     read_config,
     refused,
 )
 from aiops_diagnostics.identity.gateway_admission import AdmissionUnavailable
-from aiops_diagnostics.identity.native_edge_admission import PATH, NativeEdgeAdmission, NativeTurnRef
+from aiops_diagnostics.identity.native_edge_admission import HEADER, PATH, NativeEdgeAdmission, NativeTurnRef
 from aiops_diagnostics.publication.agent_spec import AgentSpec
 
 _TURN_INPUTS = {
@@ -51,14 +50,10 @@ _TURN_INPUTS = {
     "active_order",
     "history_messages",
     "conversation_context",
-    "attachments",
     "conversation_id",
     "turn_no",
     "attempt_no",
-    "history_runs",
     "observed_orders",
-    "agent_brief",
-    "caller_location",
 }
 
 
@@ -74,9 +69,10 @@ class _PilotTools(HttpRemoteToolClient):
 class PeerTurn:
     is_trial = False
 
-    def __init__(self, control, ref, disconnected):
+    def __init__(self, control, ref, disconnected, claim_peer):
         self.control, self.ref, self.disconnected = control, ref, disconnected
         self.base = control.registry.require(ref.tenant_id)["gateway_url"]
+        self.credential = claim_peer
         self.pending = []
         self.closing = []
         self.deltas = []
@@ -96,7 +92,7 @@ class PeerTurn:
                 self.base,
                 CALLBACK,
                 json_body({"ref": self.ref.model_dump(), "op": op, "value": value}),
-                {PEER_HEADER: self.control.peer},
+                {PEER_HEADER: self.credential},
                 timeout=15,
             )
         except ChatRunUnavailable as exc:
@@ -164,8 +160,13 @@ class PeerTurn:
         from aiops_diagnostics.gateway import native_agent_runtime as native
 
         payload = self.call("claim")
+        if NativeTurnRef.model_validate(payload.get("ref")) != self.ref or not re.fullmatch(
+            r"[\w-]{43}", payload.get("lease", ""), flags=re.ASCII
+        ):
+            raise refused("NATIVE_RELAY_SCOPE_MISMATCH")
+        self.credential = self.control.peer + "." + payload["lease"]
         spec = AgentSpec.from_dict(payload["spec"])
-        caller = scope_from_json(payload["scope"])
+        caller = restore_scope(payload["scope"])
         inputs = payload["inputs"]
         if (
             (spec.entry, spec.fingerprint(), caller.effective_tenant_id, caller.scope_fingerprint)
@@ -185,20 +186,26 @@ class PeerTurn:
             api_key=key,
             guard=self,
             tool_executor=SignedRemoteToolExecutor(
-                _PilotTools(self.base, self.control.peer),
+                _PilotTools(self.base, self.credential),
                 signing_secret=pilot_tool_key(
-                    runtime.gateway_settings.internal_token_secret, self.control.peer
+                    runtime.gateway_settings.internal_token_secret, self.credential
                 ),
             ),
             model_step=getattr(runtime, "_native_model_step", None) or chat_tool_step,
-            secret_values=(self.control.peer, runtime.gateway_settings.internal_token_secret),
+            secret_values=(
+                self.control.peer,
+                payload["lease"],
+                runtime.gateway_settings.internal_token_secret,
+            ),
             answer_renderer=native.render_operator_native_answer
             if operator
             else native.render_consumer_native_answer,
             step_title_resolver=native.operator_step_title if operator else None,
         )
-        if inputs.get("caller_location") is not None:
-            inputs["caller_location"] = decode_caller_location_envelope(inputs["caller_location"])
+        if operator:
+            from aiops_diagnostics.publication.agent_content import operator_agent_brief
+
+            inputs["agent_brief"] = operator_agent_brief(inputs["language"])
         run = SimpleNamespace(run_id=self.ref.run_id, environment=self.ref.environment)
         result = runner.run(
             runtime=runtime, caller=caller, run=run, qa_events=self, cancel_check=self.cancel_check, **inputs
@@ -229,14 +236,14 @@ class ControlRelay:
             cfg["trust_file"], cfg["environment"], Path(settings.data_home) / "native-relay" / "admission.db"
         )
 
-    def submit(self, ref, disconnected):
+    def submit(self, ref, disconnected, claim_peer):
         if ref.spec_fingerprint != self.specs[ref.entry]:
             raise refused("NATIVE_RELAY_SPEC_NOT_APPROVED")
         future = Future()
 
         def work():
             try:
-                future.set_result(PeerTurn(self, ref, disconnected).execute())
+                future.set_result(PeerTurn(self, ref, disconnected, claim_peer).execute())
             except Exception as exc:
                 future.set_exception(exc)
 
@@ -276,8 +283,8 @@ def register(app, context):
 
         @app.post(CALLBACK, include_in_schema=False)
         async def callback(request: Request):
-            if len(request.headers.getlist(PEER_HEADER)) != 1 or not hmac.compare_digest(
-                request.headers.get(PEER_HEADER, "").encode(), relay.peer.encode()
+            if len(request.headers.getlist(PEER_HEADER)) != 1 or not relay.check_peer(
+                request.headers.get(PEER_HEADER, "")
             ):
                 raise StandardAPIError(401, "NATIVE_RELAY_PEER_REJECTED", "原生回访身份无效")
             try:
@@ -288,7 +295,11 @@ def register(app, context):
                     or not isinstance(data["value"], dict)
                 ):
                     raise ValueError()
-                turn = relay.lookup(relay.peer, NativeTurnRef.model_validate(data["ref"]))
+                turn = relay.lookup(
+                    request.headers[PEER_HEADER],
+                    NativeTurnRef.model_validate(data["ref"]),
+                    claim=data["op"] == "claim",
+                )
                 result = await run_in_threadpool(turn.callback, data["op"], data["value"])
                 if len(json_body(result)) > LIMIT:
                     raise refused("NATIVE_RELAY_TOO_LARGE", 413)
@@ -311,7 +322,9 @@ def register(app, context):
             ref = await run_in_threadpool(
                 relay.admission.admit, request.scope, body, tenant_id=relay.tenant, registry=relay.registry
             )
-            future, job = relay.submit(ref, disconnected)
+            future, job = relay.submit(
+                ref, disconnected, claim_credential(relay.peer, request.headers[HEADER])
+            )
             pending = asyncio.wrap_future(future)
             pending.add_done_callback(lambda f: None if f.cancelled() else f.exception())
             while not pending.done():

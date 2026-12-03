@@ -283,6 +283,7 @@ def test_claim_scope_replay_cancel_and_expired_capability(pair):
         assert entered.wait(5)
         run = rt.agent_run_store.by_qa(qa["qa_id"])
         ref = edge.turns[run.run_id].ref
+        leased = pair.peer + "." + edge.turns[run.run_id].lease
 
         def callback(reference, key, op):
             return post(
@@ -305,7 +306,7 @@ def test_claim_scope_replay_cancel_and_expired_capability(pair):
             callback(ref, "not-the-control-peer", "check")
         assert bad_peer.value.http_status == 401
         with pytest.raises(ChatRunUnavailable) as claimed:
-            callback(ref, pair.peer, "claim")
+            callback(ref, edge.turns[run.run_id].claim_credential, "claim")
         assert claimed.value.http_status == 409
         # 第二份新鲜有效 JWT 通过来源核验，但不能启动第二轮推理。
         body, headers = signed_request(ref, issuer=edge.issuer, kid=edge.kid, private_key=edge.key)
@@ -331,10 +332,10 @@ def test_claim_scope_replay_cancel_and_expired_capability(pair):
     h, b = _signed_request(
         caller=pair.caller,
         run_id=unknown,
-        secret=pilot_tool_key(rt.gateway_settings.internal_token_secret, pair.peer),
+        secret=pilot_tool_key(rt.gateway_settings.internal_token_secret, leased),
     )
     with pytest.raises(ChatRunUnavailable) as no_fallback:
-        post(pair.edge_url, "/v1/internal/remote-tools/execute", json_body(b), {**h, PEER_HEADER: pair.peer})
+        post(pair.edge_url, "/v1/internal/remote-tools/execute", json_body(b), {**h, PEER_HEADER: leased})
     assert no_fallback.value.http_status == 403
     with pytest.raises(ChatRunUnavailable) as stripped:
         post(pair.edge_url, "/v1/internal/remote-tools/execute", json_body(b), h)
@@ -467,6 +468,183 @@ def test_edge_egress_checks_literal_credentials_before_json_escaping():
     from aiops_diagnostics.gateway.native_turn_relay import EdgeTurn
 
     sentinel = 'edge-"quoted"-\\credential'
-    turn = SimpleNamespace(guard=object(), secrets=(sentinel,))
+    turn = SimpleNamespace(guard=object(), secrets=(sentinel,), lease="unique-lease-credential")
     with pytest.raises(ChatRunUnavailable):
         EdgeTurn.safe(turn, {"inputs": {"history_messages": [{"content": sentinel}]}})
+
+
+def test_claim_projects_verified_history_and_keeps_location_on_edge(pair, monkeypatch):
+    from dataclasses import replace
+
+    from aiops_diagnostics.common.caller_location import CallerLocation
+    from aiops_diagnostics.gateway import native_turn_control, native_turn_projection, remote_tool_endpoint
+
+    caller = replace(pair.caller, subject=replace(pair.caller.subject, username="PrivateCustomerName"))
+    order = "2111234567890123456"
+    location = CallerLocation("granted", longitude=113.123456, latitude=22.123456)
+    seen, locations, orders, model_inputs = [], [], [], []
+
+    def permit(scope, oid):
+        assert scope.effective_tenant_id == caller.effective_tenant_id and oid == order
+        orders.append(oid)
+
+    rt = pair.edge.runtime
+    monkeypatch.setattr(rt, "_require_chat_order_visible", permit)
+    original = native_turn_control.PeerTurn.call
+
+    def inspect(self, op, **kw):
+        data = original(self, op, **kw)
+        if op == "claim":
+            seen.append(data)
+        return data
+
+    monkeypatch.setattr(native_turn_control.PeerTurn, "call", inspect)
+    execute = remote_tool_endpoint._execute_consumer_remote_tool
+
+    def with_local_location(*args, caller_location, **kwargs):
+        locations.append(caller_location)
+        return execute(*args, caller_location=caller_location, **kwargs)
+
+    monkeypatch.setattr(remote_tool_endpoint, "_execute_consumer_remote_tool", with_local_location)
+
+    def step(**kw):
+        model_inputs.append(json.dumps(kw["messages"], ensure_ascii=False))
+        if len(model_inputs) == 1:
+            return ModelTurnResult(content="", tool_calls=(ToolCall("c1", "support", "{}"),))
+        return ModelTurnResult(content="已收到追问")
+
+    pair.center.runtime._native_model_step = step
+    pii = "PrivateCustomerName 手机号13800138000 abc@example.test"
+    history = {
+        "history": [
+            {
+                "question": "上一轮 " + pii,
+                "answer": "旧观察 " + order,
+                "order_ids": [order],
+                "used_knowledge": False,
+                "unused_private_note": "private-note-only",
+            }
+        ],
+        "selected_order": order,
+    }
+    qa = rt.start_native_agent_qa(
+        caller,
+        "查订单 " + order + " " + pii,
+        binding=pair.binding,
+        order_no=order,
+        caller_location=location,
+        conversation_context=history,
+    )
+    obs = wait_qa(rt, qa["qa_id"], caller)
+    assert obs["status"] == "completed", obs.get("error_code")
+    assert len(seen) == 1 and locations == [location] and order in orders
+    projected = seen[0]
+    center_text = json.dumps(projected, ensure_ascii=False)
+    assert all(
+        text not in center_text
+        for text in (
+            "PrivateCustomerName",
+            "13800138000",
+            "abc@example.test",
+            "caller_location",
+            "113.123456",
+            "private-note-only",
+            '"permissions"',
+            '"username"',
+        )
+    )
+    assert (
+        order in projected["inputs"]["question"] and "上一轮" in model_inputs[0] and order in model_inputs[0]
+    )
+    assert (
+        native_turn_projection.restore_scope(projected["scope"]).scope_fingerprint == caller.scope_fingerprint
+    )
+    changed = dict(projected["scope"], tenant="different")
+    assert native_turn_projection.restore_scope(changed).scope_fingerprint != caller.scope_fingerprint
+
+
+def test_attachments_do_not_cross_or_start_model(pair):
+    called = []
+    pair.center.runtime._native_model_step = lambda **_: called.append("model")
+    rt = pair.edge.runtime
+    op = _operator_scope()
+    binding = chat_execution.select_binding(
+        pair.edge.settings, op, scenario="operator_order_diagnosis", entry="operator"
+    )
+    qa = rt.start_native_agent_qa(
+        op,
+        "核对附件",
+        binding=binding,
+        operator_service=pair.edge.operator_cpms,
+        bearer="private-edge-test-token",
+        authorize=lambda: op,
+        cpms_base_url="https://cpms.example",
+        attachments=[{"file_id": "file-test", "file_name": "private", "extracted_text": "private-doc-only"}],
+    )
+    obs = wait_qa(rt, qa["qa_id"], op)
+    assert (
+        obs["status"] == "failed"
+        and obs["error_code"] == "NATIVE_RELAY_ATTACHMENTS_UNSUPPORTED"
+        and not called
+    )
+
+
+def test_two_active_runs_reject_each_others_leases(pair):
+    from aiops_diagnostics.common.bounded_http import json_body
+    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+    from aiops_diagnostics.gateway.native_turn_relay import CALLBACK, PEER_HEADER, pilot_tool_key, post
+    from gateway.test_remote_tool_endpoint import _signed_request
+
+    rt = pair.edge.runtime
+    pending = threading.Barrier(3)
+    unblock = threading.Event()
+
+    def step(**kwargs):
+        pending.wait(timeout=6)
+        assert unblock.wait(7)
+        return ModelTurnResult(content="原始回合")
+
+    pair.center.runtime._native_model_step = step
+    qa = [rt.start_native_agent_qa(pair.caller, "试点问答", binding=pair.binding)["qa_id"] for _ in range(2)]
+    try:
+        pending.wait(timeout=6)
+        a, b = [rt.native_edge_relay.turns[rt.agent_run_store.by_qa(q).run_id] for q in qa]
+        assert a.claimed and b.claimed and a.lease != b.lease
+        with pytest.raises(ChatRunUnavailable) as wrong_claim:
+            post(
+                pair.edge_url,
+                CALLBACK,
+                json_body({"ref": b.ref.model_dump(), "op": "claim", "value": {}}),
+                {PEER_HEADER: a.claim_credential},
+            )
+        assert wrong_claim.value.code == "NATIVE_RELAY_LEASE_REJECTED"
+        other = pair.peer + "." + a.lease
+        ev = QAEventStore(rt.store.path)
+        before = ev.list_after(qa[1])
+        with pytest.raises(ChatRunUnavailable) as err:
+            post(
+                pair.edge_url,
+                CALLBACK,
+                json_body(
+                    {
+                        "ref": b.ref.model_dump(),
+                        "op": "events",
+                        "value": {"events": [["message_delta", {"delta": "错位消息"}]]},
+                    }
+                ),
+                {PEER_HEADER: other},
+            )
+        assert err.value.code == "NATIVE_RELAY_LEASE_REJECTED" and before == ev.list_after(qa[1])
+        h, body = _signed_request(
+            caller=pair.caller,
+            run_id=b.ref.run_id,
+            secret=pilot_tool_key(rt.gateway_settings.internal_token_secret, other),
+        )
+        with pytest.raises(ChatRunUnavailable) as bad_tool:
+            post(
+                pair.edge_url, "/v1/internal/remote-tools/execute", json_body(body), {**h, PEER_HEADER: other}
+            )
+        assert bad_tool.value.code == "NATIVE_RELAY_LEASE_REJECTED"
+    finally:
+        unblock.set()
+    assert all(wait_qa(rt, q, pair.caller)["status"] == "completed" for q in qa)

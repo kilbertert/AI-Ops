@@ -649,16 +649,15 @@ def _signing_secret(context, headers):
     secret = str(getattr(context.settings, "internal_token_secret", "") or "").strip()
     if not secret or _is_control_plane_instance(context.settings):
         raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
-    from aiops_diagnostics.gateway.native_turn_relay import PEER_HEADER, pilot_tool_key
-
-    peer = headers.get(PEER_HEADER, "")
+    peer = headers.get("X-AIOps-Native-Peer", "")
     if peer:
-        import hmac
-
         relay = getattr(context.runtime, "native_edge_relay", None)
-        if relay is None or not hmac.compare_digest(peer.encode(), relay.peer.encode()):
+        if relay is None:
             raise StandardAPIError(401, "NATIVE_RELAY_PEER_REJECTED", "回访身份无效")
-        return pilot_tool_key(secret, relay.peer)
+        try:
+            return relay.signing_secret(peer, secret)
+        except ChatRunUnavailable as exc:
+            raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
     return secret
 
 
@@ -766,6 +765,9 @@ def execute_remote_tool_sync(
                     spec_fingerprint=local_run.expected_agent_version,
                 ),
             )
+            if caller_location_envelope:
+                raise StandardAPIError(403, "REMOTE_TOOL_LOCATION_REFUSED", "试点定位仅由本机用户提供")
+            caller_location = pilot_turn.inputs.get("caller_location")
             pilot_turn.check()
             if not pilot_turn.claimed or payload.tool_name not in pilot_turn.spec.allowed_tools:
                 raise StandardAPIError(403, "TOOL_NOT_ALLOWED", "未授权的原生回合取证")
