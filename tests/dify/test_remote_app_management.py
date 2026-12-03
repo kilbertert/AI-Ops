@@ -558,9 +558,41 @@ def test_cross_env_workspace_and_remote_publish_isolation(tmp_path: Path, monkey
     assert st2["published_prompt"] == "捷佳定制管家 SOP v2"
     assert svc.versions(jiejia_system, seeded["op_app_id"]) == [2, 1]
 
+    current = _activate_native_fixture(seeded, seeded["op_app_id"], "operator")
+    native = svc.publish(
+        jiejia_system,
+        seeded["op_app_id"],
+        revision=current.revision,
+        expected_draft=draft_fingerprint(new_mc),
+    )
+    assert (native["engine"], native["revision"], native["version_no"]) == ("native", current.revision + 1, 3)
+
     # 乐观锁过期 revision 拒绝
     with pytest.raises(SetupConflict, match="SETUP_ROUTE_CHANGED"):
         svc.publish(jiejia_system, seeded["op_app_id"], revision=1, expected_draft=draft_fingerprint(new_mc))
+
+
+def _activate_native_fixture(d, app, entry):
+    routes = ChatRouteBindingStore(d["db_path"])
+    scenario = "consumer_service" if entry == "consumer" else "operator_order_diagnosis"
+    r = routes.get(d["env"], d["tenant_id"], entry, scenario)
+    assert r.app_id == app
+    return routes.publish(
+        **{
+            k: getattr(r, k)
+            for k in (
+                "environment",
+                "tenant_id",
+                "entry",
+                "scenario",
+                "app_id",
+                "agent_id",
+                "agent_version_no",
+            )
+        },
+        engine="native",
+        expected_revision=r.revision,
+    )
 
 
 def test_explicit_remote_rollback_rejects_unchanged_native_engine_before_write():
@@ -607,7 +639,7 @@ def test_remote_consumer_publish_old_wire_refuses_before_any_side_effect(capabil
     assert calls == ["app-state"]
 
 
-@pytest.mark.parametrize("case", ["published", "changed", "unapproved-model", "revoked"])
+@pytest.mark.parametrize("case", ["published", "native", "changed", "unapproved-model", "revoked"])
 def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monkeypatch, case):
     from consumer.test_consumer_agent_flow import candidate
 
@@ -681,7 +713,15 @@ def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monk
             remote_app_management.remote_publish(*args)
     else:
         for revision in (1, 2):
-            remote_app_management.remote_publish(*args[:3], revision)
+            if case == "native" and revision == 2:
+                revision = _activate_native_fixture(d, row["app_id"], "consumer").revision
+            outcome = remote_app_management.remote_publish(*args[:3], revision)
+            if case == "native" and revision == 3:
+                assert (outcome["engine"], outcome["revision"], outcome["version_no"]) == (
+                    "native",
+                    4,
+                    3,
+                )
             flags = json.loads(edge.app(d["con_app_id"])["targets_json"])
             assert flags == registered
     assert ids == [None, "wf-published"] * (1 if case in {"changed", "revoked"} else 2)
@@ -694,8 +734,11 @@ def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monk
         assert state["route"]["revision"] == 1
         assert "agent_spec" not in state["snapshot"]
     else:
-        assert state["route"]["engine"] == "dify"
-        assert state["route"]["revision"] == 3 and state["route"]["workflow_id"] == "wf-published"
+        assert state["route"]["engine"] == ("native" if case == "native" else "dify")
+        assert (
+            state["route"]["revision"] == (4 if case == "native" else 3)
+            and state["route"]["workflow_id"] == "wf-published"
+        )
         if case == "unapproved-model":
             assert "agent_spec" not in state["snapshot"]
             return

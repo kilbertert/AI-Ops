@@ -237,6 +237,82 @@ def _native_models(context):
     return getattr(getattr(context, "agent_manager", None), "allowed_models", ()) or ()
 
 
+def _maintenance_contract(state):
+    return (
+        type(state.get("native_route_maintenance_contract")) is int
+        and state["native_route_maintenance_contract"] == 2
+    )
+
+
+def _readback_transition(context, env, payload, result, engine, version, agent_id):
+    """确认的是本次 CAS；网络故障时不重发已经提交的变更。"""
+    expected = dict(
+        app_id=payload["app_id"],
+        entry=payload["entry"],
+        engine=engine,
+        state="active",
+        revision=payload["expected_revision"] + 1,
+        agent_version_no=version,
+        agent_id=agent_id,
+    )
+    if (
+        not agent_id
+        or type(version) is not int
+        or version < 1
+        or any(
+            result.get(k) != v
+            for k, v in {
+                "app_id": expected["app_id"],
+                "state": "active",
+                "engine": engine,
+                "revision": expected["revision"],
+                "version_no": version,
+            }.items()
+        )
+    ):
+        raise SetupConflict("REMOTE_CHANGE_UNCONFIRMED")
+    try:
+        observed = (
+            _check_remote_outcome(
+                run_remote_app_command(
+                    context,
+                    env,
+                    "app-state",
+                    {k: payload[k] for k in ("app_id", "tenant_id", "environment", "entry")},
+                )
+            ).get("route")
+            or {}
+        )
+    except (auth.SetupRefused, SetupConflict, OSError) as exc:
+        raise SetupConflict("REMOTE_CHANGE_UNCONFIRMED") from exc
+    if any(
+        observed.get(k) != v
+        for k, v in {**expected, "tenant_id": payload["tenant_id"], "environment": env}.items()
+    ):
+        raise SetupConflict("REMOTE_CHANGE_UNCONFIRMED")
+
+
+def _write_transition(context, env, command, payload):
+    try:
+        result = run_remote_app_command(context, env, command, payload)
+    except (auth.SetupRefused, OSError) as exc:
+        raise SetupConflict("REMOTE_CHANGE_UNCONFIRMED") from exc
+    return _check_remote_outcome(result)
+
+
+def _submit_publication(context, env, state, payload):
+    native = (state.get("route") or {}).get("engine") == "native"
+    if native and (not _maintenance_contract(state) or not (payload.get("snapshot") or {}).get("agent_spec")):
+        raise SetupConflict("AGENT_SPEC_INVALID")
+    if not native:
+        return _check_remote_outcome(run_remote_app_command(context, env, "app-publish", payload))
+    result = _write_transition(context, env, "app-publish-native", payload)
+    _readback_transition(
+        context, env, payload, result, "native", result.get("version_no"), state["route"].get("agent_id")
+    )
+    return result
+
+
 def _remote_operator_snapshot(text, state, context):
     if state.get("native_operator_publish_contract") == 1 and state.get("app"):
         return node_publication.operator_snapshot(text, _native_models(context))
@@ -279,8 +355,14 @@ def remote_publish_operator_studio(
     )
     route = state.get("route") or {}
     current_rev = int(route["revision"]) if route else 0
-    if current_rev != revision or route.get("engine") == "native" or route.get("state") == "retracted":
-        # 当前边缘写协议仍会选旧引擎，不能以普通发布覆盖已迁移的路由。
+    if (
+        current_rev != revision
+        or route.get("state") == "retracted"
+        or (
+            route.get("engine") == "native"
+            and (not _maintenance_contract(state) or route.get("app_id") != app_id)
+        )
+    ):
         raise SetupConflict("SETUP_ROUTE_CHANGED")
 
     template = state.get("operator_manifest_template")
@@ -290,7 +372,9 @@ def remote_publish_operator_studio(
     supported = set(template_tool_names(template))
     if any(name not in supported for name in tools):
         raise auth.SetupRefused("OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT")
-    if executor_sync_required(set(operator_tools.names()), supported, state.get("node_capabilities")):
+    if route.get("engine") != "native" and executor_sync_required(
+        set(operator_tools.names()), supported, state.get("node_capabilities")
+    ):
         raise auth.SetupRefused("SETUP_EXECUTOR_INCOMPATIBLE")
 
     with tempfile.TemporaryDirectory(prefix="aiops-remote-manifest-") as tmp:
@@ -324,26 +408,24 @@ def remote_publish_operator_studio(
         "suggested_questions": [],
         "allowed_tools": [],
     }
-    outcome = _check_remote_outcome(
-        run_remote_app_command(
-            service.context,
-            env,
-            "app-publish",
-            {
-                "environment": env,
-                "tenant_id": tenant_id,
-                "app_id": app_id,
-                "workspace_id": workspace_id,
-                "entry": "operator",
-                "agent_name": row.get("agent_name") or f"operator-{env}",
-                "expected_revision": revision,
-                "actor": caller.user_id,
-                "snapshot": _remote_operator_snapshot(manifest_text, state, service.context),
-                "workflow_id": "",
-                "agent_config": agent_config,
-                "targets_json": "{}",
-            },
-        )
+    outcome = _submit_publication(
+        service.context,
+        env,
+        state,
+        {
+            "environment": env,
+            "tenant_id": tenant_id,
+            "app_id": app_id,
+            "workspace_id": workspace_id,
+            "entry": "operator",
+            "agent_name": row.get("agent_name") or f"operator-{env}",
+            "expected_revision": revision,
+            "actor": caller.user_id,
+            "snapshot": _remote_operator_snapshot(manifest_text, state, service.context),
+            "workflow_id": "",
+            "agent_config": agent_config,
+            "targets_json": "{}",
+        },
     )
     service.context.store.record_publish_audit(
         app_id=app_id,
@@ -360,6 +442,7 @@ def remote_publish_operator_studio(
     return {
         "app_id": app_id,
         "version_no": int(outcome["version_no"]),
+        **({"engine": outcome["engine"]} if "engine" in outcome else {}),
         "route_revision": int(outcome["revision"]),
         "published": True,
         "published_prompt": prompt,
@@ -526,8 +609,14 @@ def remote_publish(
     )
     route = state.get("route") or {}
     current_rev = int(route["revision"]) if route else 0
-    if current_rev != revision or route.get("engine") == "native" or route.get("state") == "retracted":
-        # 当前边缘写协议仍会选旧引擎，不能以普通发布覆盖已迁移的路由。
+    if (
+        current_rev != revision
+        or route.get("state") == "retracted"
+        or (
+            route.get("engine") == "native"
+            and (not _maintenance_contract(state) or route.get("app_id") != app_id)
+        )
+    ):
         raise SetupConflict("SETUP_ROUTE_CHANGED")
 
     if entry == "consumer" and state.get("native_consumer_publish_contract") != 2:
@@ -585,26 +674,24 @@ def remote_publish(
             "suggested_questions": [],
             "allowed_tools": [],
         }
-        outcome = _check_remote_outcome(
-            run_remote_app_command(
-                service.context,
-                env,
-                "app-publish",
-                {
-                    "environment": env,
-                    "tenant_id": tenant_id,
-                    "app_id": app_id,
-                    "workspace_id": workspace_id,
-                    "entry": "operator",
-                    "agent_name": row.get("agent_name") or f"operator-{env}",
-                    "expected_revision": revision,
-                    "actor": caller.user_id,
-                    "snapshot": _remote_operator_snapshot(manifest_text, state, service.context),
-                    "workflow_id": "",
-                    "agent_config": agent_config,
-                    "targets_json": "{}",
-                },
-            )
+        outcome = _submit_publication(
+            service.context,
+            env,
+            state,
+            {
+                "environment": env,
+                "tenant_id": tenant_id,
+                "app_id": app_id,
+                "workspace_id": workspace_id,
+                "entry": "operator",
+                "agent_name": row.get("agent_name") or f"operator-{env}",
+                "expected_revision": revision,
+                "actor": caller.user_id,
+                "snapshot": _remote_operator_snapshot(manifest_text, state, service.context),
+                "workflow_id": "",
+                "agent_config": agent_config,
+                "targets_json": "{}",
+            },
         )
         service.context.store.record_publish_audit(
             app_id=app_id,
@@ -619,6 +706,7 @@ def remote_publish(
             version_no=int(outcome["version_no"]),
         )
         return {
+            **({"engine": outcome["engine"]} if "engine" in outcome else {}),
             "version_no": int(outcome["version_no"]),
             "action": str(outcome.get("action") or "published"),
             "app_id": app_id,
@@ -671,6 +759,37 @@ def remote_publish(
         )
         raise ConsumerFlowError(str(exc) + "；请核对当前应用草稿的选库，本次提示词与选库未发布") from exc
 
+    flags = consumer_publication.flags_of(workflow)
+    # 版本继承登记的能力上限；图只能收窄本版读取，不能把开关写回登记成为下一版的授权。
+    targets = {
+        "knowledge_base_ids": selected_kb_ids,
+        **{key: all(limit.get(key) is True for limit in ceiling_rows) for key in flags},
+        "photo_enabled": False,
+    }
+    consumer_snapshot = {
+        "consumer_service": {
+            "callback_version": 6,
+            "photo_enabled": targets["photo_enabled"],
+            "content": {
+                "schema": consumer_documents.SCHEMA,
+                "tenant_id": tenant_id,
+                "environment": env,
+                "state": "published",
+                "mode": "documents",
+            },
+            "knowledge_base_ids": selected_kb_ids,
+            **{key: enabled and targets[key] for key, enabled in flags.items()},
+        }
+    }
+    if remote_app:
+        consumer_snapshot.update(
+            consumer_spec_fields(
+                workflow, consumer_snapshot["consumer_service"], owned, _native_models(service.context)
+            )
+        )
+    if route.get("engine") == "native" and not consumer_snapshot.get("agent_spec"):
+        raise SetupConflict("AGENT_SPEC_INVALID")
+
     # 先在 36 Dify 发布工作流，再写客户机运行路由
     service.console._call(
         workspace_id, f"/console/api/apps/{app_id}/workflows/publish", method="POST", body={}
@@ -696,34 +815,6 @@ def remote_publish(
         if key_path.is_file():
             key_content = key_path.read_text(encoding="utf-8").strip()
 
-    flags = consumer_publication.flags_of(frozen)
-    # 版本继承登记的能力上限；图只能收窄本版读取，不能把开关写回登记成为下一版的授权。
-    targets = {
-        "knowledge_base_ids": selected_kb_ids,
-        **{key: all(limit.get(key) is True for limit in ceiling_rows) for key in flags},
-        "photo_enabled": False,
-    }
-    consumer_snapshot = {
-        "consumer_service": {
-            "callback_version": 6,
-            "photo_enabled": targets["photo_enabled"],
-            "content": {
-                "schema": consumer_documents.SCHEMA,
-                "tenant_id": tenant_id,
-                "environment": env,
-                "state": "published",
-                "mode": "documents",
-            },
-            "knowledge_base_ids": selected_kb_ids,
-            **{key: enabled and targets[key] for key, enabled in flags.items()},
-        }
-    }
-    if remote_app:
-        consumer_snapshot.update(
-            consumer_spec_fields(
-                frozen, consumer_snapshot["consumer_service"], owned, _native_models(service.context)
-            )
-        )
     con_model_name = (
         str((app_detail.get("model_config") or {}).get("model", {}).get("name") or "")
         or "deepseek-v4-1-flash-261017"
@@ -740,27 +831,25 @@ def remote_publish(
         "suggested_questions": [],
         "allowed_tools": [],
     }
-    outcome = _check_remote_outcome(
-        run_remote_app_command(
-            service.context,
-            env,
-            "app-publish",
-            {
-                "environment": env,
-                "tenant_id": tenant_id,
-                "app_id": app_id,
-                "workspace_id": workspace_id,
-                "entry": "consumer",
-                "agent_name": row.get("agent_name") or f"consumer-{app_id}",
-                "expected_revision": revision,
-                "actor": caller.user_id,
-                "snapshot": consumer_snapshot,
-                "workflow_id": workflow_id,
-                "agent_config": agent_config,
-                "key_content": key_content,
-                "targets_json": json.dumps(targets, ensure_ascii=False, sort_keys=True),
-            },
-        )
+    outcome = _submit_publication(
+        service.context,
+        env,
+        state,
+        {
+            "environment": env,
+            "tenant_id": tenant_id,
+            "app_id": app_id,
+            "workspace_id": workspace_id,
+            "entry": "consumer",
+            "agent_name": row.get("agent_name") or f"consumer-{app_id}",
+            "expected_revision": revision,
+            "actor": caller.user_id,
+            "snapshot": consumer_snapshot,
+            "workflow_id": workflow_id,
+            "agent_config": agent_config,
+            "key_content": key_content,
+            "targets_json": json.dumps(targets, ensure_ascii=False, sort_keys=True),
+        },
     )
     service.context.store.record_publish_audit(
         app_id=app_id,
@@ -775,6 +864,7 @@ def remote_publish(
         version_no=int(outcome["version_no"]),
     )
     return {
+        **({"engine": outcome["engine"]} if "engine" in outcome else {}),
         "version_no": int(outcome["version_no"]),
         "action": str(outcome.get("action") or "published"),
         "app_id": app_id,
@@ -817,7 +907,9 @@ def remote_change_version(
     tenant_id = str(row["tenant_id"])
     app_id = str(row["app_id"])
     entry = str(row["entry"])
-    if engine is not None:
+    rollback = False
+    strict_native = False
+    if version is not None or engine is not None:
         state = _check_remote_outcome(
             run_remote_app_command(
                 service.context,
@@ -834,26 +926,49 @@ def remote_change_version(
         route = state.get("route") or {}
         if route.get("revision") != revision or route.get("app_id") != app_id:
             raise SetupConflict("SETUP_ROUTE_CHANGED")
-        if route.get("engine") != engine:
-            raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
-    outcome = _check_remote_outcome(
-        run_remote_app_command(
-            service.context,
-            env,
-            "app-change-version",
-            {
-                "environment": env,
-                "tenant_id": tenant_id,
-                "app_id": app_id,
-                "workspace_id": str(row["workspace_id"]),
-                "entry": entry,
-                "expected_revision": revision,
-                "version_no": version,
-                "actor": caller.user_id,
-                "min_callback_version": MIN_SERVICEABLE_CALLBACK_VERSION,
-            },
+        if engine is None and route.get("engine") == "native":
+            if route.get("state") != "active" or not _maintenance_contract(state):
+                raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
+            strict_native = True
+        if engine is not None and route.get("engine") != engine:
+            if (
+                route.get("engine") != "native"
+                or route.get("state") != "active"
+                or version is None
+                or engine != ("node" if entry == "operator" else "dify")
+                or not _maintenance_contract(state)
+            ):
+                raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
+            rollback = True
+    payload = {
+        "environment": env,
+        "tenant_id": tenant_id,
+        "app_id": app_id,
+        "workspace_id": str(row["workspace_id"]),
+        "entry": entry,
+        "expected_revision": revision,
+        "version_no": version,
+        "actor": caller.user_id,
+        "min_callback_version": MIN_SERVICEABLE_CALLBACK_VERSION,
+    }
+    if rollback or strict_native:
+        if strict_native:
+            payload["allowed_models"] = sorted(_native_models(service.context))
+            if not payload["allowed_models"]:
+                raise SetupConflict("AGENT_SPEC_INVALID")
+        else:
+            payload["engine"] = engine
+        effective = "native" if strict_native else engine
+        outcome = _write_transition(
+            service.context, env, "app-restore-native" if strict_native else "app-rollback-engine", payload
         )
-    )
+        _readback_transition(
+            service.context, env, payload, outcome, effective, version, route.get("agent_id")
+        )
+    else:
+        outcome = _check_remote_outcome(
+            run_remote_app_command(service.context, env, "app-change-version", payload)
+        )
     if entry == "consumer" and version is not None and "callback_version" in outcome:
         cb_ver = outcome.get("callback_version")
         if type(cb_ver) is not int or cb_ver < MIN_SERVICEABLE_CALLBACK_VERSION:
@@ -870,6 +985,7 @@ def remote_change_version(
         version_no=int(outcome["version_no"]),
     )
     return {
+        **({"engine": effective} if rollback or strict_native else {}),
         "app_id": app_id,
         "entry": entry,
         "revision": int(outcome["revision"]),
