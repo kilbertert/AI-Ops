@@ -71,3 +71,5 @@ Gateway在一次性数据根真启动，Dify桥及页面驱动真实HTTP；远�
 ## PUB-EDGE-ROLLBACK：远端原生续发与显式回退
 
 临时根运行 `uv run pytest tests/operations/test_app_bundle.py tests/dify/test_remote_app_management.py`。从活动 native、可用的双格式版本和原执行器开始，分别驱动客服和管家普通发布与显式恢复，核对两次真实接收后的路由、版本、修订、密钥或节点配置引用。去掉节点心跳或应用私钥，覆盖错误修订、跨工作区、已撤回、无规范与失联，核对事务回滚或单次已提交的明确未确认结果。检查仅本应用同修订可交付的在途原生回合被撤销，已过期、已完成、不同应用或规范保持原样；不接触真实模型或生产。
+
+历史版本不能恢复已撤的照片、实时查询或静态文件选库许可。未指定引擎选择历史版也先读远端状态；active/native 只使用 `app-restore-native`，恢复的模型须仍在中心许可清单。旧端或 retracted/native 的缺省恢复不发写命令。以两个实际历史接收器及已更新目标分别验证，不把普通 `app-change-version` 成功回执当成新动作的证据。

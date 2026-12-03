@@ -240,7 +240,7 @@ def _native_models(context):
 def _maintenance_contract(state):
     return (
         type(state.get("native_route_maintenance_contract")) is int
-        and state["native_route_maintenance_contract"] == 1
+        and state["native_route_maintenance_contract"] == 2
     )
 
 
@@ -908,7 +908,8 @@ def remote_change_version(
     app_id = str(row["app_id"])
     entry = str(row["entry"])
     rollback = False
-    if engine is not None:
+    strict_native = False
+    if version is not None or engine is not None:
         state = _check_remote_outcome(
             run_remote_app_command(
                 service.context,
@@ -925,7 +926,11 @@ def remote_change_version(
         route = state.get("route") or {}
         if route.get("revision") != revision or route.get("app_id") != app_id:
             raise SetupConflict("SETUP_ROUTE_CHANGED")
-        if route.get("engine") != engine:
+        if engine is None and route.get("engine") == "native":
+            if route.get("state") != "active" or not _maintenance_contract(state):
+                raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
+            strict_native = True
+        if engine is not None and route.get("engine") != engine:
             if (
                 route.get("engine") != "native"
                 or route.get("state") != "active"
@@ -946,11 +951,20 @@ def remote_change_version(
         "actor": caller.user_id,
         "min_callback_version": MIN_SERVICEABLE_CALLBACK_VERSION,
     }
-    if rollback:
-        payload["engine"] = engine
-    if rollback:
-        outcome = _write_transition(service.context, env, "app-rollback-engine", payload)
-        _readback_transition(service.context, env, payload, outcome, engine, version, route.get("agent_id"))
+    if rollback or strict_native:
+        if strict_native:
+            payload["allowed_models"] = sorted(_native_models(service.context))
+            if not payload["allowed_models"]:
+                raise SetupConflict("AGENT_SPEC_INVALID")
+        else:
+            payload["engine"] = engine
+        effective = "native" if strict_native else engine
+        outcome = _write_transition(
+            service.context, env, "app-restore-native" if strict_native else "app-rollback-engine", payload
+        )
+        _readback_transition(
+            service.context, env, payload, outcome, effective, version, route.get("agent_id")
+        )
     else:
         outcome = _check_remote_outcome(
             run_remote_app_command(service.context, env, "app-change-version", payload)
@@ -971,7 +985,7 @@ def remote_change_version(
         version_no=int(outcome["version_no"]),
     )
     return {
-        **({"engine": engine} if rollback else {}),
+        **({"engine": effective} if rollback or strict_native else {}),
         "app_id": app_id,
         "entry": entry,
         "revision": int(outcome["revision"]),

@@ -267,8 +267,10 @@ def migrated_route(tmp_path, request, monkeypatch):
     from aiops_diagnostics.execution import execution_manifest, node_publication
     from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
 
-    entry = request.param
+    photo = request.param == "photo"
+    entry = "consumer" if photo else request.param
     d = _prepare_target_host(tmp_path)
+    (d["etc_root"] / f"aiops-access-{d['env']}" / "runtime/consumer-targets.json").chmod(0o600)
     ids = dict(
         environment=d["env"],
         tenant_id=d["tenant_id"],
@@ -277,7 +279,7 @@ def migrated_route(tmp_path, request, monkeypatch):
     )
     scenario = "consumer_service" if entry == "consumer" else "operator_order_diagnosis"
     flags = {"live_order_status": True, "live_billing_record": False}
-    targets = {**flags, "knowledge_base_ids": []}
+    targets = {**flags, "knowledge_base_ids": [], "photo_enabled": photo}
     store = SelfServiceStore(d["db_path"])
     store.register(
         **ids,
@@ -365,7 +367,7 @@ def migrated_route(tmp_path, request, monkeypatch):
         snapshot = {
             "consumer_service": {
                 **flags,
-                "photo_enabled": False,
+                "photo_enabled": photo,
                 "callback_version": 6,
                 "content": content,
                 "knowledge_base_ids": [],
@@ -624,6 +626,130 @@ def test_native_rollback_uncertain_without_blind_replay(migrated_route, fail):
         )
     assert commands.count("app-rollback-engine") == 1 and not audits
     assert f.routes.get(*f.route_key).engine == f.engine and f.routes.get(*f.route_key).revision == 4
+
+
+@pytest.mark.parametrize("migrated_route", ["photo"], indirect=True)
+@pytest.mark.parametrize("deny", ["none", "app-photo", "installed-photo", "configured-status"])
+def test_dify_historical_capabilities_are_intersection(migrated_route, monkeypatch, deny):
+    from aiops_diagnostics.common.private_files import write_private_text
+
+    f = migrated_route
+    store = SelfServiceStore(f.d["db_path"])
+    if deny == "app-photo":
+        store.set_targets(f.ids["app_id"], dict(f.payload["targets_json"], photo_enabled=False))
+    runtime = f.d["etc_root"] / f"aiops-access-{f.d['env']}" / "runtime"
+    write_private_text(
+        runtime / "consumer-targets.json",
+        json.dumps({"live_order_status": True, "photo_enabled": deny != "installed-photo"}),
+    )
+    if deny == "configured-status":
+        secondary = runtime / "configured-targets.json"
+        write_private_text(
+            secondary,
+            json.dumps(
+                dict(
+                    schema="aiops-consumer-targets/1",
+                    targets=[
+                        {
+                            "app_id": f.ids["app_id"],
+                            "tenant_id": f.ids["tenant_id"],
+                            "environment": f.ids["environment"],
+                            "live_order_status": False,
+                            "live_billing_record": False,
+                            "photo_enabled": True,
+                            "knowledge_base_ids": ["library"],
+                        }
+                    ],
+                )
+            ),
+        )
+        monkeypatch.setenv("AIOPS_GATEWAY_CONSUMER_PUBLICATION_TARGETS_FILE", str(secondary))
+    before = f.routes.get(*f.route_key)
+    result = _call(
+        f.d, "app-rollback-engine", {**f.payload, "expected_revision": 3, "engine": "dify", "version_no": 1}
+    )
+    if deny == "none":
+        from aiops_diagnostics.execution import chat_execution
+        from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
+
+        assert (
+            result["ok"]
+            and chat_execution.binding_for_key(GatewayServerSettings.from_env(), before.key).photo_enabled
+        )
+    else:
+        assert not result["ok"] and f.routes.get(*f.route_key) == before
+
+
+@pytest.mark.parametrize("case", ["ok", "retired-model", "no-spec", "old-edge", "retracted-old-edge"])
+def test_native_implicit_version_uses_checked_restore(migrated_route, case):
+    from contextlib import nullcontext
+
+    from aiops_diagnostics.onboarding.managed_apps import SelfService
+
+    f = migrated_route
+    if case == "retracted-old-edge":
+        env, tenant, entry, scenario = f.route_key
+        f.routes.retract(
+            environment=env, tenant_id=tenant, entry=entry, scenario=scenario, expected_revision=3
+        )
+    before = f.routes.get(*f.route_key)
+    audit = []
+    cmd = []
+
+    def send(env, command, payload):
+        cmd.append(command)
+        if case in {"old-edge", "retracted-old-edge"}:
+            assert command == "app-state"
+            return {
+                "ok": True,
+                "route": {
+                    "app_id": before.app_id,
+                    "engine": "native",
+                    "revision": before.revision,
+                    "state": before.state,
+                },
+            }
+        return _call(f.d, command, payload)
+
+    row = {**f.ids, "workspace_id": f.d["workspace_id"], "agent_name": "trial"}
+    service = SimpleNamespace(
+        lock=nullcontext(),
+        authorize_app=lambda *a: row,
+        is_remote_app=lambda r: True,
+        context=SimpleNamespace(
+            agent_manager=SimpleNamespace(
+                allowed_models={"retired" if case == "retired-model" else f.dual["agent_spec"]["model"]}
+            ),
+            store=SimpleNamespace(record_publish_audit=lambda **k: audit.append(k)),
+            remote_app_runner=send,
+        ),
+    )
+
+    def select():
+        return SelfService.change_version(
+            service,
+            SimpleNamespace(user_id="test"),
+            before.app_id,
+            before.revision,
+            1 if case == "no-spec" else 2,
+        )
+
+    if case == "ok":
+        out = select()
+        assert cmd == ["app-state", "app-restore-native", "app-state"] and len(audit) == 1
+        assert (out["engine"], out["version_no"], out["revision"]) == ("native", 2, 4)
+    else:
+        with pytest.raises(
+            (
+                remote_app_management.SetupConflict,
+                self_service_identity.SetupRefused,
+                app_bundle.AppBundleError,
+            )
+        ):
+            select()
+        assert not audit and f.routes.get(*f.route_key) == before
+        if case in {"old-edge", "retracted-old-edge"}:
+            assert cmd == ["app-state"]
 
 
 def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_path: Path) -> None:

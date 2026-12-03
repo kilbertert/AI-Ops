@@ -22,6 +22,7 @@ import sqlite3
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -30,6 +31,7 @@ from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file, write_private_text
 from aiops_diagnostics.common.scalar_rules import REFERENCE_PATTERN
+from aiops_diagnostics.consumer import consumer_publication
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 from aiops_diagnostics.dify import (
     SCENARIO_CONSUMER,
@@ -85,6 +87,7 @@ SUPPORTED_SUBCMDS = frozenset(
         "app-publish",
         "app-publish-native",
         "app-rollback-engine",
+        "app-restore-native",
         "app-versions",
         "app-change-version",
         "app-knowledge-grant",
@@ -314,7 +317,7 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
         extra["native_consumer_publish_contract"] = 2
     return {
         **extra,
-        "native_route_maintenance_contract": 1,
+        "native_route_maintenance_contract": 2,
         "ok": True,
         "environment": env,
         "app": app_row,
@@ -391,6 +394,51 @@ def _check_consumer_access(conn, existing_app, snapshot, targets, env, tenant_id
             )
         }
         if not set(selected_ids) <= granted:
+            raise _BundleRollback({"ok": False, "refused": "CONSUMER_FLOW_INVALID"})
+
+
+def _check_history_ceiling(etc_root, settings, app, frozen):
+    """恢复的是当时的内容，不是当时的权限；目标登记与部署的静态清单同时生效。"""
+    limits = [_parse_targets(app["targets_json"], error_code="INVALID_APP_VERSION_CHANGE")]
+    fixed = etc_root / f"aiops-access-{app['environment']}" / "runtime" / "consumer-targets.json"
+    paths = {fixed} if fixed.exists() or fixed.is_symlink() else set()
+    if settings.consumer_publication_targets_file:
+        paths.add(Path(settings.consumer_publication_targets_file))
+    for path in paths:
+        try:
+            validate_private_file(path)
+            doc = _read_json_dict(path)
+            if "targets" in doc or "schema" in doc:
+                rows = consumer_publication.declared_rows(
+                    SimpleNamespace(consumer_publication_targets_file=path)
+                )
+                limits.extend(
+                    row
+                    for row in rows
+                    if (row["app_id"], row["tenant_id"], row["environment"])
+                    == (app["app_id"], app["tenant_id"], app["environment"])
+                )
+            elif doc and set(doc) <= {
+                "live_order_status",
+                "live_billing_record",
+                "photo_enabled",
+                "knowledge_base_ids",
+            }:
+                limits.append(doc)
+            else:
+                raise ValueError("invalid consumer target")
+        except (OSError, ValueError, TypeError, PrivatePathError) as exc:
+            raise _BundleRollback({"ok": False, "refused": "SETUP_VERSION_MISMATCH"}) from exc
+    for limit in limits:
+        if any(
+            frozen.get(k) is True and limit.get(k) is not True
+            for k in ("live_order_status", "live_billing_record", "photo_enabled")
+        ):
+            raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
+        if "knowledge_base_ids" in limit and (
+            not isinstance(limit["knowledge_base_ids"], list)
+            or not set(frozen["knowledge_base_ids"]) <= set(limit["knowledge_base_ids"])
+        ):
             raise _BundleRollback({"ok": False, "refused": "CONSUMER_FLOW_INVALID"})
 
 
@@ -722,7 +770,7 @@ def _rollback_node_file(settings, db_path: Path, env: str, app: dict, snap: dict
 
 
 def _handle_app_change_version(
-    payload: dict[str, Any], *, etc_root: Path, var_root: Path, rollback=False
+    payload: dict[str, Any], *, etc_root: Path, var_root: Path, rollback=False, restore_native=False
 ) -> dict[str, Any]:
     env = validate_environment(payload.get("environment"))
     tenant_id = _require_str(payload, "tenant_id", error_code="INVALID_APP_VERSION_CHANGE")
@@ -772,8 +820,11 @@ def _handle_app_change_version(
                     workspace_id,
                 ):
                     raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
-            elif current.engine == ENGINE_NATIVE and not current.active and version_no is not None:
-                # 旧恢复命令不验原生格式，也不能承担恢复停用原生应用的前向准入。
+            elif restore_native:
+                if current.engine != ENGINE_NATIVE or not current.active or version_no is None:
+                    raise _BundleRollback({"ok": False, "conflict": "NATIVE_REMOTE_UNSUPPORTED"})
+            elif current.engine == ENGINE_NATIVE and version_no is not None:
+                # 老动作不能恢复 native；它不携带中心的模型许可。
                 raise _BundleRollback({"ok": False, "conflict": "NATIVE_REMOTE_UNSUPPORTED"})
 
             if version_no is None:
@@ -823,7 +874,7 @@ def _handle_app_change_version(
                 if cb_ver != MIN_SERVICEABLE_CALLBACK_VERSION:
                     raise _BundleRollback({"ok": False, "conflict": "CONSUMER_VERSION_UNSUPPORTED"})
 
-            if not rollback and current.engine == ENGINE_NATIVE:
+            if restore_native:
                 app = self_service.app(app_id, connection=conn)
                 if not app or (app["environment"], app["tenant_id"], app["entry"], app["workspace_id"]) != (
                     env,
@@ -834,10 +885,18 @@ def _handle_app_change_version(
                     raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
                 if not isinstance(snap.get("agent_spec"), dict):
                     raise _BundleRollback({"ok": False, "refused": "AGENT_SPEC_INVALID"})
+                allowed = payload.get("allowed_models")
+                if (
+                    not isinstance(allowed, list)
+                    or not all(isinstance(m, str) and m for m in allowed)
+                    or snap["agent_spec"].get("model") not in allowed
+                ):
+                    raise _BundleRollback({"ok": False, "refused": "AGENT_SPEC_INVALID"})
                 if entry == "consumer":
                     frozen = snap["consumer_service"]
                     _check_consumer_access(conn, app, snap, frozen, env, tenant_id, require_app_kb=True)
                     _check_consumer_spec(app, snap, frozen, env, tenant_id, workspace_id)
+                    _check_history_ceiling(etc_root, _rollback_settings(env, db_path), app, frozen)
                 else:
                     _check_operator_current(etc_root, env, snap)
 
@@ -858,6 +917,7 @@ def _handle_app_change_version(
                             snap, app_id=app_id, workflow_id=workflow_id, tenant_id=tenant_id, environment=env
                         )
                         _check_consumer_access(conn, app, snap, frozen, env, tenant_id, require_app_kb=True)
+                        _check_history_ceiling(etc_root, settings, app, frozen)
                         load_workflow_key(key_path)
                     except (ValueError, OSError, PrivatePathError) as exc:
                         raise _BundleRollback({"ok": False, "refused": "SETUP_VERSION_MISMATCH"}) from exc
@@ -903,7 +963,7 @@ def _handle_app_change_version(
                 "revision": restored.revision,
                 "state": restored.state,
                 "action": "restored",
-                **({"engine": restored.engine} if rollback else {}),
+                **({"engine": restored.engine} if rollback or restore_native else {}),
                 "version_no": target_ver,
             }
     except _BundleRollback as exc:
@@ -1121,6 +1181,7 @@ _HANDLERS = {
     "app-publish": _handle_app_publish,
     "app-publish-native": partial(_handle_app_publish, keep_native=True),
     "app-rollback-engine": partial(_handle_app_change_version, rollback=True),
+    "app-restore-native": partial(_handle_app_change_version, restore_native=True),
     "app-versions": _handle_app_versions,
     "app-change-version": _handle_app_change_version,
     "app-knowledge-grant": _handle_app_knowledge_grant,

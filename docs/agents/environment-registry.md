@@ -712,7 +712,7 @@ activate前距上次复验逾300s时，worker先经`publication-trial-complete`�
 
 先升级边缘接收端，再更新控制面发布器。新发布器只接受声明 `native_consumer_publish_contract: 2` 的客服接收器；较旧目标会在 Dify 发布前返回 `ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE`，原对客问答继续运行。普通发布不能将已经迁移的远端原生路由切回旧引擎。
 
-管家目标须声明 `native_operator_publish_contract: 1` 才下发原生规范；目标在写事务里以自己的模型和工具模板复验，旧目标只收到原节点格式。普通发布不恢复已撤回路由。对已迁移应用，边缘还须声明 `native_route_maintenance_contract: 1`：`app-publish-native` 仅续发同一活动原生应用的合规版本；`app-rollback-engine` 只支持显式恢复该应用兼容的历史客服 Dify 或管家 node 版本。客服需保有有效的 Dify 地址和应用私钥、原工作流、现行选库和租户授权；管家需保有对应 Profile、目标工具配置及兼容的节点心跳。还在执行的同版本原生回合随指针切换撤销，已完成记录不改写。未确认目标提交时，刷新并核对实际引擎、版本和修订，不要盲目重发。此合同不允许将旧路由向前切到 native。
+管家目标须声明 `native_operator_publish_contract: 1` 才下发原生规范；目标在写事务里以自己的模型和工具模板复验，旧目标只收到原节点格式。普通发布不恢复已撤回路由。对已迁移应用，边缘还须声明 `native_route_maintenance_contract: 2`：`app-publish-native` 仅续发同一活动原生应用的合规版本；不指定引擎选择该应用历史版本时，`app-restore-native` 必须确认活动状态、原生规范和中心当前模型许可；`app-rollback-engine` 只支持显式恢复该应用兼容的历史客服 Dify 或管家 node 版本。客服需保有有效的 Dify 地址和应用私钥、原工作流、现行选库和租户授权，实时与照片能力不能超过应用登记或目标静态清单；管家需保有对应 Profile、目标工具配置及兼容的节点心跳。还在执行的同版本原生回合随指针切换撤销，已完成记录不改写。未确认目标提交时，刷新并核对实际引擎、版本和修订，不要盲目重发。此合同不允许将旧路由向前切到 native。
 
 日常远端发布以已发布的工作流或管家清单冻结不可变版本。已许可的模型、目标工具、应用选库及租户知识授权均满足时，版本才带 `agent_spec`；导入时只有中心知识委派而无本地授权行的旧目标仍可导入原 Dify 格式，明确撤权则拒绝。
 
