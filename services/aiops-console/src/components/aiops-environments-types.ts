@@ -176,6 +176,7 @@ export type Plan = {
 export type SiteTask = {
   id: string
   action?: string
+  updated_at?: number
   tenant_id?: string
   environment?: string
   plan_id: string
@@ -279,8 +280,7 @@ const taskErrorDescriptions: Record<string, string> = {
     '目标环境的管家工具与本次配置不兼容，安装未通过。请核对目标版本后重试。',
   ENVIRONMENT_INSTALLATION_OBSERVATION_REQUIRED:
     '尚未确认目标环境的安装结果。请在「运行与排查」核对原任务，先不要再次安装。',
-  ENVIRONMENT_INSTALLATION_HEALTH_FAILED:
-    '目标网关未通过健康检查。请先检查服务状态和端口。',
+  ENVIRONMENT_INSTALLATION_HEALTH_FAILED: '目标网关未通过健康检查。请先检查服务状态和端口。',
   ENVIRONMENT_INSTALLATION_ACTIVE_TENANT_PROTECTED:
     '检测到该租户已在运行中，系统已拦截覆盖操作以保护现网服务。',
   ENVIRONMENT_INSTALLATION_BASELINE_CHANGED:
@@ -288,29 +288,20 @@ const taskErrorDescriptions: Record<string, string> = {
   ENVIRONMENT_INSTALLATION_RECOVERY_REQUIRED:
     '目标主机存在未完成的恢复标记，正在自动对账确认中；如持续未恢复，请在「运行与排查」核对主机状态。',
   ENVIRONMENT_INSTALLATION_CONFIG_REQUIRED:
-    '当前环境尚未配置目标主机安装引用，请先完善环境连接配置或使用「5 步自助开通向导」。',
-  ENVIRONMENT_TASK_PLAN_EXPIRED:
-    '本次开通校验窗口已过期或环境配置已更新，需要重新核对计划。',
-  ENVIRONMENT_TASK_BUSY:
-    '当前环境已有正在执行的开通或发布任务，请等待当前任务完成后再试。',
-  ENVIRONMENT_TASK_OBSERVATION_REQUIRED:
-    '前置资源或主机核验未完成，请先核对目标主机和资源状态。',
-  ENVIRONMENT_MANAGEMENT_FORBIDDEN:
-    '当前账号缺少该环境的开通管理权限，请联系平台管理员确认授权。',
+    '当前环境尚未配置目标主机安装引用，请先完善环境连接配置或使用「环境操作」中的「接入新服务器」。',
+  ENVIRONMENT_TASK_PLAN_EXPIRED: '本次开通校验窗口已过期或环境配置已更新，需要重新核对计划。',
+  ENVIRONMENT_TASK_BUSY: '当前环境已有正在执行的开通或发布任务，请等待当前任务完成后再试。',
+  ENVIRONMENT_TASK_OBSERVATION_REQUIRED: '前置资源或主机核验未完成，请先核对目标主机和资源状态。',
+  ENVIRONMENT_MANAGEMENT_FORBIDDEN: '当前账号缺少该环境的开通管理权限，请联系平台管理员确认授权。',
   SETUP_CONSUMER_PLUGIN_FAILED:
     '客服知识库插件授权校验未通过，请稍后重试或在「运行与排查」检查知识服务连通性。',
-  SETUP_SOURCE_NOT_AVAILABLE:
-    '未找到可用的标准客服模板，请先在控制环境发布至少一个客服应用版本。',
-  SETUP_SOURCE_CHANGED:
-    '所选客服模板版本已更新，请重新点击「一键开通」加载最新版本。',
+  SETUP_SOURCE_NOT_AVAILABLE: '未找到可用的标准客服模板，请先在控制环境发布至少一个客服应用版本。',
+  SETUP_SOURCE_CHANGED: '所选客服模板版本已更新，请重新点击「一键开通」加载最新版本。',
 }
 
 export function describeTaskError(errorCode?: string): string {
-  if (!errorCode) return '执行未通过校验。请展开技术详情核对失败阶段。'
-  return (
-    taskErrorDescriptions[errorCode] ||
-    '开通未完成。请展开技术详情查看失败阶段和错误码。'
-  )
+  if (!errorCode) return '执行未通过校验。请展开详情核对失败阶段。'
+  return taskErrorDescriptions[errorCode] || '开通未完成。请展开详情查看失败阶段和错误码。'
 }
 
 export const initialInstallationLabels: Record<string, string> = {
@@ -545,6 +536,7 @@ export function isPublishReadyOnboard(item: SiteTask): boolean {
   return (
     item.action === 'tenant-onboard' &&
     item.state === 'observed' &&
+    !item.cancel_requested &&
     Boolean(item.result.ready_to_publish)
   )
 }
@@ -555,12 +547,171 @@ export function isPublishReadyOnboard(item: SiteTask): boolean {
 export function isFullValidationReady(item: SiteTask): boolean {
   if (item.action !== 'candidate-validate' || item.state !== 'observed' || item.cancel_requested)
     return false
+  if (item.result.checks?.some((check) => check.state !== 'passed')) return false
   const passed = new Set(
     (item.result.checks || [])
       .filter((check) => check.state === 'passed' && check.capability)
       .map((check) => check.capability),
   )
   return ['consumer', 'order', 'offline'].every((cap) => passed.has(cap))
+}
+
+type TenantStep =
+  | 'new'
+  | 'running'
+  | 'validate'
+  | 'publish'
+  | 'retry'
+  | 'inspect'
+  | 'lookup'
+  | 'missing-registration'
+
+type TenantProgress = {
+  step: TenantStep
+  task?: SiteTask
+  registration?: string
+  label: string
+  note: string
+  tone: BadgeTone
+}
+
+// 按最近记录决定下一步；新一轮准备或发布是边界，不向前借旧回执。
+export function tenantProgress(tenant: OverviewTenant, tasks: SiteTask[]): TenantProgress {
+  const history = tasks.filter(
+    (item) =>
+      item.tenant_id === tenant.id &&
+      (isLifecycleTask(item) ||
+        item.action?.startsWith('candidate-') ||
+        item.action === 'site-install'),
+  )
+  const task = history[0]
+  const summary = tenant.latest_task
+  if (
+    summary &&
+    !tasks.some((item) => item.id === summary.id) &&
+    (!task || summary.updated_at > (task.updated_at ?? 0))
+  ) {
+    return {
+      step: 'lookup',
+      tone: 'neutral',
+      label: '待核对记录',
+      note: '读取最近一次任务后再继续。',
+    }
+  }
+  const inFlight = (item: SiteTask) => ['queued', 'running', 'reconcile'].includes(item.state)
+  const running = history.filter(inFlight)
+  const active = running.find(isLifecycleTask) || running[0]
+  if (active) {
+    const stage = active.result.stages?.find((s) =>
+      ['running', 'queued', 'reconcile'].includes(s.state),
+    )
+    return {
+      step: 'running',
+      task: active,
+      tone: 'info',
+      label:
+        active.action === 'environment-publish'
+          ? '发布中'
+          : active.action === 'candidate-validate'
+            ? '验证中'
+            : '开通中',
+      note: active.cancel_requested
+        ? '正在等待安全取消。'
+        : stage
+          ? onboardingStageLabels[stage.action]
+          : publicationPhases[active.result.phase || ''] || taskLabels[active.state],
+    }
+  }
+  if (
+    task &&
+    (isFullValidationReady(task) || (isPublishReadyOnboard(task) && task.result.validation_task_id))
+  ) {
+    return {
+      step: 'publish',
+      task,
+      tone: 'success',
+      label: '待确认启用',
+      note: '三项业务验证已通过，人工确认后才开放入口。',
+    }
+  }
+  // 旧计划窗到期不抹掉登记事实；服务端用新计划复核原登记的摘要和权限。
+  const receipt = history.find((item) => item.action !== 'candidate-validate')
+  let registration: string | undefined
+  if (
+    receipt &&
+    !receipt.cancel_requested &&
+    ['observed', 'expired', 'blocked'].includes(receipt.state)
+  ) {
+    if (
+      receipt.action === 'candidate-register' &&
+      ['registered', 'unchanged'].includes(receipt.result.result || '')
+    ) {
+      registration = receipt.id
+    } else if (receipt.action === 'tenant-onboard') {
+      const stage = receipt.result.stages?.find(
+        (s) => s.action === 'candidate-register' && s.state === 'observed',
+      )
+      registration =
+        stage?.id ||
+        (receipt.state === 'observed' ? receipt.result.registration_task_id : undefined)
+    }
+  }
+  if (registration) {
+    const failed = task?.state === 'blocked'
+    return {
+      step: 'validate',
+      task,
+      registration,
+      tone: failed ? 'error' : 'warning',
+      label: failed ? '验证受阻' : '待业务验证',
+      note: failed ? describeTaskError(task.error_code) : '已安装，尚未对外开放。',
+    }
+  }
+  if (
+    task?.action === 'candidate-validate' &&
+    ['blocked', 'expired'].includes(task.state) &&
+    !tasks.some(inFlight)
+  ) {
+    return {
+      step: 'missing-registration',
+      task,
+      label: task.state === 'blocked' ? '验证受阻' : '验证已过期',
+      tone: task.state === 'blocked' ? 'error' : 'warning',
+      note: '当前记录中找不到原登记，无法直接验证。核对后可在详情中重新准备。',
+    }
+  }
+  if (!task) return { step: 'new', tone: 'neutral', label: '待开通', note: '' }
+  if (
+    task.action === 'tenant-onboard' &&
+    (task.state === 'blocked' || task.state === 'cancelled' || task.state === 'expired')
+  ) {
+    return {
+      step: 'retry',
+      task,
+      tone: task.error_code && task.state !== 'cancelled' ? 'error' : 'neutral',
+      label: task.state === 'cancelled' ? '已取消' : task.error_code ? '开通受阻' : '准备已过期',
+      note:
+        task.error_code && task.state !== 'cancelled'
+          ? describeTaskError(task.error_code)
+          : '可按当前配置重新准备。',
+    }
+  }
+  if (task.action === 'environment-publish' && task.result.phase === 'restored') {
+    return {
+      step: 'retry',
+      task,
+      tone: 'neutral',
+      label: '已撤回',
+      note: '本次启用已撤回，可按当前配置重新准备。',
+    }
+  }
+  return {
+    step: 'inspect',
+    task,
+    tone: task.state === 'blocked' ? 'error' : 'neutral',
+    label: task.state === 'blocked' ? '需要排查' : '待核对',
+    note: task.error_code ? describeTaskError(task.error_code) : '请在运行记录中核对最近一次任务。',
+  }
 }
 
 export function checkDisplay(check: { id?: string; capability?: string; state: string }) {
