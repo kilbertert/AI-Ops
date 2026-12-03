@@ -50,10 +50,16 @@ class NativeEdgeAdmission(Admission):
         assertions = []
         for key, value in scope["headers"]:
             name = key.lower()
-            if name in {b"authorization", b"cookie", b"x-third-session", b"x-aiops-source-key"}:
-                raise ValueError("user credentials not permitted")
             if name == HEADER.lower().encode():
                 assertions.append(value.decode("ascii"))
+            elif name.startswith(b"x-aiops-") or name in {
+                b"authorization",
+                b"proxy-authorization",
+                b"cookie",
+                b"third-session",
+                b"x-third-session",
+            }:
+                raise ValueError("user credentials not permitted")
         if len(assertions) != 1:
             raise ValueError("native assertion required")
         self.verify(assertions[0], request_digest(scope, body))

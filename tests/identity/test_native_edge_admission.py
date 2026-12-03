@@ -121,8 +121,15 @@ def test_pilot_rejects_other_tenant_body_changes_and_forwarded_credentials(pilot
     scope, body, _ = send(ref)
     with pytest.raises((ValueError, InvalidSignature)):
         admission.admit(scope, body.replace(b'"operator"', b'"consumer"'), **kwargs)
-    scope["headers"].append((b"authorization", b"Bearer sentinel"))
-    with pytest.raises(ValueError, match="credentials"):
-        admission.admit(scope, body, **kwargs)
+    for header in (
+        b"authorization",
+        b"x-third-session",
+        b"third-session",
+        b"cookie",
+        b"x-aiops-console-session",
+    ):
+        decorated = {**scope, "headers": [*scope["headers"], (header, b"sentinel")]}
+        with pytest.raises(ValueError, match="credentials"):
+            admission.admit(decorated, body, **kwargs)
     with pytest.raises(ValidationError):
         NativeTurnRef.model_validate(dict(ref.model_dump(), callback_url="https://example.test"))
