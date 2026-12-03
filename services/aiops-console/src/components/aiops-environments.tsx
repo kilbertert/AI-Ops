@@ -512,7 +512,7 @@ export default function EnvironmentManagement({
     }
   }
 
-  async function oneClickOnboardTenant(tenantId: string) {
+  async function oneClickOnboardTenant(tenantId: string, reprepare = false) {
     if (
       isScopedReadonly ||
       !canOpenRawContainer ||
@@ -531,9 +531,11 @@ export default function EnvironmentManagement({
       return
     }
     const label = tenantNameOf(tenantId) || tenantId
-    const confirmMsg = onboardInitial
-      ? `确定为「${label}」执行一键开通（含首次空白服务器初始化）？系统将自动完成智能体、知识库与服务配置，不会自动对外开启正式流量。`
-      : `确定为「${label}」执行一键开通？系统将自动完成智能体、知识库与环境配置下发，不会自动对外开启正式流量。`
+    const confirmMsg = reprepare
+      ? `确定为「${label}」按当前配置重新准备、安装并登记服务${onboardInitial ? '（含首次空白服务器初始化）' : ''}？不会自动开放正式入口。`
+      : onboardInitial
+        ? `确定为「${label}」执行一键开通（含首次空白服务器初始化）？系统将自动完成智能体、知识库与服务配置，不会自动对外开启正式流量。`
+        : `确定为「${label}」执行一键开通？系统将自动完成智能体、知识库与环境配置下发，不会自动对外开启正式流量。`
     if (!confirmAction(confirmMsg)) return
 
     setOnboardLaunchingTenant(tenantId)
@@ -1257,7 +1259,7 @@ export default function EnvironmentManagement({
                   onboardInitial={onboardInitial}
                   onboardLaunchingTenant={onboardLaunchingTenant}
                   expandedTenants={expandedTenants}
-                  onOneClickOnboard={(tenantId) => void oneClickOnboardTenant(tenantId)}
+                  onOneClickOnboard={oneClickOnboardTenant}
                   onPreflight={(readback) => void preflight(readback)}
                   onGoToTab={setActiveTab}
                   onRefreshOverview={() => {

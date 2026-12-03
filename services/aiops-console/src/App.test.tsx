@@ -1612,6 +1612,56 @@ describe('AI-Ops Standalone Console', () => {
     }])
   })
 
+  it.each(['blocked', 'expired'])('allows a confirmed reprepare when an isolated %s validation has no registration in the recent task page', async (state) => {
+    const calls: Record<string, unknown>[] = []
+    const task = { id: 'missing-validation', action: 'candidate-validate', tenant_id: '1001', state,
+      updated_at: 10, result: {}, cancel_requested: false, error_code: '', plan_id: 'old' }
+    const overview = structuredClone(disabled95Catalogue.overview)
+    Object.assign(overview.environments[0].tenants[0], { latest_task: task })
+    const page = Array.from({ length: 20 }, (_, n) => ({ ...task, id: `other-${n}`, tenant_id: '1002', state: 'observed' }))
+    page[0].state = 'running'
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal('confirm', confirm)
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'))
+      calls.push(body)
+      if (body.action === 'environment-drafts') return Response.json({ ...disabled95Catalogue, overview })
+      if (body.action === 'environment-overview') return Response.json(overview)
+      if (body.action === 'environment-plan') return Response.json({ id: 'fresh', state: 'blocked', checks: [] })
+      if (body.action === 'environment-task') {
+        if (body.consumer_sources) return Response.json({ sources: [{ app_id: 'source', version_no: 2, name: '示例客服' }] })
+        if (body.id) return Response.json(task)
+        if (body.onboard_plan) return Response.json({ ...task, action: 'tenant-onboard', id: 'new', state: 'queued' })
+        return Response.json({ tasks: page })
+      }
+      return Response.json({ apps: [], platform_account: true })
+    }))
+    render(<App />)
+    const row = within(await screen.findByRole('listitem', { name: '租户：租户甲（1001）' }))
+    fireEvent.click(await row.findByRole('button', { name: '读取任务记录' }))
+    await row.findByRole('button', { name: '查看运行记录' })
+    fireEvent.click(row.getByRole('button', { name: '详情' }))
+    expect(row.queryByRole('button', { name: '按当前配置重新准备' })).toBeNull()
+
+    page[0].state = 'observed'
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    fireEvent.click(await row.findByRole('button', { name: '读取任务记录' }))
+    const recover = await row.findByRole('button', { name: '按当前配置重新准备' })
+    expect(row.getByText(/当前记录中找不到原登记/)).toBeTruthy()
+    expect(row.queryByRole('button', { name: /验证业务|一键开通|启用服务/ })).toBeNull()
+    confirm.mockReturnValueOnce(false)
+    fireEvent.click(recover)
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('重新准备、安装并登记'))
+    expect(calls.some((req) => req.action === 'environment-plan' || req.onboard_plan)).toBe(false)
+    fireEvent.click(recover)
+    await row.findByText('开通中')
+    expect(calls.filter((req) => req.onboard_plan)).toEqual([{
+      action: 'environment-task', onboard_plan: 'fresh', tenant_id: '1001',
+      source_app_id: 'source', source_version: 2,
+    }])
+    expect(calls.some((req) => req.validation_task || req.registration_task)).toBe(false)
+  })
+
   it.each([true, false])('requires admission and recovers the missing tenant task by id (platform: %s)', async (platform) => {
     const requests: Record<string, unknown>[] = []
     const missing = { id: 'missing-a', action: 'tenant-onboard', tenant_id: '1001', state: 'queued', updated_at: 30,

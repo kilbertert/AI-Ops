@@ -65,7 +65,7 @@ export type EnvironmentOnboardTabProps = {
   onboardInitial: boolean
   onboardLaunchingTenant: string
   expandedTenants: Record<string, boolean>
-  onOneClickOnboard: (tenantId: string) => void
+  onOneClickOnboard: (tenantId: string, reprepare?: boolean) => void
   onPreflight: (readback?: boolean) => void
   onGoToTab: (tab: WorkspaceTab) => void
   onRefreshOverview: () => void
@@ -572,7 +572,8 @@ export default function EnvironmentOnboardTab({
                             >
                               读取任务记录
                             </Button>
-                          ) : progress.step === 'inspect' ? (
+                          ) : progress.step === 'inspect' ||
+                            progress.step === 'missing-registration' ? (
                             <Button variant="secondary" onClick={() => onGoToTab('ops')}>
                               查看运行记录
                             </Button>
@@ -854,12 +855,13 @@ export default function EnvironmentOnboardTab({
                               draftReady &&
                               tasksLoaded &&
                               !tenant.effective_enabled &&
-                              progress.step === 'validate' && (
+                              (progress.step === 'validate' ||
+                                progress.step === 'missing-registration') && (
                                 <Button
                                   variant="ghost"
                                   size="small"
                                   disabled={actionBusy || onboardCaseInvalid}
-                                  onClick={() => onOneClickOnboard(tenant.id)}
+                                  onClick={() => onOneClickOnboard(tenant.id, true)}
                                 >
                                   按当前配置重新准备
                                 </Button>

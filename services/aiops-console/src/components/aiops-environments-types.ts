@@ -556,7 +556,15 @@ export function isFullValidationReady(item: SiteTask): boolean {
   return ['consumer', 'order', 'offline'].every((cap) => passed.has(cap))
 }
 
-type TenantStep = 'new' | 'running' | 'validate' | 'publish' | 'retry' | 'inspect' | 'lookup'
+type TenantStep =
+  | 'new'
+  | 'running'
+  | 'validate'
+  | 'publish'
+  | 'retry'
+  | 'inspect'
+  | 'lookup'
+  | 'missing-registration'
 
 type TenantProgress = {
   step: TenantStep
@@ -590,7 +598,8 @@ export function tenantProgress(tenant: OverviewTenant, tasks: SiteTask[]): Tenan
       note: '读取最近一次任务后再继续。',
     }
   }
-  const running = history.filter((item) => ['queued', 'running', 'reconcile'].includes(item.state))
+  const inFlight = (item: SiteTask) => ['queued', 'running', 'reconcile'].includes(item.state)
+  const running = history.filter(inFlight)
   const active = running.find(isLifecycleTask) || running[0]
   if (active) {
     const stage = active.result.stages?.find((s) =>
@@ -656,6 +665,19 @@ export function tenantProgress(tenant: OverviewTenant, tasks: SiteTask[]): Tenan
       tone: failed ? 'error' : 'warning',
       label: failed ? '验证受阻' : '待业务验证',
       note: failed ? describeTaskError(task.error_code) : '已安装，尚未对外开放。',
+    }
+  }
+  if (
+    task?.action === 'candidate-validate' &&
+    ['blocked', 'expired'].includes(task.state) &&
+    !tasks.some(inFlight)
+  ) {
+    return {
+      step: 'missing-registration',
+      task,
+      label: task.state === 'blocked' ? '验证受阻' : '验证已过期',
+      tone: task.state === 'blocked' ? 'error' : 'warning',
+      note: '当前记录中找不到原登记，无法直接验证。核对后可在详情中重新准备。',
     }
   }
   if (!task) return { step: 'new', tone: 'neutral', label: '待开通', note: '' }
