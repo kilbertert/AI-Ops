@@ -19,7 +19,9 @@ import pytest
 pytestmark = pytest.mark.nginx
 
 ROOT = Path(__file__).resolve().parents[2]
-render = runpy.run_path(str(ROOT / "tools/content/render_node_callback.py"))["render_ingress"]
+renderer = runpy.run_path(str(ROOT / "tools/content/render_node_callback.py"))
+render = renderer["render_ingress"]
+render_native = renderer["render_native_turn_ingress"]
 
 
 @pytest.mark.parametrize(
@@ -36,6 +38,23 @@ render = runpy.run_path(str(ROOT / "tools/content/render_node_callback.py"))["re
 def test_reject_untrusted_deployment_parameters(gateway, sources):
     with pytest.raises(ValueError):
         render(gateway, sources)
+
+
+@pytest.mark.parametrize(
+    ("role", "gateway", "sources"),
+    [
+        ("unknown", "http://127.0.0.1:8788", ["192.0.2.1"]),
+        ("control-plane", "http://example.test:8788", ["192.0.2.1"]),
+        ("control-plane", "http://169.254.169.254:8788", ["192.0.2.1"]),
+        ("customer-edge", "http://10.0.0.1:8788", ["192.0.2.1"]),
+        ("customer-edge", "http://127.0.0.1:99999", ["192.0.2.1"]),
+        ("customer-edge", "http://127.0.0.1:8788", ["0.0.0.0/0"]),
+        ("customer-edge", "http://127.0.0.1:8788", ["192.0.2.1", "192.0.2.2"]),
+    ],
+)
+def test_native_pilot_refuses_unscoped_ingress(role, gateway, sources):
+    with pytest.raises(ValueError):
+        render_native(role, gateway, sources)
 
 
 def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
@@ -83,17 +102,19 @@ def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    def start(source, tls=True):
+    def start(source, tls=True, native=None):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         folder = tmp_path / str(port)
         folder.mkdir()
         content = render(f"http://127.0.0.1:{server.server_port}", [source])
+        if native:
+            content += render_native(native, f"http://127.0.0.1:{server.server_port}", [source])
         config = folder / "nginx.conf"
         config.write_text(
             f"pid {folder}/pid; error_log {folder}/error.log warn; events {{}} "
-            "http { access_log off; server {\n"
+            "http { access_log off; proxy_http_version 1.1; proxy_request_buffering off; server {\n"
             f"listen 127.0.0.1:{port} {'ssl' if tls else ''};\n"
             f"ssl_certificate {cert}; ssl_certificate_key {key};\n"
             "set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;\n"
@@ -117,12 +138,16 @@ def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
         urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(cert))),
     )
 
-    def call(base, path, method="POST", token="fixture-run", **headers):
+    def call(base, path, method="POST", token="fixture-run", payload=b"{}", **headers):
         req = urllib.request.Request(
             base + path,
-            data=b"{}" if method == "POST" else None,
+            data=payload if method == "POST" else None,
             method=method,
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", **headers},
+            headers={
+                **({"Authorization": f"Bearer {token}"} if token is not None else {}),
+                "Content-Type": "application/json",
+                **headers,
+            },
         )
         try:
             response = opener.open(req, timeout=3)
@@ -133,6 +158,67 @@ def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
 
     try:
         base = start("127.0.0.1")
+        # 测试上游只认原有运行令牌：401 且 seen 新增即代表代理到达，并非签名验证通过。
+        turns = "/v1/internal/native-turns"
+        peer_header = "X-AIOps-Native-Peer"
+        for role, suffix, header in (
+            ("control-plane", "", "X-AIOps-Native-Assertion"),
+            ("customer-edge", "/callback", peer_header),
+        ):
+            exact = turns + suffix
+            assert call(base, exact, token=None, **{header: "fixture"}) == 404
+            target = start("127.0.0.1", native=role)
+            before = len(seen)
+            assert call(target, exact, token=None, **{header: "fixture", "X-Extra": "secret-marker"}) == 401
+            assert len(seen) == before + 1 and seen[-1][1][header] == "fixture"
+            # 宿主禁用请求缓冲时，试点仍须先验完整分块正文再送上游。
+            conn = http.client.HTTPSConnection(
+                "localhost",
+                int(target.rsplit(":", 1)[1]),
+                context=ssl.create_default_context(cafile=str(cert)),
+            )
+            try:
+                conn.request(
+                    "POST",
+                    exact,
+                    body=iter((b"x" * 512, b"y" * 1024)),
+                    headers={header: "fixture"},
+                    encode_chunked=True,
+                )
+                expected = 413 if role == "control-plane" else 401
+                assert conn.getresponse().status == expected
+                assert len(seen) == before + (1 if role == "control-plane" else 2)
+            finally:
+                conn.close()
+
+            assert "X-Extra" not in seen[-1][1] and "Authorization" not in seen[-1][1]
+            before = len(seen)
+            assert call(target, exact, method="GET", token=None, **{header: "fixture"}) == 405
+            assert call(target, exact + "?query=1", token=None, **{header: "fixture"}) == 400
+            size = 1024 if role == "control-plane" else 1024 * 1024
+            assert call(target, exact, token=None, payload=b"x" * (size + 1), **{header: "fixture"}) == 413
+            assert (
+                call(target, turns + ("" if suffix else "/callback"), token=None, **{header: "fixture"})
+                == 404
+            )
+            assert call(target, exact, **{header: "fixture"}) == 403
+            assert call(target, exact, token=None) == 401 and len(seen) == before
+            assert (
+                call(
+                    start("192.0.2.10", native=role),
+                    exact,
+                    token=None,
+                    **{header: "fixture", "X-Forwarded-For": "192.0.2.10"},
+                )
+                == 403
+            )
+            assert (
+                call(start("127.0.0.1", tls=False, native=role), exact, token=None, **{header: "fixture"})
+                == 403
+            )
+            assert len(seen) == before
+        assert call(base, "/v1/internal/remote-tools/execute", token=None, **{peer_header: "fixture"}) == 401
+        assert seen[-1][1][peer_header] == "fixture"
         path = "/v1/internal/consumer-data/agent"
         assert call(base, path, token="") == 401
         assert call(base, path, **{"X-Third-Session": "forged", "X-AIOps-Source-Key": "forged"}) == 200

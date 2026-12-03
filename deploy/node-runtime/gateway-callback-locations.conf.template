@@ -45,6 +45,7 @@
         proxy_pass_request_headers off;
         proxy_pass ${AIOPS_PRODUCTION_GATEWAY};
         proxy_set_header Content-Type $http_content_type;
+        proxy_set_header X-AIOps-Native-Peer $http_x_aiops_native_peer;
         proxy_set_header X-Internal-Token $http_x_internal_token;
         proxy_set_header X-Request-Timestamp $http_x_request_timestamp;
         proxy_set_header X-AI-Ops-Payload-Signature $http_x_ai_ops_payload_signature;
