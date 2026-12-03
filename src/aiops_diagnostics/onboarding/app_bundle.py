@@ -54,6 +54,7 @@ from aiops_diagnostics.publication.agent_lifecycle import (
     AgentNotFound,
     AgentStore,
 )
+from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError, default_consumer_tools
 from aiops_diagnostics.publication.shortcut_lifecycle import (
     ShortcutConflict,
     ShortcutError,
@@ -294,6 +295,8 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
                 caps.update(node_id=row[0], observed_at=row[2])
         extra["node_capabilities"] = caps
 
+    if entry == "consumer":
+        extra["checks_native_consumer_publish"] = True
     return {
         **extra,
         "ok": True,
@@ -306,6 +309,37 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
         "consumer_targets": consumer_targets,
         "channel_observed": observed,
     }
+
+
+def _check_consumer_spec(existing_app, snapshot, targets, env, tenant_id, workspace_id):
+    """app-state 后可撤权或改上限；在版本/路由写事务里以客户机现行登记为准。"""
+    if not existing_app or (existing_app["environment"], existing_app["workspace_id"]) != (env, workspace_id):
+        raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
+    try:
+        spec = AgentSpec.from_dict(snapshot["agent_spec"])
+    except AgentSpecError as exc:
+        raise AppBundleError("AGENT_SPEC_INVALID") from exc
+    settings = snapshot.get("consumer_service")
+    content = spec.content_snapshot
+    if (
+        spec.entry != "consumer"
+        or not isinstance(settings, dict)
+        or not isinstance(content, dict)
+        or settings.get("content") != content
+        or (content.get("tenant_id"), content.get("environment")) != (tenant_id, env)
+        or list(spec.knowledge_base_ids) != settings.get("knowledge_base_ids")
+        or list(spec.knowledge_base_ids) != targets.get("knowledge_base_ids")
+        or spec.allowed_tools
+        != default_consumer_tools(
+            live_order_status=spec.live_order_status, live_billing_record=spec.live_billing_record
+        )
+    ):
+        raise AppBundleError("AGENT_SPEC_INVALID")
+    for flag in ("live_order_status", "live_billing_record"):
+        if settings.get(flag) is not getattr(spec, flag) or (
+            settings[flag] and targets.get(flag) is not True
+        ):
+            raise AppBundleError("AGENT_SPEC_INVALID")
 
 
 def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Path) -> dict[str, Any]:
@@ -356,6 +390,36 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                 raise _BundleRollback(
                     {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": current_rev}
                 )
+
+            if existing_app is not None and entry == "consumer":
+                current = _parse_targets(existing_app["targets_json"], error_code="INVALID_APP_PUBLISH")
+                settings = snapshot.get("consumer_service") or {}
+                if not isinstance(settings, dict):
+                    raise AppBundleError("INVALID_APP_PUBLISH")
+                if any(
+                    (targets.get(flag) is True or settings.get(flag) is True)
+                    and current.get(flag) is not True
+                    for flag in ("live_order_status", "live_billing_record")
+                ):
+                    raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
+
+                selected_ids = settings.get("knowledge_base_ids", [])
+                if not isinstance(selected_ids, list) or not all(isinstance(k, str) for k in selected_ids):
+                    raise AppBundleError("INVALID_APP_PUBLISH")
+                if selected_ids:
+                    granted = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT knowledge_base_id FROM consumer_knowledge_grants "
+                            "WHERE tenant_id=? AND environment=? AND revoked_at IS NULL",
+                            (tenant_id, env),
+                        )
+                    }
+                    if not set(selected_ids) <= granted:
+                        raise _BundleRollback({"ok": False, "refused": "CONSUMER_FLOW_INVALID"})
+
+            if entry == "consumer" and "agent_spec" in snapshot:
+                _check_consumer_spec(existing_app, snapshot, targets, env, tenant_id, workspace_id)
 
             agent: Agent | None = None
             if route_row is not None and route_row.app_id == app_id:
@@ -458,7 +522,8 @@ def _handle_app_publish(payload: dict[str, Any], *, etc_root: Path, var_root: Pa
                     entry=entry,
                     scenario=scenario,
                     environment=env,
-                    targets=targets,
+                    # 首次登记沿用开通协议；后续发布不改能力登记，包括旧控制面请求。
+                    targets=targets if existing_app is None else None,
                     connection=conn,
                 )
             except SetupConflict as exc:

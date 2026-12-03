@@ -51,3 +51,7 @@ Gateway在一次性数据根真启动，Dify桥及页面驱动真实HTTP；远�
 ## PUB-VER：恢复版本保留已迁移引擎
 
 在临时数据根运行 `uv run pytest tests/execution/test_scoped_agent_runner.py -k 'management_version_http or operator_version_selection'`。分别用已登录的客服和管家管理会话选择双格式版本、撤回并恢复同一版，检查请求结果、实际路由及版本。未指定引擎时保留 native；明确选择兼容旧引擎时按选择执行。仅含旧格式的版本仍能恢复。普通重发不能撤销撤回；临时根由测试清理。
+
+## PUB-EDGE：版本发布不能代替能力授权
+
+在隔离数据根运行 `uv run pytest tests/operations/test_app_bundle.py`。先读态再收紧订单读取或撤回所选知识库。分别用旧格式和带原生规范的格式发布：前者返回路由冲突，后者拒绝未授权选库，均不写入版本或路由。随后用既有控制面原本可发布的受限版本连续发布两次：指针按修订号推进，登记完好。使用临时目录，不接触真实 Dify 或客户数据库。

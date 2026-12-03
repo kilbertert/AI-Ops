@@ -78,6 +78,89 @@ def _call(env_dirs: dict[str, Any], subcmd: str, payload: dict[str, Any]) -> dic
     )
 
 
+@pytest.mark.parametrize("include_spec", [True, False], ids=["native-capable", "legacy"])
+@pytest.mark.parametrize("revoke_kb", [False, True], ids=["live-order", "knowledge"])
+def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_spec, revoke_kb):
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
+
+    d = _prepare_target_host(tmp_path)
+    store = SelfServiceStore(d["db_path"])
+    ids = dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["con_uuid"], entry="consumer")
+    flags = dict(live_order_status=True, live_billing_record=False)
+    store.register(
+        **ids, workspace_id=d["workspace_id"], agent_name="con", profile_id="", actor="grant", targets=flags
+    )
+    grant = dict(environment=d["env"], tenant_id=d["tenant_id"], knowledge_base_id=d["kb_id"], actor="grant")
+    _call(d, "app-knowledge-grant", {**grant, "allowed": True})
+    before = _call(d, "app-state", ids)
+    assert json.loads(before["app"]["targets_json"]) == flags
+    if revoke_kb:
+        _call(d, "app-knowledge-grant", {**grant, "allowed": False})
+    else:
+        store.set_targets(d["con_uuid"], {**flags, "live_order_status": False})
+    content = dict(tenant_id=d["tenant_id"], environment=d["env"])
+    spec = AgentSpec(
+        entry="consumer",
+        system_prompt="SOP",
+        model="test",
+        content_snapshot=content,
+        knowledge_base_ids=(d["kb_id"],),
+        allowed_tools=default_consumer_tools(**flags),
+        **flags,
+    )
+    result = _call(
+        d,
+        "app-publish",
+        {
+            **ids,
+            "workspace_id": d["workspace_id"],
+            "agent_name": "con",
+            "workflow_id": "wf",
+            "expected_revision": 0,
+            "actor": "test",
+            "snapshot": {
+                "consumer_service": {**flags, "content": content, "knowledge_base_ids": [d["kb_id"]]},
+                **({"agent_spec": spec.to_dict()} if include_spec else {}),
+            },
+            "targets_json": {**flags, "knowledge_base_ids": [d["kb_id"]]},
+        },
+    )
+    assert result == (
+        {"ok": False, "refused": "CONSUMER_FLOW_INVALID"}
+        if revoke_kb
+        else {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+    )
+    assert _call(d, "app-state", ids)["route"] is None
+    assert json.loads(store.app(d["con_uuid"])["targets_json"])["live_order_status"] is revoke_kb
+
+
+def test_legacy_publish_preserves_existing_registration_twice(tmp_path):
+    d = _prepare_target_host(tmp_path)
+    store = SelfServiceStore(d["db_path"])
+    ids = dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["con_uuid"], entry="consumer")
+    targets = {"live_order_status": True, "live_billing_record": False, "knowledge_base_ids": [d["kb_id"]]}
+    store.register(
+        **ids, workspace_id=d["workspace_id"], agent_name="con", profile_id="", actor="grant", targets=targets
+    )
+    for revision in (0, 1):
+        result = _call(
+            d,
+            "app-publish",
+            {
+                **ids,
+                "workspace_id": d["workspace_id"],
+                "agent_name": "con",
+                "workflow_id": "wf",
+                "expected_revision": revision,
+                "actor": "test",
+                "snapshot": {"consumer_service": {"live_order_status": False, "live_billing_record": False}},
+                "targets_json": {"live_order_status": False, "live_billing_record": False},
+            },
+        )
+        assert result["ok"] and result["revision"] == revision + 1
+        assert json.loads(store.app(d["con_uuid"])["targets_json"]) == targets
+
+
 def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_path: Path) -> None:
     """5 条子命令全链路：UUID 与 native-* app_id、消费端 0600 密钥、撤回/恢复、知识授权与渠道观测。"""
     d = _prepare_target_host(tmp_path)
