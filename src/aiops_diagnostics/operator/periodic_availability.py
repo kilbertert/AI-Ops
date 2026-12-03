@@ -1,13 +1,22 @@
 """周期可用报告：在已授权资产集合上核算枪秒、订单和未恢复事件。"""
 
+import json
+import re
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 
-from aiops_diagnostics.common.redaction import sanitize_data
+from aiops_diagnostics.common.redaction import (
+    CREDENTIAL_ASSIGNMENT,
+    OPENAI_STYLE_KEY,
+    PHONE_NUMBER,
+    SENSITIVE_KEY,
+    redact_text,
+)
 from aiops_diagnostics.common.scalar_rules import as_integer, format_stored_time
 from aiops_diagnostics.data.periodic_availability_source import TEXT_CHARS
+from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.operator.device_offline import instant, merged
-from aiops_diagnostics.operator.periodic_availability_evidence import _sanitize_payload_text
+from aiops_diagnostics.operator.periodic_fault_dictionary import DEFAULT_FAULT_DICTIONARY
 
 RULE_VERSION = "periodic-availability-v1"
 _BUSINESS_STOPS = (
@@ -86,6 +95,96 @@ _SAMPLE = (
 )
 
 
+PERIODIC_ID_FIELDS = frozenset(
+    {
+        "site_id",
+        "device_id",
+        "device_code",
+        "child_device_id",
+        "child_device_code",
+        "order_no",
+        "transaction_id",
+        "device_type_id",
+        "event_id",
+        "tenant_id",
+        "cluster_id",
+        "fault_id",
+    }
+)
+_SECRET = re.compile(
+    r"(?<!\w)"
+    r"(?:gh[pousr]_\w{8,}|github_pat_\w{8,}|AKIA[A-Z\d]{16}|AIza[\w-]{20,}|eyJ[\w-]{4,}\.[\w.-]+)"
+    r"(?!\w)",
+    re.ASCII,
+)
+_URL = re.compile(r"""https?://[^\s<>"']+""", re.I)
+
+
+def clean_periodic_text(value: str, *, key="", preserve=()) -> str:
+    """只保真具名标识或正文中完整出现的已知标识；赋值、网址及手机号仍须脱敏。"""
+    text = OPENAI_STYLE_KEY.sub("REDACTED", _SECRET.sub("REDACTED", _URL.sub("[URL_REDACTED]", value)))
+    if (
+        key in PERIODIC_ID_FIELDS
+        and is_order_identifier(text)
+        and not (PHONE_NUMBER.fullmatch(text) or CREDENTIAL_ASSIGNMENT.search(text))
+    ):
+        return text
+    if not preserve:
+        return redact_text(text)
+    candidates = sorted(
+        {
+            token
+            for raw in preserve
+            if isinstance(raw, str)
+            and (token := raw)
+            and token in text
+            and not (PHONE_NUMBER.fullmatch(token) or CREDENTIAL_ASSIGNMENT.search(token))
+            and redact_text(token) != token
+        },
+        key=len,
+        reverse=True,
+    )
+    if not candidates:
+        return redact_text(text)
+    # 仅按 ASCII 字母数字边界遮住已知编号再跑整段脱敏，token=订单号 或 Bearer 订单号 仍由上层凭据规则抹去。
+    prefix = "PERIODICIDPLACEHOLDER"
+    while prefix in text:
+        prefix += "X"
+    saved = {}
+    pattern = re.compile(
+        r"(?<![^\W_])(?:" + "|".join(re.escape(token) for token in candidates) + r")(?![^\W_])",
+        re.ASCII,
+    )
+
+    def mask(match):
+        token = match[0]
+        placeholder = f"{prefix}{len(saved)}END"
+        saved[placeholder] = token
+        return placeholder
+
+    clean = redact_text(pattern.sub(mask, text))
+    if not saved:
+        return clean
+    return re.sub(prefix + r"\d+END", lambda m: saved[m[0]], clean)
+
+
+def clean_periodic_data(value, *, preserve=(), max_string_length=TEXT_CHARS, key=""):
+    if isinstance(value, dict):
+        return {
+            k: "REDACTED"
+            if SENSITIVE_KEY.search(str(k))
+            else clean_periodic_data(v, key=k, preserve=preserve, max_string_length=max_string_length)
+            for k, v in value.items()
+        }
+    if isinstance(value, (tuple, list)):
+        return [clean_periodic_data(v, preserve=preserve, max_string_length=max_string_length) for v in value]
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, str) or (key in PERIODIC_ID_FIELDS and PHONE_NUMBER.fullmatch(str(value))):
+        return clean_periodic_text(str(value), key=key, preserve=preserve)[:max_string_length]
+    return value
+
+
 def _sample_key(row):
     reason = str(row.get("stopped_reason_content") or "").strip()
     return (reason not in ("", "未知", "其他", "异常", "未知原因"), str(row.get("order_no")))
@@ -102,11 +201,19 @@ def _sample(row):
         value = row.get(key)
         if isinstance(value, datetime):
             value = format_stored_time(value)
-        if key in ("error_info", "stopped_reason_content") and isinstance(value, str):
-            value = _sanitize_payload_text(value, preserve=preserve, json_payload=False)
+        if (
+            key in ("error_info", "stopped_reason_content")
+            and isinstance(value, str)
+            and value.lstrip().startswith(('{"', "[{"))
+        ):
+            try:
+                payload = json.loads(value)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                value = json.dumps(clean_periodic_data(payload, preserve=preserve), ensure_ascii=False)
         result[key] = value
-    clean = sanitize_data(result, preserve=preserve, max_string_length=TEXT_CHARS)
-    return {k: v[:TEXT_CHARS] if isinstance(v, str) else v for k, v in clean.items()}
+    return clean_periodic_data(result, preserve=preserve)
 
 
 def _site(site_id, inputs, start, end, historical_cutoff):
@@ -120,6 +227,14 @@ def _site(site_id, inputs, start, end, historical_cutoff):
             guns[device].add(child)
             asset_types[(device, child)] = _ASSET_TYPE.get(as_integer(row.get("type")), "unknown")
 
+    # 离线记录补齐未纳入运营资产的设备；同设备优先采用当前资产台账。
+    device_protocols = {
+        str(row["device_id"]): str(row["protocol"])
+        for rows in (offline, assets)
+        for row in rows
+        if row.get("protocol")
+    }
+    stop_codes = Counter()
     order_types = Counter()
     breakdown = Counter({"2": 0, "3": 0, "5": 0})
     stripped = 0
@@ -141,6 +256,17 @@ def _site(site_id, inputs, start, end, historical_cutoff):
             else:
                 by_device[str(row.get("device_id") or "")] += n
                 samples.append(row)
+                raw_code = row.get("stopped_reason_code")
+                code = "" if raw_code is None else str(raw_code).strip()
+                protocol = device_protocols.get(str(row.get("device_id")))
+                if not DEFAULT_FAULT_DICTIONARY.lookup_order_stop(code, protocol=protocol):
+                    entry = DEFAULT_FAULT_DICTIONARY.lookup_order_stop(
+                        content=row.get("stopped_reason_content"), protocol=protocol
+                    )
+                    if entry:
+                        code = entry.raw_codes[0]
+                if code:
+                    stop_codes[clean_periodic_text(code)[:TEXT_CHARS]] += n
 
     intervals = defaultdict(list)
     open_devices = {}
@@ -247,6 +373,8 @@ def _site(site_id, inputs, start, end, historical_cutoff):
         "_stats": stats,
         "_devices": devices,
         "_samples": sorted(samples, key=_sample_key)[:30],
+        "abnormal_stop_codes": dict(stop_codes),
+        "device_protocols": device_protocols,
         "abnormal_orders_by_device": dict(by_device),
         "total_operational_devices": len(devices),
         "device_models": [
@@ -360,10 +488,11 @@ def build_report(
                     -x[1]["fault_event_count"] - x[1]["offline_event_count"],
                     x[0],
                 ),
-            )[:20]
+            )
         ]
         for dim, groups in slices.items()
     }
+    candidates.sort(key=lambda r: (-r["trigger_count"], r["site_id"], r["device_id"]))
     folded = sum(len(s["fault_clusters"]) for s in sites)
     raw_offline = sum(s["raw_offline_records"] for s in sites)
     in_window_offline = sum(len(s["offline_events"]) for s in sites)
@@ -382,10 +511,10 @@ def build_report(
         "folded_fault_clusters": folded,
         "in_window_offline_events": in_window_offline,
         "effective_abnormal_events": folded + in_window_offline,
-        "sub_health_candidates": sorted(
-            candidates, key=lambda r: (-r["trigger_count"], r["site_id"], r["device_id"])
-        )[:30],
-        "stability_slices": stability,
+        "sub_health_candidates": candidates[:30],
+        "stability_slices": {dim: groups[:20] for dim, groups in stability.items()},
+        "full_sub_health_candidates": candidates,
+        "full_stability_slices": stability,
         "abnormal_order_samples": [_sample(r) for r in sorted(samples, key=_sample_key)[:30]],
         **_rates(
             totals["total_operational_guns"],

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from functools import partial
 from io import BytesIO
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -13,10 +14,15 @@ from docx import Document
 from docx.enum.section import WD_ORIENT
 from docx.shared import Cm
 
-from aiops_diagnostics.common.redaction import redact_text
 from aiops_diagnostics.common.scalar_rules import as_datetime
-from aiops_diagnostics.identity.order_identity import is_order_identifier
+from aiops_diagnostics.operator.periodic_availability import PERIODIC_ID_FIELDS, clean_periodic_text
+from aiops_diagnostics.operator.periodic_availability_attribution import _collect_preserved_ids
 from aiops_diagnostics.operator.periodic_availability_report import _DIMS, _FUNNEL, _KPI, _STATUS, _percent
+from aiops_diagnostics.operator.periodic_fault_dictionary import (
+    format_duration_human,
+    format_fault_label,
+    format_order_stop_label,
+)
 from aiops_diagnostics.operator.report_export import _READONLY_DISCLAIMER, DOCX_CONTENT_TYPE
 
 EXPORT_FORMATS = ("docx", "xlsx")
@@ -24,7 +30,6 @@ DEFAULT_EXPORT_FORMAT = "docx"
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 _RATES = ("device_time_availability", "true_fault_free_order_rate")
-_IDS = {"site_id", "device_id", "child_device_id", "device_code", "child_device_code", "order_no"}
 _TABS = ("汇总看板", "归因分布与批次切片", "场站运行排行", "待处置故障与离线清单")
 
 
@@ -72,16 +77,13 @@ def build_periodic_summary_card(
     }
 
 
-_SECRET_ID_PREFIX = re.compile(r"^(?:sk-|ghp_|gho_|ghu_|ghs_|AIza|AKIA)", re.I)
-
-
-def _cell(value, key=""):
+def _cell(value, key="", *, preserve=()):
     if key in _RATES or key == "fault_device_ratio":
         return _percent(value)
     if value is None:
         return "—"
     if (
-        key not in _IDS
+        key not in PERIODIC_ID_FIELDS
         and not isinstance(value, bool)
         and isinstance(value, (float, int))
         and math.isfinite(value)
@@ -91,125 +93,211 @@ def _cell(value, key=""):
         value = "；".join(f"{k}：{v}" for k, v in value.items())
     elif isinstance(value, list):
         value = "；".join(map(str, value))
-    text = str(value)
-    # 具名资产/订单标识（含字母/符号前缀编号如 CD2026...、ORD-2026...、PILE.001-...）按原值保真，
-    # 避免 redact_text 将内部数字段误伤为 *REDACTED；叙述/凭据/URL 仍走全量脱敏。
-    if key in _IDS and is_order_identifier(text) and not _SECRET_ID_PREFIX.match(text):
-        return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", text)
-    text = redact_text(re.sub(r"""https?://[^\s<>"']+""", "[URL_REDACTED]", text, flags=re.I))
+    text = clean_periodic_text(str(value), key=key, preserve=preserve)
     return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", text)
-
-
-def _rows(records, keys):
-    fields = keys.split()
-    return [tuple(_cell(record.get(key), key) for key in fields) for record in records]
 
 
 def _tables(result, card):
     """按 Word 阅读顺序组织表；工作表编号决定同一份数据在 Excel 中的位置。"""
+    preserved = _collect_preserved_ids(
+        {k: v for k, v in result.items() if k not in ("sections", "ai_diagnosis_trace")}
+    )
+    cell = partial(_cell, preserve=preserved)
+
+    def rows_for(records, keys):
+        fields = keys.split()
+        return [tuple(cell(record.get(key), key) for key in fields) for record in records]
+
     overview, kpi, funnel, sites = _sections(result)
     sections = result.get("sections", {})
     status = card["ai_diagnosis_status"]
     meta = [
-        ("报告编号", _cell(card["report_id"])),
-        ("请求开始", _cell(card["window_start"])),
-        ("请求结束（不含）", _cell(card["window_end"])),
-        ("统计截至", _cell(card["effective_end"])),
+        ("报告编号", cell(card["report_id"])),
+        ("请求开始", cell(card["window_start"])),
+        ("请求结束（不含）", cell(card["window_end"])),
+        ("统计截至", cell(card["effective_end"])),
         ("场站数", card["site_count"]),
-        ("AI 归因状态", _cell(status)),
+        ("AI 归因状态", cell(status)),
     ]
     for key, label in (("rule_version", "统计规则版本"), ("generated_at", "生成时间")):
         value = overview.get("meta", {}).get(key, result.get(key))
         if value is not None:
-            meta.append((label, _cell(value)))
-    if status != "completed":
-        meta.append(
-            (
-                "基线报告",
-                _cell(f"AI 归因未执行或未完成：{_STATUS.get(status, status or '状态未知')}；展示只读基线。"),
-            )
-        )
-        reason = result.get("ai_diagnosis_trace", {}).get("degradation_reason")
-        if reason:
-            meta.append(("降级原因", _cell(reason)))
-    if overview.get("global_summary"):
-        meta.append(("周期摘要", _cell(overview["global_summary"])))
-    yield 0, "一、运营概览", ("报告信息", "内容"), meta
-    yield (
-        0,
-        "KPI 指标",
-        ("指标", "结果"),
-        [
-            *((label, _cell(kpi.get(k), k)) for k, label in _KPI.items()),
-            ("待处置故障与离线项", card["metrics"]["pending_action_assets"]["value"]),
-        ],
-    )
-    yield 0, "去噪漏斗", ("环节", "数量"), [(label, _cell(funnel.get(k))) for k, label in _FUNNEL.items()]
-
-    causes = sections.get("root_cause_distribution", {}).get("categories", [])
-    yield (
-        1,
-        "二、根因分布与证据摘要",
-        ("类别", "事件数", "波及异常单", "事件占比（%）", "说明", "证据链"),
-        _rows(causes, "label event_count affected_abnormal_orders percentage summary evidence_chain"),
-    )
-    if result.get("abnormal_order_samples"):
-        yield (
-            1,
-            "异常订单样本",
-            ("订单号", "场站 ID", "设备 ID", "枪 ID", "停机原因"),
-            _rows(
-                result["abnormal_order_samples"],
-                "order_no site_id device_id child_device_id stopped_reason_content",
+            meta.append((label, cell(value)))
+    banner = overview.get("status_banner")
+    if not banner and status != "completed":
+        banner = f"AI 归因未执行或未完成：{_STATUS.get(status, status or '状态未知')}；展示只读基线。"
+    if banner:
+        meta.append(("状态提示", cell(banner)))
+    if reason := result.get("ai_diagnosis_trace", {}).get("degradation_reason"):
+        meta.append(("降级原因", cell(reason)))
+    yield 0, "一、整体运营大盘与行动分级（运营概览）", ("报告信息", "内容"), meta
+    summary = overview.get("plain_summary_lines", [])
+    if summary:
+        yield 0, "三句话看本期运营", ("说明",), [(cell(line),) for line in summary]
+    if (brief := overview.get("global_summary")) and not (
+        summary and brief in ("".join(summary), "\n".join(summary))
+    ):
+        yield 0, "周期摘要", ("说明",), [(cell(brief),)]
+    board = [(label, cell(kpi.get(k), k)) for k, label in _KPI.items()]
+    board.append(
+        (
+            "不可用枪秒（直观换算）",
+            cell(
+                overview.get("unavailable_gun_seconds_display")
+                or format_duration_human(kpi.get("unavailable_gun_seconds"))
             ),
+        )
+    )
+    board.append(("待处置故障与离线项", card["metrics"]["pending_action_assets"]["value"]))
+    yield 0, "指标看板", ("指标", "结果"), board
+    if notes := overview.get("kpi_explanations"):
+        yield 0, "怎么看这些指标", ("说明",), [(cell(line),) for line in notes]
+    yield 0, "去噪漏斗", ("环节", "数量"), [(label, cell(funnel.get(k))) for k, label in _FUNNEL.items()]
+    if "dispatch_priorities" in overview:
+        dispatch = []
+        for level in ("P0", "P1", "P2"):
+            rows = rows_for(
+                overview["dispatch_priorities"].get(level, []),
+                "site_id site_name reason spare_parts_guidance action",
+            )
+            dispatch.extend((level, *row) for row in rows or [("—", "—", "本期无此级别派单。", "—", "—")])
+        yield (
+            0,
+            "本期紧急派单分级清单",
+            ("优先级", "场站 ID", "场站", "原因", "备件提示", "现场行动"),
+            dispatch,
         )
 
     yield (
         2,
-        "三、分站运行",
-        ("场站 ID", "场站", "有效订单", "有效异常单", "时间可用率", "无故障订单率", "站点摘要"),
-        _rows(
+        "二、重点异常场站运维实况（场站运营明细）",
+        (
+            "场站 ID",
+            "场站",
+            "派单级别",
+            "有效订单",
+            "有效异常单",
+            "时间可用率",
+            "无故障订单率",
+            "场站一分钟诊断",
+        ),
+        rows_for(
             sites,
-            "site_id site_name total_valid_orders effective_abnormal_orders device_time_availability "
-            "true_fault_free_order_rate site_summary",
+            "site_id site_name dispatch_level total_valid_orders effective_abnormal_orders "
+            "device_time_availability true_fault_free_order_rate site_summary",
         ),
     )
 
-    for key, title, headers, fields in (
+    faults, offline = [], []
+    for site in sites:
+        loc = {"site_id": site.get("site_id"), "site_name": site.get("site_name")}
+        for row in site.get("unrecovered_hardware_faults", []):
+            faults.append(
+                {
+                    **row,
+                    **loc,
+                    "diagnosis_note": "；".join(
+                        dict.fromkeys(
+                            part for part in (row.get("diagnosis_note"), row.get("ops_action")) if part
+                        )
+                    )
+                    or None,
+                    "error_code_display": row.get("error_code_display")
+                    or format_fault_label(row.get("error_code"), protocol=row.get("protocol")),
+                }
+            )
+        for row in site.get("continuously_offline_devices", []):
+            offline.append(
+                {
+                    **row,
+                    **loc,
+                    "offline_duration_display": row.get("offline_duration_display")
+                    or format_duration_human(row.get("offline_seconds")),
+                }
+            )
+    yield (
+        3,
+        "未恢复硬件故障",
         (
-            "unrecovered_hardware_faults",
-            "未恢复硬件故障",
-            ("场站 ID", "桩 ID", "桩号", "枪 ID", "枪号", "故障码", "发生时间", "分类", "原因", "诊断说明"),
-            "site_id device_id device_code child_device_id child_device_code error_code fault_time "
-            "category_label error_reason diagnosis_note",
+            "场站 ID",
+            "场站",
+            "桩 ID",
+            "桩号",
+            "枪 ID",
+            "枪号",
+            "故障名称与原代码",
+            "发生时间",
+            "分类",
+            "原因",
+            "备件提示",
+            "诊断与实操建议",
         ),
-        (
-            "continuously_offline_devices",
-            "持续离线设备",
-            ("场站 ID", "桩 ID", "桩号", "规格", "协议", "离线时间", "失联秒数"),
-            "site_id device_id device_code spec protocol offline_time offline_seconds",
+        rows_for(
+            faults,
+            "site_id site_name device_id device_code child_device_id child_device_code error_code_display "
+            "fault_time category_label error_reason spare_parts_tag diagnosis_note",
         ),
-    ):
-        records = (dict(row, site_id=s.get("site_id")) for s in sites for row in s.get(key, []))
-        yield 3, title, headers, _rows(records, fields)
+    )
+    yield (
+        3,
+        "持续离线设备",
+        ("场站 ID", "场站", "桩 ID", "桩号", "规格", "协议", "离线时间", "失联秒数", "失联时长"),
+        rows_for(
+            offline,
+            "site_id site_name device_id device_code spec protocol offline_time "
+            "offline_seconds offline_duration_display",
+        ),
+    )
 
-    quality = sections.get("quality_insights", {})
+    causes = sections.get("root_cause_distribution", {}).get("categories", [])
     yield (
         1,
-        "四、亚健康设备",
-        ("场站 ID", "设备 ID", "桩号", "风险模式", "故障触发", "离线重连", "建议"),
-        _rows(
-            quality.get("sub_health_warnings", result.get("sub_health_candidates", [])),
-            "site_id device_id device_code risk_pattern fault_trigger_count offline_reconnect_count advice",
+        "三、深度诊断：根因分布与亚健康预警",
+        ("类别", "事件数", "波及异常单", "事件占比（%）", "说明", "证据链"),
+        rows_for(causes, "label event_count affected_abnormal_orders percentage summary evidence_chain"),
+    )
+    if samples := result.get("abnormal_order_samples"):
+        rows = []
+        for record in samples:
+            label = format_order_stop_label(
+                record.get("stopped_reason_code"),
+                content=record.get("stopped_reason_content"),
+                protocol=record.get("protocol"),
+            )
+            rows.append({**record, "stop_label": label})
+        yield (
+            1,
+            "异常订单样本",
+            ("订单号", "场站 ID", "设备 ID", "枪 ID", "停机原因（原记录）", "停机码译名"),
+            rows_for(rows, "order_no site_id device_id child_device_id stopped_reason_content stop_label"),
+        )
+
+    quality = sections.get("quality_insights", {})
+    warnings = (
+        {
+            **row,
+            "risk_pattern_label": row.get("risk_pattern_label") or row.get("risk_pattern"),
+            "top_error_codes_display": row.get("top_error_codes_display") or row.get("top_error_codes"),
+        }
+        for row in quality.get("sub_health_warnings", result.get("sub_health_candidates", []))
+    )
+    yield (
+        1,
+        "亚健康设备预警",
+        ("场站 ID", "场站", "设备 ID", "桩号", "异常表现", "故障触发", "离线重连", "高频故障", "预防建议"),
+        rows_for(
+            warnings,
+            "site_id site_name device_id device_code risk_pattern_label fault_trigger_count "
+            "offline_reconnect_count top_error_codes_display advice",
         ),
     )
     stability = quality.get("stability_assessment", {})
     slices = stability.get("slices", result.get("stability_slices", {}))
     yield (
         1,
-        "固件、协议、型号与品牌稳定性",
+        "四、设备资产质量与批次稳定性复盘",
         ("维度", "属性", "运营桩", "故障桩", "离线桩", "故障次数", "未恢复", "离线次数", "故障桩占比"),
-        _rows(
+        rows_for(
             (dict(r, dimension=_DIMS[k]) for k in _DIMS for r in slices.get(k, [])),
             "dimension attribute_value total_operational_devices affected_fault_devices "
             "affected_offline_devices "
@@ -217,12 +305,16 @@ def _tables(result, card):
         ),
     )
 
+    governance = list(stability.get("ledger_governance") or ())
+    governance_seen = set(governance)
+    observations = [line for line in (stability.get("insights") or ()) if line not in governance_seen]
     for name, lines in (
-        ("稳定性观察", stability.get("insights")),
+        ("台账健康度与治理建议", governance),
+        ("稳定性观察", observations),
         ("下一周期优先建议", quality.get("next_period_priorities")),
     ):
         if lines:
-            yield 1, name, ("说明",), [(_cell(line),) for line in lines]
+            yield 1, name, ("说明",), [(cell(line),) for line in lines]
 
 
 def _docx(title, tables):
@@ -236,6 +328,10 @@ def _docx(title, tables):
         doc.add_heading(heading, 1 if "、" in heading[:2] else 2)
         if not rows:
             doc.add_paragraph("本期无记录。")
+            continue
+        if headers == ("说明",):
+            for (line,) in rows:
+                doc.add_paragraph(str(line))
             continue
         table = doc.add_table(rows=0, cols=len(headers))
         table.style = "Light Shading Accent 1"
