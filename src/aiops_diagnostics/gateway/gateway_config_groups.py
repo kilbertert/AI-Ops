@@ -157,6 +157,7 @@ class HttpServerConfig:
     download_center_download_export_type: int = 10086
     download_center_timeout_seconds: float = 15.0
     role: str = GATEWAY_ROLE_COMPAT
+    native_relay_file: str = ""
     native_max_workers: int = 8
     native_tenant_max_concurrent: int = 4
     native_tenant_max_queued: int = 8

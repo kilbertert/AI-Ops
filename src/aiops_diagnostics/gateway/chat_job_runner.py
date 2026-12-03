@@ -614,11 +614,13 @@ def execute_native_agent_qa(
         if resolved_qa_events is not None:
             with contextlib.suppress(Exception):
                 if not resolved_qa_events.has_terminal_event(qa_id):
-                    resolved_qa_events.append(
-                        qa_id,
-                        "run_failed",
-                        {"status": "failed", "elapsed_ms": 0, "error_code": exc.code},
-                    )
+                    payload = {"status": "failed", "elapsed_ms": 0, "error_code": exc.code}
+                    if exc.http_status == 429:
+                        payload["error"] = {"code": exc.code, "retryable": exc.retryable}
+                        if retry_after := getattr(exc, "retry_after_seconds", None):
+                            payload["error"]["retry_after_seconds"] = retry_after
+                    resolved_qa_events.append(qa_id, "run_failed", payload)
+
         return
     except Exception as exc:  # noqa: BLE001 - 未预期异常收敛为 failed，不静默回退旧引擎
         if run_id is not None:

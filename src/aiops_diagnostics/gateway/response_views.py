@@ -68,6 +68,7 @@ NO_STORE_PATH_PREFIXES = (
     "/v1/internal/charging-status/",
     "/v1/internal/operator-runs/",
     "/v1/internal/remote-tools/",
+    "/v1/internal/native-turns",
     "/v1/operator-tools/",
 )
 
