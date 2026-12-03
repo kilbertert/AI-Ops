@@ -34,6 +34,11 @@ from aiops_diagnostics.data.sources import (
 from aiops_diagnostics.dify import DifyAppRegistry, DifyRunStore, DifyWorkspaces
 from aiops_diagnostics.execution import chat_data_grant, chat_execution
 from aiops_diagnostics.execution.agent_runs import AgentRunStore
+from aiops_diagnostics.execution.tenant_scheduler import (
+    InProcessTenantFairScheduler,
+    NativeInferenceDispatcher,
+    TenantQuotaPolicy,
+)
 from aiops_diagnostics.gateway import chat_job_runner, gateway_schema, trial_job_runner
 from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
 from aiops_diagnostics.gateway.gateway_store import (
@@ -106,6 +111,8 @@ class JobRegistration:
     preserve_completed: bool = False
     #: 每次生成认领的唯一持有标识，防旧重生成任务延迟收尾误解新认领锁。
     claim_id: str | None = None
+    #: 原生任务选中运行，或排队终态已写回；取消不能与超时回调同时释放同一轮。
+    native_handoff: threading.Event | None = None
 
 
 class GatewayRuntime:
@@ -133,6 +140,7 @@ class GatewayRuntime:
         knowledge_dataset_sync_guard: Any = None,
         trial_operator_scope: OperatorSiteScopeResolver | None = None,
         order_authorizer: OrderAuthorizer | None = None,
+        native_dispatcher: NativeInferenceDispatcher | None = None,
     ) -> None:
         gateway_schema.startup(store.path)
         self.store = store
@@ -147,9 +155,11 @@ class GatewayRuntime:
         self.dify_run_store = DifyRunStore(store.path)
         self._media_proxy: MediaProxy | None = None
         self.conversation_store = ConversationStore(store.path)
-        self._trial_lock = threading.Lock()
+        # submit 可能在当前线程同步回收已过期的试运行。
+        self._trial_lock = threading.RLock()
         self._trial_jobs: set[str] = set()
         self._trial_contexts: dict[str, tuple[Any, Any, str, str]] = {}
+        self._trial_handoffs: dict[str, threading.Event] = {}
         self._trial_max_concurrent = 1
         #: 运营商站点范围解析器：未注入时试运行落空范围（fail closed）。
         self._trial_operator_scope: OperatorSiteScopeResolver | None = trial_operator_scope
@@ -162,6 +172,20 @@ class GatewayRuntime:
             max_workers=gateway_settings.max_workers,
             thread_name_prefix="aiops-gateway-run",
         )
+        self._native_dispatcher = (
+            native_dispatcher
+            if native_dispatcher is not None
+            else InProcessTenantFairScheduler(
+                TenantQuotaPolicy(
+                    max_workers=gateway_settings.native_max_workers,
+                    tenant_max_concurrent=gateway_settings.native_tenant_max_concurrent,
+                    tenant_max_queued=gateway_settings.native_tenant_max_queued,
+                    max_queue_total=gateway_settings.native_max_queue_total,
+                    queue_timeout_seconds=gateway_settings.native_queue_timeout_seconds,
+                )
+            )
+        )
+        self._native_admission = threading.Lock()
         self._futures: dict[str, Future[None]] = {}
         self._qa_registrations: dict[str, JobRegistration] = {}
 
@@ -209,7 +233,11 @@ class GatewayRuntime:
             order_authorizer=order_authorizer,
         )
 
+    def native_scheduler_snapshot(self) -> dict[str, Any]:
+        return self._native_dispatcher.snapshot()
+
     def shutdown(self) -> None:
+        self._native_dispatcher.shutdown(wait=False)
         self.consumer_photos.close()
         self._executor.shutdown(wait=False, cancel_futures=False)
 
@@ -878,52 +906,136 @@ class GatewayRuntime:
             for item in (attachments or [])
             if isinstance(item, dict) and item.get("file_id")
         ]
-        qa = self.store.create_assistant_question(
-            context.scope_fingerprint,
-            question,
-            internal_run_id=chat_execution.NATIVE_RUN_PREFIX
-            + (order_no or getattr(binding, "entry", "agent")),
-            tenant_id=context.effective_tenant_id,
-            agent_id=agent_id if getattr(binding, "entry", "") == "operator" else None,
-            attachment_ids=attachment_ids or None,
-            attempt_no=max(1, int(attempt_no)),
-            parent_qa_id=parent_qa_id,
-        )
+        handoff = threading.Event()
         registration = JobRegistration(
             conversation_turn=conversation_turn,
             route_type="qa",
             preserve_completed=int(attempt_no) > 1,
             claim_id=claim_id,
+            native_handoff=handoff,
         )
-        self._qa_registrations[qa["qa_id"]] = registration
-        future = self._executor.submit(
-            chat_job_runner.execute_native_agent_qa,
-            self,
-            qa["qa_id"],
-            context,
-            language,
-            registration,
-            question,
-            binding,
-            gateway_version=package_version(),
-            order_no=order_no,
-            caller_location=caller_location,
-            conversation_context=conversation_context,
-            operator_service=operator_service,
-            bearer=bearer,
-            authorize=authorize,
-            cpms_base_url=cpms_base_url,
-            attachments=attachments,
-            agent_id=agent_id,
-            attempt_no=attempt_no,
-            parent_qa_id=parent_qa_id,
-            is_trial=is_trial,
-            trial_spec=trial_spec,
-            qa_events=qa_events,
-        )
-        self._futures[qa["qa_id"]] = future
-        future.add_done_callback(lambda _: self._futures.pop(qa["qa_id"], None))
-        future.add_done_callback(lambda _: self._qa_registrations.pop(qa["qa_id"], None))
+
+        preissued_run: Any = None
+
+        def run() -> None:
+            handoff.set()
+            try:
+                chat_job_runner.execute_native_agent_qa(
+                    self,
+                    qa_id,
+                    context,
+                    language,
+                    registration,
+                    question,
+                    binding,
+                    gateway_version=package_version(),
+                    order_no=order_no,
+                    caller_location=caller_location,
+                    conversation_context=conversation_context,
+                    operator_service=operator_service,
+                    bearer=bearer,
+                    authorize=authorize,
+                    cpms_base_url=cpms_base_url,
+                    attachments=attachments,
+                    agent_id=agent_id,
+                    attempt_no=attempt_no,
+                    parent_qa_id=parent_qa_id,
+                    is_trial=is_trial,
+                    trial_spec=trial_spec,
+                    qa_events=qa_events,
+                    preissued_run=preissued_run,
+                )
+            finally:
+                self._qa_registrations.pop(qa_id, None)
+
+        def finish_before_start(*, cancelled: bool) -> None:
+            try:
+                if preissued_run is not None and self.agent_run_store is not None:
+                    with contextlib.suppress(Exception):
+                        if cancelled:
+                            self.agent_run_store.revoke(preissued_run.run_id, "cancelled_by_caller")
+                        else:
+                            self.agent_run_store.fail(preissued_run.run_id, "native_queue_timeout")
+                self._release_conversation_turn(
+                    conversation_turn, preserve_completed=registration.preserve_completed, claim_id=claim_id
+                )
+                status = "cancelled" if cancelled else "failed"
+                code = None if cancelled else "NATIVE_QUEUE_TIMEOUT"
+                if self.store.update_assistant_question(qa_id, status=status, error_code=code):
+                    from aiops_diagnostics.operator.qa_events import QAEventStore
+
+                    events = qa_events if qa_events is not None else QAEventStore(self.store.path)
+                    data = {"status": status, "elapsed_ms": 0}
+                    if code:
+                        data["error_code"] = code
+                    events.append(qa_id, f"run_{status}", data)
+                    if cancelled:
+                        self._record_cancelled_job_metric(context, registration)
+            finally:
+                self._qa_registrations.pop(qa_id, None)
+                handoff.set()
+
+        # Store 分配公开的 qa_id。提交失败仅撤销本次新行；取消与这段准入交接互斥。
+        with self._native_admission:
+            qa = self.store.create_assistant_question(
+                context.scope_fingerprint,
+                question,
+                internal_run_id=chat_execution.NATIVE_RUN_PREFIX
+                + (order_no or getattr(binding, "entry", "agent")),
+                tenant_id=context.effective_tenant_id,
+                agent_id=agent_id if getattr(binding, "entry", "") == "operator" else None,
+                attachment_ids=attachment_ids or None,
+                attempt_no=max(1, int(attempt_no)),
+                parent_qa_id=parent_qa_id,
+            )
+            qa_id = qa["qa_id"]
+            if is_trial and self.agent_run_store is not None:
+                from aiops_diagnostics.execution.agent_runs import OPERATION_CONSUMER_NATIVE
+                from aiops_diagnostics.publication.agent_spec import ENTRY_OPERATOR, AgentSpec
+
+                spec = trial_spec if trial_spec is not None else AgentSpec.from_dict(binding.agent_spec)
+                is_operator = spec.entry == ENTRY_OPERATOR
+                preissued_run = self.agent_run_store.issue_native(
+                    scope=context,
+                    order_no="" if is_operator else order_no,
+                    environment=binding.environment or str(self.gateway_settings.execution_environment or ""),
+                    app_id=binding.app_id,
+                    agent_id=binding.agent_id or agent_id,
+                    gateway_version=package_version(),
+                    expected_agent_version=spec.fingerprint(),
+                    chat_binding=binding.key,
+                    execution_manifest=spec.canonical_json(),
+                    route_revision=int(getattr(binding, "route_revision", 0) or 0),
+                    publication_app_id=binding.app_id,
+                    operation="operator_agent" if is_operator else OPERATION_CONSUMER_NATIVE,
+                    language=language,
+                )
+                self.agent_run_store.bind_qa(preissued_run.run_id, qa_id)
+                with self.agent_run_store._connection(write=True) as connection:
+                    connection.execute(
+                        "UPDATE agent_runs SET snapshot_json = ? WHERE run_id = ? AND snapshot_json IS NULL",
+                        ('{"trial": true}', preissued_run.run_id),
+                    )
+                preissued_run = self.agent_run_store.get(preissued_run.run_id) or preissued_run
+            self._qa_registrations[qa_id] = registration
+            try:
+                self._native_dispatcher.submit(
+                    tenant_id=context.effective_tenant_id,
+                    job_id=qa_id,
+                    fn=run,
+                    on_queue_timeout=lambda: finish_before_start(cancelled=False),
+                    on_cancelled_before_start=lambda: finish_before_start(cancelled=True),
+                )
+            except Exception:
+                self._qa_registrations.pop(qa_id, None)
+                if preissued_run is not None and self.agent_run_store is not None:
+                    with self.agent_run_store._connection(write=True) as connection:
+                        connection.execute("DELETE FROM agent_runs WHERE run_id = ?", (preissued_run.run_id,))
+                with self.store._connection(write=True) as connection:
+                    connection.execute(
+                        "DELETE FROM assistant_questions WHERE qa_id = ? AND status = 'queued'", (qa_id,)
+                    )
+                raise
         return qa
 
     def start_chat_order_qa(
@@ -1081,6 +1193,14 @@ class GatewayRuntime:
         if qa is None:
             return None
         if qa["status"] in ACTIVE_DIAGNOSIS_STATUSES:
+            if (qa.get("internal_run_id") or "").startswith(chat_execution.NATIVE_RUN_PREFIX):
+                with self._native_admission:
+                    registration = self._qa_registrations.get(qa_id)
+                if registration is not None and registration.native_handoff is not None:
+                    removed = self._native_dispatcher.cancel(qa_id)
+                    registration.native_handoff.wait()
+                    if removed:
+                        return self.store.get_assistant_question(qa_id, context.scope_fingerprint)
             accepted = self.store.update_assistant_question(qa_id, status="cancelled")
             if accepted and self.agent_run_store is not None:
                 linked = self.agent_run_store.by_qa(qa_id)

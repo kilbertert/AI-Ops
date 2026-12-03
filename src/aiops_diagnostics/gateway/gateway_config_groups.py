@@ -157,6 +157,11 @@ class HttpServerConfig:
     download_center_download_export_type: int = 10086
     download_center_timeout_seconds: float = 15.0
     role: str = GATEWAY_ROLE_COMPAT
+    native_max_workers: int = 8
+    native_tenant_max_concurrent: int = 4
+    native_tenant_max_queued: int = 8
+    native_max_queue_total: int = 32
+    native_queue_timeout_seconds: float = 30.0
 
     def validate(self, *, require_server_config_file: bool = True) -> None:
         parse_gateway_role(self.role)
@@ -167,6 +172,15 @@ class HttpServerConfig:
             raise ValueError("AIOPS_GATEWAY_PORT must be between 1 and 65535")
         if not 1 <= self.max_workers <= 16:
             raise ValueError("AIOPS_GATEWAY_MAX_WORKERS must be between 1 and 16")
+        for name, low, high in (
+            ("native_max_workers", 1, 64),
+            ("native_tenant_max_concurrent", 1, 64),
+            ("native_tenant_max_queued", 0, 128),
+            ("native_max_queue_total", 0, 512),
+            ("native_queue_timeout_seconds", 1.0, 300.0),
+        ):
+            if not low <= getattr(self, name) <= high:
+                raise ValueError(f"AIOPS_GATEWAY_{name.upper()} must be between {low} and {high}")
         if not 1 <= self.internal_token_expire_seconds <= 3600:
             raise ValueError("AIOPS_GATEWAY_INTERNAL_TOKEN_EXPIRE_SECONDS must be between 1 and 3600")
         if require_server_config_file and (

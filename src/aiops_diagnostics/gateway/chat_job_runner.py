@@ -473,6 +473,7 @@ def execute_native_agent_qa(
     is_trial: bool = False,
     trial_spec: Any = None,
     qa_events: Any = None,
+    preissued_run: Any = None,
 ) -> None:
     """后台执行双端统一的中心原生 ``ScopedAgentRunner``（ADR-0385，零 5 跳回旋镖）。"""
     from aiops_diagnostics.execution import chat_execution
@@ -511,23 +512,27 @@ def execute_native_agent_qa(
     try:
         spec = trial_spec if trial_spec is not None else AgentSpec.from_dict(binding.agent_spec)
         is_operator = spec.entry == ENTRY_OPERATOR
-        run = store.issue_native(
-            scope=context,
-            order_no="" if is_operator else order_no,
-            environment=binding.environment or str(runtime.gateway_settings.execution_environment or ""),
-            app_id=binding.app_id,
-            agent_id=binding.agent_id or agent_id,
-            gateway_version=gateway_version,
-            expected_agent_version=spec.fingerprint(),
-            chat_binding=binding.key,
-            execution_manifest=spec.canonical_json(),
-            route_revision=int(getattr(binding, "route_revision", 0) or 0),
-            publication_app_id=binding.app_id,
-            operation="operator_agent" if is_operator else OPERATION_CONSUMER_NATIVE,
-            language=language,
-        )
-        run_id = run.run_id
-        store.bind_qa(run.run_id, qa_id)
+        if preissued_run is not None:
+            run = preissued_run
+            run_id = run.run_id
+        else:
+            run = store.issue_native(
+                scope=context,
+                order_no="" if is_operator else order_no,
+                environment=binding.environment or str(runtime.gateway_settings.execution_environment or ""),
+                app_id=binding.app_id,
+                agent_id=binding.agent_id or agent_id,
+                gateway_version=gateway_version,
+                expected_agent_version=spec.fingerprint(),
+                chat_binding=binding.key,
+                execution_manifest=spec.canonical_json(),
+                route_revision=int(getattr(binding, "route_revision", 0) or 0),
+                publication_app_id=binding.app_id,
+                operation="operator_agent" if is_operator else OPERATION_CONSUMER_NATIVE,
+                language=language,
+            )
+            run_id = run.run_id
+            store.bind_qa(run.run_id, qa_id)
 
         def _cancelled() -> bool:
             return bool(registration.cancelled or cancel_event.is_set())

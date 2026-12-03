@@ -5,7 +5,7 @@
       "enabled": true,
       "dir": "docs/adr",
       "index": "docs/adr-index.md",
-      "high_water_mark": 404
+      "high_water_mark": 405
     },
     "llmdoc": {
       "enabled": true,
