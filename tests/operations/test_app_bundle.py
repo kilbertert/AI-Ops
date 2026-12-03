@@ -259,6 +259,373 @@ def test_operator_target_checks_actual_manifest_and_route_on_publish(tmp_path, c
         assert conn.execute("SELECT COUNT(*) FROM agent_versions").fetchone()[0] == 1
 
 
+@pytest.fixture(params=["consumer", "operator"])
+def migrated_route(tmp_path, request, monkeypatch):
+    from execution.test_node_capabilities import record_ready
+
+    from aiops_diagnostics.common.private_files import write_private_text
+    from aiops_diagnostics.execution import execution_manifest, node_publication
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
+
+    entry = request.param
+    d = _prepare_target_host(tmp_path)
+    ids = dict(
+        environment=d["env"],
+        tenant_id=d["tenant_id"],
+        app_id=d["con_uuid"] if entry == "consumer" else d["op_uuid"],
+        entry=entry,
+    )
+    scenario = "consumer_service" if entry == "consumer" else "operator_order_diagnosis"
+    flags = {"live_order_status": True, "live_billing_record": False}
+    targets = {**flags, "knowledge_base_ids": []}
+    store = SelfServiceStore(d["db_path"])
+    store.register(
+        **ids,
+        workspace_id=d["workspace_id"],
+        agent_name="trial",
+        profile_id="edge",
+        actor="fixture",
+        targets=targets,
+    )
+    runtime = d["etc_root"] / f"aiops-access-{d['env']}" / "runtime"
+    node_cfg = runtime / "agent-runs.json"
+    write_private_text(
+        node_cfg,
+        json.dumps(
+            {
+                "environment": d["env"],
+                "expected_node_id": "n",
+                "nodes": [{"node_id": "n", "environment": d["env"], "token_sha256": "a" * 64}],
+                "snail_base_url": "https://snail.example",
+                "snail_app_id": "app",
+                "snail_app_token": "fixture",
+                "snail_agent_id": 1,
+                "snail_open_id": "user",
+            }
+        ),
+    )
+    record_ready(d["db_path"], node_cfg)
+    credential = runtime / "node-editor-model.json"
+    write_private_text(
+        credential,
+        json.dumps(
+            {"api_key": "fixture", "function_calling_type": "tool_call", "max_tokens_to_sample": 2048}
+        ),
+    )
+    write_private_text(
+        runtime / "operator-profiles.json",
+        json.dumps(
+            {
+                "schema": "operator-profiles/1",
+                "profiles": [
+                    {
+                        "id": "operator-" + d["env"],
+                        "model": {
+                            "name": "fixture",
+                            "provider": "fixture",
+                            "plugin": "fixture",
+                            "credential_file": str(credential),
+                            "completion_params": {"max_tokens": 128},
+                        },
+                        "target": {
+                            "entry": "operator",
+                            "environment": d["env"],
+                            "config_file": str(node_cfg),
+                            "manifest_file": str(runtime / "operator-manifest.json"),
+                            "cpms_base_url": "https://cpms.example",
+                            "proxy_base_url": "https://proxy.example",
+                        },
+                    }
+                ],
+            }
+        ),
+    )
+
+    key = d["var_root"] / f"aiops-access-{d['env']}" / "keys" / (ids["app_id"] + ".key")
+    write_private_text(key, "synthetic-app-key")
+    for opt, value in {
+        "EXECUTION_ENVIRONMENT": d["env"],
+        "DATABASE_FILE": str(d["db_path"]),
+        "DATA_HOME": str(d["db_path"].parent),
+        "CHAT_ROUTE_BINDINGS_FILE": str(d["db_path"]),
+        "DIFY_CHAT_BASE_URL": "https://dify.example",
+        "CHAT_DIFY_KEY_DIR": str(key.parent),
+        "OPERATOR_PROFILES_FILE": str(runtime / "operator-profiles.json"),
+    }.items():
+        monkeypatch.setenv("AIOPS_GATEWAY_" + opt, value)
+    workflow_id = d["con_uuid"] if entry == "consumer" else ""
+    if entry == "consumer":
+        content = dict(
+            environment=d["env"],
+            tenant_id=d["tenant_id"],
+            state="published",
+            mode="documents",
+            schema="aiops-consumer-live/1",
+        )
+        snapshot = {
+            "consumer_service": {
+                **flags,
+                "photo_enabled": False,
+                "callback_version": 6,
+                "content": content,
+                "knowledge_base_ids": [],
+            }
+        }
+        spec = AgentSpec(
+            entry=entry,
+            system_prompt="确认授权",
+            model="test",
+            content_snapshot=content,
+            allowed_tools=default_consumer_tools(**flags),
+            **flags,
+        ).to_dict()
+    else:
+        template_path = runtime / "operator-manifest.json"
+        template = json.loads(template_path.read_text()) | {
+            "name": "operator",
+            "schema": execution_manifest.OPERATOR_SCHEMA,
+            "history_policy": execution_manifest.FIXED_HISTORY_POLICY,
+        }
+        write_private_text(template_path, json.dumps(template))
+        target = node_publication.NodeTarget(
+            app_id=ids["app_id"],
+            tenant_id=d["tenant_id"],
+            environment=d["env"],
+            entry=entry,
+            manifest_file=str(template_path),
+            config_file=str(node_cfg),
+        )
+        text = node_publication.compile_native_operator_manifest(target, "新版提示", [])
+        snapshot = {"node_manifest": text}
+        spec = node_publication.operator_snapshot(text, None)["agent_spec"]
+    payload = {
+        **ids,
+        "workspace_id": d["workspace_id"],
+        "actor": "fixture",
+        "agent_name": "trial",
+        "workflow_id": workflow_id,
+        "targets_json": targets,
+    }
+    assert _call(d, "app-publish", {**payload, "expected_revision": 0, "snapshot": snapshot})["ok"]
+    dual = {**snapshot, "agent_spec": spec}
+    assert _call(d, "app-publish", {**payload, "expected_revision": 1, "snapshot": dual})["ok"]
+    routes = ChatRouteBindingStore(d["db_path"])
+    route_key = (d["env"], d["tenant_id"], entry, scenario)
+    old = routes.get(*route_key)
+    routes.publish(
+        **{
+            k: getattr(old, k)
+            for k in (
+                "environment",
+                "entry",
+                "scenario",
+                "tenant_id",
+                "agent_id",
+                "agent_version_no",
+                "app_id",
+            )
+        },
+        engine="native",
+        expected_revision=2,
+        updated_by="fixture",
+    )
+    return SimpleNamespace(
+        d=d,
+        ids=ids,
+        entry=entry,
+        payload=payload,
+        dual=dual,
+        legacy=snapshot,
+        routes=routes,
+        key=key,
+        config=node_cfg,
+        route_key=route_key,
+        engine="dify" if entry == "consumer" else "node",
+    )
+
+
+def test_native_republish_and_explicit_rollback_managed_roundtrip(migrated_route):
+    from contextlib import nullcontext
+
+    from aiops_diagnostics.onboarding.managed_apps import SelfService
+
+    f = migrated_route
+    calls = []
+    audits = []
+
+    def run(_env, cmd, payload):
+        calls.append(cmd)
+        return _call(f.d, cmd, payload)
+
+    ctx = SimpleNamespace(
+        remote_app_runner=run, store=SimpleNamespace(record_publish_audit=lambda **kw: audits.append(kw))
+    )
+    row = {**f.ids, "agent_name": "trial", "workspace_id": f.d["workspace_id"]}
+    service = SimpleNamespace(
+        context=ctx, lock=nullcontext(), authorize_app=lambda *a: row, is_remote_app=lambda r: True
+    )
+    state = _call(f.d, "app-state", f.ids)
+    out = remote_app_management._submit_publication(
+        ctx, f.d["env"], state, {**f.payload, "expected_revision": 3, "snapshot": f.dual}
+    )
+    assert (out["engine"], out["revision"], out["version_no"]) == ("native", 4, 3)
+    first = _call(f.d, "app-state", f.ids)
+    assert first["route"]["engine"] == "native" and first["route"]["agent_version_no"] == 3
+    assert not first["route"]["workflow_key_ref"] and not first["route"]["node_config_file"]
+    result = SelfService.change_version(
+        service, SimpleNamespace(user_id="user"), row["app_id"], 4, 1, engine=f.engine
+    )
+    assert (result["engine"], result["revision"], result["version_no"]) == (f.engine, 5, 1)
+    r = f.routes.get(*f.route_key)
+    assert (r.active, r.engine, r.agent_version_no, r.revision) == (True, f.engine, 1, 5)
+    assert (r.workflow_key_ref, r.node_config_file) == (
+        (str(f.key), "") if f.entry == "consumer" else ("", str(f.config))
+    )
+    assert calls == ["app-publish-native", "app-state", "app-state", "app-rollback-engine", "app-state"]
+    assert audits[0]["action"] == "restored" and audits[0]["version_no"] == 1
+    assert _call(f.d, "app-versions", f.ids)["versions"] == [3, 2, 1]
+    assert "agent_spec" not in _call(f.d, "app-state", f.ids)["snapshot"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["wrong-engine", "stale", "foreign-workspace", "not-ready", "legacy-publish", "no-spec", "retracted"],
+)
+def test_remote_transition_refusal_preserves_state(migrated_route, bad):
+    f = migrated_route
+    payload = {**f.payload, "expected_revision": 3, "engine": f.engine, "version_no": 1}
+    cmd = "app-rollback-engine"
+    if bad == "wrong-engine":
+        payload["engine"] = "native"
+    elif bad == "stale":
+        payload["expected_revision"] = 2
+    elif bad == "foreign-workspace":
+        payload["workspace_id"] = "different"
+    elif bad == "not-ready":
+        if f.entry == "consumer":
+            f.key.unlink()
+        else:
+            with SelfServiceStore(f.d["db_path"]).connection() as conn:
+                conn.execute("DELETE FROM execution_node_capabilities")
+    elif bad == "legacy-publish":
+        cmd = "app-publish"
+        payload["snapshot"] = f.legacy
+    elif bad == "no-spec":
+        cmd = "app-publish-native"
+        payload["snapshot"] = f.legacy
+    else:
+        env, tid, entry, scenario = f.route_key
+        f.routes.retract(environment=env, tenant_id=tid, entry=entry, scenario=scenario, expected_revision=3)
+        payload["expected_revision"] = 4
+    before = f.routes.get(*f.route_key)
+    assert _call(f.d, cmd, payload)["ok"] is False
+    assert f.routes.get(*f.route_key) == before
+    assert _call(f.d, "app-versions", f.ids)["versions"] == [2, 1]
+
+
+def test_emergency_rollback_fences_only_matching_active_native_run(migrated_route):
+    from aiops_diagnostics.publication.agent_spec import AgentSpec
+
+    f = migrated_route
+    current = f.routes.get(*f.route_key)
+    runs = AgentRunStore(f.d["db_path"])
+    identity = AgentSpec.from_dict(f.dual["agent_spec"]).fingerprint()
+    tenant = f.d["tenant_id"]
+    subject = SubjectRecord(b_user_id="test-user", c_user_id="test-user", tenant_id=tenant)
+    scope = ScopeContext.build(
+        caller=subject,
+        subject=subject,
+        delegated=False,
+        effective_tenant_id=tenant,
+        data_scope=DataScope(type="self"),
+        roles=frozenset(),
+        permissions=frozenset(),
+        resolved_at=datetime.now(UTC),
+    )
+    args = dict(
+        scope=scope,
+        order_no="",
+        environment=current.environment,
+        app_id=current.app_id,
+        agent_id=current.agent_id,
+        gateway_version="test",
+        expected_agent_version=identity,
+        chat_binding=current.key,
+        route_revision=current.revision,
+        publication_app_id=current.app_id,
+    )
+    live = runs.issue_native(**args)
+    runs.bind_qa(live.run_id, "qa-rollback")
+    foreign = runs.issue_native(**{**args, "publication_app_id": "another-app"})
+    old_rev = runs.issue_native(**{**args, "route_revision": current.revision - 1})
+    wrong_spec = runs.issue_native(**{**args, "expected_agent_version": "unrelated"})
+    expired = runs.issue_native(**args, ttl_seconds=-1)
+    finished = runs.issue_native(**args)
+    assert runs.complete(
+        finished.run_id, snapshot={"kept": True}, actual_node_id="native-inproc", node_build="native"
+    )
+    runs.complete_loop(finished.run_id, observed_agent_version=identity, actual_node_id="native-inproc")
+    success = runs.get(finished.run_id)
+    assert success.state == "succeeded"
+    result = _call(
+        f.d, "app-rollback-engine", {**f.payload, "engine": f.engine, "version_no": 1, "expected_revision": 3}
+    )
+    assert result["ok"]
+    assert runs.get(live.run_id).state == "revoked"
+    assert not runs.complete(
+        live.run_id, snapshot={"late": True}, actual_node_id="native-inproc", node_build="native"
+    )
+    assert runs.get(expired.run_id).state == "expired" and runs.get(finished.run_id) == success
+    assert all(runs.get(r.run_id).state == "running" for r in (foreign, old_rev, wrong_spec))
+    if f.entry == "consumer":
+        from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+        from aiops_diagnostics.gateway.native_agent_runtime import native_run_readback_allowed
+
+        runtime = SimpleNamespace(
+            agent_run_store=runs, gateway_settings=SimpleNamespace(chat_route_bindings_file=f.d["db_path"])
+        )
+        with pytest.raises(ChatRunUnavailable) as rejected:
+            native_run_readback_allowed(runtime, scope, {"qa_id": "qa-rollback"})
+        assert rejected.value.http_status == 410
+
+
+@pytest.mark.parametrize("fail", ["receipt", "readback", "lost"])
+def test_native_rollback_uncertain_without_blind_replay(migrated_route, fail):
+    f = migrated_route
+    commands = []
+    audits = []
+
+    def transport(_env, cmd, payload):
+        commands.append(cmd)
+        result = _call(f.d, cmd, payload)
+        if cmd == "app-rollback-engine":
+            if fail == "lost":
+                raise OSError("closed after commit")
+            if fail == "receipt":
+                result["engine"] = "native"
+        if cmd == "app-state" and commands.count("app-state") == 2 and fail == "readback":
+            result["route"]["revision"] += 1
+        return result
+
+    service = SimpleNamespace(
+        context=SimpleNamespace(
+            remote_app_runner=transport,
+            store=SimpleNamespace(record_publish_audit=lambda **k: audits.append(k)),
+        )
+    )
+    with pytest.raises(remote_app_management.SetupConflict, match="REMOTE_CHANGE_UNCONFIRMED"):
+        remote_app_management.remote_change_version(
+            service,
+            SimpleNamespace(user_id="operator"),
+            {**f.ids, "workspace_id": f.d["workspace_id"], "agent_name": "trial"},
+            3,
+            1,
+            engine=f.engine,
+        )
+    assert commands.count("app-rollback-engine") == 1 and not audits
+    assert f.routes.get(*f.route_key).engine == f.engine and f.routes.get(*f.route_key).revision == 4
+
+
 def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_path: Path) -> None:
     """5 条子命令全链路：UUID 与 native-* app_id、消费端 0600 密钥、撤回/恢复、知识授权与渠道观测。"""
     d = _prepare_target_host(tmp_path)

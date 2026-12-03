@@ -1019,6 +1019,33 @@ class AgentRunStore:
             )
             return cursor.rowcount == 1
 
+    @staticmethod
+    def revoke_active_native_binding(connection: sqlite3.Connection, route, spec_fingerprint: str) -> None:
+        """在路由回退的写事务中只撤销该权限域与该正式修订签发、尚可完成的原生运行。"""
+        now = format_stored_time(now_utc())
+        connection.execute(
+            """UPDATE agent_runs SET state=?, reason='native_engine_rollback', completed_at=?
+               WHERE environment=? AND publication_app_id=? AND agent_id=? AND chat_binding=?
+                 AND route_revision=? AND expected_agent_version=? AND expected_node_id=?
+                 AND json_extract(scope_json,'$.effective_tenant_id')=?
+                 AND state IN (?,?) AND expires_at>?""",
+            (
+                REVOKED,
+                now,
+                route.environment,
+                route.app_id,
+                route.agent_id,
+                route.key,
+                route.revision,
+                spec_fingerprint,
+                NATIVE_NODE_ID,
+                route.tenant_id,
+                ISSUED,
+                RUNNING,
+                now,
+            ),
+        )
+
     def revoke(self, run_id: str, reason: str = "revoked_by_caller") -> bool:
         with self._connection(write=True) as connection:
             cursor = connection.execute(
