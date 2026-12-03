@@ -1029,6 +1029,8 @@ class SelfService:
                 ).snapshot
                 if snapshot.get("app_id") != app_id or snapshot.get("workspace_id") != row["workspace_id"]:
                     raise auth.SetupRefused("SETUP_VERSION_MISMATCH")
+                if engine is None and current.engine == "native" and "agent_spec" in snapshot:
+                    engine = "native"
                 has_workflow = bool(str(snapshot.get("workflow_id") or "").strip())
                 if current.entry == "consumer":
                     target_engine = engine or ("dify" if has_workflow else "native")
@@ -1070,7 +1072,7 @@ class SelfService:
                     current.entry,
                     app_id,
                     row["agent_name"],
-                    "synced",
+                    "restored",
                     version,
                     workflow_id=str(snapshot.get("workflow_id") or ""),
                     agent_id=current.agent_id,

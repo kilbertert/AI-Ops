@@ -221,7 +221,8 @@ def advance_route_binding(
             "该版本已撤回；要重新上线请用「恢复历史版本」",
         )
     if (
-        existing is not None
+        outcome.action != "restored"
+        and existing is not None
         and not existing.active
         and existing.agent_id == outcome.agent_id
         and existing.app_id == binding.app_id
