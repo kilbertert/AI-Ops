@@ -347,6 +347,7 @@ def _execute_consumer_remote_tool(
     *,
     local_run: Any,
     caller_location: CallerLocation | None = None,
+    pilot_callback: bool = False,
 ) -> ToolExecutionResult:
     runtime = context.runtime
     try:
@@ -461,7 +462,7 @@ def _execute_consumer_remote_tool(
             guard.authorize_order(runtime, oid)
         if tool_name == "knowledge" and result.status != "refused":
             guard.authorize_knowledge(runtime)
-            if local_run is None:
+            if local_run is None or pilot_callback:
                 # 跨主机检索无本机 Dify 媒体会话记录，省略 `/v1/media/...` 附件并保留外链视频。
                 stripped_sources = tuple(_filter_cross_host_source_media(item) for item in result.sources)
                 clean_payload = dict(result.payload)
@@ -644,6 +645,22 @@ def _execute_operator_remote_tool(
     )
 
 
+def _signing_secret(context, headers):
+    secret = str(getattr(context.settings, "internal_token_secret", "") or "").strip()
+    if not secret or _is_control_plane_instance(context.settings):
+        raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
+    peer = headers.get("X-AIOps-Native-Peer", "")
+    if peer:
+        relay = getattr(context.runtime, "native_edge_relay", None)
+        if relay is None:
+            raise StandardAPIError(401, "NATIVE_RELAY_PEER_REJECTED", "回访身份无效")
+        try:
+            return relay.signing_secret(peer, secret)
+        except ChatRunUnavailable as exc:
+            raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+    return secret
+
+
 def execute_remote_tool_sync(
     context: Any,
     raw_body: bytes,
@@ -653,9 +670,7 @@ def execute_remote_tool_sync(
     selected_settings = context.settings
 
     # 门禁 1：中心控制面或未配置内部签名密钥即 fail-closed 不可达。
-    secret = str(getattr(selected_settings, "internal_token_secret", "") or "").strip()
-    if not secret or _is_control_plane_instance(selected_settings):
-        raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
+    secret = _signing_secret(context, headers)
 
     # 门禁 2a：先验时间窗 HMAC 令牌，早于请求体解析拒绝匿名或过期请求。
     token = headers.get(INTERNAL_TOKEN_HEADER)
@@ -728,6 +743,36 @@ def execute_remote_tool_sync(
 
     run_store = getattr(context, "agent_run_store", None)
     local_run = run_store.get(payload.run_id) if run_store is not None else None
+    pilot = getattr(context.runtime, "native_edge_relay", None)
+    pilot_turn = None
+    relay_peer = headers.get("X-AIOps-Native-Peer", "")
+    if relay_peer or (
+        pilot is not None and local_run is not None and local_run.expected_node_id == "native-inproc"
+    ):
+        if pilot is None or local_run is None or local_run.expected_node_id != "native-inproc":
+            raise StandardAPIError(403, "NATIVE_RELAY_SCOPE_MISMATCH", "未登记的原生回合")
+        from aiops_diagnostics.identity.native_edge_admission import NativeTurnRef
+
+        try:
+            pilot_turn = pilot.lookup(
+                relay_peer,
+                NativeTurnRef(
+                    environment=payload.environment,
+                    tenant_id=payload.tenant_id,
+                    entry=payload.entry,
+                    run_id=payload.run_id,
+                    scope_fingerprint=payload.scope_fingerprint,
+                    spec_fingerprint=local_run.expected_agent_version,
+                ),
+            )
+            if caller_location_envelope:
+                raise StandardAPIError(403, "REMOTE_TOOL_LOCATION_REFUSED", "试点定位仅由本机用户提供")
+            caller_location = pilot_turn.inputs.get("caller_location")
+            pilot_turn.check()
+            if not pilot_turn.claimed or payload.tool_name not in pilot_turn.spec.allowed_tools:
+                raise StandardAPIError(403, "TOOL_NOT_ALLOWED", "未授权的原生回合取证")
+        except ChatRunUnavailable as exc:
+            raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
     if local_run is not None:
         if local_run.state not in {"issued", "running"} or expired(local_run):
             raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "remote tool run not active")
@@ -778,24 +823,40 @@ def execute_remote_tool_sync(
 
     if payload.entry == ENTRY_CONSUMER:
         result = _execute_consumer_remote_tool(
-            context, caller, payload, local_run=local_run, caller_location=caller_location
+            context,
+            caller,
+            payload,
+            local_run=local_run,
+            caller_location=caller_location,
+            pilot_callback=pilot_turn is not None,
         )
     else:
         result = _execute_operator_remote_tool(context, caller, payload, local_run=local_run)
 
-    return _serialize_tool_result(
+    if pilot_turn is not None:
+        try:
+            pilot_turn.check()
+            pilot_turn.safe(result.payload)
+            pilot_turn.safe(result.evidence_entry)
+        except ChatRunUnavailable as exc:
+            raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+    serialized = _serialize_tool_result(
         result,
         caller=caller,
         secret_values=_configured_secret_values(context),
     )
+    if pilot_turn is not None:
+        try:
+            pilot_turn.safe(serialized)
+            run_store.record_tool_summary(payload.run_id, payload.tool_name, serialized["summary_fields"])
+        except ChatRunUnavailable as exc:
+            raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+    return serialized
 
 
 async def handle_remote_tool_execute(context: Any, request: Request) -> JSONResponse:
     """FastAPI 异步入口：先验未配/匿名鉴权，再按 64 KiB 上限流式读取请求体并交付线程池执行。"""
-    selected_settings = context.settings
-    secret = str(getattr(selected_settings, "internal_token_secret", "") or "").strip()
-    if not secret or _is_control_plane_instance(selected_settings):
-        raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
+    secret = _signing_secret(context, request.headers)
     if not validate_internal_token(
         request.headers.get(INTERNAL_TOKEN_HEADER),
         request.headers.get(TIMESTAMP_HEADER),
@@ -804,6 +865,8 @@ async def handle_remote_tool_execute(context: Any, request: Request) -> JSONResp
     ):
         raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "remote tool authentication refused")
 
+    if len(request.headers.getlist("X-AIOps-Native-Peer")) > 1:
+        raise StandardAPIError(401, "NATIVE_RELAY_PEER_REJECTED", "回访身份重复")
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
@@ -822,6 +885,7 @@ async def handle_remote_tool_execute(context: Any, request: Request) -> JSONResp
         "X-AI-Ops-Scope-Fingerprint": request.headers.get("X-AI-Ops-Scope-Fingerprint", ""),
         "X-AI-Ops-Run-Id": request.headers.get("X-AI-Ops-Run-Id", ""),
         "X-AI-Ops-Entry": request.headers.get("X-AI-Ops-Entry", ""),
+        "X-AIOps-Native-Peer": request.headers.get("X-AIOps-Native-Peer", ""),
     }
     body = await run_in_threadpool(execute_remote_tool_sync, context, bytes(raw), headers)
     return JSONResponse(content=body, headers={"Cache-Control": "no-store"})
