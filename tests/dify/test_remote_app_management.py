@@ -58,8 +58,9 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
     kb_id = "fe180a36e97b11f1a026f1f706dc4043"
 
     manifest_template = {
-        "schema": "aiops-node-agent/2",
-        "history_policy": "recent-12",
+        "schema": "operator-exec-config/1",
+        "history_policy": "none",
+        "name": "operator",
         "model": {
             "provider_key": "deepseek",
             "adapter_key": "openai",
@@ -73,6 +74,8 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia"):
     (runtime_dir / "operator-manifest.json").write_text(
         json.dumps(manifest_template, ensure_ascii=False), encoding="utf-8"
     )
+
+    (runtime_dir / "operator-manifest.json").chmod(0o600)
 
     store = SelfServiceStore(db_path)
     store.register(
@@ -457,6 +460,7 @@ def test_cross_env_workspace_and_remote_publish_isolation(tmp_path: Path, monkey
         return _exec_bundle(seeded, subcmd, payload)
 
     context = SimpleNamespace(
+        agent_manager=SimpleNamespace(allowed_models={"deepseek-v4-1-flash-261017"}),
         settings=settings,
         remote_app_runner=fake_runner,
         store=SimpleNamespace(record_publish_audit=lambda **kw: audit_calls.append(kw)),
@@ -519,22 +523,10 @@ def test_cross_env_workspace_and_remote_publish_isolation(tmp_path: Path, monkey
     )
     monkeypatch.setattr(
         remote_app_management.node_publication,
-        "candidate",
-        lambda _source, _target, *, operator_preview=None: json.dumps(
-            {
-                "schema": "aiops-node-agent/2",
-                "history_policy": "recent-12",
-                "model": {
-                    "provider_key": "deepseek",
-                    "adapter_key": "openai",
-                    "model_key": "deepseek-v4-1-flash-261017",
-                    "endpoint": "https://api.example/v1",
-                },
-                "model_options": {"temperature": 0.1, "max_tokens": 4096},
-                "system_messages": [operator_preview["pre_prompt"]],
-                "tools": [],
-            },
-            ensure_ascii=False,
+        "DifyDslClient",
+        lambda _: SimpleNamespace(
+            export_dsl=lambda: json.dumps({"app": {"mode": "agent-chat"}}),
+            tool_provider_ids=lambda: {"cpms-node": "cpms"},
         ),
     )
 
@@ -550,12 +542,171 @@ def test_cross_env_workspace_and_remote_publish_isolation(tmp_path: Path, monkey
     st2 = svc.status(jiejia_tenant, seeded["op_app_id"])
     assert st2["version_no"] == 2
     assert st2["route_revision"] == 2
+    state = _exec_bundle(
+        seeded,
+        "app-state",
+        {
+            "environment": "jiejia",
+            "tenant_id": seeded["tenant_id"],
+            "app_id": seeded["op_app_id"],
+            "entry": "operator",
+        },
+    )
+    spec = state["snapshot"]["agent_spec"]
+    assert spec["system_prompt"].startswith(new_mc["pre_prompt"]) and spec["allowed_tools"] == []
+    assert state["route"]["engine"] == "node"
     assert st2["published_prompt"] == "捷佳定制管家 SOP v2"
     assert svc.versions(jiejia_system, seeded["op_app_id"]) == [2, 1]
 
     # 乐观锁过期 revision 拒绝
     with pytest.raises(SetupConflict, match="SETUP_ROUTE_CHANGED"):
         svc.publish(jiejia_system, seeded["op_app_id"], revision=1, expected_draft=draft_fingerprint(new_mc))
+
+
+def test_explicit_remote_rollback_rejects_unchanged_native_engine_before_write():
+    from aiops_diagnostics.onboarding import remote_app_management
+
+    seen = []
+
+    def run(env, cmd, payload):
+        seen.append(cmd)
+        assert cmd == "app-state"
+        return {"ok": True, "route": {"app_id": "op", "revision": 2, "engine": "native"}}
+
+    service = SimpleNamespace(context=SimpleNamespace(remote_app_runner=run))
+    row = dict(environment="customer", tenant_id="t", entry="operator", app_id="op", workspace_id="ws")
+    with pytest.raises(SetupConflict, match="NATIVE_REMOTE_UNSUPPORTED"):
+        remote_app_management.remote_change_version(
+            service, SimpleNamespace(user_id="actor"), row, 2, 1, engine="node"
+        )
+    assert seen == ["app-state"]
+
+
+@pytest.mark.parametrize("capabilities", [{}, {"checks_native_consumer_publish": True}])
+def test_remote_consumer_publish_old_wire_refuses_before_any_side_effect(capabilities):
+    # 已发布的原版与 #1945 协议；均不能证明应用级知识授权的提交期检查。
+    calls = []
+
+    def state(_env, cmd, _payload):
+        calls.append(cmd)
+        assert cmd == "app-state"
+        return {"ok": True, "route": {"revision": 1}, **capabilities}
+
+    service = SimpleNamespace(context=SimpleNamespace(remote_app_runner=state))
+    row = {
+        "environment": "edge",
+        "tenant_id": "tenant",
+        "workspace_id": "ws",
+        "entry": "consumer",
+        "app_id": "app",
+    }
+    with pytest.raises(
+        self_service_identity.SetupRefused, match="ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"
+    ):
+        remote_app_management.remote_publish(service, SimpleNamespace(user_id="user"), row, 1)
+    assert calls == ["app-state"]
+
+
+@pytest.mark.parametrize("case", ["published", "changed", "unapproved-model", "revoked"])
+def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monkeypatch, case):
+    from consumer.test_consumer_agent_flow import candidate
+
+    d = _seed_remote_host_dirs(tmp_path)
+    row = SelfServiceStore(d["db_path"]).app(d["con_app_id"])
+    edge = SelfServiceStore(d["db_path"])
+    registered = {**json.loads(row["targets_json"]), "live_billing_record": False}
+    edge.set_targets(d["con_app_id"], registered)
+    target = {
+        "environment": d["env"],
+        "tenant_id": d["tenant_id"],
+        "app_id": d["con_app_id"],
+        "live_order_status": False,
+        "live_billing_record": True,
+        "knowledge_base_ids": [d["kb_id"]],
+    }
+    runtime_dir = d["etc_root"] / f"aiops-access-{d['env']}" / "runtime"
+    (runtime_dir / "consumer-targets.json").write_text(
+        json.dumps({"schema": "aiops-consumer-targets/1", "targets": [target]})
+    )
+    flow = json.loads(
+        json.dumps(candidate()).replace("kb-own", d["kb_id"]).replace("__MODEL__", "fixture-model")
+    )
+    flow["environment_variables"].append({"name": "knowledge_answer_mode", "value": "documents"})
+    for flag in flow["environment_variables"]:
+        if flag["name"] in {"cpms_status_enabled", "cpms_billing_enabled"}:
+            flag["value"] = "true"
+    dsl = json.dumps({"workflow": flow})
+    published = dsl.replace(d["kb_id"], "different-kb") if case == "changed" else dsl
+    ids = []
+
+    def export(*, workflow_id=None):
+        ids.append(workflow_id)
+        return published if workflow_id else dsl
+
+    monkeypatch.setattr(remote_app_management, "DifyDslClient", lambda _: SimpleNamespace(export_dsl=export))
+
+    def send(_env, cmd, payload):
+        if case == "revoked" and cmd == "app-publish":
+            from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
+
+            assert KnowledgeGrants(d["db_path"]).revoke(d["tenant_id"], d["env"], d["kb_id"])
+        return _exec_bundle(d, cmd, payload)
+
+    service = SimpleNamespace(
+        context=SimpleNamespace(
+            agent_manager=SimpleNamespace(
+                allowed_models=set() if case == "unapproved-model" else {"fixture-model"}
+            ),
+            runtime=SimpleNamespace(
+                kb_search_client=SimpleNamespace(
+                    for_tenant=lambda _: SimpleNamespace(
+                        list_knowledge_bases=lambda: [{"knowledge_base_id": d["kb_id"]}]
+                    )
+                )
+            ),
+            remote_app_runner=send,
+            store=SimpleNamespace(record_publish_audit=lambda **_: None),
+        ),
+        settings=SimpleNamespace(
+            dify_console_base_url="http://dify.local", dify_console_api_key="test", chat_dify_key_dir=""
+        ),
+        console=SimpleNamespace(_call=lambda *a, **kw: {"workflow": {"id": "wf-published"}}),
+    )
+    args = service, SimpleNamespace(user_id="operator"), row, 1
+    if case == "changed":
+        with pytest.raises(SetupConflict, match="SETUP_DRAFT_CHANGED"):
+            remote_app_management.remote_publish(*args)
+    elif case == "revoked":
+        with pytest.raises(self_service_identity.SetupRefused, match="CONSUMER_FLOW_INVALID"):
+            remote_app_management.remote_publish(*args)
+    else:
+        for revision in (1, 2):
+            remote_app_management.remote_publish(*args[:3], revision)
+            flags = json.loads(edge.app(d["con_app_id"])["targets_json"])
+            assert flags == registered
+    assert ids == [None, "wf-published"] * (1 if case in {"changed", "revoked"} else 2)
+    state = _exec_bundle(
+        d,
+        "app-state",
+        dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["con_app_id"], entry="consumer"),
+    )
+    if case in {"changed", "revoked"}:
+        assert state["route"]["revision"] == 1
+        assert "agent_spec" not in state["snapshot"]
+    else:
+        assert state["route"]["engine"] == "dify"
+        assert state["route"]["revision"] == 3 and state["route"]["workflow_id"] == "wf-published"
+        if case == "unapproved-model":
+            assert "agent_spec" not in state["snapshot"]
+            return
+        spec = state["snapshot"]["agent_spec"]
+        assert spec["entry"] == "consumer" and spec["knowledge_base_ids"] == [d["kb_id"]]
+        assert spec["live_billing_record"] is False and "billing" not in spec["allowed_tools"]
+        assert spec["live_order_status"] is False and "status" not in spec["allowed_tools"]
+        assert (
+            spec["system_prompt"]
+            == flow["graph"]["nodes"][1]["data"]["agent_parameters"]["instruction"]["value"]
+        )
 
 
 def test_legacy_tenant_setup_retired_and_multi_env_login_selector_restored() -> None:
@@ -913,12 +1064,15 @@ def test_remote_publish_checks_environment_before_writing(monkeypatch):
         if cmd == "app-state":
             return state
         assert cmd == "app-publish"
-        writes.append(json.loads(payload["snapshot"]["node_manifest"]))
+        writes.append(payload["snapshot"])
         return {"ok": True, "version_no": 2, "revision": 2}
 
     monkeypatch.setattr(remote_app_management, "run_remote_app_command", run)
     svc = SimpleNamespace(
-        context=SimpleNamespace(store=SimpleNamespace(record_publish_audit=lambda **_: None))
+        context=SimpleNamespace(
+            agent_manager=SimpleNamespace(allowed_models={"test"}),
+            store=SimpleNamespace(record_publish_audit=lambda **_: None),
+        )
     )
     args = (
         svc,
@@ -938,3 +1092,5 @@ def test_remote_publish_checks_environment_before_writing(monkeypatch):
     with pytest.raises(self_service_identity.SetupRefused, match="SETUP_EXECUTOR_INCOMPATIBLE"):
         remote_app_management.remote_publish_operator_studio(*args, selected)
     assert len(writes) == 1
+    assert "agent_spec" not in writes[0]
+    assert [t["name"] for t in json.loads(writes[0]["node_manifest"])["tools"]] == selected

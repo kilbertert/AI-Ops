@@ -560,11 +560,13 @@ def sync_workflow_from_dify(
 
 
 def commit_workflow_snapshot(
-    manager, context, binding, existing, previous, snapshot_body, workflow_id, consumer
+    manager, context, binding, existing, previous, snapshot_body, workflow_id, consumer, *, connection=None
 ):
     """冻结图的共同持久化步骤；来源验证留在原发布器/受管工件消费方。"""
     agent = (
-        manager.fork_draft(context, existing.agent_id, expected_revision=existing.revision)
+        manager.fork_draft(
+            context, existing.agent_id, expected_revision=existing.revision, connection=connection
+        )
         if existing.status == "published"
         else existing
     )
@@ -574,6 +576,7 @@ def commit_workflow_snapshot(
         agent.revision,
         _merge_workflow_snapshot(previous, snapshot_body, name=binding.agent_name),
         published_by="dify-console",
+        connection=connection,
     )
     return SyncOutcome(
         binding.tenant_id,

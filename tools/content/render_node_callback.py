@@ -142,6 +142,61 @@ def render_ingress(gateway: str, sources: list[str]) -> str:
     )
 
 
+def render_native_turn_ingress(role: str, gateway: str, sources: list[str]) -> str:
+    """仅生成获批 TLS server 内的一条试点路径，不加入常规环境入口。"""
+    if role not in {"control-plane", "customer-edge"} or len(sources) != 1:
+        raise ValueError("原生试点必须选一个角色和一个对端 IPv4")
+    peer = ipaddress.IPv4Address(sources[0])
+    if str(peer) != sources[0] or peer.is_multicast or peer.is_unspecified or peer.is_reserved:
+        raise ValueError("无效对端 IPv4")
+    # 中心可沿用已登记的本机私有网桥；边缘只能走本机回环。
+    match = re.fullmatch(r"http://([0-9.]+):([1-9][0-9]{0,4})", gateway)
+    if not match or int(match[2]) > 65535:
+        raise ValueError("上游须为本机固定 IPv4 与端口")
+    upstream = ipaddress.IPv4Address(match[1])
+    bridge = role == "control-plane" and any(
+        upstream in ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    )
+    if not upstream.is_loopback and not bridge:
+        raise ValueError("上游不是本机回环或中心私有网桥")
+    if role == "control-plane":
+        path, header, body, timeout = "/v1/internal/native-turns", "X-AIOps-Native-Assertion", "1k", "305s"
+    else:
+        path, header, body, timeout = "/v1/internal/native-turns/callback", "X-AIOps-Native-Peer", "1m", "15s"
+    variable = "$http_" + header.lower().replace("-", "_")
+    return f"""# 仅在此角色已批准的 HTTPS 虚拟主机内 include。
+location = {path} {{
+    if ($https != "on") {{ return 403; }}
+    if ($realip_remote_addr != "{peer}") {{ return 403; }}
+    if ($request_uri != "{path}") {{ return 400; }}
+    if ($request_method != POST) {{ return 405; }}
+    if ($http_authorization != "") {{ return 403; }}
+    if ($http_proxy_authorization != "") {{ return 403; }}
+    if ($http_x_aiops_source_key != "") {{ return 403; }}
+    if ($http_cookie != "") {{ return 403; }}
+    if ($http_third_session != "") {{ return 403; }}
+    if ($http_x_third_session != "") {{ return 403; }}
+    if ($http_x_aiops_console_session != "") {{ return 403; }}
+    if ({variable} = "") {{ return 401; }}
+    access_log off;
+    error_log /dev/null;
+    client_max_body_size {body};
+    client_body_buffer_size {body};
+    proxy_request_buffering on;
+    proxy_pass_request_headers off;
+    proxy_set_header Content-Type $http_content_type;
+    proxy_set_header {header} {variable};
+    proxy_pass {gateway};
+    proxy_next_upstream off;
+    proxy_cache off;
+    proxy_buffering off;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout {timeout};
+    add_header Cache-Control no-store always;
+}}
+"""
+
+
 def render_egress(gateway: str) -> str:
     """共享节点的固定环境出口；只能代理声明工具，不提供CONNECT或任意URL。"""
     origin = urlsplit(gateway)
@@ -222,8 +277,19 @@ def main() -> int:
         help="带 lua 模块的 nginx 构建才传（例如 41 的两行 lua_package_*）；普通 nginx 留空",
     )
     parser.add_argument("--out", type=Path, help="写到哪里；省略则打印到 stdout")
+    parser.add_argument(
+        "--native-turn-ingress",
+        choices=("control-plane", "customer-edge"),
+        help="仅生成此角色的原生回合试点 HTTPS 入口，不安装或重载",
+    )
     args = parser.parse_args()
-    if args.environment_egress:
+    if args.native_turn_ingress:
+        if any(
+            (args.ingress, args.environment_egress, args.bridge, args.state, args.config, args.lua_directives)
+        ):
+            parser.error("原生试点入口不能与其他模式混用")
+        text = render_native_turn_ingress(args.native_turn_ingress, args.gateway, args.allow_source)
+    elif args.environment_egress:
         if any((args.ingress, args.bridge, args.state, args.config, args.lua_directives, args.allow_source)):
             parser.error("环境出口只接受gateway/out")
         text = render_egress(args.gateway)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from aiops_diagnostics.dify import DifyDslClient
 from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore, RouteBindingError
+from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.identity.order_visibility import (
     TenantVisibility,
     normalize_tenant,
@@ -157,9 +159,9 @@ def target_for(settings: Any, binding: Any) -> NodeTarget | None:
 OPERATOR_STUDIO_PROMPT_MAX_CHARS = 16000
 
 
-def _load_manifest_template(target: NodeTarget) -> tuple[dict[str, Any], dict[str, Any]]:
-    validate_private_file(Path(target.manifest_file))
-    raw_text = Path(target.manifest_file).read_text()
+def _load_manifest_template(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    validate_private_file(path)
+    raw_text = path.read_text()
     execution_manifest.from_text(raw_text)
     raw = json.loads(raw_text)
     body = {key: raw[key] for key in ("schema", "name", "history_policy")}
@@ -209,6 +211,28 @@ def _apply_operator_tools(body: dict[str, Any], allowed: Sequence[str]) -> None:
             raise ValueError("CPMS tool parameters must match the declaration")
 
 
+def check_operator_snapshot(template_path: Path, text: str, spec: dict, *, legacy_import=False) -> bool:
+    """用目标的现行模型/工具模板复验清单；请求只能决定正文与工具子集。"""
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, compile_operator_manifest_to_spec
+
+    declared = AgentSpec.from_dict(spec)
+    if compile_operator_manifest_to_spec(text) != declared:
+        raise ValueError("operator spec does not match published manifest")
+    actual = json.loads(text)
+    _, expected = _load_manifest_template(template_path)
+    _apply_operator_tools(expected, declared.allowed_tools)
+    expected["system_messages"] = actual["system_messages"]
+    if expected == actual:
+        return True
+    if legacy_import:
+        # 旧发布只约束授权工具与参数，允许说明文字不同；它仍可用 node，不生成原生规范。
+        for selected, received in zip(expected["tools"], actual["tools"], strict=True):
+            selected["description"] = received["description"]
+        if expected == actual:
+            return False
+    raise ValueError("operator publication conflicts with target manifest")
+
+
 def compile_native_operator_manifest(target: NodeTarget, prompt: str, tools: Sequence[str]) -> str:
     """零 Dify 直接从原生提示词与受控工具白名单编译冻结 ``node_manifest``（ADR-0377）。"""
     if target.entry != "operator":
@@ -217,7 +241,7 @@ def compile_native_operator_manifest(target: NodeTarget, prompt: str, tools: Seq
         raise ValueError("node SOP prompt missing or too large")
     if not isinstance(tools, (list, tuple)) or len(tools) > 64:
         raise ValueError("invalid CPMS tool selection")
-    _raw, body = _load_manifest_template(target)
+    _raw, body = _load_manifest_template(Path(target.manifest_file))
     _apply_operator_tools(body, tools)
     from aiops_diagnostics.operator.operator_agent import INSTRUCTIONS
 
@@ -242,7 +266,7 @@ def candidate(source: Any, target: NodeTarget, *, operator_preview: dict | None 
     prompt = document.get("model_config", {}).get("pre_prompt")
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8000:
         raise ValueError("node SOP prompt missing or too large")
-    _raw, body = _load_manifest_template(target)
+    _raw, body = _load_manifest_template(Path(target.manifest_file))
     if target.entry == "operator":
         from aiops_diagnostics.execution.chat_execution import OPERATOR_TOOL_NAMES
 
@@ -336,67 +360,86 @@ def publish_native_operator(
     return publish_frozen(manager, admin, binding, workspace_id, text, config)
 
 
-def publish_frozen(manager, admin, binding, workspace_id, text, config):
+def operator_snapshot(text: str, allowed_models) -> dict[str, Any]:
+    """只从本次冻结的 manifest 派生原生规范；旧节点专用格式保留原快照。"""
+    from aiops_diagnostics.publication.agent_spec import AgentSpecError, compile_operator_manifest_to_spec
+
+    snapshot: dict[str, Any] = {"node_manifest": text}
+    with contextlib.suppress(AgentSpecError):
+        spec = compile_operator_manifest_to_spec(text)
+        if allowed_models is None or spec.model in allowed_models:
+            snapshot["agent_spec"] = spec.to_dict()
+    return snapshot
+
+
+def publish_frozen(manager, admin, binding, workspace_id, text, config, *, remote_template=None):
     """已核冻结manifest沿原不可变版本提交；不访问Console、不提前切route。"""
     execution_manifest.from_text(text)
-    agent = next((a for a in manager.list(admin) if a.name == binding.agent_name), None)
-    if agent is None:
-        manager._validate_config(config, enforce_model=True)
-        agent = manager.create(admin, name=binding.agent_name, description="", config=config)
-    if agent.status not in {"published", "draft"}:
-        raise ValueError("node agent is not publishable")
-    previous = (
-        manager.store.version(agent.agent_id, binding.tenant_id, agent.published_version).snapshot
-        if agent.published_version
-        else {"name": agent.name, "description": agent.description, **agent.config.to_dict()}
+    lease = (
+        gateway_db.connection(manager.store.path, write=True) if remote_template else contextlib.nullcontext()
     )
-    compiled_spec_dict: dict[str, Any] | None = None
-    try:
-        from aiops_diagnostics.publication.agent_spec import (
-            AgentSpecError,
-            compile_operator_manifest_to_spec,
+    with lease as conn:
+        frozen = operator_snapshot(text, (manager.allowed_models or ()) if remote_template else None)
+        if (
+            remote_template
+            and "agent_spec" in frozen
+            and not check_operator_snapshot(
+                Path(remote_template), text, frozen["agent_spec"], legacy_import=True
+            )
+        ):
+            del frozen["agent_spec"]
+        agent = next((a for a in manager.list(admin, connection=conn) if a.name == binding.agent_name), None)
+        if agent is None:
+            manager._validate_config(config, enforce_model=True)
+            agent = manager.create(
+                admin, name=binding.agent_name, description="", config=config, connection=conn
+            )
+        if agent.status not in {"published", "draft"}:
+            raise ValueError("node agent is not publishable")
+        previous = (
+            manager.store.version(
+                agent.agent_id, binding.tenant_id, agent.published_version, connection=conn
+            ).snapshot
+            if agent.published_version
+            else {"name": agent.name, "description": agent.description, **agent.config.to_dict()}
         )
-
-        compiled_spec_dict = compile_operator_manifest_to_spec(text).to_dict()
-    except AgentSpecError:
-        compiled_spec_dict = None
-    needs_native_spec_backfill = compiled_spec_dict is not None and not isinstance(
-        previous.get("agent_spec"), dict
-    )
-    if (
-        not needs_native_spec_backfill
-        and previous.get("node_manifest") == text
-        and previous.get("app_id") == binding.app_id
-        and previous.get("workspace_id") == workspace_id
-    ):
-        return SyncOutcome(
+        if (
+            previous.get("agent_spec") == frozen.get("agent_spec")
+            and previous.get("node_manifest") == text
+            and previous.get("app_id") == binding.app_id
+            and previous.get("workspace_id") == workspace_id
+        ):
+            return SyncOutcome(
+                binding.tenant_id,
+                binding.business_entry,
+                binding.app_id,
+                binding.agent_name,
+                "unchanged",
+                agent.published_version,
+                agent_id=agent.agent_id,
+            )
+        snapshot = {
+            **{k: v for k, v in previous.items() if k != "agent_spec"},
+            **frozen,
+            "kind": "node-sop",
+            "app_id": binding.app_id,
+            "workspace_id": workspace_id,
+        }
+        # 既有 AgentConfig 继续服务其他入口；节点 SOP 与统一 AgentSpec 独立保存在同一不可变版本中。
+        config_from_snapshot(snapshot)
+        draft = (
+            manager.fork_draft(admin, agent.agent_id, expected_revision=agent.revision, connection=conn)
+            if agent.status == "published"
+            else agent
+        )
+        version = manager.store.publish(
+            agent.agent_id,
             binding.tenant_id,
-            binding.business_entry,
-            binding.app_id,
-            binding.agent_name,
-            "unchanged",
-            agent.published_version,
-            agent_id=agent.agent_id,
+            draft.revision,
+            snapshot,
+            published_by="node-sop-publisher",
+            connection=conn,
         )
-    snapshot = {
-        **previous,
-        "kind": "node-sop",
-        "node_manifest": text,
-        "app_id": binding.app_id,
-        "workspace_id": workspace_id,
-    }
-    if compiled_spec_dict is not None:
-        snapshot["agent_spec"] = compiled_spec_dict
-    # 既有 AgentConfig 继续服务其他入口；节点 SOP 与统一 AgentSpec 独立保存在同一不可变版本中。
-    config_from_snapshot(snapshot)
-    draft = (
-        manager.fork_draft(admin, agent.agent_id, expected_revision=agent.revision)
-        if agent.status == "published"
-        else agent
-    )
-    version = manager.store.publish(
-        agent.agent_id, binding.tenant_id, draft.revision, snapshot, published_by="node-sop-publisher"
-    )
     return SyncOutcome(
         binding.tenant_id,
         binding.business_entry,

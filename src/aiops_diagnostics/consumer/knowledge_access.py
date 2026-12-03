@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import re
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from aiops_diagnostics.common.private_files import ensure_private_directory, protect_private_file
@@ -38,8 +38,8 @@ class KnowledgeGrants:
         with gateway_db.connection(self.path, write=write) as connection:
             yield connection
 
-    def granted(self, tenant_id: str, environment: str) -> set[str]:
-        with self._connection() as db:
+    def granted(self, tenant_id: str, environment: str, *, connection=None) -> set[str]:
+        with nullcontext(connection) if connection is not None else self._connection() as db:
             rows = db.execute(
                 "SELECT knowledge_base_id FROM consumer_knowledge_grants "
                 "WHERE tenant_id=? AND environment=? AND revoked_at IS NULL",
@@ -65,6 +65,7 @@ class KnowledgeGrants:
         granted_by: str,
         *,
         backfill: bool = False,
+        connection=None,
     ) -> None:
         conflict = (
             "DO NOTHING"
@@ -74,7 +75,7 @@ class KnowledgeGrants:
                 "granted_at=MAX(excluded.granted_at,consumer_knowledge_grants.granted_at+0.000001)"
             )
         )
-        with self._connection(write=True) as db:
+        with nullcontext(connection) if connection is not None else self._connection(write=True) as db:
             db.execute(
                 "INSERT INTO consumer_knowledge_grants"
                 "(tenant_id,environment,knowledge_base_id,granted_by,granted_at)"

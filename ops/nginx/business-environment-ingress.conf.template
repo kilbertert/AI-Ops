@@ -23,6 +23,9 @@ server {
     # 错误日志可能带请求头，私有接入配置由服务账号管理。
     client_max_body_size 1m;
     location / { return 404; }
+    # 业务环境来源凭据不是原生回合身份，不能借通用代理访问试点。
+    location = /v1/internal/native-turns { return 404; }
+    location ^~ /v1/internal/native-turns/ { return 404; }
     location /v1/ {
         if ($aiops_environment = "") { return 403; }
         proxy_pass $aiops_environment_upstream;

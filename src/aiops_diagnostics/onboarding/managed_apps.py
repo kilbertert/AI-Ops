@@ -1034,7 +1034,9 @@ class SelfService:
                     expected_remote = "dify" if row["entry"] == "consumer" else "node"
                     if version is None or engine != expected_remote:
                         raise SetupConflict("INVALID_ROUTE_ENGINE")
-                return remote_app_management.remote_change_version(self, caller, row, revision, version)
+                return remote_app_management.remote_change_version(
+                    self, caller, row, revision, version, engine=engine
+                )
             current = self.route_for(row["tenant_id"], row["entry"])
             if not current or current.app_id != app_id or current.revision != revision:
                 raise SetupConflict("SETUP_ROUTE_CHANGED")
