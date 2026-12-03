@@ -47,3 +47,7 @@ Gateway在一次性数据根真启动，Dify桥及页面驱动真实HTTP；远�
 4. 生产只读保存原草稿/正式图/路由，确认仅修复已识别的grant损坏；使用正常Dify保存，
    再开面板确认不被改回空值。点击受管发布，核HTTP成功、版本递增及应用/租户/库一致。
 清理：保留用户原业务配置与旧版本回退点，关闭本次临时进程/隧道，不整库恢复。
+
+## PUB-VER：恢复版本保留已迁移引擎
+
+在临时数据根运行 `uv run pytest tests/execution/test_scoped_agent_runner.py -k 'management_version_http or operator_version_selection'`。分别用已登录的客服和管家管理会话选择双格式版本、撤回并恢复同一版，检查请求结果、实际路由及版本。未指定引擎时保留 native；明确选择兼容旧引擎时按选择执行。仅含旧格式的版本仍能恢复。普通重发不能撤销撤回；临时根由测试清理。
