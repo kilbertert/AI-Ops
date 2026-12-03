@@ -1,16 +1,23 @@
 """P3应用包与安装器的只读成员校验；不执行归档代码、不证明Git合并来源。"""
 
+import ast
 import hashlib
+import io
 import json
 import re
 import tarfile
 import threading
+import zipfile
+import zlib
 from collections import OrderedDict
-from pathlib import PurePosixPath
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 64
 _MANIFEST_CACHE: OrderedDict[tuple[str, str], dict] = OrderedDict()
+_OPERATOR_PROTOCOL_CACHE: OrderedDict[tuple[str, str], dict] = OrderedDict()
 _INSTALLER_CACHE: OrderedDict[str, str] = OrderedDict()
 
 
@@ -99,7 +106,8 @@ def _manifest_from_verified_stream(stream, digest, python_minor):
         return dict(body)
 
 
-def manifest(archive, digest, python_minor):
+@contextmanager
+def _verified_application(archive, digest, python_minor):
     regular(archive)
     if archive.stat().st_size > 512 * 1024 * 1024:
         raise ValueError("archive too large")
@@ -112,7 +120,88 @@ def manifest(archive, digest, python_minor):
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise ValueError("archive digest mismatch")
+        yield stream
+
+
+def manifest(archive, digest, python_minor):
+    with _verified_application(archive, digest, python_minor) as stream:
         return _manifest_from_verified_stream(stream, digest, python_minor)
+
+
+def local_operator_protocol() -> dict[str, Any]:
+    from aiops_diagnostics.operator import operator_agent, operator_tools
+
+    return {
+        "schema": operator_agent.SCHEMA,
+        "history_policy": operator_agent.HISTORY_POLICY,
+        "instructions": operator_agent.INSTRUCTIONS,
+        "sop": operator_agent.sop(),
+        "tools": operator_tools.tools(),
+    }
+
+
+def operator_protocol_from_archive(archive: Path, digest: str, python_minor: str) -> dict[str, Any]:
+    from aiops_diagnostics.operator import operator_tools
+
+    key = (digest, python_minor)
+    with _verified_application(archive, digest, python_minor) as stream:
+        cached = _cache_get(_OPERATOR_PROTOCOL_CACHE, key)
+        if cached is not None:
+            return dict(cached)
+        _manifest_from_verified_stream(stream, digest, python_minor)
+        stream.seek(0)
+        with tarfile.open(fileobj=stream) as bundle:
+            member = next(
+                m for m in bundle if m.isfile() and m.name.startswith("wheelhouse/aiops_diagnostics-")
+            )
+            wheel_bytes = bundle.extractfile(member).read()
+    error = "incompatible operator protocol in artifact"
+    try:
+        with zipfile.ZipFile(io.BytesIO(wheel_bytes)) as wheel:
+            if any(member.file_size > 4 * 1024**2 for member in wheel.infolist()):
+                raise ValueError(error)
+
+            def read(name):
+                path = "aiops_diagnostics/operator/" + name
+                members = [m for m in wheel.infolist() if m.filename == path]
+                if len(members) != 1:
+                    raise ValueError(error)
+                return wheel.read(members[0]).decode("utf-8")
+
+            proto = {
+                "sop": read("operator_sop.md"),
+                "tools": operator_tools._parse(read("operator_tools.json")),
+            }
+            constants = {"SCHEMA", "HISTORY_POLICY", "INSTRUCTIONS"}
+            for node in ast.parse(read("operator_agent.py")).body:
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        if isinstance(target, ast.Name) and target.id in constants:
+                            value = node.value
+                            if (
+                                target.id.lower() in proto
+                                or not isinstance(value, ast.Constant)
+                                or not isinstance(value.value, str)
+                                or not value.value.strip()
+                            ):
+                                raise ValueError(error)
+                            proto[target.id.lower()] = value.value
+            if not all(k.lower() in proto for k in constants) or not proto["sop"].strip():
+                raise ValueError(error)
+    except (
+        zipfile.BadZipFile,
+        TypeError,
+        KeyError,
+        SyntaxError,
+        ValueError,
+        RuntimeError,
+        zlib.error,
+        EOFError,
+        RecursionError,
+    ) as exc:
+        raise ValueError(error) from exc
+    _cache_put(_OPERATOR_PROTOCOL_CACHE, key, proto)
+    return dict(proto)
 
 
 def _installer_manifest_from_verified_stream(stream, digest):
@@ -182,8 +271,6 @@ def installer_manifest(archive, digest):
 
 def candidate_files(archive, digest, environment):
     """读取三文件停用候选包；外层摘要由受管调用者明确提供。"""
-    import io
-    import zlib
     from zoneinfo import ZoneInfo
 
     regular(archive)
@@ -344,8 +431,6 @@ def compose_runtime(
     共享成员只保护在用租户：调用方以目录证明环境与全部既有租户停用时
     （shared_update），本次安装即配置维护窗口，共享字节允许随候选更新。
     """
-    import io
-
     before, previous_manifest = runtime_files(previous, previous_sha, environment)
     after, manifest = runtime_files(incoming, incoming_sha, environment)
     if manifest["schema"] != "aiops-environment-runtime/1":
@@ -401,3 +486,88 @@ def compose_runtime(
             bundle.addfile(member, io.BytesIO(raw))
     raw = output.getvalue()
     return raw, hashlib.sha256(raw).hexdigest()
+
+
+INSTALLATION_ERRORS = {
+    "runtime operator protocol mismatch": "ENVIRONMENT_INSTALLATION_PROTOCOL_MISMATCH",
+    "candidate installation cannot replace an active tenant": (
+        "ENVIRONMENT_INSTALLATION_ACTIVE_TENANT_PROTECTED"
+    ),
+    "candidate cannot replace active tenant": "ENVIRONMENT_INSTALLATION_ACTIVE_TENANT_PROTECTED",
+    "baseline changed": "ENVIRONMENT_INSTALLATION_BASELINE_CHANGED",
+    **{
+        word: "ENVIRONMENT_INSTALLATION_HEALTH_FAILED"
+        for word in (
+            "service stop unconfirmed",
+            "candidate health refused",
+            "health identity not confirmed",
+            "candidate network isolation missing",
+            "health check",
+            "readiness",
+        )
+    },
+}
+
+
+def _decode_diagnostic(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value if isinstance(value, str) else ""
+
+
+def _diagnostic_texts(detail):
+    """提取异常链与嵌套子进程输出中的诊断文本（优先子进程输出，再看异常消息）。"""
+    if not isinstance(detail, BaseException):
+        text = _decode_diagnostic(detail) if isinstance(detail, (str, bytes)) else str(detail or "")
+        return [text] if text else []
+    seen = set()
+    stack = [detail]
+    nested_outputs = []
+    messages = []
+    cmd_fallbacks = []
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        has_subproc_payload = False
+        for attr in ("stderr", "output", "stdout"):
+            text = _decode_diagnostic(getattr(current, attr, None))
+            if text:
+                nested_outputs.append(text)
+                has_subproc_payload = True
+        message = str(current)
+        if message:
+            if has_subproc_payload or hasattr(current, "cmd"):
+                cmd_fallbacks.append(message)
+            else:
+                messages.append(message)
+        context = getattr(current, "__context__", None)
+        cause = getattr(current, "__cause__", None)
+        if context is not None:
+            stack.append(context)
+        if cause is not None:
+            stack.append(cause)
+        nested = getattr(current, "exceptions", None)
+        if nested:
+            stack.extend(reversed(nested))
+    return nested_outputs + messages + cmd_fallbacks
+
+
+def _match_installation_error(text):
+    lower = text.lower()
+    for code in dict.fromkeys(INSTALLATION_ERRORS.values()):
+        if code.lower() in lower:
+            return code
+    for phrase, code in INSTALLATION_ERRORS.items():
+        if phrase in lower:
+            return code
+    return None
+
+
+def installation_error_code(detail):
+    for text in _diagnostic_texts(detail):
+        code = _match_installation_error(text)
+        if code is not None:
+            return code
+    return "ENVIRONMENT_INSTALLATION_OBSERVATION_REQUIRED"

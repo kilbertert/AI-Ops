@@ -403,6 +403,10 @@ def task(context, session, payload):
         if set(payload) == {"connection_task", "tenant_id"}:
             if not getattr(context.settings, "operator_profiles_file", ""):
                 raise auth.SetupRefused("SETUP_MODEL_CONFLICT")
+            with gateway_db.connection(environment_drafts._database(path), readonly=True) as conn:
+                row = environment_tasks._row(conn, payload["connection_task"])
+                environment_tasks._authorize(path, identity, row["environment"])
+                target_id = json.loads(row["request"]).get("target", {}).get("id")
             return environment_tasks.submit_workspace(
                 path,
                 identity,
@@ -410,7 +414,7 @@ def task(context, session, payload):
                 payload["tenant_id"],
                 reference,
                 application=True,
-                binding=operator_prep.binding(context.settings),
+                binding=operator_prep.binding(context.settings, reference=reference, target_id=target_id),
             )
         if set(payload) in ({"id"}, {"id", "cancel"}) and payload.get("cancel", True) is True:
             return environment_tasks.inspect(
@@ -504,7 +508,9 @@ def prepare_workspace(context, payload):
             parent = json.loads(environment_tasks._row(conn, request["candidate_parent"])["request"])
         if (
             parent["bindings"]["workspace"]
-            != environment_candidate_preparation._bindings(settings, parent["consumer_source"])["workspace"]
+            != environment_candidate_preparation._bindings(
+                settings, parent["consumer_source"], reference=reference, target_id=parent["target"]["id"]
+            )["workspace"]
         ):
             raise environment_tasks.TaskRefused("ENVIRONMENT_TASK_PLAN_EXPIRED")
     workspaces = DifyWorkspaces(settings.database_file)

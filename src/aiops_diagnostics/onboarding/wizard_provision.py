@@ -28,7 +28,11 @@ from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
-from aiops_diagnostics.common.private_files import ensure_private_directory, write_private_text
+from aiops_diagnostics.common.private_files import (
+    ensure_private_directory,
+    validate_private_file,
+    write_private_text,
+)
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 from aiops_diagnostics.dify import (
     KNOWLEDGE_CONNECTION_PATH,
@@ -67,6 +71,7 @@ from aiops_diagnostics.onboarding.wizard_target_seed import (
     WizardProvisionError,
     _build_environment_registry_doc,
     _ensure_workspace_record,
+    _environment_tenants,
     _select_consumer_source,
     _upsert_control_registry,
     _wizard_dir,
@@ -217,6 +222,56 @@ def prepare_native_operator_defaults(
         actor=actor,
         workspace_id=workspace_id,
     )
+
+
+def _wizard_app_name(store, apps, env, tenant_id, entry):
+    name = f"aiops-{entry}-{env}"
+    owners = {row["app_id"]: row["tenant_id"] for row in store.apps(entry) if row["environment"] == env}
+    base_ids = {a["id"] for a in apps if a.get("name") == name}
+    if (not base_ids and any(owner != tenant_id for owner in owners.values())) or any(
+        owners.get(app_id, tenant_id) != tenant_id for app_id in base_ids
+    ):
+        return f"{name}-{tenant_id}"
+    return name
+
+
+def _merge_runtime_doc(wdir, name, doc, field, keep):
+    directory = ensure_private_directory(wdir / "runtime")
+    path = directory / name
+    archive = wdir / "runtime-bundle.tar"
+    previous = None
+    if path.exists() or path.is_symlink():
+        validate_private_file(path)
+        previous = json.loads(path.read_text())
+    elif archive.exists():
+        # 旧向导只留下 tar，没有独立的 runtime JSON。
+        validate_private_file(archive)
+        with tarfile.open(archive) as bundle:
+            member = bundle.getmember("runtime/" + name)
+            if not member.isfile() or member.size > 1048576:
+                raise WizardProvisionError("ENVIRONMENT_WIZARD_RUNTIME_INVALID")
+            previous = json.load(bundle.extractfile(member))
+    if previous is not None:
+        if previous["schema"] != doc["schema"] or previous.get("base_url") != doc.get("base_url"):
+            raise WizardProvisionError("ENVIRONMENT_WIZARD_RUNTIME_INVALID")
+        doc[field] = [item for item in previous[field] if keep(item)] + doc[field]
+    write_private_text(path, json.dumps(doc, sort_keys=True) + "\n")
+
+
+def _merge_tenant_runtime(wdir, env, tenant_id, con_app_id, consumer_targets_doc, delegation_doc):
+    _merge_runtime_doc(
+        wdir,
+        "consumer-targets.json",
+        consumer_targets_doc,
+        "targets",
+        lambda row: row["environment"] == env and row["tenant_id"] != tenant_id,
+    )
+
+    def sibling_capability(row):
+        scope = knowledge_delegation.parse_id(row["knowledge_id"])
+        return scope[0] == env and scope[1] != tenant_id and scope[3] != con_app_id
+
+    _merge_runtime_doc(wdir, "knowledge-delegation.json", delegation_doc, "capabilities", sibling_capability)
 
 
 def prepare_control_plane_bundle(
@@ -406,6 +461,7 @@ def prepare_control_plane_bundle(
     apps_resp = console._call(workspace_id, "/console/api/apps?page=1&limit=100")
     existing_apps = list(apps_resp.get("data") or []) if isinstance(apps_resp, dict) else []
 
+    store_ctrl = SelfServiceStore(dify_db_path)
     if use_native_operator:
         op_app_id = operator_prep.native_operator_app_id(env, tenant_id)
     else:
@@ -414,7 +470,7 @@ def prepare_control_plane_bundle(
         providers = console._call(workspace_id, "/console/api/workspaces/current/tool-providers?type=api")
         provider_id = next(p["id"] for p in providers if p.get("name") == "cpms-node")
 
-        op_app_name = f"aiops-operator-{env}"
+        op_app_name = _wizard_app_name(store_ctrl, existing_apps, env, tenant_id, "operator")
         op_app = next(
             (a for a in existing_apps if a.get("name") == op_app_name and a.get("mode") == "agent-chat"),
             None,
@@ -443,7 +499,7 @@ def prepare_control_plane_bundle(
     con_doc = consumer_prep.document(consumer_source, consumer_kb_id)
     con_model = consumer_prep.profile(settings, consumer_source)["model"]
     con_flags = flags_of(consumer_source["workflow"])
-    con_app_name = f"aiops-consumer-{env}"
+    con_app_name = _wizard_app_name(store_ctrl, existing_apps, env, tenant_id, "consumer")
     con_app = next(
         (a for a in existing_apps if a.get("name") == con_app_name and a.get("mode") == "advanced-chat"),
         None,
@@ -463,7 +519,6 @@ def prepare_control_plane_bundle(
     }
     _ensure_workspace_record(dify_db_path, tenant_id, env, workspace_id, actor)
     KnowledgeGrants(dify_db_path).grant(tenant_id, env, consumer_kb_id, actor)
-    store_ctrl = SelfServiceStore(dify_db_path)
     store_ctrl.register(
         app_id=op_app_id,
         tenant_id=tenant_id,
@@ -621,6 +676,7 @@ def prepare_control_plane_bundle(
         ],
     }
     consumer_targets_doc = {"schema": "aiops-consumer-targets/1", "targets": [consumer_target_entry]}
+    _merge_tenant_runtime(wdir, env, tenant_id, con_app_id, consumer_targets_doc, delegation_doc)
     registrations_doc = {
         "environment": env,
         "gateway_url": f"https://{api_domain}",
@@ -637,6 +693,8 @@ def prepare_control_plane_bundle(
         api_domain=api_domain,
         tenant_id=tenant_id,
         enabled=True,
+        tenants=[t for t in _environment_tenants(registry_path, env) if t["id"] != tenant_id]
+        + [{"id": tenant_id, "enabled": True}],
     )
     seed_doc = {
         "environment": env,

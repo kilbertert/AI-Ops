@@ -118,12 +118,20 @@ def _select_consumer_source(settings: Any, context: Any) -> dict[str, Any]:
     raise WizardProvisionError("ENVIRONMENT_CONSUMER_SOURCE_UNAVAILABLE")
 
 
+def _environment_tenants(registry_path, environment):
+    return next(
+        (row["tenants"] for row in registry.load(registry_path)["environments"] if row["id"] == environment),
+        [],
+    )
+
+
 def _build_environment_registry_doc(
     *,
     environment: str,
     api_domain: str,
     tenant_id: str,
     enabled: bool,
+    tenants: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """生成符合 `EnvironmentRegistry` 非托管（`aiops-environment-registry/1`）契约的环境清单。"""
     gw = f"https://{api_domain}"
@@ -137,7 +145,9 @@ def _build_environment_registry_doc(
                 "gateway_url": gw,
                 "cpms_base_url": f"{gw}/charging-pile",
                 "config_ref": f"/etc/aiops-access-{environment}/production.env",
-                "tenants": [{"id": tenant_id, "enabled": enabled}],
+                "tenants": [{"id": str(t["id"]), "enabled": bool(t.get("enabled"))} for t in tenants]
+                if tenants
+                else [{"id": tenant_id, "enabled": enabled}],
             }
         ],
         "audit": [{"revision": 1, "actor": "wizard-worker", "at": format_stored_time(now_utc())}],
@@ -166,7 +176,9 @@ def _upsert_control_registry(
     for row in envs:
         if row.get("id") == environment:
             row["name"] = customer_name or row.get("name") or environment
-            row["enabled"] = enabled
+            row["enabled"] = enabled or (
+                row["enabled"] and any(t["enabled"] for t in row["tenants"] if t["id"] != tenant_id)
+            )
             row["gateway_url"] = gw
             row["cpms_base_url"] = f"{gw}/charging-pile"
             row["company_gateway_url"] = gw
@@ -447,6 +459,7 @@ def activate_environment_registry(
         api_domain=api_domain,
         tenant_id=tenant_id,
         enabled=True,
+        tenants=_environment_tenants(registry_path, env),
     )
     active_env_file = wdir / "active-environment.json"
     write_private_text(active_env_file, json.dumps(active_env_doc, ensure_ascii=False, sort_keys=True) + "\n")

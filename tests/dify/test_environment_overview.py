@@ -986,3 +986,161 @@ def test_console_bridge_forwards_environment_overview_and_rejects_extra_fields(
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_overview_resolves_v21_managed_apps_without_publish_tasks(tmp_path: Path) -> None:
+    """V2.1 非控制环境无 environment-publish 行时，总览从 operator_apps 与 grants 解析运行态。"""
+    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.onboarding import overview
+
+    reg_dir = tmp_path / "registry"
+    reg_dir.mkdir(mode=0o700)
+    reg_path = reg_dir / "directory.json"
+    cfg_site = tmp_path / "env-site.env"
+    cfg_site.write_text("SECRET=1\n", encoding="utf-8")
+    cfg_site.chmod(0o600)
+
+    registry.apply(
+        reg_path,
+        [
+            {
+                "id": "site",
+                "name": "示例客户环境",
+                "enabled": True,
+                "gateway_url": "https://localhost:9601",
+                "cpms_base_url": "https://localhost:9602",
+                "company_gateway_url": "https://localhost:9603",
+                "config_ref": str(cfg_site),
+                "tenants": [
+                    {"id": "2001", "name": "租户甲", "enabled": True},
+                    {"id": "2002", "name": "租户乙", "enabled": False},
+                ],
+            }
+        ],
+        expected_revision=0,
+        actor="seed",
+        managers=[{"environment": "41", "tenant_id": "1", "user_id": "root-admin", "environments": ["*"]}],
+    )
+
+    gw_db = tmp_path / "gateway.db"
+    gateway_schema.ensure(gw_db)
+    store = SelfServiceStore(gw_db)
+    store.register(
+        app_id="op-site-2001",
+        tenant_id="2001",
+        workspace_id="ws-2001",
+        agent_name="aiops-operator-site",
+        profile_id="operator-site",
+        actor="wizard",
+        entry="operator",
+        environment="site",
+    )
+    store.register(
+        app_id="con-site-2001",
+        tenant_id="2001",
+        workspace_id="ws-2001",
+        agent_name="aiops-consumer-site",
+        profile_id="",
+        actor="wizard",
+        entry="consumer",
+        environment="site",
+        targets={"knowledge_base_ids": ["kb-2001"]},
+    )
+    store.register(
+        app_id="op-site-2002",
+        tenant_id="2002",
+        workspace_id="ws-2002",
+        agent_name="aiops-operator-site-2002",
+        profile_id="operator-site",
+        actor="wizard",
+        entry="operator",
+        environment="site",
+    )
+    now = time.time()
+    with gateway_db.connection(gw_db, write=True) as conn:
+        conn.execute(
+            "INSERT INTO agents(agent_id,tenant_id,name,description,status,revision,config_json,"
+            "published_version,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "agt-op-2001",
+                "2001",
+                "aiops-operator-site",
+                "",
+                "published",
+                2,
+                "{}",
+                2,
+                "wizard",
+                "2026-12-03T00:00:00Z",
+                "2026-12-03T00:00:00Z",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO consumer_knowledge_grants("
+            "tenant_id,environment,knowledge_base_id,granted_by,granted_at,revoked_at"
+            ") VALUES(?,?,?,?,?,?)",
+            ("2001", "site", "kb-2001", "wizard", now, None),
+        )
+
+    ctx = SimpleNamespace(
+        settings=SimpleNamespace(
+            environment="41",
+            execution_environment="41",
+            database_file=str(gw_db),
+            chat_route_bindings_file=str(gw_db),
+            environment_onboarding_file="",
+        )
+    )
+    result = overview.build_overview_locked(ctx, str(reg_path), ("41", "1", "root-admin"))
+    env_site = result["environments"][0]
+    t2001 = next(t for t in env_site["tenants"] if t["id"] == "2001")
+    t2002 = next(t for t in env_site["tenants"] if t["id"] == "2002")
+
+    assert t2001["apps"]["operator"] == {
+        "app_id": "op-site-2001",
+        "version_no": 2,
+        "state": "active",
+        "source": "runtime",
+    }
+    assert t2001["apps"]["consumer"]["app_id"] == "con-site-2001"
+    assert t2001["apps"]["consumer"]["state"] == "active"
+    assert t2001["apps"]["consumer"]["source"] == "runtime"
+    assert t2001["knowledge"]["knowledge_base_id"] == "kb-2001"
+    assert t2001["knowledge"]["active_grants"] == 1
+    assert t2001["knowledge"]["state"] == "ready"
+
+    # 停用租户绝不能报 active
+    assert t2002["apps"]["operator"]["app_id"] == "op-site-2002"
+    assert t2002["apps"]["operator"]["state"] == "disabled"
+    assert t2002["apps"]["operator"]["source"] == "runtime"
+
+    # 同环境兄弟租户的 V1 恢复记录不能遮住该租户的 V2.1 运行登记。
+    db = drafts._database(reg_path)
+    db.touch(mode=0o600)
+    with gateway_db.initialize(db) as conn:
+        drafts.initialize_tasks(conn)
+        conn.execute(
+            "INSERT INTO environment_tasks(id,environment,request,state,result,error,updated_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                "task_" + "f" * 32,
+                "site",
+                json.dumps(
+                    {
+                        "action": "environment-publish",
+                        "tenant_id": "2002",
+                        "plan": {"id": "plan_" + "a" * 32, "environment": "site", "expires_at": now + 600},
+                    }
+                ),
+                "observed",
+                json.dumps({"phase": "restored", "expires_at": now + 600}),
+                "",
+                now,
+            ),
+        )
+    tenants = overview.build_overview_locked(ctx, str(reg_path), ("41", "1", "root-admin"))["environments"][
+        0
+    ]["tenants"]
+    by_id = {tenant["id"]: tenant for tenant in tenants}
+    assert by_id["2001"]["apps"] == t2001["apps"]
+    assert by_id["2002"]["apps"]["operator"]["state"] == "unprepared"

@@ -184,7 +184,7 @@ def test_stale_inherited_candidate_is_reminted_under_current_binding(application
     job_a = submit(application)
     assert execute(application, job_a)["state"] == "observed"
     assert len(apps) == 1
-    monkeypatch.setattr(operator, "binding", lambda _: "next-binding")
+    monkeypatch.setattr(operator, "_binding", lambda *args, **kwargs: "next-binding")
     job_b = submit(application)
     assert job_b["id"] != job_a["id"]
     result = execute(application, job_b)

@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import tarfile
 import threading
 import time
+import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID, uuid5
 
 import httpx
 import pytest
+import yaml
 from dify.test_dify_ensure_workspace import upstream as workspace_upstream  # noqa: F401
 from dify_console_bridge import bridge
 
@@ -26,6 +33,7 @@ from gateway.test_environment_candidate_preparation import (
 )
 from gateway.test_environment_consumer import consumer_app  # noqa: F401
 from gateway.test_environment_knowledge import knowledge  # noqa: F401
+from gateway.test_environment_runtime import wiring  # noqa: F401
 from gateway.test_environment_tasks import ADMIN, create, prepared, receipt  # noqa: F401
 
 
@@ -883,3 +891,176 @@ def test_console_bridge_validates_onboard_plan_payload(monkeypatch: pytest.Monke
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_blocked_onboarding_retries_immediately_with_new_plan(consumer_app, tmp_path, monkeypatch):  # noqa: F811
+    fixture = consumer_app[0][0]
+    fixture[3].operator_profiles_file = "fixture"
+    monkeypatch.setattr(runtime.environment_operator, "model", lambda _: consumer_app[7])
+    state = (fixture,)
+    _wire_installation_config(state, tmp_path)
+    payload = {
+        "onboard_plan": create(fixture)[1]["id"],
+        "tenant_id": "same",
+        "source_app_id": "source-app",
+        "source_version": 7,
+    }
+    url = "/v1/dify/management/environment-tasks"
+    first = state[0][2].post(url, json=payload).json()
+    prep_id = request_of(state, first["id"])["children"]["candidate-prepare"]
+    with gateway_db.connection(drafts._database(state[0][0]), write=True) as conn:
+        conn.execute("UPDATE environment_tasks SET state='blocked' WHERE id=?", (prep_id,))
+    assert advance(state).status_code == 200
+    assert state[0][2].post(url, json={"id": first["id"]}).json()["state"] == "blocked"
+    retry = state[0][2].post(url, json=payload).json()
+    assert retry["state"] == "queued"
+    old = request_of(state, first["id"])["plan"]
+    new = request_of(state, retry["id"])["plan"]
+    assert new["id"] != old["id"] and new["digest"] == old["digest"]
+
+
+def _set_target_wheel(reference, wheel_bytes):
+    refs = json.loads(reference.read_text())
+    app_ref = refs["targets"][0]["application"]
+    archive = Path(app_ref["path"])
+    with tarfile.open(archive) as bundle:
+        content = {m.name: bundle.extractfile(m).read() for m in bundle if m.isfile()}
+    content[next(n for n in content if n.endswith(".whl"))] = wheel_bytes
+    content.pop("SHA256SUMS")
+    content["SHA256SUMS"] = "".join(
+        f"{hashlib.sha256(raw).hexdigest()}  {n}\n" for n, raw in content.items()
+    ).encode()
+    with tarfile.open(archive, "w:gz") as bundle:
+        for name, raw in content.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(raw)
+            bundle.addfile(member, io.BytesIO(raw))
+    app_ref["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    reference.write_text(json.dumps(refs))
+    return app_ref
+
+
+def test_target_wheel_drives_provider_app_and_runtime(prepared, request, monkeypatch):  # noqa: F811
+    from aiops_diagnostics.onboarding import operator_prep, projection
+    from aiops_diagnostics.operator import operator_agent, operator_tools
+    from aiops_diagnostics.operator.ops_provider import PROVIDER_PATH, ensure_node_provider
+
+    path, reference, client, settings = prepared
+    declarations = json.loads(Path(operator_tools.__file__).with_name("operator_tools.json").read_text())
+    control_count = len(declarations["tools"])
+    declarations["tools"] = declarations["tools"][:-2]
+    wheel = io.BytesIO()
+    historical_sop = "目标版本 SOP\n"
+    with zipfile.ZipFile(wheel, "w") as package:
+        base = "aiops_diagnostics/operator/"
+        package.writestr(base + "operator_tools.json", json.dumps(declarations))
+        package.writestr(base + "operator_sop.md", historical_sop)
+        package.writestr(
+            base + "operator_agent.py",
+            f"SCHEMA = {operator_agent.SCHEMA!r}\nHISTORY_POLICY = {operator_agent.HISTORY_POLICY!r}\n"
+            "INSTRUCTIONS = '历史指令'\nraise RuntimeError('must not execute')\n",
+        )
+    _set_target_wheel(reference, wheel.getvalue())
+    # 连接、应用准备和渲染共用修改后才冻结的计划。
+    _, payload, node, output, _, _, state = request.getfixturevalue("wiring")
+    provider = {}
+    apps = state[3]
+    workspace = state[1]["result"]["workspace_id"]
+    gateway = json.loads(
+        next(r for r in drafts._rows(drafts._database(path)) if r["environment"] == "a")["body"]
+    )["gateway_url"]
+
+    class Console(operator_prep.DifyConsoleAdmin):
+        def _call(self, ws, route, method="GET", body=None, **kwargs):
+            if route.endswith("tool-providers?type=api"):
+                return [{"id": "provider", "name": "cpms-node"}] if provider else []
+            if route.startswith(PROVIDER_PATH + "/get"):
+                return provider
+            if route.startswith((PROVIDER_PATH + "/add", PROVIDER_PATH + "/update")):
+                provider.update(body)
+                return {"result": "success"}
+            if route == "/console/api/apps/imports":
+                if method == "GET":
+                    return {"aiops_idempotent_import": 1, "aiops_candidate_import": 1}
+                app_id = str(
+                    uuid5(UUID("6e5a60f0-9495-4c43-a714-d954c2609aeb"), ws + ":" + body["request_id"])
+                )
+                apps[app_id] = dict(
+                    id=app_id,
+                    name=body["name"],
+                    enable_api=False,
+                    enable_site=False,
+                    mode="agent-chat",
+                    model_config=yaml.safe_load(body["yaml_content"])["model_config"],
+                )
+                return {"app_id": app_id, "status": "completed"}
+            return super()._call(ws, route, method=method, body=body, **kwargs)
+
+    ensure_node_provider(Console(None), workspace, gateway)
+    assert len(json.loads(provider["schema"])["paths"]) == control_count
+    monkeypatch.setattr(operator_prep, "DifyConsoleAdmin", Console)
+    monkeypatch.setattr(runtime, "DifyConsoleAdmin", Console)
+    monkeypatch.setattr(runtime, "ensure_node_provider", ensure_node_provider)
+    settings.operator_profiles_file = "fixture-profile"
+    response = client.post(
+        "/v1/dify/management/environment-tasks", json={"connection_task": state[1]["id"], "tenant_id": "same"}
+    )
+    assert response.status_code == 200, response.text
+    identifier, owner = response.json()["id"], "f" * 32
+    tasks.worker(path, reference, {"id": identifier, "owner": owner})
+    result = operator_prep.run(
+        SimpleNamespace(settings=settings),
+        path,
+        reference,
+        {"id": identifier, "owner": owner, "prepare": "operator"},
+    )
+    assert result["state"] == "observed", result
+    assert len(json.loads(provider["schema"])["paths"]) == control_count - 2
+    assert apps[result["result"]["app_id"]]["model_config"]["pre_prompt"] == historical_sop
+    runtime.export(settings, {**payload, "operator_task": identifier}, node, output)
+    with tarfile.open(output) as bundle:
+        for member in bundle:
+            file = output.parent / member.name
+            file.write_bytes(bundle.extractfile(member).read())
+            file.chmod(0o600)
+    manifest = json.loads((output.parent / "operator-manifest.json").read_text())
+    assert manifest["system_messages"] == [historical_sop + "\n历史指令"]
+    assert len(manifest["tools"]) == control_count - 2
+    row = {"id": "a", "gateway_url": gateway, "cpms_base_url": gateway + "/cpms", "tenants": [{"id": "same"}]}
+    with pytest.raises(ValueError, match="runtime operator protocol mismatch"):
+        projection.validate_runtime(output.parent, row)
+    monkeypatch.setattr(operator_agent, "sop", lambda: historical_sop)
+    monkeypatch.setattr(operator_agent, "INSTRUCTIONS", "历史指令")
+    monkeypatch.setattr(operator_tools, "tools", lambda: operator_tools._parse(json.dumps(declarations)))
+    projection.validate_runtime(output.parent, row)
+
+
+@pytest.mark.parametrize(
+    "kind", ["non-zip", "empty-zip", "broken-zip", "missing-sop", "oversized", "computed-constant"]
+)
+def test_invalid_zip_protocol_never_falls_back(prepared, kind):  # noqa: F811
+    from aiops_diagnostics.onboarding.artifacts import operator_protocol_from_archive
+    from aiops_diagnostics.operator import operator_tools
+
+    wheel = io.BytesIO()
+    base = "aiops_diagnostics/operator/"
+    with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        if kind != "missing-sop":
+            package.writestr(
+                base + "operator_sop.md", "x" * (4 * 1024**2 + 1) if kind == "oversized" else "sop"
+            )
+        schema = "str(1)" if kind == "computed-constant" else "'s'"
+        package.writestr(
+            base + "operator_agent.py", f"SCHEMA = {schema}\nHISTORY_POLICY = 'h'\nINSTRUCTIONS = 'i'"
+        )
+        package.write(
+            Path(operator_tools.__file__).with_name("operator_tools.json"), base + "operator_tools.json"
+        )
+    if kind == "empty-zip":
+        wheel = io.BytesIO()
+        with zipfile.ZipFile(wheel, "w"):
+            pass
+    content = {"non-zip": b"not a wheel", "broken-zip": b"PK\x03\x04bad"}.get(kind, wheel.getvalue())
+    app = _set_target_wheel(prepared[1], content)
+    with pytest.raises(ValueError, match="^incompatible operator protocol in artifact$"):
+        operator_protocol_from_archive(Path(app["path"]), app["sha256"], "3.12")

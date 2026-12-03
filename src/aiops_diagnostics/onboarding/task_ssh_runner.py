@@ -19,7 +19,11 @@ from pathlib import Path
 from aiops_diagnostics.common.bounded_http import RequestSpec, open_response
 from aiops_diagnostics.common.http_auth import build_internal_token_headers
 from aiops_diagnostics.onboarding import remote_scripts
-from aiops_diagnostics.onboarding.artifacts import installer_manifest
+from aiops_diagnostics.onboarding.artifacts import (
+    INSTALLATION_ERRORS,
+    installation_error_code,
+    installer_manifest,
+)
 from aiops_diagnostics.onboarding.drafts import REFERENCE_PATTERN
 from aiops_diagnostics.onboarding.tasks import validate_receipt, validate_verify
 
@@ -641,9 +645,27 @@ def installation_run(root, request, identifier, owner, *, registration=False, co
             if action_seconds <= 0:
                 raise subprocess.TimeoutExpired("installation action budget", 0)
             command[command.index("--timeout") + 1] = str(max(1, int(action_seconds)))
-            raw = subprocess.check_output(
-                command, cwd=root, input=script, text=True, timeout=action_seconds + 5
-            )
+            try:
+                raw = subprocess.check_output(
+                    command,
+                    cwd=root,
+                    input=script,
+                    text=True,
+                    stderr=subprocess.PIPE,
+                    timeout=action_seconds + 5,
+                )
+            except subprocess.CalledProcessError as exc:
+                if not registration:
+                    lines = (exc.stderr or "").splitlines()
+                    result["error_code"] = next(
+                        (
+                            code
+                            for code in INSTALLATION_ERRORS.values()
+                            if remote_scripts.INSTALLER_ERROR_PREFIX + code in lines
+                        ),
+                        installation_error_code(exc.stderr),
+                    )
+                raise
             if len(raw) > 65536:
                 raise ValueError("installation response too large")
             result = json.loads(raw)

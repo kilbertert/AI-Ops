@@ -7,12 +7,20 @@ import math
 import os
 import re
 import socket
+import subprocess
 import tempfile
 import time
 from pathlib import Path
 
 import install
 import probe
+
+try:
+    from artifact_checks import installation_error_code
+except ModuleNotFoundError as exc:
+    if exc.name != "artifact_checks":
+        raise
+    from aiops_diagnostics.onboarding.artifacts import installation_error_code
 
 
 def observe(inst, spec, record):
@@ -32,12 +40,18 @@ def observe(inst, spec, record):
         return result
     if (inst.root / "pending.json").exists():
         return {**result, "state": "reconcile", "error_code": "ENVIRONMENT_INSTALLATION_RECOVERY_REQUIRED"}
-    _, current, _ = inst.site_observation()
     installed = inst.read_record("installed.json")
-    if any(c["state"] == "blocked" for c in current["checks"]):
-        return result
     desired = record.get("desired", {})
     if not desired or any(installed.get(k) != v for k, v in desired.items()):
+        if record.get("outcome") == "rolled_back":
+            return {
+                **result,
+                "installation": "rolled_back",
+                "error_code": record.get("error_code") or result["error_code"],
+            }
+        return result
+    _, current, _ = inst.site_observation()
+    if any(c["state"] == "blocked" for c in current["checks"]):
         return result
     composed = {}
     if installed["runtime_sha256"] != spec["archives"]["runtime"]["sha256"]:
@@ -57,7 +71,9 @@ def observe(inst, spec, record):
     return {
         **result,
         "state": "observed",
-        "installation": record.get("outcome", "installed"),
+        "installation": "unchanged"
+        if record.get("outcome") == "rolled_back"
+        else record.get("outcome", "installed"),
         "error_code": "",
         "version": installed["version"],
         "source_revision": installed["revision"],
@@ -165,9 +181,18 @@ def execute(inst, spec, *, observe_only=False):
                 runtime_sha,
                 spec["expected"]["runtime_sha256"],
             )
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            if (inst.root / "pending.json").exists():
+                raise
+            # 提交后丢回执并非回滚；保留原意图，交给下一次只读观察。
+            installed = inst.read_record("installed.json")
+            if all(installed.get(k) == v for k, v in desired.items()):
+                raise
+            record.update(outcome="rolled_back", error_code=installation_error_code(exc))
+        else:
+            record["outcome"] = outcome["result"]
         finally:
             os.umask(previous_umask)
-        record["outcome"] = outcome["result"]
         install.write(file, json.dumps(record))
     return observe(inst, spec, record)
 

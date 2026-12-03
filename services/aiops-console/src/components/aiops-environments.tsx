@@ -27,6 +27,7 @@ import {
   type TaskFilter,
   type WorkspaceTab,
   badgeToneStyles,
+  confirmAction,
   empty,
   envTone,
   environmentStatusLabels,
@@ -76,6 +77,7 @@ export default function EnvironmentManagement({
   const [showWizard, setShowWizard] = useState(false)
   const [envQuery, setEnvQuery] = useState('')
   const [workspaceBusyKey, setWorkspaceBusyKey] = useState('')
+  const [onboardLaunchingTenant, setOnboardLaunchingTenant] = useState('')
 
   const openTenantWorkspace = async (workspaceId: string, knowledge = false) => {
     if (!workspaceId) return
@@ -128,6 +130,7 @@ export default function EnvironmentManagement({
     setExpandedTenants({})
     setLastSubmittedTaskId('')
     setExpiredPlanIds([])
+    setOnboardLaunchingTenant('')
     taskViewRef.current += 1
     setTaskGeneration((v) => v + 1)
     setSelected(id)
@@ -307,9 +310,10 @@ export default function EnvironmentManagement({
       if (view !== taskViewRef.current) return
       if ('tasks' in result) setTasks(result.tasks)
       else if ('sources' in result) {
-        setConsumerSources(result.sources)
+        const list = Array.isArray(result.sources) ? (result.sources as ConsumerSource[]) : []
+        setConsumerSources(list)
         setConsumerSource((current) =>
-          result.sources.some((s: { app_id: string }) => s.app_id === current) ? current : '',
+          current || list[0]?.app_id || '',
         )
       } else {
         setLastSubmittedTaskId(result.id)
@@ -349,6 +353,74 @@ export default function EnvironmentManagement({
   useEffect(() => {
     if (selected && !isScopedReadonly) void siteTasks({ environment: selected })
   }, [selected, taskGeneration, isScopedReadonly])
+
+  async function oneClickOnboardTenant(tenantId: string) {
+    if (!data || !saved || dirty || saved.registry_changed || onboardCaseInvalid || onboardLaunchingTenant) {
+      return
+    }
+    const label = tenantNameOf(tenantId) || tenantId
+    const confirmMsg = onboardInitial
+      ? `确定为「${label}」执行一键开通（含首次空白服务器初始化）？系统将自动完成智能体、知识库与服务配置，不会自动对外开启正式流量。`
+      : `确定为「${label}」执行一键开通？系统将自动完成智能体、知识库与环境配置下发，不会自动对外开启正式流量。`
+    if (!confirmAction(confirmMsg)) return
+
+    setOnboardLaunchingTenant(tenantId)
+    setError('')
+    setTaskError('')
+    const view = taskViewRef.current
+    try {
+      // 始终向服务端按当前草稿与目录修订核验/续签计划（服务端对未过期同摘要计划幂等复用，
+      // 避免客户端缓存超过 15 分钟或制品引用更新后触发死锁）。
+      const activePlan: Plan = await manage('environment-plan', {
+        environment: selected,
+        revision: saved.revision,
+        registry_revision: data.registry_revision,
+      })
+      if (view !== taskViewRef.current) return
+      setPlan(activePlan)
+      if (activePlan.state === 'expired') {
+        setExpiredPlanIds((prev) =>
+          prev.includes(activePlan.id) ? prev : [...prev, activePlan.id],
+        )
+        throw new Error('当前环境配置已变更，请刷新后重试一键开通')
+      }
+
+      const res = await manage('environment-task', { consumer_sources: true })
+      if (view !== taskViewRef.current) return
+      const sources: ConsumerSource[] = Array.isArray(res?.sources) ? res.sources : []
+      setConsumerSources(sources)
+      if (!sources.length) {
+        throw new Error('未找到可用的客服模板，请先发布一个客服应用版本')
+      }
+      const chosenSource = consumerSource ? sources.find((s) => s.app_id === consumerSource) : sources[0]
+      if (!chosenSource) {
+        throw new Error('原客服模板已不可用，本次未提交。请在「开通选项」确认新的客服模板。')
+      }
+      setConsumerSource(chosenSource.app_id)
+      const previousSource = consumerSources.find((s) => s.app_id === chosenSource.app_id)
+      if (previousSource && previousSource.version_no !== chosenSource.version_no &&
+          !confirmAction(`客服模板已从 v${previousSource.version_no} 更新到 v${chosenSource.version_no}，使用新版本继续开通？`)) return
+
+      const payload: Record<string, unknown> = {
+        onboard_plan: activePlan.id,
+        tenant_id: tenantId,
+        source_app_id: chosenSource.app_id,
+        source_version: chosenSource.version_no,
+      }
+      if (onboardInitial) payload.initial_installation = true
+      const trimmedCase = onboardCaseRef.trim()
+      if (trimmedCase) {
+        payload.case_ref = trimmedCase
+        payload.capabilities = ['consumer', 'order', 'offline']
+      }
+      await siteTasks(payload)
+    } catch (e) {
+      if (view !== taskViewRef.current) return
+      setTaskError(e instanceof Error ? e.message : '发起一键开通未完成，请稍后重试')
+    } finally {
+      if (view === taskViewRef.current) setOnboardLaunchingTenant('')
+    }
+  }
 
   const preparing = tasks.some(
     (item) =>
@@ -466,6 +538,38 @@ export default function EnvironmentManagement({
   const draftReady = Boolean(saved) && !dirty && !saved?.registry_changed
   const onboardCaseInvalid = Boolean(onboardCaseRef) && !/^[\w-]{1,64}$/.test(onboardCaseRef)
 
+  const hasDisabledTenant = Boolean(
+    draft && draft.tenants.some((tenant) => !enabledTenantIds.has(tenant.id)),
+  )
+
+  useEffect(() => {
+    if (
+      !selected ||
+      isScopedReadonly ||
+      !draftReady ||
+      !hasDisabledTenant ||
+      consumerSources.length > 0
+    ) {
+      return
+    }
+    let cancelled = false
+    void manage('environment-task', { consumer_sources: true })
+      .then((res) => {
+        if (cancelled || !res || !Array.isArray(res.sources)) return
+        const list = res.sources as ConsumerSource[]
+        setConsumerSources(list)
+        setConsumerSource((current) =>
+          current || list[0]?.app_id || '',
+        )
+      })
+      .catch(() => {
+        // 静默忽略后台模板预加载失败，点击「一键开通」时会显式重试并给出清晰提示。
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selected, isScopedReadonly, draftReady, hasDisabledTenant, consumerSources.length])
+
   const activeTasksCount = tasks.filter(isActionableTask).length
   const lifecycleTasksCount = tasks.filter((item) => isLifecycleTask(item)).length
   const singleTasksCount = tasks.length - lifecycleTasksCount
@@ -552,7 +656,7 @@ export default function EnvironmentManagement({
                   )}
                 </div>
                 <p className="mt-0.5 system-xs-regular text-text-tertiary">
-                  选择左侧业务环境，按引导完成配置预检、一键开通与版本演进管理
+                  管理客户业务环境与租户，支持一键开通智能体服务与版本升级
                 </p>
               </div>
             </div>
@@ -906,29 +1010,27 @@ export default function EnvironmentManagement({
                         <span className="inline-flex items-center gap-1.5 rounded-md bg-background-section-burn/80 px-2.5 py-1 system-xs-regular text-text-secondary">
                           <span
                             aria-hidden="true"
-                            className="i-ri-database-2-line size-3.5 text-text-tertiary"
+                            className="i-ri-team-line size-3.5 text-text-tertiary"
                           />
                           <span>
-                            当前生效目录：
-                            {live
-                              ? `R${data.registry_revision} · ${live.enabled ? '允许准入' : '已停用'} · ${live.tenants.length} 个租户`
-                              : '此环境尚未生效'}
+                            {selectedOverview
+                              ? `${selectedOverview.enabled_tenant_count} / ${selectedOverview.tenant_count} 个租户已启用`
+                              : live
+                                ? `${live.tenants.filter((t) => t.enabled).length} / ${live.tenants.length} 个租户已启用`
+                                : `${draft.tenants.length} 个租户待配置`}
                           </span>
                         </span>
-                        <span className="inline-flex items-center gap-1.5 rounded-md bg-background-section-burn/80 px-2.5 py-1 system-xs-regular text-text-secondary">
-                          <span
-                            aria-hidden="true"
-                            className="i-ri-file-copy-line size-3.5 text-text-tertiary"
-                          />
-                          <span>
-                            配置草稿：{saved ? `V${saved.revision}` : '未保存'} ·{' '}
-                            {plan && !dirty
-                              ? plan.state === 'expired'
-                                ? '计划已过期'
-                                : '已有预检计划'
-                              : '未预检'}
+                        {live && (
+                          <span className="inline-flex items-center gap-1.5 rounded-md bg-background-section-burn/80 px-2.5 py-1 system-xs-regular text-text-secondary">
+                            <span
+                              aria-hidden="true"
+                              className="i-ri-shield-check-line size-3.5 text-text-tertiary"
+                            />
+                            <span>
+                              {live.enabled ? '入口准入已开放' : '入口尚未对外开放'}
+                            </span>
                           </span>
-                        </span>
+                        )}
                       </div>
                     </div>
 
@@ -1136,8 +1238,11 @@ export default function EnvironmentManagement({
                   onboardCaseRef={onboardCaseRef}
                   onboardCaseInvalid={onboardCaseInvalid}
                   onboardInitial={onboardInitial}
+                  onboardLaunchingTenant={onboardLaunchingTenant}
                   expandedTenants={expandedTenants}
                   tenantNameOf={tenantNameOf}
+                  onOneClickOnboard={(tenantId) => void oneClickOnboardTenant(tenantId)}
+                  onOpenWizard={() => setShowWizard(true)}
                   onPreflight={(readback) => void preflight(readback)}
                   onGoToTab={setActiveTab}
                   onRefreshOverview={() => void refreshOverview()}
