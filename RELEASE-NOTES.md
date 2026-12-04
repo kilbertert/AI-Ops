@@ -15,6 +15,13 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.57.1] - 2026-12-04
+
+### Added
+- **周期可用报告支持按请求 `Timezone` 动态展示时区并建单锁定（ADR-0409，#1968）**：
+  - **兼容请求头与可选请求体**：`POST /v1/site-ops/availability-reports` 解析标准 IANA 请求头 `Timezone`（如 `Asia/Shanghai`、`Asia/Bangkok`、`Europe/Berlin`、`America/Sao_Paulo`、`UTC`），同时支持可选 JSON body 字段 `timezone`（`body.timezone` 优先于请求头）；请求头缺失、空白或非法时安全回退 `Asia/Shanghai` 不中断业务，显式传入非法 body 字段返回 `422 INVALID_REQUEST`；
+  - **计算/展示分离与全输出形态一致**：底层 Stage-1 SQL 取数与不可用枪秒核算继续严格使用 UTC；建单时将锁定展示时区写入报告载荷 `sections.overview.meta.timezone`（零数据库 DDL 迁移、零 Nginx 变更），统计周期、`summary_card`、Markdown 正文、未恢复故障/持续失联时间及 PDF/DOCX/XLSX 导出均按建单锁定时区渲染，历史旧报告自动兼容默认回退 `Asia/Shanghai`。
+
 ## [1.57.0] - 2026-12-04
 
 ### Added
