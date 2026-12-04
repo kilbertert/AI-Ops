@@ -6,7 +6,8 @@ import math
 import re
 from functools import partial
 from io import BytesIO
-from itertools import zip_longest
+from itertools import chain
+from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
@@ -17,29 +18,44 @@ from docx.enum.section import WD_ORIENT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
+from reportlab import rl_config
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfbase.ttfonts import TTFError, TTFont
 from reportlab.platypus import CondPageBreak, LongTable, Paragraph, SimpleDocTemplate, Table
 
 from aiops_diagnostics.common.scalar_rules import as_datetime
-from aiops_diagnostics.operator.periodic_availability import PERIODIC_ID_FIELDS, clean_periodic_text
+from aiops_diagnostics.operator.periodic_availability import (
+    PERIODIC_ID_FIELDS,
+    clean_periodic_data,
+    clean_periodic_text,
+)
 from aiops_diagnostics.operator.periodic_availability_attribution import _collect_preserved_ids
 from aiops_diagnostics.operator.periodic_availability_report import (
+    _BANNERS,
+    _DEGRADED,
     _DIMS,
+    _FUNNEL,
+    _KPI,
     _PERIOD,
     _STATUS,
+    _TITLE,
     _board_rows,
-    _cause_notes,
+    _dispatch_rows,
     _format_compact_duration,
     _format_display_datetime,
     _format_display_range,
     _funnel_rows,
     _percent,
     _percent_points,
+    _reader_note,
+    _reading_blocks,
+    _subtitle,
+    _warning,
 )
 from aiops_diagnostics.operator.periodic_fault_dictionary import (
     format_fault_label,
@@ -109,7 +125,7 @@ def _card_summary(overview, kpi, funnel, faults, offline, cutoff, clean):
         and brief.strip()
         and brief not in ("".join(plain_lines), "\n".join(plain_lines))
     ):
-        text = " ".join(clean(brief).split())
+        text = " ".join(clean(_reader_note(brief)).split())
         if text:
             suffix = f" {cutoff}。" if cutoff and cutoff not in text else ""
             limit = max(2, 200 - len(suffix))
@@ -154,36 +170,33 @@ def _card_summary(overview, kpi, funnel, faults, offline, cutoff, clean):
 def _priority_actions(priorities, fallback, has_anomalies, clean):
     priorities = priorities or {}
     actions = []
-    for level in ("P0", "P1", "P2"):
-        for row in priorities.get(level) or ():
-            if not isinstance(row, dict):
-                continue
-            parts = [
-                str(part).strip()
-                for part in (row.get("spare_parts_guidance"), row.get("action"))
-                if part is not None and str(part).strip()
-            ]
-            advice = " ".join(parts)
-            if not advice:
-                continue
-            site_name = row.get("site_name")
-            site_id = row.get("site_id")
-            if site_name:
-                label = f"【{clean(str(site_name))}】"
-            elif site_id is not None and str(site_id).strip():
-                label = f"【{clean(str(site_id), key='site_id')}】"
-            else:
-                label = ""
-            text = f"{level} {label}{clean(advice)}"
-            if text not in actions:
-                actions.append(text)
-            if len(actions) == 3:
-                return actions
+    for level, row in _dispatch_rows(priorities):
+        parts = [
+            str(part).strip()
+            for part in (row.get("spare_parts_guidance"), row.get("action"))
+            if part is not None and str(part).strip()
+        ]
+        advice = " ".join(parts)
+        if not advice:
+            continue
+        site_name = row.get("site_name")
+        site_id = row.get("site_id")
+        if site_name:
+            label = f"【{clean(str(site_name))}】"
+        elif site_id is not None and str(site_id).strip():
+            label = f"【{clean(str(site_id), key='site_id')}】"
+        else:
+            label = ""
+        text = f"{level} {label}{clean(_reader_note(advice))}"
+        if text not in actions:
+            actions.append(text)
+        if len(actions) == 3:
+            return actions
     if has_anomalies or any(bool(rows) for rows in priorities.values()):
         for line in fallback or ():
             if line is None:
                 continue
-            text = clean(str(line)).strip()
+            text = clean(_reader_note(str(line))).strip()
             if text and text not in actions:
                 actions.append(text)
             if len(actions) == 3:
@@ -278,7 +291,11 @@ def _cell(value, key="", *, preserve=()):
     elif isinstance(value, list):
         value = "；".join(map(str, value))
     text = clean_periodic_text(str(value), key=key, preserve=preserve)
-    return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", text)
+    return _xml_text(text)
+
+
+def _xml_text(value):
+    return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", str(value))
 
 
 def _preserved_ids(result):
@@ -287,7 +304,26 @@ def _preserved_ids(result):
     )
 
 
-def _tables(result, card, *, printed=False):
+def _export_quality(result):
+    quality = dict((result.get("sections") or {}).get("quality_insights") or {})
+    if quality.get("sub_health_warnings") is None:
+        raw = result.get("full_sub_health_candidates", result.get("sub_health_candidates")) or ()
+        protocols = {
+            str(s.get("site_id")): s.get("device_protocols") or {} for s in result.get("sites") or ()
+        }
+        quality["sub_health_warnings"] = [
+            _warning(r, protocols.get(str(r.get("site_id")), {}).get(str(r.get("device_id"))), None)
+            for r in raw
+        ]
+    if (quality.get("stability_assessment") or {}).get("slices") is None:
+        quality["stability_assessment"] = dict(
+            quality.get("stability_assessment") or {},
+            slices=result.get("full_stability_slices", result.get("stability_slices")) or {},
+        )
+    return quality
+
+
+def _ledger_tables(result, card):
     """按阅读顺序组织表；工作表编号决定同一份数据在 Excel 中的位置。"""
     cell = partial(_cell, preserve=_preserved_ids(result))
 
@@ -297,7 +333,7 @@ def _tables(result, card, *, printed=False):
 
     overview, kpi, funnel, sites = _sections(result)
     sections = result.get("sections") or {}
-    status = card["ai_diagnosis_status"]
+    status = result.get("ai_diagnosis_status") or (result.get("ai_diagnosis_trace") or {}).get("status")
     meta = [
         ("报告编号", cell(card["report_id"])),
         ("请求开始", _format_display_datetime(card["window_start"])),
@@ -311,30 +347,20 @@ def _tables(result, card, *, printed=False):
         value = overview_meta.get(key, result.get(key))
         if value is not None:
             meta.append((label, cell(value, key)))
-    banner = overview.get("status_banner")
-    if not banner and status == "completed":
-        banner = "模型取证已完成（completed），指标由系统确定性核算。"
-    if not banner:
-        banner = f"AI 归因未执行或未完成：{_STATUS.get(status, status or '状态未知')}；展示只读基线。"
-    if banner:
-        meta.append(("状态提示", cell(banner)))
+    meta.append(("状态提示", _BANNERS.get(status, _DEGRADED)))
     if reason := (result.get("ai_diagnosis_trace") or {}).get("degradation_reason"):
         meta.append(("降级原因", cell(reason)))
     chapter = "一、整体运营大盘与行动分级（运营概览）"
-    if printed:
-        yield 0, chapter, ("说明",), [(cell(banner),)] if banner else []
-    else:
-        yield 0, chapter, ("报告信息", "内容"), meta
+    yield 0, chapter, ("报告信息", "内容"), meta
     summary = overview.get("plain_summary_lines", [])
     if summary:
-        yield 0, "三句话看本期运营", ("说明",), [(cell(line),) for line in summary]
+        yield 0, "本期运营全景", ("说明",), [(cell(line),) for line in summary]
     if (brief := overview.get("global_summary")) and not (
         summary and brief in ("".join(summary), "\n".join(summary))
     ):
         yield 0, "周期摘要", ("说明",), [(cell(brief),)]
     board = [(label, cell(value)) for label, value in _board_rows(kpi)]
-    if not printed:
-        board.append(("不可用枪秒", cell(kpi.get("unavailable_gun_seconds"))))
+    board.append(("不可用枪秒", cell(kpi.get("unavailable_gun_seconds"))))
     board.append(
         (
             "待处置故障与离线项",
@@ -342,18 +368,10 @@ def _tables(result, card, *, printed=False):
         )
     )
     stages = [(label, cell(value)) for label, value in _funnel_rows(funnel)]
-    if printed:
-        yield (
-            0,
-            "指标看板与去噪漏斗",
-            ("指标", "结果", "去噪环节", "数量"),
-            [a + b for a, b in zip_longest(board, stages, fillvalue=("", ""))],
-        )
-    else:
-        yield 0, "指标看板", ("指标", "结果"), board
-        yield 0, "去噪漏斗", ("环节", "数量"), stages
+    yield 0, "指标看板", ("指标", "结果"), board
+    yield 0, "去噪漏斗", ("环节", "数量"), stages
     if notes := overview.get("kpi_explanations"):
-        yield 0, "怎么看这些指标", ("说明",), [(cell(line),) for line in notes]
+        yield 0, "经营指标解读", ("说明",), [(cell(line),) for line in notes]
     if "dispatch_priorities" in overview:
         dispatch_map = overview.get("dispatch_priorities") or {}
         dispatch = []
@@ -367,7 +385,7 @@ def _tables(result, card, *, printed=False):
             0,
             "本期紧急派单分级清单",
             ("优先级", "场站 ID", "场站", "原因", "备件提示", "现场行动"),
-            dispatch if not printed or any(bool(v) for v in dispatch_map.values()) else [],
+            dispatch,
         )
 
     yield (
@@ -456,19 +474,12 @@ def _tables(result, card, *, printed=False):
 
     causes = (sections.get("root_cause_distribution") or {}).get("categories") or []
     cause_title = "三、深度诊断：根因分布与亚健康预警"
-    if printed:
-        scope, zero = _cause_notes(funnel, sites, causes, card["window_start"])
-        yield 1, cause_title, ("说明",), [(cell(scope),)]
-        causes = [r for r in causes if r.get("event_count") or r.get("affected_abnormal_orders")]
-        cause_title = "异常事件根因分布"
     yield (
         1,
         cause_title,
         ("类别", "事件数", "波及异常单", "事件占比", "说明", "证据链"),
         rows_for(causes, "label event_count affected_abnormal_orders percentage summary evidence_chain"),
     )
-    if printed and zero:
-        yield 1, "", ("说明",), [(cell(zero),)]
     if samples := result.get("abnormal_order_samples"):
         rows = []
         for record in samples:
@@ -485,18 +496,8 @@ def _tables(result, card, *, printed=False):
             rows_for(rows, "order_no site_id device_id child_device_id stopped_reason_content stop_label"),
         )
 
-    quality = sections.get("quality_insights") or {}
-    raw_warnings = quality.get("sub_health_warnings")
-    if raw_warnings is None:
-        raw_warnings = result.get("sub_health_candidates")
-    warnings = (
-        {
-            **row,
-            "risk_pattern_label": row.get("risk_pattern_label") or row.get("risk_pattern"),
-            "top_error_codes_display": row.get("top_error_codes_display") or row.get("top_error_codes"),
-        }
-        for row in (raw_warnings or ())
-    )
+    quality = _export_quality(result)
+    warnings = quality["sub_health_warnings"]
     yield (
         1,
         "亚健康设备预警",
@@ -507,11 +508,8 @@ def _tables(result, card, *, printed=False):
             "offline_reconnect_count top_error_codes_display advice",
         ),
     )
-    stability = quality.get("stability_assessment") or {}
-    slices = stability.get("slices")
-    if slices is None:
-        slices = result.get("stability_slices")
-    slices = slices or {}
+    stability = quality["stability_assessment"]
+    slices = stability["slices"]
     yield (
         1,
         "四、设备资产质量与批次稳定性复盘",
@@ -536,15 +534,6 @@ def _tables(result, card, *, printed=False):
         if lines:
             yield 1, name, ("说明",), [(cell(line),) for line in lines]
 
-    if printed:
-        entries = [row for row in meta if row[0] != "状态提示"]
-        yield (
-            0,
-            "报告信息",
-            ("核算记录", "内容", "核算记录", "内容"),
-            [a + b for a, b in zip_longest(entries[::2], entries[1::2], fillvalue=("", ""))],
-        )
-
 
 _KPI_CARDS = (
     ("gun_time_availability", "运营枪时可用率"),
@@ -558,99 +547,41 @@ _NAVY, _HEAD, _INK, _STRIPE = "0F2942", "1E3A5F", "1E293B", "F8FAFC"
 
 
 def _print_grid(headers, rows):
-    """台账保留独立列；印刷版只组合已分别脱敏的单元格，不再次清洗或截断编号。"""
-    groups = {
-        "场站 ID": ("场站 / ID", ("场站", "场站 ID"), ("", "ID: ")),
-        "桩 ID": ("桩号 / ID", ("桩号", "桩 ID"), ("", "ID: ")),
-        "设备 ID": ("桩号 / ID", ("桩号", "设备 ID"), ("", "ID: ")),
-        "枪 ID": ("枪号 / ID", ("枪号", "枪 ID"), ("", "ID: ")),
-        "故障名称与原代码": ("故障名称与原代码", ("故障名称与原代码", "原因"), ("", "")),
-        "分类": ("分类 / 备件", ("分类", "备件提示"), ("", "")),
-        "规格": ("规格 / 协议", ("规格", "协议"), ("", "")),
-        "故障触发": ("触发次数", ("故障触发", "离线重连"), ("故障 ", "重连 ")),
-        "有效订单": ("有效 / 异常单", ("有效订单", "有效异常单"), ("有效 ", "异常 ")),
-        "运营桩数": ("运营规模", ("运营桩数", "运营枪数"), ("桩 ", "枪 ")),
-        "时间可用率": ("可用率 / 无故障率", ("时间可用率", "无故障订单率"), ("可用 ", "无故障 ")),
+    # 编号列留足一行的宽度；说明与行动列承担长文本。
+    weights = {
+        "优先级": 42,
+        "排名": 48,
+        "场站一分钟诊断": 210,
+        "场站名称": 120,
+        "核心问题现象（客观事实）": 170,
+        "备件/工具提示": 110,
+        "第一步现场行动": 200,
+        "桩编码": 128,
+        "枪编号": 128,
+        "故障原因（含原码）": 128,
+        "首次发生时间": 94,
+        "一线实操建议": 185,
+        "设备桩编码": 145,
+        "预防性排查建议": 170,
+        "高频故障原因（已翻译）": 145,
+        "归因分类": 120,
+        "事件数": 52,
+        "波及异常单": 70,
+        "说明": 160,
+        "证据链": 200,
+        "故障触发": 62,
+        "离线重连": 62,
+        "订单号": 170,
+        "停机原因": 170,
+        "关联场站": 145,
+        "关联设备": 145,
+        "关联枪口": 145,
+        "数量": 200,
     }
-    used, columns = set(), []
-    for index, h in enumerate(headers):
-        if h in used or h == "失联秒数":
-            continue
-        title, names, prefixes = groups.get(h, (h, (h,), ("",)))
-        if not all(n in headers for n in names):
-            title, names, prefixes = h, (h,), ("",)
-        if len(names) == 1:
-            columns.append((title, [(index, "")]))
-            continue
-        used.update(names)
-        columns.append(
-            (title, [(headers.index(n), prefix) for n, prefix in zip(names, prefixes, strict=True)])
-        )
-    titles = [t for t, _ in columns]
-
-    def _merge_cell(title, parts, row):
-        if all(row[i] == "" for i, _ in parts):
-            return ""
-        items = []
-        for i, prefix in parts:
-            raw = str(row[i])
-            if raw in ("—", ""):
-                continue
-            if title == "故障名称与原代码" and items and raw.strip() in items[0]:
-                continue
-            items.append(prefix + raw)
-        return "\n".join(items) or "—"
-
-    data = [[_merge_cell(title, parts, row) for title, parts in columns] for row in rows]
-    widths = {
-        "场站 / ID": 140,
-        "桩号 / ID": 140,
-        "枪号 / ID": 140,
-        "订单号": 155,
-        "场站 ID": 133,
-        "设备 ID": 133,
-        "枪 ID": 133,
-        "停机原因（原记录）": 118,
-        "停机码译名": 135,
-        "类别": 108,
-        "优先级": 44,
-        "派单级别": 52,
-        "原因": 140,
-        "备件提示": 138,
-        "现场行动": 205,
-        "故障名称与原代码": 118,
-        "发生时间": 82,
-        "分类 / 备件": 72,
-        "诊断与实操建议": 170,
-        "场站一分钟诊断": 225,
-        "预防建议": 195,
-        "证据链": 240,
-        "说明": 145,
-        "高频故障": 112,
-        "核算记录": 105,
-        "内容": 240,
-        "指标": 116,
-        "结果": 110,
-        "去噪环节": 120,
-        "数量": 250,
-    }
-    weights = [widths.get(t, 78) for t in titles]
-    for i, title in enumerate(titles):
-        if "ID" in title or title == "订单号":
-            length = max(len(line) for row in data for line in row[i].split("\n"))
-            weights[i] = min(weights[i], max(70, length * 7))
-    total = sum(weights)
-    return titles, data, [w / total for w in weights]
-
-
-def _empty_message(heading):
-    return {
-        "亚健康设备预警": "本期未检出高频反复报错自愈或频繁掉线重连的亚健康设备。",
-        "异常事件根因分布": "本期无归因分类明细。",
-        "本期紧急派单分级清单": "本期无触发派单的场站。",
-        "持续离线设备": "本期无持续失联设备。",
-        "未恢复硬件故障": "本期无未恢复硬件故障。",
-    }.get(heading, "本期无记录。")
+    widths = [weights.get(h, 85) for h in headers]
+    total = sum(widths)
+    data = [[_xml_text(v) if v is not None else "—" for v in row] for row in rows]
+    return headers, data, [w / total for w in widths]
 
 
 def _word_element(parent, tag, **attrs):
@@ -692,8 +623,13 @@ def _docx(title, subtitle, card, tables):
         for attr in ("ascii", "hAnsi", "eastAsia"):
             fonts.set(qn("w:" + attr), "Microsoft YaHei")
         style.font.color.rgb = RGBColor.from_string(color)
-    doc.add_heading(title, 0)
-    doc.add_paragraph(subtitle).paragraph_format.keep_with_next = True
+    for value, style_name in ((title, "Title"), (subtitle, "Normal")):
+        p = doc.add_paragraph(style=style_name)
+        _word_element(p._p.get_or_add_pPr(), "shd", fill=_NAVY)
+        p.paragraph_format.left_indent = Cm(0.25)
+        p.paragraph_format.space_after = Pt(0)
+        p.paragraph_format.keep_with_next = True
+        p.add_run(value).font.color.rgb = RGBColor.from_string("FFFFFF")
 
     def grid(widths):
         table = doc.add_table(rows=0, cols=len(widths))
@@ -713,7 +649,11 @@ def _docx(title, subtitle, card, tables):
         _word_element(cell._tc.get_or_add_tcPr(), "shd", fill=bg, val="clear")
         p = cell.paragraphs[0]
         p.paragraph_format.space_after = Pt(0)
-        r = p.add_run(str(value))
+        first, sep, identifier = str(value).partition("\nID: ")
+        r = p.add_run(first)
+        if sep:
+            trace = p.add_run("\nID: " + identifier)
+            trace.font.size, trace.font.color.rgb = Pt(8), RGBColor.from_string("64748B")
         r.font.color.rgb, r.font.size, r.bold = RGBColor.from_string(fg), Pt(size), bold
         return p
 
@@ -723,20 +663,26 @@ def _docx(title, subtitle, card, tables):
         p.add_run("\n" + label).font.size = Pt(10)
         border = _word_element(cell._tc.get_or_add_tcPr(), "tcBorders")
         _word_element(border, "top", val="single", sz="24", color=_STATUS_COLOR[card["metric_statuses"][key]])
-    for _, heading, headers, rows in tables:
+    for heading, headers, rows in tables:
+        heading = _xml_text(heading)
         if heading:
-            doc.add_heading(heading, 1 if "、" in heading[:2] else 2)
-        if not rows:
-            doc.add_paragraph(_empty_message(heading))
-            continue
-        if headers == ("说明",):
-            for (line,) in rows:
-                p = doc.add_paragraph(str(line))
-                p.paragraph_format.left_indent = Cm(0.3)
-                props = p._p.get_or_add_pPr()
-                border = _word_element(props, "pBdr")
-                _word_element(border, "left", val="single", sz="18", space="5", color=_NAVY)
-                _word_element(props, "shd", val="clear", fill="F1F5F9")
+            h = doc.add_heading(heading, 1 if "、" in heading[:2] else 2)
+            if heading.startswith("【"):
+                _word_element(h._p.get_or_add_pPr(), "shd", fill="DCEAF5")
+        if not headers:
+            for line in rows:
+                line = _xml_text(line)
+                p = doc.add_paragraph()
+                lead, separator, body = line.partition("】") if line.startswith("【") else ("", "", line)
+                if separator:
+                    p.add_run(lead + separator).bold = True
+                p.add_run(body)
+                p.paragraph_format.line_spacing = 1.4
+                p.paragraph_format.space_after = Pt(5)
+                if not heading or heading.startswith("一、"):
+                    p.paragraph_format.left_indent = Cm(0.3)
+                    border = _word_element(p._p.get_or_add_pPr(), "pBdr")
+                    _word_element(border, "left", val="single", sz="15", space="6", color="CBD5E1")
             continue
         labels, data, widths = _print_grid(headers, rows)
         table = grid(widths)
@@ -751,17 +697,46 @@ def _docx(title, subtitle, card, tables):
                 p = fill(cell, value, bg, fg, bold=not i)
                 if not i:
                     p.paragraph_format.keep_with_next = True
-    page.footer.paragraphs[0].text = title + "  |  只读报告"
+    footer = page.footer.paragraphs[0]
+    footer.text = title + "  |  只读报告  |  第 "
+    _word_element(footer._p, "fldSimple", instr="PAGE")
+    footer.add_run(" 页")
     doc.add_paragraph(_READONLY_DISCLAIMER)
     buf = BytesIO()
     doc.save(buf)
     return buf.getvalue()
 
 
+def _pdf_font():
+    # 优先使用宿主已授权嵌入的微软雅黑；无字体的边缘节点仍可独立生成中文 PDF。
+    name = "MicrosoftYaHei"
+    if name in pdfmetrics.getRegisteredFontNames():
+        return name
+    for directory in rl_config.TTFSearchPath:
+        regular = Path(directory) / "msyh.ttc"
+        if regular.is_file():
+            try:
+                pdfmetrics.registerFont(TTFont(name, str(regular)))
+            except TTFError:
+                continue
+            bold = regular.with_name("msyhbd.ttc")
+            bold_name = name
+            if bold.is_file():
+                try:
+                    pdfmetrics.registerFont(TTFont(name + "-Bold", str(bold)))
+                    bold_name = name + "-Bold"
+                except TTFError:
+                    pass
+            pdfmetrics.registerFontFamily(name, normal=name, bold=bold_name)
+            return name
+    fallback = "STSong-Light"
+    if fallback not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(UnicodeCIDFont(fallback))
+    return fallback
+
+
 def _pdf(title, subtitle, card, tables):
-    font = "STSong-Light"
-    if font not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(UnicodeCIDFont(font))
+    font = _pdf_font()
     buf = BytesIO()
     page_width, page_height = landscape(A4)
     margin = 1.3 * cm
@@ -835,27 +810,38 @@ def _pdf(title, subtitle, card, tables):
             ),
         ],
     )
+
+    class SummaryParagraph(Paragraph):
+        def draw(self):
+            self.canv.saveState()
+            self.canv.setStrokeColor(color("CBD5E1"))
+            self.canv.setLineWidth(2)
+            self.canv.line(1, 0, 1, self.height)
+            self.canv.restoreState()
+            super().draw()
+
     story = [banner, strip]
-    for _, name, headers, rows in tables:
-        caption = para(name, chapter if "、" in name[:2] else heading)
-        if name and (not rows or headers == ("说明",)):
-            story.append(caption)
-        if not rows:
-            story.append(para(_empty_message(name)))
-            continue
-        if headers == ("说明",):
-            story.append(
-                LongTable(
-                    [[para(line)] for (line,) in rows],
-                    colWidths=[width],
-                    splitInRow=1,
-                    style=[
-                        ("BACKGROUND", (0, 0), (-1, -1), color("F1F5F9")),
-                        ("LINEBEFORE", (0, 0), (0, -1), 3, color(_NAVY)),
-                        ("LEFTPADDING", (0, 0), (-1, -1), 9),
-                    ],
-                )
-            )
+    prose = style("段落", fontSize=10, leading=16, spaceAfter=6)
+    summary = ParagraphStyle("摘要", parent=prose, leftIndent=9, spaceBefore=3)
+    station_header = ParagraphStyle(
+        "站名", parent=heading, backColor=color("DCEAF5"), borderPadding=4, spaceBefore=9, spaceAfter=7
+    )
+    for name, headers, rows in tables:
+        caption = para(
+            name, station_header if name.startswith("【") else chapter if "、" in name[:2] else heading
+        )
+        if not headers:
+            if name:
+                story.append(caption)
+            for line in rows:
+                lead, sep, content = line.partition("】") if line.startswith("【") else ("", "", line)
+                markup = (
+                    f'<b><font color="#0F2942">{escape(lead + sep)}</font></b>' if sep else ""
+                ) + escape(content)
+                if not name or name.startswith("一、"):
+                    story.append(SummaryParagraph(markup, summary))
+                else:
+                    story.append(Paragraph(markup, prose))
             continue
         labels, data, widths = _print_grid(headers, rows)
         styles = [
@@ -877,7 +863,19 @@ def _pdf(title, subtitle, card, tables):
                     bg, fg = _BADGES[value]
                     styles.append(("BACKGROUND", (i, n), (i, n), color(bg)))
                     s = style(value, textColor=color(fg))
-                line.append(para(value, s))
+                first, sep, identifier = value.partition("\nID: ")
+                if sep:
+                    line.append(
+                        Paragraph(
+                            escape(first)
+                            + '<br/><font size="7.5" color="#64748B">ID: '
+                            + escape(identifier)
+                            + "</font>",
+                            s,
+                        )
+                    )
+                else:
+                    line.append(para(value, s))
             cells.append(line)
         col_widths = [w * width for w in widths]
         if name:
@@ -1017,16 +1015,39 @@ def render_periodic_availability_report(
         title += f"（{card['cutoff_note']}）"
     title = _cell(title)
     safe = re.sub(r"[^\w.（）+ -]", "-", title)[:174]
-    tables = _tables(result, card, printed=fmt != "xlsx")
     if fmt == "xlsx":
-        return f"{safe}.xlsx", XLSX_CONTENT_TYPE, _xlsx(title, tables)
-    _, kpi, _, _ = _sections(result)
-    subtitle = (
-        f"{card['date_range']}  |  统计截至 {_format_display_datetime(card['effective_end'])}（北京时间）"
-        f"  |  {card['site_count']} 站 / {_cell(kpi.get('total_operational_devices'))} 桩 / "
-        f"{_cell(kpi.get('total_operational_guns'))} 枪"
+        return f"{safe}.xlsx", XLSX_CONTENT_TYPE, _xlsx(title, _ledger_tables(result, card))
+    overview, kpi, funnel, sites = _sections(result)
+    meta = dict(
+        overview.get("meta") or {},
+        window_start=window_start,
+        window_end=window_end,
+        effective_end=card["effective_end"],
     )
-    print_title = f"充电桩场地运维可用{label}"
+    # 持久化的报告可能只有基线；只投影已有实测值，不补造批次或分类结果。
+    quality = _export_quality(result)
+    categories = ((result.get("sections") or {}).get("root_cause_distribution") or {}).get("categories")
+    sections = dict(
+        root_cause_distribution={"categories": categories},
+        overview=dict(
+            overview,
+            meta=meta,
+            status_banner=_BANNERS.get(result.get("ai_diagnosis_status"), _DEGRADED),
+            kpi_board={k: kpi.get(k) for k in _KPI},
+            noise_funnel={k: funnel.get(k) for k in _FUNNEL},
+        ),
+        site_operations=sites,
+        quality_insights=quality,
+    )
+    clean = partial(clean_periodic_data, preserve=_preserved_ids(result), max_string_length=None)
+    tables = _reading_blocks(clean(sections), clean(result.get("abnormal_order_samples") or []))
+    record = [("报告编号", _cell(report_id)), ("统计截至", _format_display_datetime(card["effective_end"]))]
+    for key, label in (("rule_version", "统计规则版本"), ("generated_at", "生成时间")):
+        if value := meta.get(key, result.get(key)):
+            record.append((label, _cell(value, key)))
+    tables = chain(tables, [("报告信息", ("核算记录", "内容"), record)])
+    subtitle = _subtitle(meta, sites, kpi)
+    print_title = _TITLE
     if fmt == "pdf":
         return f"{safe}.pdf", PDF_CONTENT_TYPE, _pdf(print_title, subtitle, card, tables)
     return f"{safe}.docx", DOCX_CONTENT_TYPE, _docx(print_title, subtitle, card, tables)

@@ -212,12 +212,12 @@ def test_rendered_documents(result, fmt):
         )
         assert all(t.rows[0]._tr.xpath("./w:trPr/w:tblHeader") for t in doc.tables[1:])
         assert not any(t.rows[0].cells[0].text == "说明" for t in doc.tables)
-        faults = next(t for t in doc.tables if t.cell(0, len(t.columns) - 1).text == "诊断与实操建议")
-        assert len(faults.columns) == 7 and faults.cell(1, 1).text.endswith(f"ID: {SNOWFLAKE}")
+        faults = next(t for t in doc.tables if t.cell(0, len(t.columns) - 1).text == "一线实操建议")
+        assert len(faults.columns) == 6 and faults.cell(1, 0).text.endswith(f"ID: {SNOWFLAKE}")
         causes = next(t for t in doc.tables if t.rows[0].cells[-1].text == "证据链")
-        assert len(causes.rows) == 2 and causes.cell(1, 0).text == "硬件本体故障"
+        assert len(causes.rows) == 7 and causes.cell(1, 0).text == "硬件本体故障"
         dispatch_table = next(t for t in doc.tables if t.cell(0, 0).text == "优先级")
-        assert [r.cells[0].text for r in dispatch_table.rows[1:]] == ["P0", "P1", "P2"]
+        assert [r.cells[0].text for r in dispatch_table.rows[1:]] == ["P0"]
         assert all(
             line in [p.text for p in doc.paragraphs]
             for line in result["sections"]["overview"]["plain_summary_lines"]
@@ -288,21 +288,23 @@ def test_rendered_documents(result, fmt):
 
     assert "分母状态" not in text and not re.search(r"\d{4}-\d\d-\d\dT|\+00:00|\d+\.\d{4}%", text)
     if fmt in ("docx", "pdf"):
-        assert "均为 0 的分类：" in text
+        assert "本周期未检出此类异常。" in text
+        assert "约 0.1 天（7,200 秒）" in text
+        assert "资产健康度总结与台账治理建议" in text
+    else:
+        assert "约 2.0 小时" in text and "台账健康度与治理建议" in text
     for expected in (
         "2026-07-01 07:00",
         "2026-07-01 08:00",
         "启动失败 1 / 充电中断 0 / 异常结束 0",
         "只读",
-        "客户边缘不调用模型",
+        "本地安全核算",
         "统计截至",
         "固件",
         "品牌",
         "证据链",
-        "2.0 小时",
         "原代码：0x01",
         "原代码：187",
-        "台账健康度与治理建议",
         "未恢复硬件故障",
         str(SNOWFLAKE),
         f"核对订单 {ORDER_NO}。",
@@ -598,14 +600,107 @@ def test_exports_follow_frozen_site_order_and_keep_tail_records():
                 assert seconds.count("2925595") == len(sites)
         else:
             doc = Document(BytesIO(content))
-            tables = {t.rows[0].cells[-1].text: t for t in doc.tables}
-            site_column = [r.cells[0].text.split("\n")[0] for r in tables["场站一分钟诊断"].rows[1:]]
-            inventory = [
-                r.cells[0].text.split("\n")[0]
-                for key in ("诊断与实操建议", "失联时长")
-                for r in tables[key].rows[1:]
-            ]
-            durations = [r.cells[-1].text for r in tables["失联时长"].rows[1:]]
+            ranking = next(t for t in doc.tables if t.cell(0, 0).text == "排名")
+            site_column = [r.cells[1].text.split("\n")[0] for r in ranking.rows[1:]]
+            faults = [t for t in doc.tables if t.rows[0].cells[-1].text == "一线实操建议"]
+            offline = [t for t in doc.tables if t.rows[0].cells[-1].text == "累计失联时长"]
+            assert [t.cell(1, 0).text for t in faults] == [f"F-{n}" for n in range(32, 0, -1)]
+            assert [t.cell(1, 0).text for t in offline] == [f"O-{n}" for n in range(32, 0, -1)]
+            assert all(t.cell(1, 4).text == "约 33.9 天（2,925,595 秒）" for t in offline)
+            assert site_column == expected
+            continue
         assert [v for v in site_column if v in expected] == expected
         assert [v for v in inventory if v in expected] == expected * 2
         assert durations.count("约 33.9 天") == len(sites)
+
+
+def test_reader_versions_share_narrative_six_causes_and_merged_idle_dispatch():
+    assets = [
+        dict(
+            DEVICE,
+            site_id=str(i),
+            site_name=name,
+            device_id=str(SNOWFLAKE + i),
+            device_code=f"桩-{i}",
+            child_device_id=str(SNOWFLAKE + 100 + i),
+            type=1,
+        )
+        for i, name in enumerate(("急修站", "第一空闲站", "第二空闲站", "反复保护站"))
+    ]
+    baseline = report(
+        assets=assets,
+        faults=[
+            {**fault(1, None), **assets[0], "error_code": "0x02"},
+            *[{**fault(t, t + 1), **assets[3], "error_code": "0x2000"} for t in (1, 3, 5)],
+        ],
+    )
+    baseline["period_type"] = "weekly"
+    res = assemble_periodic_report(baseline, AttributionOutcome("skipped_customer_edge"))
+    overview = res["sections"]["overview"]
+    assert "P2 隐患与闲置跟踪有 3 站，其中 2 站" in overview["plain_summary_lines"][1]
+    assert len(res["sections"]["site_operations"]) == 4
+    texts = [res["report_markdown"]]
+    for fmt in ("docx", "pdf"):
+        _, _, blob = render_periodic_availability_report(result=res, fmt=fmt, **META)
+        if fmt == "pdf":
+            texts.append("".join(page.extract_text() for page in PdfReader(BytesIO(blob)).pages))
+        else:
+            doc = Document(BytesIO(blob))
+            dispatch = next(t for t in doc.tables if t.cell(0, 0).text == "优先级")
+            assert [c.text for c in dispatch.rows[0].cells] == [
+                "优先级",
+                "场站名称",
+                "核心问题现象（客观事实）",
+                "备件/工具提示",
+                "第一步现场行动",
+            ]
+            assert [r.cells[0].text for r in dispatch.rows[1:]] == ["P0", "P2", "P2"]
+            texts.append("\n".join(el.text for el in doc.element.body.xpath(".//w:t")))
+    for raw in texts:
+        text = re.sub(r"\s+", "", raw)
+        dispatch = text.split("本期紧急派单分级清单", 1)[1].split("二、重点异常场站", 1)[0]
+        assert not re.search(r"\d{19}", dispatch)
+        assert dispatch.count("2个零订单闲置场站（第一空闲站、第二空闲站）") == 1
+        assert dispatch.count("燃油车占位") == 1 and "处置完成后现场试充验证" not in dispatch
+        assert all(
+            x not in text
+            for x in (
+                "skipped_customer_edge",
+                "标准故障字典映射：",
+                "按当前证据归集",
+                "主型号",
+                "三句话看本期运营",
+                "怎么看这些指标",
+            )
+        )
+        assert all(str(x) in text.split("未恢复硬件故障清单")[1] for x in (SNOWFLAKE, SNOWFLAKE + 100))
+        assert "【P2】反复保护站" in text and "【P2】第一空闲站" not in text
+        for p in [
+            *overview["plain_summary_lines"],
+            overview["dispatch_intro"],
+            overview["kpi_interpretation"],
+            "下面按问题严重程度逐站梳理",
+            "前两章看的是",
+            "把运营桩按固件版本",
+            "晚间用电高峰",
+        ]:
+            assert re.sub(r"\s+", "", p) in text
+        causes = text.split("异常事件六大标准归因分布")[1].split("亚健康设备预警榜单")[0]
+        assert all(r["label"] in causes for r in res["sections"]["root_cause_distribution"]["categories"])
+    card = build_periodic_summary_card(result=res, **META)
+    assert card["ai_diagnosis_status"] == "skipped_customer_edge"
+    assert "skipped_customer_edge" not in card["summary"]
+    assert all("skipped_customer_edge" not in item for item in card["priority_actions"])
+
+
+def test_baseline_only_export_keeps_translated_sub_health_details():
+    baseline = report(
+        assets=[dict(DEVICE, child_device_id="a", type=1)],
+        faults=[dict(fault(t, t + 1), error_code="0x2000") for t in (0, 2, 4)],
+    )
+    _, _, blob = render_periodic_availability_report(result=baseline, fmt="docx", **META)
+    doc = Document(BytesIO(blob))
+    warnings = next(t for t in doc.tables if t.cell(0, 1).text == "设备桩编码")
+    assert len(warnings.rows) == 2
+    assert warnings.cell(1, 2).text == "频繁报错自愈"
+    assert warnings.cell(1, 5).text == "交流输入过压/欠压保护（原代码：0x2000）"

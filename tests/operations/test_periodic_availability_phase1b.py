@@ -40,6 +40,7 @@ def test_multi_call_and_conservation(monkeypatch):
     monkeypatch.setattr(ai.evidence, "evidence_individual_timeline", lambda src, **kw: [kw["ascending"]])
 
     def step(**kw):
+        assert "资深运营总监与智能运维管家" in kw["messages"][0]["content"]
         assert kw["max_output_tokens"] >= 8192
         if kw["tools"]:
             assert len(kw["tools"]) == 5
@@ -77,7 +78,7 @@ def test_multi_call_and_conservation(monkeypatch):
     cats = r["sections"]["root_cause_distribution"]["categories"]
     assert len(cats) == 6 and sum(c["event_count"] for c in cats) == 2
     assert sum(c["affected_abnormal_orders"] for c in cats) == cats[0]["affected_abnormal_orders"] == 1
-    for title in ("运营概览", "根因分布", "场站运营明细", "质量洞察", "下一周期优先建议"):
+    for title in ("运营概览", "技术归因分布", "场站运营明细", "质量洞察", "下一周期优先建议"):
         assert title in r["report_markdown"]
 
 
@@ -89,7 +90,7 @@ def test_invalid_category_and_status():
     for content in ("not json", "{}", "[]"):
         baseline, out = run(lambda value=content, **kw: ModelTurnResult(value))
         assert out.status == "degraded_timeout_or_budget"
-        assert out.status in assemble_periodic_report(baseline, out)["report_markdown"]
+        assert out.status not in assemble_periodic_report(baseline, out)["report_markdown"]
     _, out = run(lambda **kw: ModelTurnResult("", (ToolCall("a", "tool", "{}"),)), max_rounds=1)
     assert out.status == "degraded_timeout_or_budget"
 
@@ -451,15 +452,15 @@ def test_dictionary_evidence_and_conservation_without_model(status):
         if "error_code" in item:
             assert item["category"] == by_code[item["error_code"]]["category"]
             if item["category"] != "insufficient_evidence":
-                assert item["evidence_chain"][0].startswith("标准故障字典映射：")
+                assert by_code[item["error_code"]]["error_code_display"] in item["evidence_chain"][0]
         else:
             assert item["category"] == "insufficient_evidence" and not item["evidence_chain"]
     rows = sections["root_cause_distribution"]["categories"]
     assert sum(r["event_count"] for r in rows) == baseline["effective_abnormal_events"] == 7
     assert sum(r["affected_abnormal_orders"] for r in rows) == baseline["effective_abnormal_orders"] == 4
-    assert status in sections["overview"]["status_banner"]
+    assert status not in sections["overview"]["status_banner"] and result["ai_diagnosis_status"] == status
     guidance = sections["overview"]["dispatch_priorities"]["P0"][0]["spare_parts_guidance"]
-    assert all(s in guidance for s in ("【无需备件】", "急停", "【需带备件】", "整流模块", "最长"))
+    assert "同型号整流模块" in guidance and "万用表" in guidance and "最长" not in guidance
 
 
 @pytest.mark.parametrize(("period", "idle_flag"), [("daily", False), ("weekly", True), ("monthly", True)])
@@ -483,24 +484,22 @@ def test_dispatch_zero_order_dead_site_first_and_idle_only_in_long_windows(perio
     sections = assemble_periodic_report(baseline, ai.AttributionOutcome("skipped_customer_edge"))["sections"]
     ops = sections["site_operations"]
     assert len(ops) == 4 and [s["site_name"] for s in ops[:2]] == ["全站失联", "难充站"]
-    assert "瘫痪" in ops[0]["site_summary"] and "3.0 小时" in ops[0]["site_summary"]
+    assert "0.00%" in ops[0]["site_summary"] and "3.0 小时" in ops[0]["site_summary"]
     queue = sections["overview"]["dispatch_priorities"]
-    assert [r["site_name"] for r in queue["P1"]] == ["难充站"] and "不要盲目" in queue["P1"][0]["action"]
-    assert queue["P1"][0]["spare_parts_guidance"] == "【现场排查】枪头清洁工具与锁扣/针脚备件"
+    assert [r["site_name"] for r in queue["P1"]] == ["难充站"] and "氧化" in queue["P1"][0]["action"]
+    assert queue["P1"][0]["spare_parts_guidance"] == "枪头清洁工具、锁扣与针脚备件"
     p2 = {r["site_name"]: r for r in queue["P2"]}
-    assert p2["抽风站"]["spare_parts_guidance"] == "【重点跟踪】无需备件，结合历史告警核查"
+    assert p2["抽风站"]["spare_parts_guidance"] == "巡检记录、万用表"
     if idle_flag:
-        assert p2["平稳站"]["spare_parts_guidance"] == "【巡检确认】无需备件"
+        assert p2["平稳站"]["spare_parts_guidance"] == "无需备件"
     assert ("平稳站" in p2) == idle_flag
-    assert "高危抽风" in p2["抽风站"]["reason"] and "接地线" in p2["抽风站"]["action"]
+    assert "50 次" in p2["抽风站"]["reason"] and "接地线" in p2["抽风站"]["action"]
     q = sections["quality_insights"]
     warning = q["sub_health_warnings"][0]
     assert warning["site_name"] == "抽风站" and warning["risk_pattern_label"] == "频繁报错自愈"
     assert "原代码：404" in warning["top_error_codes_display"] and "电压波动" in warning["advice"]
     ledger = "".join(q["stability_assessment"]["ledger_governance"])
-    assert all(
-        key in ledger for key in ("固件版本", "设备型号", "桩品牌", "100.00%", "4 台", "故障桩占比最高")
-    )
+    assert all(key in ledger for key in ("固件版本", "设备型号", "桩品牌", "100.00%", "4 台", "台有过故障"))
     assert "补录" in "".join(q["next_period_priorities"]) and "补录" in "".join(
         q["stability_assessment"]["insights"]
     )
@@ -642,35 +641,43 @@ def test_markdown_ranks_all_sites_but_only_expands_relevant_evidence():
     )
     result = assemble_periodic_report(baseline, ai.AttributionOutcome("skipped_customer_edge"))
     md, sections = result["report_markdown"], result["sections"]
-    assert md.startswith("# 充电桩场地运维可用日报（2026-07-01 至 2026-07-01）")
-    assert len(sections["overview"]["plain_summary_lines"]) == 3
+    assert md.startswith("# 充电桩场地运维周期可用报告\n\n统计周期：2026-07-01 至 2026-07-01")
+    assert len(sections["overview"]["plain_summary_lines"]) == 2
     assert not re.search(r"\d{4}-\d\d-\d\dT|\+00:00", md)
-    ranking, detail = md.split("### 2.1")[1].split("### 2.2")
-    assert all(
-        s["total_operational_devices"] == s["total_operational_guns"] == 1
-        for s in sections["site_operations"]
-    )
-    for rank, s in enumerate(sections["site_operations"], 1):
-        assert f"| {rank} | {s['site_name']} |" in ranking
-    assert "#### 示例站0" not in detail and all(f"#### 示例站{i}" in detail for i in (1, 2, 3))
-    assert md.count("| 桩 | 枪 |") == md.count("| 桩 | 规格 |") == 1
+    detail, ranking = md.split("### 场站运行总览排行")
+    for rank, site in enumerate(sections["site_operations"], 1):
+        assert site["total_operational_devices"] == site["total_operational_guns"] == 1
+        assert f"| {rank} | {site['site_name']} " in ranking
+    assert all(re.search(f"#### 【[^】]+】示例站{i}", detail) for i in (1, 2, 3))
+    assert not re.search("#### 【[^】]+】示例站0", detail)
+    assert md.count("| 桩编码 | 枪编号 |") == md.count("| 桩编码 | 设备规格 |") == 1
     assert "2026-07-01 07:50" in detail and "2026-07-01 07:58" in detail
-    assert "仍有跨窗未恢复故障" in detail and "本期未检出高频" in detail
-    assert "| 证据不足/未知原因 | 0 | 1 | 0.00% |" in detail
-    assert "| 硬件本体故障 | 0 |" not in detail and "均为 0 的分类：硬件本体故障" in detail
-    assert "受影响设备最多的组为" not in md and "| 场站 | 设备 |" not in detail
+    assert "仍有跨窗未恢复故障" in md and "本期未检出高频" in md
+    assert "| 证据不足/未知原因 | 0 | 1 | 0.00% |" in md
+    assert "| 硬件本体故障 | 0 | 0 | 0.00% | 本周期未检出此类异常。" in md
     assert "分母状态" not in md
     queue = {row["site_name"]: row for row in sections["overview"]["dispatch_priorities"]["P0"]}
-    fault_row, offline_row = queue["示例站1"], queue["示例站2"]
-    assert fault_row["spare_parts_guidance"] == "【无需备件】急停按钮动作故障（0x01）"
-    assert "旋转复位急停按钮" in fault_row["action"] and fault_row["action"].endswith(
-        "处置完成后现场试充验证。"
-    )
-    assert "【现场排查】携带测电笔/万用表" in offline_row["spare_parts_guidance"]
-    assert "持续失联 1 台" in offline_row["reason"] and "4G/网络通信" in offline_row["action"]
+    assert queue["示例站1"]["spare_parts_guidance"] == "无需备件"
+    assert "旋转复位急停按钮" in queue["示例站1"]["action"]
+    assert "万用表" in queue["示例站2"]["spare_parts_guidance"]
+    assert "1 台桩持续失联" in queue["示例站2"]["reason"] and "通信指示灯" in queue["示例站2"]["action"]
 
 
 def test_no_assets_explains_missing_denominator_without_empty_tables():
     md = assemble_periodic_report(report(), ai.AttributionOutcome("skipped_no_anomalies"))["report_markdown"]
     assert "无运营枪口（分母为 0）" in md and "NO_OPERATIONAL_GUNS" not in md
-    assert md.count("| ---") > 0 and md.count("\n| ---") == 1
+    assert md.count("\n| ---") == 2  # 双栏看板及完整六类守恒表。
+
+
+def test_model_prose_uses_business_labels_without_changing_counts_or_identifiers():
+    baseline = report(faults=[dict(fault(0, None), error_code="0x02")])
+    summary = (
+        "completed。标准故障字典映射：故障码404，另见0x02和停机码187。"
+        "共 404 笔，订单 ORD-187；不能将故障码4041认作同一编码。"
+    )
+    result = assemble_periodic_report(baseline, ai.AttributionOutcome("completed", global_summary=summary))
+    md = result["report_markdown"]
+    assert "completed" not in md and "标准故障字典映射：" not in md
+    assert all(f"（原代码：{code}）" in md for code in ("404", "0x02", "187"))
+    assert "共 404 笔，订单 ORD-187" in md and "故障码4041" in md
+    assert result["ai_diagnosis_status"] == "completed"
