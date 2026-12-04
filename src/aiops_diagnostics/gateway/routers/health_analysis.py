@@ -11,7 +11,6 @@ from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
 from aiops_diagnostics.conversation.faq import PLATFORM_OPERATOR
 from aiops_diagnostics.gateway.dependencies import GatewayDeps, request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
-from aiops_diagnostics.gateway.response_views import periodic_file_url
 from aiops_diagnostics.gateway.schemas import (
     HealthReportJobRequest,
     OperationsAnalysisRequest,
@@ -21,7 +20,10 @@ from aiops_diagnostics.gateway.schemas import (
 from aiops_diagnostics.identity.scope_context import ScopeContext
 from aiops_diagnostics.operator.download_center import DownloadCenterError
 from aiops_diagnostics.operator.periodic_availability_runner import InvalidPeriodicWindowError
-from aiops_diagnostics.operator.periodic_report_export import render_periodic_availability_report
+from aiops_diagnostics.operator.periodic_report_export import (
+    periodic_file_url,
+    render_periodic_availability_report,
+)
 
 
 def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
@@ -229,7 +231,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     @app.get("/v1/site-ops/availability-reports/{report_id}/file")
     def download_report(
         report_id: str,
-        format: Literal["docx", "xlsx"] = "docx",
+        format: Literal["docx", "xlsx", "pdf"] = "docx",
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
     ) -> Response:
         name, mime, data = report_file(caller, report_id, format)

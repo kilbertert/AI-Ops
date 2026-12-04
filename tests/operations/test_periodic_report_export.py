@@ -1,16 +1,19 @@
-"""验证交付的 OOXML 内容、工作表关系、摘要精度与脱敏边界。"""
+"""验证交付的 Office 与 PDF 内容、工作表关系、摘要精度与脱敏边界。"""
 
+import re
 from io import BytesIO
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import pytest
 from docx import Document
+from pypdf import PdfReader
 
 from aiops_diagnostics.operator.periodic_availability_attribution import AttributionOutcome
 from aiops_diagnostics.operator.periodic_availability_report import assemble_periodic_report
 from aiops_diagnostics.operator.periodic_report_export import (
     DOCX_CONTENT_TYPE,
+    PDF_CONTENT_TYPE,
     XLSX_CONTENT_TYPE,
     build_periodic_summary_card,
     render_periodic_availability_report,
@@ -52,23 +55,126 @@ def result():
 
 
 def test_summary_keeps_measured_values_and_cutoff(result):
+    overview = result["sections"]["overview"]
+    overview["kpi_board"].update(device_time_availability=0.8478, true_fault_free_order_rate=0.9275)
     card = build_periodic_summary_card(result=result, **META)
-    assert card["is_partial_window"] and card["cutoff_note"] == "统计截至 " + result["effective_end"]
-    assert card["site_count"] == 1 and card["ai_diagnosis_status"] == "skipped_customer_edge"
-    observed = result["device_time_availability"]
-    assert card["metrics"]["device_time_availability"] == {"value": observed, "display": f"{observed:.4%}"}
-    assert card["metrics"]["effective_abnormal_orders"] == {"value": 1, "total_valid_orders": 1}
-    assert card["metrics"]["pending_action_assets"] == {
-        "value": 2,
-        "unrecovered_fault_count": 1,
-        "continuous_offline_count": 1,
+    date_range = "2026-07-01 至 2026-07-08"
+    assert card == {
+        **META,
+        "effective_end": result["effective_end"],
+        "is_partial_window": True,
+        "cutoff_note": "统计截至 " + result["effective_end"],
+        "site_count": 1,
+        "ai_diagnosis_status": "skipped_customer_edge",
+        "date_range": date_range,
+        "site_name": "全部授权场站",
+        "summary": card["summary"],
+        "priority_actions": card["priority_actions"],
+        "metrics": {
+            "gun_time_availability": "84.78%",
+            "fault_free_order_rate": "92.75%",
+            "unrecovered_hardware_faults": 1,
+            "continuous_offline_piles": 1,
+        },
+        "metric_statuses": {
+            "gun_time_availability": "warning",
+            "fault_free_order_rate": "normal",
+            "unrecovered_hardware_faults": "critical",
+            "continuous_offline_piles": "critical",
+        },
+        "report_file": {
+            "title": f"充电桩场地运维可用报告（{date_range}）",
+            "format": "docx",
+            "url": "/v1/site-ops/availability-reports/par_test/file?format=docx",
+        },
     }
-    old = build_periodic_summary_card(result={"effective_end": "2026-07-08T00:00:00Z"}, **META)
-    assert old["metrics"]["true_fault_free_order_rate"] == {"value": None, "display": "—"}
-    assert not old["is_partial_window"] and old["cutoff_note"] is None
+    assert f"核对订单 {ORDER_NO}。" in card["summary"] and "[URL_REDACTED]" in card["summary"]
+    assert card["priority_actions"][0].startswith("P0 【北站】")
+    assert not any(s in repr(card) for s in ("13800138000", "token=bad", "https://", "storage_url"))
+    site = result["sections"]["site_operations"][0]
+    site["site_name"] = "北站 https://private.example"
+    for ids, expected in ((["1"], "北站 [URL_REDACTED]"), (["1", "2"], "已选 2 个场站")):
+        selected = build_periodic_summary_card(result=result, site_ids=ids, export_format="pdf", **META)
+        assert selected["site_name"] == expected and selected["report_file"]["url"].endswith("?format=pdf")
+    site["site_name"] = None
+    assert build_periodic_summary_card(result=result, site_ids=["s1"], **META)["site_name"] == "s1"
 
 
-@pytest.mark.parametrize("fmt", ["docx", "xlsx"])
+@pytest.mark.parametrize(
+    ("ratio", "display", "status"),
+    [
+        (None, "—", "unknown"),
+        (0.79999, "80.00%", "critical"),
+        (0.80, "80.00%", "warning"),
+        (0.89999, "90.00%", "warning"),
+        (0.90, "90.00%", "normal"),
+    ],
+)
+def test_card_rate_status_uses_unrounded_measurement(ratio, display, status):
+    result = {
+        "device_time_availability": ratio,
+        "true_fault_free_order_rate": ratio,
+        "effective_end": META["window_end"],
+    }
+    card = build_periodic_summary_card(result=result, export_format="csv", **META)
+    for key in ("gun_time_availability", "fault_free_order_rate"):
+        assert (card["metrics"][key], card["metric_statuses"][key]) == (display, status)
+    for key in ("unrecovered_hardware_faults", "continuous_offline_piles"):
+        assert (card["metrics"][key], card["metric_statuses"][key]) == (0, "normal")
+    assert card["report_file"]["format"] == "docx"
+    assert not card["is_partial_window"] and card["cutoff_note"] is None
+
+
+def test_dispatch_sorted_redacted_deduplicated_and_filled(result):
+    overview = result["sections"]["overview"]
+    overview["global_summary"] = "".join(overview["plain_summary_lines"])
+    row = {
+        "site_name": "西站 https://example.com",
+        "spare_parts_guidance": "带枪头",
+        "action": "现场试充 token=bad",
+    }
+    priorities = {"P2": [row], "P0": [row, row], "P1": [row]}
+    overview["dispatch_priorities"] = priorities
+    result["sections"]["quality_insights"]["next_period_priorities"] = ["检查锁扣", "检查锁扣", "核对信号"]
+    card = build_periodic_summary_card(result=result, **META)
+    assert all(term in card["summary"] for term in ("硬件故障", "持续离线", "看似在线", "统计截至"))
+    # 场站名称和行动分别脱敏，URL 不能吞掉随后的现场建议。
+    assert card["priority_actions"] == [
+        f"{p} 【西站 [URL_REDACTED]】带枪头 现场试充 token=REDACTED" for p in ("P0", "P1", "P2")
+    ]
+    del priorities["P1"], priorities["P2"]
+    assert build_periodic_summary_card(result=result, **META)["priority_actions"][1:] == [
+        "检查锁扣",
+        "核对信号",
+    ]
+
+
+def test_empty_and_healthy_cards_do_not_invent_work():
+    result = {
+        "total_operational_devices": 0,
+        "total_valid_orders": 0,
+        "sections": {"quality_insights": {"next_period_priorities": ["复核未恢复故障"]}},
+    }
+    card = build_periodic_summary_card(result=result, **META)
+    assert "没有运营桩" in card["summary"] and "没有有效订单" in card["summary"]
+    assert card["priority_actions"] == []
+    result.update(
+        total_operational_devices=1,
+        total_valid_orders=1,
+        device_time_availability=1.0,
+        true_fault_free_order_rate=1.0,
+    )
+    card = build_periodic_summary_card(result=result, **META)
+    assert "运行平稳" in card["summary"] and card["priority_actions"] == []
+
+
+def test_ai_summary_ends_at_sentence_boundary(result):
+    result["sections"]["overview"]["global_summary"] = "请先核对失联设备。" + "较长后文" * 60 + "。"
+    assert build_periodic_summary_card(result=result, **META)["summary"].startswith("请先核对失联设备。")
+    assert "较长后文" not in build_periodic_summary_card(result=result, **META)["summary"]
+
+
+@pytest.mark.parametrize("fmt", ["docx", "xlsx", "pdf"])
 def test_rendered_documents(result, fmt):
     filename, mime, data = render_periodic_availability_report(result=result, **META, fmt=fmt)
     assert (
@@ -97,6 +203,15 @@ def test_rendered_documents(result, fmt):
         )
         text = "\n".join(p.text for p in doc.paragraphs)
         text += "\n".join(c.text for t in doc.tables for r in t.rows for c in r.cells)
+    elif fmt == "pdf":
+        assert mime == PDF_CONTENT_TYPE and data.startswith(b"%PDF-")
+        pages = PdfReader(BytesIO(data)).pages
+        assert len(pages) >= 1
+        text = "".join(page.extract_text() for page in pages)
+        # 阅读器把可换行的单元格拆成多行；重组提取文本核对完整内容。
+        text = text.replace("\n", "")
+        for term in ("一、整体运营", "二、重点异常场站", "三、深度诊断", "四、设备资产", "急停按钮动作故障"):
+            assert term in text
     else:
         assert mime == XLSX_CONTENT_TYPE
         with ZipFile(BytesIO(data)) as z:
@@ -163,6 +278,18 @@ def test_rendered_documents(result, fmt):
     )
 
 
+def test_pdf_escapes_markup_and_repeats_headers_across_pages():
+    sites = [
+        {"site_id": str(i), "site_name": f"测试站{i}", "site_summary": "现场记录 <script>&"}
+        for i in range(80)
+    ]
+    _, _, data = render_periodic_availability_report(result={"sites": sites}, fmt="pdf", **META)
+    pages = [page.extract_text() for page in PdfReader(BytesIO(data)).pages]
+    assert sum("场站一分钟诊断" in page for page in pages) >= 2
+    assert sum(page.count("<script>&") for page in pages) == len(sites)
+    assert "测试站79" in "".join(pages)
+
+
 def test_prefixed_ids_and_gun_code_preserved_verbatim():
     result = {
         "effective_end": "2026-07-08T00:00:00+00:00",
@@ -219,11 +346,13 @@ def test_prefixed_ids_and_gun_code_preserved_verbatim():
         "CD20260701123456",
         "PILE.001-123456789012",
     )
-    for fmt in ("docx", "xlsx"):
+    for fmt in ("docx", "xlsx", "pdf"):
         _, _, data = render_periodic_availability_report(result=result, fmt=fmt, **META)
         if fmt == "docx":
             doc = Document(BytesIO(data))
             text = "\n".join(c.text for t in doc.tables for r in t.rows for c in r.cells)
+        elif fmt == "pdf":
+            text = "".join(page.extract_text() for page in PdfReader(BytesIO(data)).pages).replace("\n", "")
         else:
             with ZipFile(BytesIO(data)) as z:
                 text = "\n".join(
@@ -241,6 +370,51 @@ def test_rejects_unknown_format():
         render_periodic_availability_report(result={}, fmt="csv", **META)
 
 
+def test_summary_card_handles_non_finite_nulls_whitespace_and_numeric_site_id():
+    non_finite = build_periodic_summary_card(
+        result={
+            "device_time_availability": float("nan"),
+            "true_fault_free_order_rate": float("inf"),
+            "sections": None,
+            "ai_diagnosis_trace": None,
+            "sites": [{"site_id": "2081678153754288129", "unrecovered_hardware_faults": None}],
+        },
+        site_ids=["1990990768688599040"],
+        **META,
+    )
+    assert non_finite["metrics"]["gun_time_availability"] == "—"
+    assert non_finite["metric_statuses"]["gun_time_availability"] == "unknown"
+    assert non_finite["metrics"]["fault_free_order_rate"] == "—"
+    assert non_finite["metric_statuses"]["fault_free_order_rate"] == "unknown"
+    assert non_finite["site_name"] == "1990990768688599040"
+
+    null_nested = build_periodic_summary_card(
+        result={
+            "sections": {
+                "overview": {
+                    "global_summary": "   \n  ",
+                    "plain_summary_lines": None,
+                    "dispatch_priorities": {
+                        "P0": [
+                            {
+                                "site_id": "2081678153754288129",
+                                "spare_parts_guidance": "   ",
+                                "action": "   ",
+                            },
+                            {"site_id": "2081678153754288129", "action": "检查断路器"},
+                        ],
+                        "P1": None,
+                    },
+                },
+                "quality_insights": {"next_period_priorities": [None, "安排常规巡检"]},
+            }
+        },
+        **META,
+    )
+    assert null_nested["summary"] and not null_nested["summary"].startswith(" ")
+    assert null_nested["priority_actions"] == ["P0 【2081678153754288129】检查断路器", "安排常规巡检"]
+
+
 def test_exports_follow_frozen_site_order_and_keep_tail_records():
     sites = [
         {
@@ -254,8 +428,14 @@ def test_exports_follow_frozen_site_order_and_keep_tail_records():
     ]
     result = {"sections": {"site_operations": sites}}
     expected = [site["site_name"] for site in sites]
-    for fmt in ("xlsx", "docx"):
+    for fmt in ("xlsx", "docx", "pdf"):
         _, _, content = render_periodic_availability_report(result=result, fmt=fmt, **META)
+        if fmt == "pdf":
+            pages = PdfReader(BytesIO(content)).pages
+            text = "".join(page.extract_text() for page in pages).replace("\n", "")
+            assert re.findall(r"一分钟诊断 (\d+)", text) == [str(n) for n in range(32, 0, -1)]
+            assert text.count("2,925,595 秒（约 33.9 天）") == len(sites)
+            continue
         if fmt == "xlsx":
             with ZipFile(BytesIO(content)) as z:
 

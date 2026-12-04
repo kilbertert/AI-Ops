@@ -13,6 +13,12 @@ from fastapi.routing import APIRoute
 
 from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
 from aiops_diagnostics.knowledge.knowledge_retrieval import ALLOWED_MEDIA_TYPES
+from aiops_diagnostics.operator.periodic_report_export import (
+    DOCX_CONTENT_TYPE,
+    EXPORT_FORMATS,
+    PDF_CONTENT_TYPE,
+    XLSX_CONTENT_TYPE,
+)
 
 # 方法也是边界：GET /shortcuts 是用户入口，POST 同路径却是管理接口。
 OPERATIONS = {
@@ -126,6 +132,9 @@ def _ref(name: str) -> dict[str, str]:
 
 def _schemas() -> dict[str, Any]:
     string = {"type": "string"}
+    periodic_format = {"type": "string", "enum": list(EXPORT_FORMATS)}
+    rate_status = {"enum": ["unknown", "normal", "warning", "critical"]}
+    count_status = {"enum": ["normal", "critical"]}
     nullable_object = {"type": ["object", "null"], "additionalProperties": True}
     objects = {"type": "array", "items": {"type": "object", "additionalProperties": True}}
     error = _object(code=string, message=string, retryable={"type": "boolean"})
@@ -269,14 +278,14 @@ def _schemas() -> dict[str, Any]:
                 period_type={"enum": ["daily", "weekly", "monthly"]},
                 kind={"const": "periodic_availability"},
                 export=_object(
-                    available_formats={"type": "array", "items": string},
+                    available_formats={"type": "array", "items": periodic_format},
                     default_format=string,
                     status=string,
                     format=string,
                     notify_file_center={"type": "boolean"},
                     download_center_record_id={"type": ["string", "null"]},
                     file_name={"type": ["string", "null"]},
-                    file_download_urls=_object(docx=string, xlsx=string),
+                    file_download_urls=_object(**dict.fromkeys(EXPORT_FORMATS, string)),
                 ),
                 summary_card=_object(
                     report_id=string,
@@ -288,17 +297,23 @@ def _schemas() -> dict[str, Any]:
                     cutoff_note={"type": ["string", "null"]},
                     site_count={"type": "integer"},
                     ai_diagnosis_status={"type": ["string", "null"]},
+                    date_range=string,
+                    site_name=string,
+                    summary=string,
                     metrics=_object(
-                        **{
-                            k: {"type": "object"}
-                            for k in (
-                                "device_time_availability",
-                                "true_fault_free_order_rate",
-                                "effective_abnormal_orders",
-                                "pending_action_assets",
-                            )
-                        }
+                        gun_time_availability=string,
+                        fault_free_order_rate=string,
+                        unrecovered_hardware_faults={"type": "integer"},
+                        continuous_offline_piles={"type": "integer"},
                     ),
+                    metric_statuses=_object(
+                        gun_time_availability=rate_status,
+                        fault_free_order_rate=rate_status,
+                        unrecovered_hardware_faults=count_status,
+                        continuous_offline_piles=count_status,
+                    ),
+                    priority_actions={"type": "array", "maxItems": 3, "items": string},
+                    report_file=_object(title=string, format=periodic_format, url=string),
                 ),
                 site_ids={"type": ["array", "null"], "items": string},
                 window_start={"type": "string", "format": "date-time"},
@@ -337,8 +352,8 @@ def _schemas() -> dict[str, Any]:
             message=string,
             shortcut_code=string,
             submit_url=string,
-            default_export_format=string,
-            export_formats={"type": "array", "items": string},
+            default_export_format=periodic_format,
+            export_formats={"type": "array", "items": periodic_format},
             missing_fields={"type": "array", "items": string},
         ),
         "FAQ": _object(question_id=string, question=string, answer=string, format=string, language=string),
@@ -499,13 +514,11 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
                 "content": {"text/event-stream": {"schema": {"type": "string"}}},
             }
         elif name == "PeriodicFile":
-            from aiops_diagnostics.operator.periodic_report_export import DOCX_CONTENT_TYPE, XLSX_CONTENT_TYPE
-
             responses["200"] = {
                 "description": "受控二进制文件",
                 "content": {
                     mime: {"schema": {"type": "string", "format": "binary"}}
-                    for mime in (DOCX_CONTENT_TYPE, XLSX_CONTENT_TYPE)
+                    for mime in (DOCX_CONTENT_TYPE, XLSX_CONTENT_TYPE, PDF_CONTENT_TYPE)
                 },
             }
         elif name == "FilePreview":

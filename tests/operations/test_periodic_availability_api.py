@@ -93,6 +93,8 @@ def test_scoped_report_lifecycle(client, monkeypatch):
     assert polled["result"]["ai_diagnosis_status"] == "degraded_model_unavailable"
     assert "质量洞察" in polled["result"]["report_markdown"]
     assert polled["result"]["effective_abnormal_orders"] == 1
+    assert polled["summary_card"]["site_name"] == "已选 2 个场站"
+    assert polled["summary_card"]["report_file"]["format"] == "docx"
     for path, headers in (
         (f"{PATH}/{report_id}", {**_headers(), "Authorization": "Bearer other"}),
         (f"{PATH}/missing", _headers()),
@@ -209,7 +211,8 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
         return {"ai_diagnosis_status": "completed", "sites": []}
 
     monkeypatch.setattr(runner, "compute_report", compute)
-    created = client.post(PATH, headers=_headers(), json={**BODY, "export_format": "xlsx"})
+    initial_format = "xlsx" if failure else "pdf"
+    created = client.post(PATH, headers=_headers(), json={**BODY, "export_format": initial_format})
     assert created.status_code == 202, created.text
     rid = created.json()["report_id"]
     resource = f"{PATH}/{rid}"
@@ -229,6 +232,8 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
             time.sleep(0.01)
         assert center.update_import_record.call_args.kwargs["state"] == 3
     if not failure:
+        upload = center.upload_file.call_args.kwargs
+        assert upload["content_type"] == "application/pdf" and upload["file_bytes"].startswith(b"%PDF-")
         assert (
             center.update_import_record.call_args.kwargs["result_detail"] == center.upload_file.return_value
         )
@@ -246,18 +251,48 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
             assert call(resource + "/" + suffix, headers=_headers(), **kwargs).status_code == 409
     if failure == "compute":
         return
-    assert len(report["summary_card"]["metrics"]) == 4
+    card = report["summary_card"]
+    assert card["site_name"] == "全部授权场站" and card["summary"] and card["priority_actions"] == []
+    assert card["report_file"] == {
+        "title": f"充电桩场地运维可用报告（{card['date_range']}）",
+        "format": initial_format,
+        "url": resource + "/file?format=" + initial_format,
+    }
+    assert (
+        set(card["metric_statuses"])
+        == set(card["metrics"])
+        == {
+            "gun_time_availability",
+            "fault_free_order_rate",
+            "unrecovered_hardware_faults",
+            "continuous_offline_piles",
+        }
+    )
+    assert list(report["export"]["file_download_urls"]) == ["docx", "xlsx", "pdf"]
     for fmt, url in report["export"]["file_download_urls"].items():
+        assert url == resource + "/file?format=" + fmt
+        assert client.get(url).status_code == 401
+        assert client.get(url, headers={**_headers(), "Authorization": "Bearer revoked"}).status_code == 404
         r = client.get(url, headers=_headers())
         assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
         assert "filename*=UTF-8''" in r.headers["Content-Disposition"]
+        if fmt == "pdf":
+            assert r.headers["Content-Type"] == "application/pdf" and r.content.startswith(b"%PDF-")
+            continue
         with ZipFile(BytesIO(r.content)) as z:
             assert {"docx": "word/document.xml", "xlsx": "xl/workbook.xml"}[fmt] in z.namelist()
-    r = client.post(resource + "/export", headers=_headers(), json={"format": "docx"})
+    r = client.post(resource + "/export", headers=_headers(), json={"format": "pdf"})
     assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
     assert r.json()["download_center_record_id"] == "f-2" and r.json()["direction"] == -1
     assert "https://" not in r.text and "storage_url" not in r.text
+    assert r.json()["file_download_url"] == resource + "/file?format=pdf"
+    args = center.upload_and_register_export.call_args.kwargs
+    assert args["content_type"] == "application/pdf" and args["file_bytes"].startswith(b"%PDF-")
+    assert args["file_name"].endswith(".pdf")
     assert gateway.store.get_periodic_export_meta(rid)["download_center_record_id"] == "f-2"
+    updated = client.get(resource, headers=_headers()).json()
+    assert updated["summary_card"]["report_file"]["format"] == "pdf"
+    assert center.upload_file.return_value not in repr(updated)
 
 
 def test_periodic_export_recovery_cas_and_terminal_downgrade(client) -> None:

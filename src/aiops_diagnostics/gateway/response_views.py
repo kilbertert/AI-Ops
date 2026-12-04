@@ -39,6 +39,7 @@ from aiops_diagnostics.operator.periodic_report_export import (
     DEFAULT_EXPORT_FORMAT,
     EXPORT_FORMATS,
     build_periodic_summary_card,
+    periodic_file_url,
 )
 from aiops_diagnostics.publication import agent_content
 
@@ -397,10 +398,6 @@ def _analysis_job_response(job: dict[str, Any], language: str) -> dict[str, Any]
     }
 
 
-def periodic_file_url(report_id: str, fmt: str) -> str:
-    return f"/v1/site-ops/availability-reports/{report_id}/file?format={fmt}"
-
-
 def _periodic_report_response(job: dict[str, Any], language: str) -> dict[str, Any]:
     body = _analysis_job_response(job, language)
     body["report_id"] = body.pop("analysis_id")
@@ -419,7 +416,9 @@ def _periodic_report_response(job: dict[str, Any], language: str) -> dict[str, A
         }
         if body["result"] is not None:
             body["summary_card"] = build_periodic_summary_card(
-                **{k: body[k] for k in ("report_id", "period_type", "window_start", "window_end", "result")}
+                **{k: body[k] for k in ("report_id", "period_type", "window_start", "window_end", "result")},
+                site_ids=body.get("site_ids"),
+                export_format=export.get("format") or DEFAULT_EXPORT_FORMAT,
             )
     body["export"] = export
     return body
