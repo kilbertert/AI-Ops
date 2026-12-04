@@ -29,9 +29,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONNOUSERSITE=1
 
 # 客户机 SSH 数据隧道（data/sources.py）与 41 控制面进程内客户主机登记/应用包发布
-# （host_enrollment.py / remote_app_management.py）均直接调用 OpenSSH 客户端原语。
+# （host_enrollment.py / remote_app_management.py）均直接调用 OpenSSH 客户端原语；
+# fonts-wqy-zenhei 驻留在底层稳定缓存层，为简/繁中文 PDF 提供可嵌入 TTF 字形，
+# 避免把 17MB CJK 字体打进增量应用 wheel（拉丁/西里尔/泰/高棉紧凑 Noto TTF 随包内置）。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-client \
+    && apt-get install -y --no-install-recommends openssh-client fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/*
 
 RUN python -m venv /opt/aiops/venv

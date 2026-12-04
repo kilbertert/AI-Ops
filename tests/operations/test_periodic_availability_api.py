@@ -8,6 +8,7 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 
+from aiops_diagnostics.common.scalar_rules import format_stored_time
 from aiops_diagnostics.conversation.faq import PlatformIdentityResolver
 from aiops_diagnostics.gateway.gateway_api import create_gateway_app
 from aiops_diagnostics.identity.scope_context import DataScope
@@ -180,8 +181,8 @@ def test_future_window_rejected_before_start(client, monkeypatch):
         headers=_headers(),
         json={
             **BODY,
-            "window_start": start.isoformat(),
-            "window_end": (start + timedelta(days=1)).isoformat(),
+            "window_start": format_stored_time(start),
+            "window_end": format_stored_time(start + timedelta(days=1)),
         },
     )
     assert r.status_code == 422 and r.json()["error"]["code"] == "INVALID_TIME_WINDOW"
@@ -357,3 +358,90 @@ def test_periodic_export_recovery_cas_and_terminal_downgrade(client) -> None:
     assert polled.json()["status"] == "expired"
     assert polled.json()["export"]["status"] == "failed"
     assert polled.json()["export"]["notify_file_center"] is False
+
+
+@pytest.mark.parametrize(
+    ("header", "tag"), [("en-US", "en"), ("th-TH", "th"), ("km-KH", "km"), ("zh-Hant", "zh-Hant")]
+)
+def test_created_language_owns_card_and_all_downloads(client, monkeypatch, header, tag):
+    from io import BytesIO
+    from xml.etree import ElementTree as ET
+    from zipfile import ZipFile
+
+    from pypdf import PdfReader
+
+    from aiops_diagnostics.operator.periodic_report_copy import report_copy
+    from operations.test_periodic_report_i18n import file_text
+
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *args: nullcontext(None))
+    monkeypatch.setattr(
+        runner, "read_baseline", lambda *args: dict(assets=[], orders=[], faults=[], offline=[])
+    )
+    created = client.post(PATH, json=BODY, headers={**_headers(), "Accept-Language": header})
+    assert created.status_code == 202
+    rid = created.json()["report_id"]
+    _poll(client, rid)
+    alternate = {**_headers(), "Accept-Language": "fr-FR"}
+    body = client.get(f"{PATH}/{rid}", headers=alternate).json()
+    assert body["language"] == body["result"]["sections"]["overview"]["meta"]["language"] == tag
+    c = report_copy(tag)
+    assert c["title"] in body["summary_card"]["report_file"]["title"]
+    for fmt, url in body["export"]["file_download_urls"].items():
+        response = client.get(url, headers=alternate)
+        assert response.status_code == 200
+        if fmt == "pdf":
+            assert PdfReader(BytesIO(response.content)).metadata.title == c["title"]
+        elif fmt == "docx":
+            assert c["title"] in file_text(response.content, fmt)
+        else:
+            with ZipFile(BytesIO(response.content)) as z:
+                tabs = ET.fromstring(z.read("xl/workbook.xml")).findall(".//{*}sheet")
+                assert [s.get("name") for s in tabs] == c["tabs"].split("~")
+
+
+def test_file_center_records_remain_in_job_language(client, monkeypatch):
+    from aiops_diagnostics.operator.download_center import DownloadCenterClient, DownloadCenterError
+    from aiops_diagnostics.operator.periodic_report_copy import report_copy
+
+    pending, updates = [], []
+
+    def save(self, **kw):
+        pending.append(kw)
+        return f"R-{len(pending)}"
+
+    def update(self, **kw):
+        updates.append(kw)
+
+    center = DownloadCenterClient("https://storage.example.invalid", "https://center.example.invalid")
+    monkeypatch.setattr(client.app.state.gateway, "download_center", center)
+    monkeypatch.setattr(DownloadCenterClient, "save_import_record", save)
+    monkeypatch.setattr(DownloadCenterClient, "update_import_record", update)
+    monkeypatch.setattr(
+        DownloadCenterClient, "upload_file", lambda self, **kw: "https://storage.example.invalid/file"
+    )
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *args: nullcontext(None))
+    monkeypatch.setattr(
+        runner, "read_baseline", lambda *args: dict(assets=[], orders=[], faults=[], offline=[])
+    )
+    create = client.post(
+        PATH, headers={**_headers(), "Accept-Language": "de"}, json=dict(BODY, export_format="xlsx")
+    )
+    assert create.status_code == 202
+    rid = create.json()["report_id"]
+    assert _poll(client, rid)["status"] == "completed"
+    deadline = time.monotonic() + 3
+    while not updates and time.monotonic() < deadline:
+        time.sleep(0.01)
+    c = report_copy("de")
+    assert pending[0]["file_name"] == f"{c['file_prefix']}.xlsx" and pending[0]["result"] == c["pending"]
+    assert updates[0]["result"] == c["success"] and updates[0]["state"] == 1
+
+    def fail(self, **kw):
+        raise DownloadCenterError("UPLOAD_FAILED", "upstream unavailable")
+
+    monkeypatch.setattr(DownloadCenterClient, "upload_file", fail)
+    retry = client.post(
+        f"{PATH}/{rid}/export", headers={**_headers(), "Accept-Language": "en"}, json={"format": "docx"}
+    )
+    assert retry.status_code == 502 and pending[1]["result"] == c["pending"]
+    assert updates[1]["result"] == f"{c['failed']}(UPLOAD_FAILED)" and updates[1]["state"] == 3

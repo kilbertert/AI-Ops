@@ -143,7 +143,7 @@
 | [ADR-0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md) | 确立「保留 Dify 受控管理面 + P1–P4 运行时简化」总纲，重构认知入口与三份 SOP 对齐，设立 `MIN_SERVICEABLE_CALLBACK_VERSION=6` 并退役 `legacy_callbacks.py` 与 `consumer_intent.py` | 已采纳 |
 | [ADR-0393](adr/0393-consumer-caller-location-nearby-sites-and-station-support.md) | 接入 C 端 `longitude`/`latitude` 请求头三态 fail-closed 解析，提供 `GET /v1/sites?scope=nearby` 与 C 端 `nearby_sites` / `support` 就近场站及站场客服聚合（兼容既有 `own_orders`、冻结 5 工具指纹、Schema v4 与跨主机单跳签名端点及边缘 Nginx 白名单转发，仅保真已核验场站标识与公开电话） | 已采纳 |
 
-## 五、管家端 (Operator / CPMS) 与运行追踪（21 份）
+## 五、管家端 (Operator / CPMS) 与运行追踪（22 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -168,6 +168,7 @@
 | [ADR-0403](adr/0403-periodic-availability-report-shortcut-and-dual-surface-export.md) | 周期报告由管家快捷动作采集时间窗，摘要与双格式文件复用同一报告；PC 下载中心与移动端按权限分别交付 | 已采纳 |
 | [ADR-0404](adr/0404-periodic-report-fault-dictionary-and-actionable-ops-layout.md) | 周期报告以设备字典补足默认归因，按场站派单优先级展示全量明细与台账治理建议 | 已采纳 |
 | [ADR-0408](adr/0408-periodic-report-display-summary-card-and-pdf-export.md) | 周期报告交付展示型摘要卡，同一份明细支持 Word、Excel 和 PDF | 已采纳 |
+| [ADR-0409](adr/0409-periodic-report-11-language-i18n-and-bundled-pdf-fonts.md) | 周期报告全平台 11 语种国际化、建单语言锁定与内置 Noto TTF + HarfBuzz 多脚本 PDF 导出 | 已采纳 |
 
 ## 六、多环境开通、版本发布与容器分发（23 份）
 
@@ -228,7 +229,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0408`**。新增 ADR **必须从 `0409` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0409`**。新增 ADR **必须从 `0410` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

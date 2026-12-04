@@ -20,6 +20,7 @@ from aiops_diagnostics.gateway.schemas import (
 from aiops_diagnostics.identity.scope_context import ScopeContext
 from aiops_diagnostics.operator.download_center import DownloadCenterError
 from aiops_diagnostics.operator.periodic_availability_runner import InvalidPeriodicWindowError
+from aiops_diagnostics.operator.periodic_report_copy import report_copy, report_language
 from aiops_diagnostics.operator.periodic_report_export import (
     periodic_file_url,
     render_periodic_availability_report,
@@ -180,8 +181,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             raise StandardAPIError(status.HTTP_404_NOT_FOUND, "PERIODIC_REPORT_NOT_FOUND", "report not found")
         return job
 
-    def report_file(caller, report_id, fmt):
-        job = scoped_report(caller, report_id)
+    def report_file(job, report_id, fmt):
         if job["status"] != "completed" or job.get("result") is None:
             raise StandardAPIError(409, "REPORT_NOT_READY", "周期报告尚未完成")
         return render_periodic_availability_report(
@@ -191,6 +191,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             window_end=job["window_end"],
             result=job["result"],
             fmt=fmt,
+            language=job.get("language"),
         )
 
     @app.post("/v1/site-ops/availability-reports/{report_id}/export")
@@ -200,7 +201,9 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         response: Response,
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
     ) -> dict[str, Any]:
-        name, mime, data = report_file(caller, report_id, payload.format)
+        job = scoped_report(caller, report_id)
+        name, mime, data = report_file(job, report_id, payload.format)
+        copy = report_copy(report_language(job["result"], job.get("language")))
         user_id = str(caller.subject.b_user_id or "")
         try:
             _, record_id = context.download_center.upload_and_register_export(
@@ -210,6 +213,9 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 file_name=name,
                 file_bytes=data,
                 content_type=mime,
+                pending_result=copy["pending"],
+                failed_result=copy["failed"],
+                success_result=copy["success"],
             )
         except DownloadCenterError as exc:
             raise StandardAPIError(exc.http_status, exc.code, exc.message, retryable=exc.retryable) from exc
@@ -234,7 +240,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         format: Literal["docx", "xlsx", "pdf"] = "docx",
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
     ) -> Response:
-        name, mime, data = report_file(caller, report_id, format)
+        name, mime, data = report_file(scoped_report(caller, report_id), report_id, format)
         disposition = f"attachment; filename=report.{format}; filename*=UTF-8''{quote(name, safe='')}"
         return Response(
             content=data,

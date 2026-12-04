@@ -5,6 +5,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE, effective_language, language_spec
+from aiops_diagnostics.operator.periodic_fault_dictionary_i18n import FAULT_COPY
+
 HARDWARE = "hardware_fault"
 NETWORK = "single_device_network"
 SITE = "site_common_cause"
@@ -355,6 +358,30 @@ _BUILTINS = (
 )
 
 
+def attribution_category_label(category, language=DEFAULT_LANGUAGE):
+    label = ATTRIBUTION_CATEGORIES[category]
+    tag = effective_language(language)
+    return label if tag == DEFAULT_LANGUAGE else FAULT_COPY[tag]["labels"][label]
+
+
+def spare_parts_tag_label(tag, language=DEFAULT_LANGUAGE):
+    language = effective_language(language)
+    return tag if language == DEFAULT_LANGUAGE else FAULT_COPY[language]["labels"].get(tag, tag)
+
+
+def localize_entry(entry, language=DEFAULT_LANGUAGE):
+    language = effective_language(language)
+    if entry is None or language == DEFAULT_LANGUAGE or entry not in _BUILTINS:
+        return entry
+    name, action = FAULT_COPY[language]["entries"][entry.standard_name]
+    return replace(
+        entry,
+        standard_name=name,
+        ops_action=action,
+        spare_parts_tag=spare_parts_tag_label(entry.spare_parts_tag, language),
+    )
+
+
 def _text(value):
     return "" if value is None else str(value).strip()
 
@@ -407,10 +434,10 @@ class FaultDictionary:
                 return ()
         return tuple(dict.fromkeys(entries))
 
-    def lookup_fault(self, code, *, protocol=None) -> FaultDictEntry | None:
+    def lookup_fault(self, code, *, protocol=None, language: str = DEFAULT_LANGUAGE) -> FaultDictEntry | None:
         entries = self.lookup_fault_entries(code, protocol=protocol)
         if len(entries) < 2:
-            return next(iter(entries), None)
+            return localize_entry(next(iter(entries), None), language)
         first = entries[0]
         spare_priority = {"需带备件": 0, "现场排查": 1, "无需备件": 2}
         spare_tags = sorted(
@@ -419,16 +446,18 @@ class FaultDictionary:
         )
         if len(spare_tags) > 1 and "无需备件" in spare_tags:
             spare_tags = [tag for tag in spare_tags if tag != "无需备件"]
+        entries = [localize_entry(e, language) for e in entries]
+        sep = "、" if language_spec(effective_language(language)).is_chinese else ", "
         return replace(
             first,
             raw_codes=(_text(code),),
-            standard_name="、".join(e.standard_name for e in entries),
+            standard_name=sep.join(e.standard_name for e in entries),
             root_cause_category=first.root_cause_category
             if all(e.root_cause_category == first.root_cause_category for e in entries)
             else UNKNOWN,
             recommended_tools=tuple(dict.fromkeys(t for e in entries for t in e.recommended_tools)),
             is_self_healing_indicator=all(e.is_self_healing_indicator for e in entries),
-            spare_parts_tag="、".join(spare_tags),
+            spare_parts_tag=sep.join(spare_parts_tag_label(tag, language) for tag in spare_tags),
             ops_action=" ".join(e.ops_action for e in entries),
         )
 
@@ -448,8 +477,10 @@ class FaultDictionary:
             return self._index["order_stop", _key(token)], token
         return None, _text(code)
 
-    def lookup_order_stop(self, code=None, *, content=None, protocol=None) -> FaultDictEntry | None:
-        return self._order_match(code, content)[0]
+    def lookup_order_stop(
+        self, code=None, *, content=None, protocol=None, language: str = DEFAULT_LANGUAGE
+    ) -> FaultDictEntry | None:
+        return localize_entry(self._order_match(code, content)[0], language)
 
 
 DEFAULT_FAULT_DICTIONARY = FaultDictionary()
@@ -458,26 +489,55 @@ lookup_fault_entries = DEFAULT_FAULT_DICTIONARY.lookup_fault_entries
 lookup_order_stop = DEFAULT_FAULT_DICTIONARY.lookup_order_stop
 
 
-def format_fault_label(code, *, protocol=None, dictionary=DEFAULT_FAULT_DICTIONARY) -> str:
+def _code_label(entry, raw, kind, language):
+    tag = effective_language(language)
+    if tag == DEFAULT_LANGUAGE:
+        unknown = "未收录故障码" if kind == "fault" else "未收录停机码"
+        return f"{entry.standard_name if entry else unknown}（原代码：{raw}）"
+    pack = FAULT_COPY[tag]
+    name = entry.standard_name if entry else pack["unknown_" + kind]
+    return f"{name} ({pack['code']}: {raw})"
+
+
+def format_fault_label(
+    code, *, protocol=None, dictionary=DEFAULT_FAULT_DICTIONARY, language: str = DEFAULT_LANGUAGE
+) -> str:
     if not _text(code):
         return "—"
-    entry = dictionary.lookup_fault(code, protocol=protocol)
-    return f"{entry.standard_name if entry else '未收录故障码'}（原代码：{_text(code)}）"
+    entry = dictionary.lookup_fault(code, protocol=protocol, language=language)
+    return _code_label(entry, _text(code), "fault", language)
 
 
 def format_order_stop_label(
-    code=None, *, content=None, protocol=None, dictionary=DEFAULT_FAULT_DICTIONARY
+    code=None,
+    *,
+    content=None,
+    protocol=None,
+    dictionary=DEFAULT_FAULT_DICTIONARY,
+    language: str = DEFAULT_LANGUAGE,
 ) -> str:
     entry, matched = dictionary._order_match(code, content)
     if not matched:
         return "—"
-    return f"{entry.standard_name if entry else '未收录停机码'}（原代码：{matched}）"
+    return _code_label(localize_entry(entry, language), matched, "stop", language)
 
 
-def format_duration_human(seconds) -> str:
-    if seconds is None:
+def format_duration_human(seconds, *, language: str = DEFAULT_LANGUAGE) -> str:
+    if seconds is None or isinstance(seconds, bool):
         return "—"
-    value = int(seconds)
+    try:
+        value = int(seconds)
+    except (ValueError, TypeError, OverflowError):
+        return "—"
+    tag = effective_language(language)
+    if tag != DEFAULT_LANGUAGE:
+        pack = FAULT_COPY[tag]
+        sec, minute, hour, day = pack["units"]
+        base = f"{value:,} {sec}"
+        for threshold, unit in ((86400, day), (3600, hour), (60, minute)):
+            if value >= threshold:
+                return f"{base} ({pack['approx']} {value / threshold:.1f} {unit})"
+        return base
     base = f"{value:,} 秒"
     for threshold, unit in ((86400, "天"), (3600, "小时"), (60, "分钟")):
         if value >= threshold:

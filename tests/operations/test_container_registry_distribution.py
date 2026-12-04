@@ -2052,6 +2052,9 @@ def test_host_release_agent_drain_covers_assistant_questions_health_jobs_and_sql
 
     # 5. Gateway OCI Dockerfile 必须内置 openssh-client 支撑 41 进程内 SSH 与客户机隧道
     dockerfile_text = (REPO_ROOT / "ops/environments/gateway/Dockerfile").read_text(encoding="utf-8")
+    assert "fonts-wqy-zenhei" in next(
+        line for line in dockerfile_text.splitlines() if "apt-get install" in line
+    )
     assert "openssh-client" in dockerfile_text
 
 

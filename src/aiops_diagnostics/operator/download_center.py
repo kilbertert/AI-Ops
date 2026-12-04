@@ -490,6 +490,9 @@ class DownloadCenterClient:
         file_name: str,
         file_bytes: bytes,
         content_type: str,
+        pending_result: str = "正在生成排查报告",
+        failed_result: str = "导出失败",
+        success_result: str = "导出成功",
     ) -> tuple[str, str]:
         """上传排查报告并登记到公司文件中心「导出中心」（``direction=-1``）。"""
         self._require_configured()
@@ -503,7 +506,7 @@ class DownloadCenterClient:
             export_type=self.download_export_type,
             direction=-1,
             state=0,
-            result="正在生成排查报告",
+            result=pending_result,
         )
         try:
             storage_url = self.upload_file(
@@ -523,7 +526,7 @@ class DownloadCenterClient:
                     direction=-1,
                     state=3,
                     file_name=file_name[:200],
-                    result=f"导出失败({exc.code})",
+                    result=f"{failed_result}({exc.code})",
                     fail_count=1,
                     cost_time=cost_ms,
                 )
@@ -537,7 +540,7 @@ class DownloadCenterClient:
             direction=-1,
             state=1,
             file_name=file_name[:200],
-            result="导出成功",
+            result=success_result,
             result_detail=storage_url,
             success_count=1,
             cost_time=cost_ms,

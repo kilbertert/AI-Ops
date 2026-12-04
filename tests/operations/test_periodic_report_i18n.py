@@ -1,0 +1,300 @@
+"""从周期作业的结构化结果生成真实文件，检查业务文本而非只看语言字段。"""
+
+import json
+import re
+from io import BytesIO
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+import pytest
+from pypdf import PdfReader
+
+from aiops_diagnostics.common.i18n import (
+    DEFAULT_LANGUAGE,
+    NON_CHINESE_LANGUAGES,
+    SUPPORTED_LANGUAGES,
+    chinese_leak,
+    language_spec,
+)
+from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
+from aiops_diagnostics.operator.periodic_availability_attribution import AttributionOutcome
+from aiops_diagnostics.operator.periodic_availability_report import assemble_periodic_report
+from aiops_diagnostics.operator.periodic_fault_dictionary import (
+    ATTRIBUTION_CATEGORIES,
+    DEFAULT_FAULT_DICTIONARY,
+    attribution_category_label,
+    format_duration_human,
+    format_fault_label,
+    format_order_stop_label,
+    localize_entry,
+    lookup_fault,
+    lookup_order_stop,
+)
+from aiops_diagnostics.operator.periodic_fault_dictionary_i18n import FAULT_COPY
+from aiops_diagnostics.operator.periodic_report_copy import REPORT_COPY, report_copy
+from aiops_diagnostics.operator.periodic_report_export import (
+    build_periodic_summary_card,
+    render_periodic_availability_report,
+)
+from operations.test_periodic_availability import fault, outage, report
+from operations.test_periodic_availability_phase1b import run
+
+ASSET = dict(
+    site_id="1",
+    site_name="Harbor",
+    device_id="1971001100123456789",
+    device_code="CHG-X",
+    child_device_id="a",
+    child_device_code="A1",
+    type=1,
+    firmware_version="3.4",
+    pile_brand="ACME",
+    device_type_name="Turbo",
+    protocol="YKC1.6",
+)
+ORDER = "ORD-1971001100123456790"
+
+
+def measured(site="Harbor"):
+    item = dict(ASSET, site_name=site)
+    return report(
+        assets=[item],
+        orders=[dict(item, order_no=ORDER, status=2, stopped_reason_content="handshake [187]")],
+        faults=[dict(fault(1, None), **item, error_code="0x02", error_reason="module A unavailable")],
+        offline=[dict(outage(2, None), **item)],
+    )
+
+
+def export_args(result):
+    return dict(
+        report_id="par_abc",
+        result=result,
+        **{k: result[k] for k in ("period_type", "window_start", "window_end")},
+    )
+
+
+def file_text(data, fmt):
+    if fmt == "pdf":
+        return "\n".join(page.extract_text() for page in PdfReader(BytesIO(data)).pages)
+    with ZipFile(BytesIO(data)) as zip_file:
+        if fmt == "xlsx":
+            names = [n for n in zip_file.namelist() if n.startswith("xl/worksheets/")]
+        else:
+            names = [
+                n for n in zip_file.namelist() if n == "word/document.xml" or n.startswith("word/footer")
+            ]
+        return "\n".join(
+            node.text or ""
+            for name in names
+            for node in ET.fromstring(zip_file.read(name)).iterfind(".//{*}t")
+        )
+
+
+def test_inventory_covers_all_builtin_codes_and_report_messages():
+    assert set(REPORT_COPY) == set(SUPPORTED_LANGUAGES)
+    assert set(FAULT_COPY) == set(SUPPORTED_LANGUAGES) - {DEFAULT_LANGUAGE}
+    entries = DEFAULT_FAULT_DICTIONARY.entries
+    for lang in SUPPORTED_LANGUAGES:
+        c = report_copy(lang)
+        assert c.keys() == REPORT_COPY[DEFAULT_LANGUAGE].keys()
+        assert all(c.values())
+        if lang != DEFAULT_LANGUAGE:
+            assert set(FAULT_COPY[lang]["entries"]) == {e.standard_name for e in entries}
+            assert c["title"] != REPORT_COPY[DEFAULT_LANGUAGE]["title"]
+            if lang != "en":
+                assert c["overview1"] != REPORT_COPY["en"]["overview1"]
+        names = c["tabs"].split("~")
+        assert len(set(names)) == 4 and all(
+            0 < len(name) <= 31 and not re.search(r"[\[\]:*?/\\]", name) for name in names
+        )
+        texts = [*c.values(), *(attribution_category_label(cat, lang) for cat in ATTRIBUTION_CATEGORIES)]
+        for entry in entries:
+            local = localize_entry(entry, lang)
+            lookup = lookup_fault if entry.event_source == "fault" else lookup_order_stop
+            assert lookup(entry.raw_codes[0], language=lang) == local
+            assert local.standard_name and local.ops_action and local.spare_parts_tag
+            texts.extend([local.standard_name, local.ops_action, local.spare_parts_tag])
+        texts.extend(
+            (
+                format_fault_label("0x03", language=lang),
+                format_order_stop_label("187", language=lang),
+                format_duration_human(7200, language=lang),
+            )
+        )
+        if lang in NON_CHINESE_LANGUAGES:
+            assert not chinese_leak("\n".join(texts))
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+def test_frozen_report_all_surfaces(language):
+    result = assemble_periodic_report(
+        measured(), AttributionOutcome("skipped_customer_edge"), language=language
+    )
+    sections = result["sections"]
+    assert sections["overview"]["meta"]["language"] == language
+    assert len(sections["overview"]["plain_summary_lines"]) == 2
+    causes = sections["root_cause_distribution"]["categories"]
+    assert len(causes) == 6 and sum(r["event_count"] for r in causes) == result["effective_abnormal_events"]
+    c = report_copy(language)
+    args = export_args(result)
+    card = build_periodic_summary_card(**args)
+    assert card["ai_diagnosis_status"] == "skipped_customer_edge"
+    assert card["site_name"] == c["all_sites"]
+    md = result["report_markdown"]
+    assert all(heading in md for heading in (c["ch1"], c["ch2"], c["ch3"], c["ch4"]))
+    assert ORDER in md and ASSET["device_id"] in md
+    texts = [md, json.dumps(card, ensure_ascii=False)]
+    for fmt in ("pdf", "docx", "xlsx"):
+        name, _, data = render_periodic_availability_report(fmt=fmt, **args)
+        assert name.endswith("." + fmt) and not re.search(r'[<>:"/\\|?*]', name)
+        text = file_text(data, fmt)
+        compact = re.sub(r"\s+", "", text)
+        assert ORDER in compact and ASSET["device_id"] in compact
+        assert "skipped_customer_edge" not in text
+        if fmt == "xlsx":
+            with ZipFile(BytesIO(data)) as z:
+                wb = ET.fromstring(z.read("xl/workbook.xml"))
+                assert [s.get("name") for s in wb.findall(".//{*}sheet")] == c["tabs"].split("~")
+        texts.append(text)
+    if language in NON_CHINESE_LANGUAGES:
+        assert not chinese_leak("\n".join(texts))
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+def test_mixed_scripts_survive_pdf(language):
+    site = "万尾金滩(牛鼻湾农庄)"
+    narrative = ("ตรวจสอบอุปกรณ์ ที่สถานี (" + site + ") សូមពិនិត្យ ឧបករណ៍ 84.78% P0. ") * 12
+    r = assemble_periodic_report(
+        measured(site), AttributionOutcome("completed", global_summary=narrative), language=language
+    )
+    _, _, data = render_periodic_availability_report(**export_args(r), fmt="pdf")
+    text = re.sub(r"\s+", "", file_text(data, "pdf"))
+    assert all(token in text for token in ("万尾金滩", "牛鼻湾农庄", "84.78%", "P0"))
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+def test_model_writes_natural_language_values_in_the_job_language(language):
+    seen = []
+
+    def step(**kw):
+        seen.append(kw["messages"][0]["content"])
+        if kw["tools"]:
+            return ModelTurnResult("", (ToolCall("once", "unknown", "{}"),))
+        assert report_copy(language)["budget"] in kw["messages"][-1]["content"]
+        assert language_spec(language).name in kw["messages"][-1]["content"]
+        return ModelTurnResult('{"global_summary":"OK"}')
+
+    _, out = run(step, language=language, max_rounds=2)
+    assert out.status == "completed" and language_spec(language).name in seen[0]
+    if language in NON_CHINESE_LANGUAGES:
+        assert "Do not write Chinese prose" in seen[0]
+
+
+def test_xlsx_preserves_separate_identifiers_seconds_and_raw_record_columns():
+    r = assemble_periodic_report(
+        measured("Harbor\x01West"), AttributionOutcome("skipped_customer_edge"), language="en"
+    )
+    _, _, content = render_periodic_availability_report(**export_args(r), fmt="xlsx")
+    c = report_copy("en")
+    with ZipFile(BytesIO(content)) as z:
+        root = ET.fromstring(z.read("xl/worksheets/sheet4.xml"))
+        rows = [
+            [cell.findtext("{*}is/{*}t") or cell.findtext("{*}v") for cell in row]
+            for row in root.findall(".//{*}row")
+        ]
+    hdr = next(row for row in rows if c["elapsed"] in row)
+    data = rows[rows.index(hdr) + 1]
+    values = dict(zip(hdr, data, strict=True))
+    assert values[c["site_id"]] == "1" and values[c["site"]] == "HarborWest"
+    assert values[c["device_id"]] == ASSET["device_id"] and values[c["device"]] == "CHG-X"
+    assert float(values[c["elapsed"]]) == 3598
+    assert any(c["parts"] in row and c["gun_id"] in row and c["gun"] in row for row in rows)
+
+
+def test_localized_empty_scope_is_not_an_asset_quality_finding():
+    b = report()
+    a = AttributionOutcome("skipped_no_anomalies")
+    no_assets = assemble_periodic_report(b, a, language="en")
+    forbidden = assemble_periodic_report(dict(b, reason_code="SCOPE_EMPTY"), a, language="en")
+    c = report_copy("en")
+    assert c["no_assets"] in no_assets["report_markdown"]
+    assert c["scope_empty"] in forbidden["report_markdown"]
+    assert c["scope_empty"] in build_periodic_summary_card(**export_args(forbidden))["summary"]
+
+
+def test_localized_card_keeps_urgent_outages_without_orders_and_bounds_ai_prose():
+    b = report(assets=[ASSET], offline=[dict(outage(2, None), **ASSET)])
+    r = assemble_periodic_report(b, AttributionOutcome("skipped_customer_edge"), language="en")
+    assert (
+        report_copy("en")["card_impact"].format(faults=0, offline=1).split(".")[0]
+        in build_periodic_summary_card(**export_args(r))["summary"]
+    )
+    r["sections"]["overview"]["global_summary"] = "ตรวจสอบสถานี " * 350
+    assert len(build_periodic_summary_card(**export_args(r), language="th")["summary"]) <= 200
+
+
+def test_non_default_legacy_records_tolerate_partial_rows_and_nonfinite_durations():
+    r = measured()
+    r["sections"] = {
+        "overview": {"dispatch_priorities": {"P0": [{"site_id": "7", "action": "Inspect"}]}},
+        "site_operations": [
+            {
+                "site_id": "7",
+                "site_name": "Harbor",
+                "continuously_offline_devices": [{"device_code": "ABC", "offline_seconds": float("nan")}],
+            }
+        ],
+        "root_cause_distribution": {
+            "categories": [
+                dict(
+                    label="Pending",
+                    percentage=float("nan"),
+                    event_count=1,
+                    affected_abnormal_orders=0,
+                    summary="Awaiting evidence",
+                )
+            ]
+        },
+    }
+    for fmt in ("xlsx", "docx", "pdf"):
+        _, _, content = render_periodic_availability_report(**export_args(r), fmt=fmt, language="en")
+        text = file_text(content, fmt)
+        assert "Harbor" in text and "ABC" in text and not re.search(r"\b(nan|inf)\b", text.lower())
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+def test_five_dispatch_columns_merge_idle_sites_without_altering_site_inventory(language):
+    assets = [dict(ASSET, site_id=str(i), site_name=f"Depot-{i}", device_id=f"d{i}") for i in (1, 2)]
+    r = assemble_periodic_report(
+        dict(report(assets=assets), period_type="weekly"),
+        AttributionOutcome("skipped_no_anomalies"),
+        language=language,
+    )
+    c = report_copy(language)
+    dispatch = r["report_markdown"].split(c["dispatch"], 1)[1].split(c["ch2"], 1)[0]
+    rows = [s for s in dispatch.splitlines() if s.startswith("| P2 ")]
+    assert (
+        len(rows) == 1
+        and len(rows[0].split("|")) == 7
+        and all(name in rows[0] for name in ("Depot-1", "Depot-2"))
+    )
+    assert len(r["sections"]["site_operations"]) == 2
+
+
+@pytest.mark.parametrize("language", sorted(NON_CHINESE_LANGUAGES | {"zh-Hant"}))
+def test_dispatch_assigns_facts_kit_and_action_to_separate_columns(language):
+    r = assemble_periodic_report(measured(), AttributionOutcome("skipped_customer_edge"), language=language)
+    (record,) = r["sections"]["overview"]["dispatch_priorities"]["P0"]
+    c = report_copy(language)
+    assert record["spare_parts_guidance"] == c["part_rectifier"] + "; " + c["tool_meter"]
+    assert record["action"] == c["check_rectifier"] and record["action"] not in record["reason"]
+    assert "CHG-X" in record["reason"] and "0x02" in record["reason"]
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+def test_pdf_preserves_shaped_glyphs_and_filename_end_date(language):
+    r = assemble_periodic_report(measured(), AttributionOutcome("skipped_customer_edge"), language=language)
+    name, _, pdf = render_periodic_availability_report(**export_args(r), fmt="pdf", language=language)
+    text = file_text(pdf, "pdf")
+    assert "\uffff" not in text and "\ufffd" not in text, f"corrupted glyph in {language} PDF"
+    assert "2026-07-01" in name and name.endswith(".pdf") and len(name.encode("utf-8")) <= 255
