@@ -55,7 +55,7 @@ order_no是可选的明确选单；无单问题也进入Java的SOP模型循环�
 - 从 `metrics` 依次取 `gun_time_availability`、`fault_free_order_rate`、`unrecovered_hardware_faults`、`continuous_offline_piles`，分别展示枪口时间可用率、无故障订单率、未恢复硬件故障数和持续离线桩数。百分比已格式化；“—”表示没有分母。按 `metric_statuses` 的同名键着色：`normal` 绿、`warning` 黄、`critical` 红、`unknown` 中性。
 - 按原序展示 `priority_actions`，空数组不显示建议区。附件入口使用 `report_file.title`、`format`、`url`，不拼接存储地址。
 
-- **PC**：当 `export.notify_file_center` 为真，调用一次 `notifyAndOpenFileCenter(-1)` 打开 `importRecords` 导出列表。仍在生成时继续轮询（若报告终态为 `failed`/`expired` 或服务重启恢复，后端会自动收敛 `export.status` 为 `failed`）；文件投递失败不等于报告失败，需要重试投递或换格式时才调用 `POST .../{report_id}/export`。注：报告文件名与标题日期段沿用落库 UTC 窗口起止日，未完结周期会显式附带截止时刻。
+- **PC**：当 `export.notify_file_center` 为真，调用一次 `notifyAndOpenFileCenter(-1)` 打开 `importRecords` 导出列表。仍在生成时继续轮询（若报告终态为 `failed`/`expired` 或服务重启恢复，后端会自动收敛 `export.status` 为 `failed`）；若当前环境未配置公司下载中心（如 `export.status="direct_only"`）或投递失败，直接使用 `summary_card.report_file.url` 或 `export.file_download_urls` 带原管家令牌下载，需要重试投递或换格式时再调用 `POST .../{report_id}/export`。注：展示 `date_range`、`cutoff_note` 及报告文件名统一按北京时间（`Asia/Shanghai`）换算左闭右开整日区间与截止分钟。
 - **移动端 H5/App**：带同一管家身份请求 `GET /v1/site-ops/availability-reports/{report_id}/file?format=docx|xlsx|pdf`，按附件响应保存。不缓存文件地址，不向外部浏览器透传令牌。旧客户端误把动作发到助手时，根据 `clarification.submit_url` 打开日期选择器。
 
 ## 页面与配置
