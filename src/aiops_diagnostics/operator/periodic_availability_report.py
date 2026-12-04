@@ -1,11 +1,15 @@
 """周期报告装配：模型提供解释，所有计数、关联与百分比均来自冻结的基线。"""
 
+import math
 import re
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape
+from itertools import zip_longest
+from zoneinfo import ZoneInfo
 
-from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
+from aiops_diagnostics.common.scalar_rules import as_datetime, format_stored_time, now_utc
+from aiops_diagnostics.health.rules import ORDER_STATUS
 from aiops_diagnostics.operator.periodic_availability import clean_periodic_data
 from aiops_diagnostics.operator.periodic_availability_attribution import (
     ATTRIBUTION_CATEGORIES,
@@ -16,8 +20,8 @@ from aiops_diagnostics.operator.periodic_availability_attribution import (
 )
 from aiops_diagnostics.operator.periodic_fault_dictionary import (
     DEFAULT_FAULT_DICTIONARY,
-    format_duration_human,
     format_fault_label,
+    format_order_stop_label,
 )
 
 _UNKNOWN = "insufficient_evidence"
@@ -47,12 +51,125 @@ _DIMS = {
     "device_type_name": "设备型号",
     "pile_brand": "桩品牌",
 }
+_PERIOD = {"daily": "日报", "weekly": "周报", "monthly": "月报"}
 _STATUS = {
-    "degraded_model_unavailable": "模型不可用",
-    "degraded_timeout_or_budget": "取证预算耗尽或模型结果无效",
-    "skipped_customer_edge": "客户边缘不调用模型",
-    "skipped_no_anomalies": "没有需模型取证的异常",
+    "completed": "已完成智能交叉取证",
+    "skipped_customer_edge": "本地安全核算",
+    "skipped_no_anomalies": "未检出需深度取证的异常",
+    "degraded_model_unavailable": "智能扩展取证暂不可用",
+    "degraded_timeout_or_budget": "智能扩展取证未完成",
 }
+_BANNERS = {
+    "skipped_customer_edge": (
+        "当前处于本地安全核算模式，报告内所有指标均由系统精确统计；"
+        "底层设备告警已结合标准协议字典为您翻译为通俗业务原因与现场排查指引。"
+    ),
+    "skipped_no_anomalies": (
+        "本周期全网设备运行平稳，未检出需要深度取证的异常故障或离线隐患，报告内所有指标均由系统精确统计。"
+    ),
+    "completed": (
+        "本周期报告已完成系统精确核算、标准协议字典翻译与智能交叉取证，为您呈现全网运行实况与现场处置指引。"
+    ),
+}
+_DEGRADED = (
+    "本次暂未完成智能扩展取证，但报告内所有客观指标均已精确核算，"
+    "已知设备故障码均已结合标准协议字典翻译为现场排查指引。"
+)
+_CAUSE_MEANINGS = {
+    "hardware_fault": "告警指向桩体或枪口部件；到场后应先核对具体部位，再决定是否换件。",
+    "single_device_network": "通信异常集中在单台设备，应与同站其他桩的连接记录对照。",
+    "site_common_cause": "线索指向场站共用的供电、接地或通信条件，宜先从共用设施查起。",
+    "rated_parameter_mismatch": "设备的工作条件与登记参数可能不一致，需核对铭牌和实际输出。",
+    "firmware_or_protocol_batch": "异常与软件版本或通信批次有关，宜比较同批次设备的表现。",
+    "insufficient_evidence": "已记录异常，但现有记录还不能区分设备、车辆或场站侧的原因。",
+}
+_TITLE = "充电桩场地运维周期可用报告"
+_DISPATCH_HEADERS = ("优先级", "场站名称", "核心问题现象（客观事实）", "备件/工具提示", "第一步现场行动")
+
+
+_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _display_datetime(value):
+    dt = as_datetime(value)
+    return dt.astimezone(_DISPLAY_TZ) if dt is not None else None
+
+
+def _format_display_range(window_start, window_end) -> str:
+    start_dt, end_dt = _display_datetime(window_start), _display_datetime(window_end)
+    if start_dt is None or end_dt is None:
+        return "—"
+    start_date, end_date = start_dt.date(), end_dt.date()
+    if (
+        end_dt > start_dt
+        and (end_dt.hour, end_dt.minute, end_dt.second, end_dt.microsecond) == (0, 0, 0, 0)
+        and end_date > start_date
+    ):
+        end_date = end_date - timedelta(days=1)
+    return f"{start_date:%Y-%m-%d} 至 {end_date:%Y-%m-%d}"
+
+
+def _format_display_datetime(value):
+    dt = _display_datetime(value)
+    return f"{dt:%Y-%m-%d %H:%M}" if dt else "—"
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _format_compact_duration(seconds):
+    value = _finite_number(seconds)
+    if value is None or value < 0:
+        return "—"
+    if value >= 86400:
+        return f"约 {value / 86400:.1f} 天"
+    if value >= 3600:
+        return f"约 {value / 3600:.1f} 小时"
+    if value >= 60:
+        return f"约 {value / 60:.0f} 分钟"
+    return f"{int(value)} 秒"
+
+
+def _format_status_breakdown(counts):
+    if not counts:
+        return "—"
+    labels = {str(code): ORDER_STATUS[code] for code in (2, 3, 5)}
+    counts = {str(k): v for k, v in counts.items()}
+    return " / ".join(
+        f"{labels.get(k, f'状态{k}')} {counts[k]}" for k in dict.fromkeys([*labels, *counts]) if k in counts
+    )
+
+
+def _board_rows(kpi):
+    for key, label in _KPI.items():
+        value = kpi.get(key)
+        if key == "reason_code":
+            if not value:
+                continue
+            if value == "NO_OPERATIONAL_GUNS":
+                value = "无运营枪口（分母为 0）"
+            elif value == "SCOPE_EMPTY":
+                value = "本期范围内没有授权场站"
+        elif key in ("device_time_availability", "true_fault_free_order_rate"):
+            value = _percent(value)
+        elif key == "unavailable_gun_seconds":
+            label = "枪口累计不可用时长"
+            n = _finite_number(value)
+            value = (
+                f"{_format_compact_duration(n)}（{int(round(n)):,} 秒）"
+                if n is not None and n >= 60
+                else _format_compact_duration(n)
+            )
+        yield label, value
+
+
+def _funnel_rows(funnel):
+    for key, label in _FUNNEL.items():
+        value = funnel.get(key)
+        yield label, _format_status_breakdown(value) if key == "status_breakdown" else value
 
 
 def assemble_periodic_report(baseline, attribution, *, language="zh", generated_at=None, tenant_id=None):
@@ -76,7 +193,8 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
     events = Counter()
     affected = Counter()
     by_device = defaultdict(set)
-    chains = defaultdict(list)
+    chain_counts = defaultdict(Counter)
+    chain_first = {}
     protocols = {s["site_id"]: s.get("device_protocols", {}) for s in baseline["sites"]}
     clusters = []
     for rows, id_key in (
@@ -88,7 +206,11 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
             ai = ais.get(cid, {})
             sid, dev = str(row["site_id"]), str(row["device_id"])
             if ai.get("category") in ATTRIBUTION_CATEGORIES and ai.get("evidence_chain"):
-                category, chain, summary = ai["category"], ai["evidence_chain"], ai.get("summary", "")
+                category, chain, summary = (
+                    ai["category"],
+                    [_reader_note(t) for t in ai["evidence_chain"]],
+                    _reader_note(ai.get("summary", "")),
+                )
             elif id_key == "cluster_id":
                 info = _fault_info(row["error_code"], protocols.get(sid, {}).get(dev))
                 category, chain, summary = info["category"], info["evidence_chain"], info["ops_action"]
@@ -96,8 +218,10 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
                 category, chain, summary = _UNKNOWN, [], ""
             events[category] += 1
             by_device[sid, dev].add(category)
-            if chain and len(chains[category]) < 5:
-                chains[category].append(f"{cid}：" + "；".join(chain))
+            if chain:
+                text = "；".join(chain)
+                chain_first.setdefault((category, text), cid)
+                chain_counts[category][text] += 1
             clusters.append(
                 dict(row, cluster_id=cid, category=category, summary=summary, evidence_chain=chain)
             )
@@ -138,7 +262,7 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
                 f,
                 **info,
                 category_label=ATTRIBUTION_CATEGORIES[info["category"]],
-                diagnosis_note=note or info["ops_action"],
+                diagnosis_note=_reader_note(note) or info["ops_action"],
             )
         )
 
@@ -157,11 +281,11 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
             affected[next(iter(cats)) if len(cats) == 1 else _UNKNOWN] += n
         faults = faults_by_site[sid]
         offline = [
-            dict(row, offline_duration_display=format_duration_human(row["offline_seconds"]))
+            dict(row, offline_duration_display=_format_compact_duration(row["offline_seconds"]))
             for row in site["continuously_offline_devices"]
         ]
         record, rank, diagnosis = _dispatch_site(
-            site, faults, offline, warnings[sid], baseline["period_type"]
+            site, faults, offline, warnings[sid], baseline["period_type"], baseline["effective_end"]
         )
         if record and rank:
             dispatch_by_site[sid] = (rank, record)
@@ -172,6 +296,8 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
                     for k in (
                         "site_id",
                         "site_name",
+                        "total_operational_devices",
+                        "total_operational_guns",
                         "total_valid_orders",
                         "effective_abnormal_orders",
                         "device_time_availability",
@@ -182,7 +308,13 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
                 predominant_models=site["device_models"],
                 unrecovered_hardware_faults=faults,
                 continuously_offline_devices=offline,
-                site_summary=attribution.site_narratives.get(sid) or diagnosis,
+                site_summary=diagnosis + (_reader_note(attribution.site_narratives.get(sid)) or ""),
+                diagnosis_lead=record["diagnosis_lead"]
+                if record
+                else "核对异常订单的停机记录"
+                if site["effective_abnormal_orders"]
+                else "",
+                idle_only=bool(record and record.get("idle_only")),
             )
         )
     stations.sort(
@@ -203,6 +335,15 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
             priorities[rank].append(record)
     overview.update(_overview(baseline, priorities, attribution))
     total = baseline["effective_abnormal_events"]
+    chains = {
+        cat: [
+            f"{text}（{chain_first[cat, text]} 等 {count} 起）"
+            if count > 1
+            else f"{text}（{chain_first[cat, text]}）"
+            for text, count in counts.items()
+        ]
+        for cat, counts in chain_counts.items()
+    }
     categories = [
         dict(
             category=k,
@@ -210,9 +351,10 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
             event_count=events[k],
             affected_abnormal_orders=affected[k],
             percentage=round(100 * events[k] / total, 2) if total else 0,
-            summary=attribution.category_summaries.get(k)
-            or ("暂无已归入的事件。" if not events[k] else "按当前证据归集。"),
-            evidence_chain=chains[k],
+            summary=(_reader_note(attribution.category_summaries.get(k)) or _CAUSE_MEANINGS[k])
+            if events[k]
+            else "本周期未检出此类异常。",
+            evidence_chain=chains.get(k, []),
         )
         for k, label in ATTRIBUTION_CATEGORIES.items()
     ]
@@ -223,11 +365,7 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
         raise ValueError("六类归因分布与基线不守恒")
     slices = baseline.get("full_stability_slices", baseline["stability_slices"])
     governance, repairs = _ledger(slices)
-    insights = attribution.stability_insights or [
-        f"{_DIMS[k]}：受影响设备最多的组为 {v[0]['attribute_value']}（{v[0]['affected_devices']} 台）。"
-        for k, v in slices.items()
-        if v and v[0]["affected_devices"]
-    ]
+    insights = [_reader_note(t) for t in attribution.stability_insights]
     quality = dict(
         sub_health_warnings=sorted(
             (w for group in warnings.values() for w in group),
@@ -236,10 +374,17 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
         stability_assessment={
             "slices": slices,
             "ledger_governance": governance,
-            "insights": [*(insights or ["本期无受影响运营设备。"]), *repairs],
+            "insights": [*insights, *repairs],
         },
         next_period_priorities=[
-            *(attribution.next_period_priorities or ["复核未恢复故障及持续失联设备，再跟踪高频自恢复事件。"]),
+            *(
+                [_reader_note(t) for t in attribution.next_period_priorities]
+                or [
+                    "优先复核本期派单，核对故障是否已恢复，再比较反复报错的设备是否好转。"
+                    if any(priorities.values())
+                    else "下期沿用相同口径比较设备可用时间和充电表现。"
+                ]
+            ),
             *repairs,
         ],
     )
@@ -259,7 +404,14 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
         ai_diagnosis_trace={**attribution.trace, "degradation_reason": attribution.degradation_reason},
         generated_at=stamp,
         sections=sections,
-        report_markdown=_markdown(sections),
+        report_markdown=_markdown(
+            sections,
+            clean_periodic_data(
+                baseline.get("abnormal_order_samples") or (),
+                preserve=_collect_preserved_ids(baseline),
+                max_string_length=None,
+            ),
+        ),
     )
 
 
@@ -275,122 +427,185 @@ def _fault_info(code, protocol):
         "category": category,
         "standard_error_name": entry.standard_name if entry else "未收录故障码",
         "error_code_display": label,
-        "evidence_chain": [f"标准故障字典映射：{label} → {ATTRIBUTION_CATEGORIES[category]}"]
-        if category != _UNKNOWN
-        else [],
+        "evidence_chain": [f"{label}符合协议字典中此类告警的定义"] if category != _UNKNOWN else [],
         "spare_parts_tag": entry.spare_parts_tag if entry else "现场排查",
         "ops_action": entry.ops_action if entry else "核对现场告警与恢复记录。",
     }
 
 
 def _warning(row, protocol, ai_advice):
-    codes = row["top_error_codes"]
+    codes = row.get("top_error_codes") or ()
     entries = dict.fromkeys(
         e for code in codes for e in DEFAULT_FAULT_DICTIONARY.lookup_fault_entries(code, protocol=protocol)
     )
-    advice = [ai_advice] if ai_advice else []
-    if row["trigger_count"] >= 50:
+    advice = [_reader_note(ai_advice)] if ai_advice else []
+    if (_finite_number(row.get("trigger_count")) or 0) >= 50:
         advice.append("高危抽风：本周期累计触发至少 50 次，请优先跟踪。")
     advice.extend(e.ops_action for e in entries)
-    if not row["site_name"]:
+    if not row.get("site_name"):
         advice.append("核查是否为测试桩，并确认设备所属场站。")
     return dict(
         row,
-        site_name=row["site_name"] or "未归属场站（建议核查是否为测试桩）",
+        site_name=row.get("site_name") or "未归属场站（建议核查是否为测试桩）",
         risk_pattern_label={
             "both": "频繁报错自愈伴随掉线重连",
             "high_frequency_self_healing_jitter": "频繁报错自愈",
             "frequent_offline_reconnect": "频繁掉线重连",
-        }[row["risk_pattern"]],
+        }.get(row.get("risk_pattern"), "待核查的反复异常"),
         top_error_codes_display="；".join(format_fault_label(c, protocol=protocol) for c in codes) or "—",
         advice=" ".join(advice) or "核对单枪告警与整桩重连的时间，找出反复触发的原因。",
     )
 
 
-def _dispatch_site(site, faults, offline, warnings, period):
+def _dispatch_site(site, faults, offline, warnings, period, cutoff):
     devices = site["total_operational_devices"]
-    model = next((m["device_type_name"] for m in site["device_models"] if m["device_type_name"]), "未知")
-    intro = f"运营桩 {devices} 台，主型号：{model}。"
+    model = next((m["device_type_name"] for m in site["device_models"] if m["device_type_name"]), None)
     avail, rate = site["device_time_availability"], site["true_fault_free_order_rate"]
-    orders = site["total_valid_orders"]
+    orders, abnormal = site["total_valid_orders"], site["effective_abnormal_orders"]
+    intro = f"站内共有 {devices} 台运营桩" + (f"，以 {model} 型号为主" if model else "，型号尚待补录")
+    intro += (
+        f"，本期设备在线通电时间占比为 {_percent(avail)}"
+        if avail is not None
+        else "，本期没有可计算在线通电时间的运营枪口"
+    )
+    intro += (
+        f"；共记录 {orders} 笔有效订单，其中 {abnormal} 笔出现异常。"
+        if orders
+        else "；本周期尚无有效充电订单。"
+    )
     gun_issue = any(
         entry.raw_codes[0] in {"187", "69", "EVDisconnected"}
         for code in site.get("abnormal_stop_codes", {})
         if (entry := DEFAULT_FAULT_DICTIONARY.lookup_order_stop(code))
     )
-    parts = "现场排查"
+    idle = (
+        period in ("weekly", "monthly") and site["total_operational_guns"] > 0 and avail == 1 and not orders
+    )
+    details = []
     if faults or offline:
         level = "P0"
-        duration = format_duration_human(max((r["offline_seconds"] for r in offline), default=0))
-        reason = f"未恢复故障 {len(faults)} 条，持续失联 {len(offline)} 台"
-        if offline:
-            reason += f"，最长失联 {duration}"
-        if avail == 0 and offline:
-            reason = "全站瘫痪：" + reason
-        guidance = list(
-            dict.fromkeys(
-                f"【{f['spare_parts_tag']}】{f['error_code_display']}：{f['ops_action']}" for f in faults
+        facts, tools, steps = [], [], []
+        if faults:
+            # 优先提示需携带的备件，其余故障逐项保留在本站明细。
+            f = next((f for f in faults if "需带备件" in f["spare_parts_tag"]), faults[0])
+            names = "、".join(dict.fromkeys(x["standard_error_name"] for x in faults))
+            facts.append(f"{len(faults)} 项故障尚未恢复：{names}")
+            since, until = as_datetime(f["fault_time"]), as_datetime(cutoff)
+            elapsed = _format_compact_duration((until - since).total_seconds()) if since and until else None
+            dev_label = f"{f['device_code']} 号桩" if f.get("device_code") else "现场设备"
+            details.append(
+                f"{_format_display_datetime(f['fault_time'])}，"
+                f"{dev_label}报出{f['error_code_display']}，"
+                + (f"已持续{elapsed}仍未恢复" if elapsed else "截至统计时仍未恢复")
             )
-        )
+            for x in faults:
+                if "需带备件" in x["spare_parts_tag"]:
+                    tools.append(
+                        "同型号整流模块"
+                        if "整流模块" in x["standard_error_name"]
+                        else f"{x['standard_error_name']}对应的同型号备件"
+                    )
+            if not tools and all(x["spare_parts_tag"] == "无需备件" for x in faults):
+                tools.append("无需备件")
+            if not tools:
+                tools.append("万用表与现场告警记录")
+            steps.append(f["ops_action"].removeprefix("携带同型号整流模块，").rstrip("。"))
         if offline:
-            guidance.append(f"持续失联 {len(offline)} 台，最长 {duration}；先确认现场供电与通信。")
-        parts = " ".join(guidance)
-        action = "立即派人上门，按故障逐项核查；恢复后现场试充。"
+            r = max(offline, key=lambda row: row["offline_seconds"])
+            duration = _format_compact_duration(r["offline_seconds"])
+            facts.append(f"{len(offline)} 台桩持续失联，最长{duration}")
+            off_label = f"{r['device_code']} 号桩" if r.get("device_code") else "失联设备"
+            details.append(f"{off_label}自 {_format_display_datetime(r['offline_time'])} 起已失联{duration}")
+            if not any("万用表" in t for t in tools):
+                tools.append("万用表")
+            steps.append("请现场电工先核对失联桩的空开供电，再查看通信指示灯")
+        reason = "；".join(facts)
+        if avail == 0 and offline:
+            reason = "全站枪口本期无可用时长；" + reason
+        parts = "、".join(dict.fromkeys(tools))
+        action = "；".join(steps) + "。"
+        lead = "备好" + parts if parts != "无需备件" else "无需备件，先确认现场安全"
+        lead += "，先查失联桩供电" if offline else "，核对未恢复告警"
+        if any("整流模块" in x["standard_error_name"] for x in faults):
+            lead = "备好同型号整流模块" + ("，同时排查失联桩供电" if offline else "，先查输入供电再决定更换")
+        elif any("过压/欠压" in x["standard_error_name"] for x in faults) and not any(
+            "需带备件" in x["spare_parts_tag"] for x in faults
+        ):
+            lead = "暂不拆机换件，先在晚间高峰测压" + ("并核查失联供电" if offline else "")
+        elif faults and all("急停按钮动作" in x["standard_error_name"] for x in faults) and not offline:
+            lead = "无需备件，确认安全后联系现场复位急停按钮"
     elif (
         orders
         and avail is not None
         and avail >= 0.98
-        and (gun_issue or (rate is not None and rate < 0.90 and site["effective_abnormal_orders"] >= 2))
+        and (gun_issue or (rate is not None and rate < 0.90 and abnormal >= 2))
     ):
-        level = "P1"
-        reason = "假在线、真难用：设备大多在线，但有充电启动或异常停机问题"
-        action = (
-            "不要盲目修主板或换流量卡，优先安排现场清理/更换充电枪头、"
-            "检查锁扣与 CP/CC 针脚氧化并测试现场信号。"
-        )
-    else:
-        idle = (
-            period in ("weekly", "monthly")
-            and site["total_operational_guns"] > 0
-            and avail == 1.0
-            and orders == 0
-        )
-        if not idle and not warnings:
-            state = (
-                "本期未触发派单条件。"
-                if avail != 1.0 or site["effective_abnormal_orders"]
-                else "设备运行平稳。"
-            )
-            return None, None, intro + state
-        level = "P2"
-        reasons, actions = [], []
+        level, parts = "P1", "枪头清洁工具、锁扣与针脚备件"
+        reason = f"设备在线通电时间占 {_percent(avail)}，但 {orders} 笔有效订单中有 {abnormal} 笔异常"
+        lead = "警惕假在线，先查枪头与针脚，不盲目换主板"
+        details.append("从后台看设备仍在线，但车主插枪后并不一定能顺利充电")
+        action = "先查看枪头是否进水、锁扣是否卡滞，再检查信号针脚有无氧化或缩针。"
+    elif warnings:
+        level, parts = "P2", "巡检记录、万用表"
+        w = max(warnings, key=lambda row: row["trigger_count"])
+        reason = f"{len(warnings)} 台设备反复报错或重连，单桩最多 {w['trigger_count']} 次"
         if idle:
-            reasons.append("设备可用但本期零订单")
-            actions.append("查看是否被燃油车占位、地锁未开或有施工围挡。")
-        if warnings:
-            peak = max(r["trigger_count"] for r in warnings)
-            reasons.append(
-                f"{len(warnings)} 台设备反复报错或掉线，单桩最多 {peak} 次"
-                + ("（高危抽风）" if peak >= 50 else "")
-            )
-            actions.extend(dict.fromkeys(r["advice"] for r in warnings))
-        reason, action = "；".join(reasons), " ".join(actions)
+            reason += "，设备在线但本期没有有效订单"
+        lead = "设备反复自行恢复，安排预防性巡检"
+        warn_label = f"{w['device_code']} 号桩" if w.get("device_code") else "重点设备"
+        details.append(
+            f"{warn_label}本期触发 {w['fault_trigger_count']} 次故障，"
+            f"并有 {w['offline_reconnect_count']} 次离线重连"
+        )
+        action = (
+            "对照告警发生时段安排巡检。"
+            + w["advice"].removeprefix("高危抽风：本周期累计触发至少 50 次，请优先跟踪。").strip()
+        )
+    elif idle:
+        level, parts, lead = "P2", "无需备件", "先看车位是否能正常驶入"
+        reason = "设备 100% 在线通电，但本周期无有效充电订单"
+        action = "逐站核查是否存在燃油车占位、地锁未开或施工围挡。"
+    else:
+        return (
+            None,
+            None,
+            intro
+            + (
+                "请从异常订单的停机记录入手，核对车主是在启动时失败，还是充电中途停止。"
+                if abnormal
+                else "本期未触发维修或巡检条件。"
+            ),
+        )
+    impact = _format_compact_duration(site["unavailable_gun_seconds"])
+    diagnosis = intro + ("；".join(details) + "。" if details else "")
+    if faults or offline:
+        diagnosis += f"把各枪口不能服务的时间加在一起，本站本期损失了{impact}的可用时间。"
+    diagnosis += f"进场准备：{parts}；{action}"
     return (
         dict(
             site_id=site["site_id"],
-            site_name=site["site_name"] or site["site_id"],
+            site_name=site["site_name"] or "未命名场站",
             reason=reason,
             spare_parts_guidance=parts,
             action=action,
+            diagnosis_lead=lead,
+            idle_only=bool(level == "P2" and idle and not warnings),
         ),
         level,
-        intro + reason + "。" + action,
+        diagnosis,
     )
+
+
+def _protocol_as_brand(value):
+    return re.fullmatch(r"(?:YKC|OCPP)(?:[ /_-]*v?\d[\d.]*[a-z]?)?", value.strip(), re.I)
 
 
 def _ledger(slices):
     if not slices["firmware_version"]:
-        return ["本期无运营桩台账可供核对。"], []
+        return [
+            "本期没有运营桩可供比较，无法判断哪一批设备更稳定。",
+            "目前没有可核对的运营资产资料。后续接入设备时，可在首次巡检中一并登记厂商、型号、通信协议和固件版本。",
+        ], []
     findings = []
     for dim in ("firmware_version", "pile_brand", "device_type_name"):
         rows = slices[dim]
@@ -398,71 +613,111 @@ def _ledger(slices):
             r["total_operational_devices"]
             for r in rows
             if r["attribute_value"] == "未知"
-            or (
-                dim == "pile_brand"
-                and re.fullmatch(
-                    r"(?:YKC|OCPP)(?:[ /_-]*v?\d[\d.]*[a-z]?)?", r["attribute_value"].strip(), re.I
-                )
-            )
+            or (dim == "pile_brand" and _protocol_as_brand(r["attribute_value"]))
         )
         if n:
             total = sum(r["total_operational_devices"] for r in rows)
-            problem = "未知或误填为协议名" if dim == "pile_brand" else "未知"
-            findings.append(f"{_DIMS[dim]}{problem}：{n} 台运营桩，占 {n / total:.1%}。")
-    repairs = ["".join(findings) + "请联系设备供应商或实施人员补录台账。"] if findings else []
-    governance = list(repairs) or ["未发现固件、品牌或型号缺失及品牌误填协议名。"]
-    for dim in ("firmware_version", "device_type_name"):
-        rows = slices[dim]
-        highest = max((r["fault_device_ratio"] for r in rows), default=0)
-        if highest:
-            values = "、".join(r["attribute_value"] for r in rows if r["fault_device_ratio"] == highest)
-            governance.append(f"{_DIMS[dim]}中故障桩占比最高：{values}（{highest:.1%}）。")
-    return governance, repairs
+            problem = "缺少可核实的" + _DIMS[dim]
+            findings.append(f"{n} 台运营桩{problem}，占 {_percent(n / total)}。")
+            if dim == "pile_brand":
+                misplaced = [r["attribute_value"] for r in rows if _protocol_as_brand(r["attribute_value"])]
+                if misplaced:
+                    findings.append(f"品牌栏里出现了通信协议名（{'、'.join(misplaced)}），不能把它当作厂商。")
+    repair = (
+        (
+            "".join(findings) + "这些空缺会让不同厂商或固件批次的故障率难以比较，也不容易选准需要升级的设备。"
+            "建议在日常巡检时，请实施和维保同事对照铭牌和设备页面，逐台补录真实厂商、型号与固件版本。"
+        )
+        if findings
+        else ""
+    )
+    models = slices["device_type_name"]
+    batch = max(models, key=lambda r: r["total_operational_devices"], default=None)
+    performance = (
+        (
+            f"按在营数量看，{batch['attribute_value']} 这一型号分组覆盖 "
+            f"{batch['total_operational_devices']} 台桩，"
+            f"其中 {batch['affected_fault_devices']} 台有过故障，"
+            f"占 {_percent(batch['fault_device_ratio'])}。"
+            "这个比例衡量的是有多少台设备受过影响，并不是每次充电出错的概率；比较批次时也要看各组有多少台在营桩。"
+        )
+        if batch
+        else "本期没有型号分组可供比较，暂不评价批次表现。"
+    )
+    if batch and batch["affected_fault_devices"] == 0:
+        performance += "本期这个分组未见故障记录，可继续作为下期比较的参照。"
+    return [
+        performance,
+        repair
+        or "台账中的厂商、型号与固件版本均有登记，未发现将协议名当作品牌的情况。"
+        "采购比较和升级排期可以从这些分组入手，后续换件或升级时记得同步更新记录。",
+    ], ["巡检时补录缺失或误填的资产资料。"] if repair else []
 
 
 def _overview(b, priorities, attribution):
-    status = attribution.status
-    banners = {
-        "skipped_customer_edge": "注：当前处于本地安全隔离模式（客户边缘不调用模型，"
-        "skipped_customer_edge），报告内所有数据均由系统精确核算，"
-        "故障原因已结合标准设备字典为您自动翻译整理。",
-        "skipped_no_anomalies": "注：本周期全网设备运行平稳，未发现有效异常故障或离线隐患"
-        "（没有需模型取证的异常，skipped_no_anomalies）。",
-        "completed": "本周期报告已完成后端精确核算、标准故障字典映射与 AI 交叉取证归因。",
-    }
-    banner = banners.get(
-        status,
-        f"注：本次未能完成 AI 取证（{_STATUS.get(status, status)}，{status}），"
-        "所有客观指标已精确核算，已知故障码已结合标准设备字典自动翻译。",
+    avail, rate = b["device_time_availability"], b["true_fault_free_order_rate"]
+    valid, abnormal = b["total_valid_orders"], b["effective_abnormal_orders"]
+    if avail is None:
+        tone = "本期缺少可用于衡量设备在线时间的运营枪口"
+    elif rate is None:
+        tone = "本期可以观察设备状态，但还没有订单印证车主的实际体验"
+    elif min(avail, rate) >= 0.98:
+        tone = "设备大部分时间可用，车主充电也大多顺利"
+    elif avail < 0.90 and rate < 0.90:
+        tone = "本期设备可用时间和车主充电体验同时承压"
+    elif avail < rate:
+        tone = "车主完成充电的比例高于设备时间可用率，运营上应先关注哪些枪口长时间不能服务"
+    elif rate == avail:
+        tone = "设备可用时间和车主充电体验均有改善空间，应对照告警与订单逐站排查"
+    else:
+        tone = "车主顺利充上电的比例没有跟上设备的在线表现，值得从异常订单倒查现场"
+    experience = (
+        f"车主扫码后顺利充上电的比例为 {_percent(rate)}：{valid} 笔有效订单中，"
+        f"{valid - abnormal} 笔顺利完成，另有 {abnormal} 笔出现有效异常。"
+        if valid
+        else "本期有效订单为 0 笔，顺利完成与有效异常的订单也均为 0 笔，不能据此判断车主充电成功率。"
     )
-    cutoff = f"（尚未完结，统计截至 {b['effective_end']}）" if b["window_end"] != b["effective_end"] else ""
+    availability = (
+        f"设备在线通电时间占比为 {_percent(avail)}"
+        if avail is not None
+        else "没有运营枪口可计算设备在线通电时间占比"
+    )
     lines = [
-        f"{b['window_start']} 至 {b['window_end']}{cutoff}，共 {len(b['sites'])} 个场站、"
-        f"{b['total_operational_devices']} 台运营桩、{b['total_operational_guns']} 把运营枪；"
-        f"设备时间可用率（设备在线通电时间占比）为 {_percent(b['device_time_availability'])}，"
-        f"真实无故障订单率（车主扫码后顺利充上电的比例）为 {_percent(b['true_fault_free_order_rate'])}。",
-        f"已自动过滤 {b['noise_funnel']['stripped_business_stops']} 笔"
-        "余额不足、充满自停、用户/APP 主动结束等非设备故障停机单，"
-        f"共核对 {b['raw_fault_records']} 条原始告警，窗内刷屏告警折叠为 "
-        f"{b['folded_fault_clusters']} 个有效故障簇。",
-        f"立即派人上门（P0）{len(priorities['P0'])} 站，优先排查枪头与信号（P1）{len(priorities['P1'])} 站，"
-        f"关注闲置与隐患（P2）{len(priorities['P2'])} 站。"
-        if any(priorities.values())
-        else "全网无紧急派单。",
+        f"{tone}。本期覆盖 {len(b['sites'])} 个场站、"
+        f"{b['total_operational_devices']} 台运营桩和 "
+        f"{b['total_operational_guns']} 把运营枪，{availability}；{experience}"
     ]
-    duration = format_duration_human(b["unavailable_gun_seconds"])
+    alarms = sum(c["trigger_count"] for s in b["sites"] for c in s["fault_clusters"])
+    idle = sum(row["idle_only"] for row in priorities["P2"])
+    lines.append(
+        "为避免把正常停机当作故障，系统先从 "
+        f"{b['noise_funnel']['raw_abnormal_orders']} 笔原始异常单中剔除了 "
+        f"{b['noise_funnel']['stripped_business_stops']} 笔"
+        "余额不足、充满自停或车主主动结束等业务停机单。"
+        "随后按枪口、告警原因和发生时间，"
+        f"将本期新发的 {alarms} 条告警合并为 {b['folded_fault_clusters']} 起故障事件，"
+        "避免同一次故障反复派人。"
+        f"按站分级后，P0 紧急抢修有 {len(priorities['P0'])} 站，"
+        f"P1 充电体验排查有 {len(priorities['P1'])} 站，"
+        f"P2 隐患与闲置跟踪有 {len(priorities['P2'])} 站，"
+        f"其中 {idle} 站仅因设备可用却没有订单而列入。"
+    )
+    duration = _format_compact_duration(b["unavailable_gun_seconds"])
+    explanation = (
+        f"设备在线通电率看的是枪口有多少时间可以提供服务，本期各枪口因故障或离线累计不可用{duration}。"
+        "车主充电成功率则从有效订单出发，看有多少笔没有因异常受阻。"
+        "两者要放在一起读：如果设备长时间在线，车主却频繁充不上电，就要警惕“假在线”，"
+        "先查枪头连接和启动记录，而不是只看后台绿灯。"
+    )
     return dict(
-        status_banner=banner,
+        status_banner=_BANNERS.get(attribution.status, _DEGRADED),
         plain_summary_lines=lines,
-        global_summary=attribution.global_summary or "".join(lines),
+        global_summary=_reader_note(attribution.global_summary) or "".join(lines),
         dispatch_priorities=priorities,
         unavailable_gun_seconds_display=duration,
-        kpi_explanations=[
-            f"设备时间可用率按枪口计算：从可运营时长中扣除故障、离线时间；本期不可用枪秒累计为 {duration}。",
-            "真实无故障订单率是有效订单中未因异常结束的比例；没有有效订单时显示“—”。",
-            "有效异常单已排除余额不足和用户主动结束等正常停机，不等于每笔都已确认设备损坏。",
-            "同一枪口同一故障码连续刷屏，相邻告警间隔不超过五分钟就折叠为一个故障簇。",
-        ],
+        kpi_explanations=[explanation],
+        kpi_interpretation=explanation,
+        dispatch_intro="下表按问题对场站营收和车主口碑的影响排序，先抢修，再查充电体验，最后跟踪隐患与闲置。运营主管可直接截图转发区域维保群，请负责人按顺序核查、记录结果并逐项销项。",
     )
 
 
@@ -475,7 +730,13 @@ def _cell(value):
 
 
 def _percent(ratio):
-    return "—" if ratio is None else f"{ratio * 100:.4f}%"
+    value = _finite_number(ratio)
+    return "—" if value is None else f"{value * 100:.2f}%"
+
+
+def _percent_points(points):
+    value = _finite_number(points)
+    return "—" if value is None else f"{value:.2f}%"
 
 
 def _table(headers, rows):
@@ -485,171 +746,441 @@ def _table(headers, rows):
     return [line(headers), line(["---"] * len(headers)), *(line(row) for row in rows), ""]
 
 
-def _markdown(sections):
-    o = sections["overview"]
-    lines = [
-        "# 周期可用报告",
-        "",
-        "> " + _cell(o["status_banner"]),
-        "",
-        "## 一、整体运营大盘与行动分级（运营概览）",
-        "",
-        *map(_cell, o["plain_summary_lines"]),
-        "",
-    ]
-    if o["global_summary"] != "".join(o["plain_summary_lines"]):
-        lines += [_cell(o["global_summary"]), ""]
-    lines += ["### 指标看板"]
-    lines += _table(
-        ("指标", "结果"),
-        (
-            (
-                v,
-                (
-                    _percent(o["kpi_board"][k])
-                    if k in ("device_time_availability", "true_fault_free_order_rate")
-                    else o["unavailable_gun_seconds_display"]
-                    if k == "unavailable_gun_seconds"
-                    else o["kpi_board"][k]
-                ),
-            )
-            for k, v in _KPI.items()
-        ),
+def _duration_detail(seconds):
+    n = _finite_number(seconds)
+    if n is None or n < 0:
+        return "—"
+    return f"约 {n / 86400:.1f} 天（{int(n) if n.is_integer() else n:,} 秒）"
+
+
+def _subtitle(meta, sites, kpi):
+    end = as_datetime(meta.get("window_end"))
+    cutoff = as_datetime(meta.get("effective_end"))
+    dates = _format_display_range(meta.get("window_start"), meta.get("window_end"))
+    if end and cutoff and cutoff < end:
+        dates += f"（统计截至 {_format_display_datetime(cutoff)}）"
+    return (
+        f"统计周期：{dates}｜ 运营范围：全部授权场站（共 {len(sites)} 个场站 / "
+        f"{kpi.get('total_operational_devices', '—')} 台运营桩 / "
+        f"{kpi.get('total_operational_guns', '—')} 把运营枪）"
     )
-    lines += ["- " + _cell(t) for t in o["kpi_explanations"]]
-    lines += ["", "### 去噪漏斗"]
-    lines += _table(("环节", "数量"), ((v, o["noise_funnel"][k]) for k, v in _FUNNEL.items()))
-    lines += ["### 本期紧急派单分级清单"]
-    for level, rows in o["dispatch_priorities"].items():
-        lines += ["#### " + level]
-        lines += (
-            _table(
-                ("场站", "原因", "备件提示", "行动"),
-                ((r[k] for k in ("site_name", "reason", "spare_parts_guidance", "action")) for r in rows),
-            )
-            if rows
-            else ["本期无此级别派单。", ""]
+
+
+def _dispatch_rows(priorities):
+    idle = []
+    for level in ("P0", "P1", "P2"):
+        for row in priorities.get(level) or ():
+            if not isinstance(row, dict):
+                continue
+            if row.get("idle_only") and level == "P2":
+                idle.append(row)
+            else:
+                yield (level, row)
+    if idle:
+        names = "、".join(r["site_name"] for r in idle)
+        yield (
+            "P2",
+            dict(idle[0], site_name=f"{len(idle)} 个零订单闲置场站（{names}）" if len(idle) > 1 else names),
         )
-    lines += ["## 二、重点异常场站运维实况（场站运营明细）"]
-    for s in sections["site_operations"]:
+
+
+def _dispatch_text(value):
+    return re.sub(r"(?<!\d)\d{19}(?!\d)", "（编号见明细）", _reader_note(str(value or "—")))
+
+
+def _with_id(code, identifier):
+    return str(code or "—") + (f"\nID: {identifier}" if identifier is not None and identifier != "" else "")
+
+
+def _cause_comment(categories, sites, start):
+    start = as_datetime(start)
+    cross = start and any(
+        (first := as_datetime(f.get("fault_time"))) and first < start
+        for s in sites
+        for f in (s.get("unrecovered_hardware_faults") or ())
+    )
+    scope = (
+        "仍有跨窗未恢复故障，已在第二章逐站列出，不重复计入本期新发事件。"
+        if cross
+        else "表内按本期新发的故障事件和离线事件计数，同一次故障反复报警不会被算作多起。"
+    )
+    unknown = next((r for r in categories if r.get("category") == _UNKNOWN), {})
+    why = (
+        "有些记录只说明设备一度离线，或只能将异常订单关联到同一台桩，无法据此判定是网络还是硬件出了问题。"
+        if unknown.get("event_count") or unknown.get("affected_abnormal_orders")
+        else "发生异常的订单按同站同桩关联，因此波及订单数和故障事件数不能相加。"
+    )
+    if not any(r.get("event_count") or r.get("affected_abnormal_orders") for r in categories):
+        return scope + "本期六类归因中新发事件和波及异常订单均为零，无须为凑齐分类另作推断。"
+    return scope + why + "排班时优先处理已经锁定的故障，反复抖动的设备安排复查，证据不足的记录留待现场核实。"
+
+
+def _warning_comment(warnings):
+    if not warnings:
+        return (
+            "本期未检出高频反复报错自愈或频繁掉线重连的设备。一次短暂掉线并不等于设备老化。"
+            "巡检时可以留意同一枪口是否总在相近时段报错。若下期出现反复，再把告警与现场用电情况对照。"
+        )
+    sentences = [
+        "有些桩报错后很快恢复，下次巡查时看起来仍能充电。"
+        "若保护动作让继电器或接触器反复分合，触点可能加快磨损；仅有通信重连则不能判定部件已经老化。"
+    ]
+    labels = " ".join(str(r.get("top_error_codes_display") or "") for r in warnings)
+    if "过压/欠压" in labels:
+        sentences.append("对触发电压保护的设备，尤其在民宿或景区站，请电工在晚间用电高峰测量输入电压。")
+    if "接地" in labels or "导引" in labels:
+        sentences.append("出现接地或导引异常时，请电工断电后核查配电箱地线是否松动，同时查看枪口是否受潮。")
+    if any(not r.get("site_name") or r["site_name"].startswith("未归属场站") for r in warnings):
+        sentences.append("未绑定场站的设备请先核实归属，避免测试桩的重复告警持续挤占巡检时间。")
+    defaults = [
+        "先把发生时间与充电记录对齐，区分同一枪反复保护和整桩短暂失联。",
+        "下次到站时优先复查触发次数最多的设备，并记录处理前后的变化。",
+    ]
+    sentences.extend(defaults[: max(0, 3 - len(sentences))])
+    return "".join(sentences)
+
+
+def _reading_blocks(sections, samples=()):
+    """三个阅读版本共用正文顺序与行集合；没有表头的块直接排自然段。"""
+    o = sections["overview"]
+    sites = sections.get("site_operations") or []
+    kpi, funnel = o.get("kpi_board") or {}, o.get("noise_funnel") or {}
+    lines = list(o.get("plain_summary_lines") or ())
+    if o.get("status_banner"):
+        yield "", (), [o["status_banner"]]
+    yield "一、整体运营大盘与行动分级（运营概览）", (), lines
+    if (brief := o.get("global_summary")) and brief not in ("".join(lines), "\n".join(lines)):
+        yield "交叉取证补充", (), [brief]
+    yield (
+        "1.1 核心经营指标与去噪漏斗",
+        ("指标", "结果", "去噪环节", "数量"),
+        [a + b for a, b in zip_longest(_board_rows(kpi), _funnel_rows(funnel), fillvalue=("", ""))],
+    )
+    yield (
+        "",
+        (),
+        [o["kpi_interpretation"]] if o.get("kpi_interpretation") else o.get("kpi_explanations") or [],
+    )
+    yield "1.2 本期紧急派单分级清单", (), [o["dispatch_intro"]] if o.get("dispatch_intro") else []
+    dispatch = [
+        (
+            level,
+            *(_dispatch_text(r.get(k)) for k in ("site_name", "reason", "spare_parts_guidance", "action")),
+        )
+        for level, r in _dispatch_rows(o.get("dispatch_priorities") or {})
+    ]
+    if dispatch:
+        yield "", _DISPATCH_HEADERS, dispatch
+    else:
+        yield "", (), ["本期无触发派单的场站。"]
+    yield (
+        "二、重点异常场站运维实况（场站运营明细）",
+        (),
+        [
+            "下面按问题严重程度逐站梳理，先看影响营业的故障，再看充电体验和反复报错的设备。每张诊断卡都列出到场第一步，并把未恢复故障、持续失联设备和发生时间放在一起，便于工程师按桩号找到现场。"
+        ],
+    )
+    yield "2.1 逐站现场诊断", (), []
+    idle, quiet = [], []
+    for s in sites:
+        name = s.get("site_name") or "未命名场站"
+        faults, offline = (
+            s.get("unrecovered_hardware_faults") or [],
+            s.get("continuously_offline_devices") or [],
+        )
+        if s.get("idle_only"):
+            idle.append(name)
+            continue
+        level = s.get("dispatch_level")
+        if not (level or faults or offline or s.get("effective_abnormal_orders")):
+            quiet.append(name)
+            continue
         models = (
             "、".join(
-                f"{_cell(m['device_type_name'] or '未知型号')}（{m['device_count']} 台）"
-                for m in s["predominant_models"][:3]
+                dict.fromkeys(
+                    m.get("device_type_name") or "待补录" for m in s.get("predominant_models") or []
+                )
             )
-            or "无运营设备"
+            or "待补录"
         )
-        lines.extend(
-            [
-                "### " + _cell(s["site_name"] or s["site_id"]),
-                "一分钟诊断：" + _cell(s["site_summary"]),
-                f"有效订单 {s['total_valid_orders']}，有效异常单 {s['effective_abnormal_orders']}。",
-                "",
-                f"时间可用率：{_percent(s['device_time_availability'])}；"
-                f"无故障订单率：{_percent(s['true_fault_free_order_rate'])}。",
-                f"主要型号：{models}。",
-                "",
+        title = (
+            f"【{level or ('P0' if faults or offline else '订单复核')}】{name}（共 "
+            f"{s.get('total_operational_devices', '—')} 台桩 / "
+            f"{s.get('total_operational_guns', '—')} 把枪 ｜ 型号：{models}）"
+        )
+        lead = s.get("diagnosis_lead")
+        yield (
+            title,
+            (),
+            [(f"【{lead}】" if lead else "") + (s.get("site_summary") or "现场排查请核对下列设备记录。")],
+        )
+        if faults:
+            yield (
+                "未恢复硬件故障清单",
+                ("桩编码", "枪编号", "故障原因（含原码）", "首次发生时间", "问题归类", "一线实操建议"),
+                [
+                    (
+                        _with_id(f.get("device_code"), f.get("device_id")),
+                        _with_id(f.get("child_device_code"), f.get("child_device_id")),
+                        _fault_description(f),
+                        _format_display_datetime(f.get("fault_time")),
+                        f.get("category_label"),
+                        " ".join(
+                            dict.fromkeys(t for t in (f.get("diagnosis_note"), f.get("ops_action")) if t)
+                        ),
+                    )
+                    for f in faults
+                ],
+            )
+        if offline:
+            yield (
+                "持续失联设备盘点",
+                ("桩编码", "设备规格", "通信协议", "开始离线时间", "累计失联时长"),
+                [
+                    (
+                        _with_id(r.get("device_code"), r.get("device_id")),
+                        r.get("spec"),
+                        r.get("protocol"),
+                        _format_display_datetime(r.get("offline_time")),
+                        _duration_detail(r.get("offline_seconds")),
+                    )
+                    for r in offline
+                ],
+            )
+    note = []
+    if idle:
+        note.append(f"{len(idle)} 个场站设备全程可用却没有有效订单，请按第一章的合并派单核实车位和入口。")
+    if quiet:
+        note.append(f"另有 {len(quiet)} 个场站未触发重点排查条件，可在下表查看各站的真实订单和设备表现。")
+    yield "场站运行总览排行", (), ["".join(note)] if note else []
+    if sites:
+        legacy_notes = any(
+            not s.get("dispatch_level")
+            and not s.get("effective_abnormal_orders")
+            and not s.get("unrecovered_hardware_faults")
+            and not s.get("continuously_offline_devices")
+            and s.get("site_summary")
+            and "idle_only" not in s
+            for s in sites
+        )
+        yield (
+            "",
+            (
+                "排名",
+                "场站名称",
+                "派单级别",
+                "运营桩/枪",
+                "设备时间可用率",
+                "有效订单",
+                "有效异常单",
+                "无故障订单率",
                 "未恢复故障",
-            ]
-        )
-        lines += _table(
-            ("桩", "枪", "故障名称与原代码", "备件提示", "故障原因", "发生时间", "分类", "诊断说明"),
-            (
-                (
-                    f["device_code"],
-                    f["child_device_code"],
-                    f["error_code_display"],
-                    f["spare_parts_tag"],
-                    f.get("error_reason"),
-                    f["fault_time"],
-                    f["category_label"],
-                    f["diagnosis_note"],
-                )
-                for f in s["unrecovered_hardware_faults"]
+                "持续失联",
+                *(("场站一分钟诊断",) if legacy_notes else ()),
             ),
-        )
-        lines += ["持续失联（不设时长阈值）"]
-        lines += _table(
-            ("桩", "规格", "协议", "离线时间", "失联时长"),
-            (
+            [
                 (
-                    r[k]
-                    for k in ("device_code", "spec", "protocol", "offline_time", "offline_duration_display")
+                    n,
+                    _with_id(s.get("site_name"), s.get("site_id")),
+                    s.get("dispatch_level"),
+                    f"{s.get('total_operational_devices', '—')}/{s.get('total_operational_guns', '—')}",
+                    _percent(s.get("device_time_availability")),
+                    s.get("total_valid_orders"),
+                    s.get("effective_abnormal_orders"),
+                    _percent(s.get("true_fault_free_order_rate")),
+                    len(s.get("unrecovered_hardware_faults") or ()),
+                    len(s.get("continuously_offline_devices") or ()),
+                    *((s.get("site_summary") or "—",) if legacy_notes else ()),
                 )
-                for r in s["continuously_offline_devices"]
-            ),
+                for n, s in enumerate(sites, 1)
+            ],
         )
-    lines += [
-        "## 三、深度诊断：根因分布与亚健康预警（质量洞察）",
-        "按折叠故障簇与离线事件计数。离线本身不能证明网络故障，未获归因的事件列入证据不足。",
-        "波及异常单按同站同桩关联，并非逐单确认根因；无唯一分类的订单列入证据不足。",
-        "",
-    ]
-    lines += _table(
-        ("归因分类", "事件数", "波及异常单", "事件占比", "说明", "证据链"),
-        (
-            (
-                r["label"],
-                r["event_count"],
-                r["affected_abnormal_orders"],
-                f"{r['percentage']}%",
-                r["summary"],
-                "；".join(r["evidence_chain"]),
-            )
-            for r in sections["root_cause_distribution"]["categories"]
-        ),
+    else:
+        yield "", (), ["本期无场站记录。"]
+    yield (
+        "三、深度诊断：技术归因分布与亚健康预警（质量洞察）",
+        (),
+        [
+            "前两章看的是已经影响营业的明面故障，这里把全网异常按原因放在一起，看哪些问题值得集中处理。随后再看那些表面还能用、却反复报错或重连的设备，尽量在下次停机前安排巡检。"
+        ],
     )
-    q = sections["quality_insights"]
-    lines += ["### 亚健康设备预警"]
-    lines += _table(
-        ("场站", "设备", "异常表现", "高频故障", "故障触发", "离线重连", "排查建议"),
-        (
-            (
-                r[k]
-                for k in (
-                    "site_name",
-                    "device_code",
-                    "risk_pattern_label",
-                    "top_error_codes_display",
-                    "fault_trigger_count",
-                    "offline_reconnect_count",
-                    "advice",
+    categories = (sections.get("root_cause_distribution") or {}).get("categories") or []
+    if categories:
+        yield (
+            "异常事件六大标准归因分布",
+            ("归因分类", "事件数", "波及异常单", "事件占比", "说明", "证据链"),
+            [
+                (
+                    r.get("label"),
+                    r.get("event_count"),
+                    r.get("affected_abnormal_orders"),
+                    _percent_points(r.get("percentage")),
+                    r.get("summary"),
+                    "；".join(r.get("evidence_chain") or ()) or "—",
                 )
-            )
-            for r in q["sub_health_warnings"]
-        ),
-    )
-    lines += ["## 四、设备资产质量与批次稳定性复盘", "### 固件与型号稳定性"]
-    lines += _table(
-        ("维度", "属性", "运营桩", "故障桩", "离线桩", "故障次数", "未恢复", "离线次数", "故障桩占比"),
-        (
+                for r in categories
+            ],
+        )
+        yield "", (), [_cause_comment(categories, sites, (o.get("meta") or {}).get("window_start"))]
+    quality = sections.get("quality_insights") or {}
+    warnings = quality.get("sub_health_warnings") or []
+    yield "亚健康设备预警榜单", (), [_warning_comment(warnings)]
+    if warnings:
+        yield (
+            "",
             (
-                _DIMS[dim],
-                r["attribute_value"],
-                r["total_operational_devices"],
-                r["affected_fault_devices"],
-                r["affected_offline_devices"],
-                r["fault_event_count"],
-                r["unrecovered_fault_count"],
-                r["offline_event_count"],
-                _percent(r["fault_device_ratio"]),
-            )
-            for dim, rows in q["stability_assessment"]["slices"].items()
-            for r in rows
-        ),
+                "场站名称",
+                "设备桩编码",
+                "异常形态",
+                "故障触发",
+                "离线重连",
+                "高频故障原因（已翻译）",
+                "预防性排查建议",
+            ),
+            [
+                (
+                    r.get("site_name"),
+                    _with_id(r.get("device_code"), r.get("device_id")),
+                    r.get("risk_pattern_label"),
+                    r.get("fault_trigger_count"),
+                    r.get("offline_reconnect_count"),
+                    r.get("top_error_codes_display"),
+                    r.get("advice"),
+                )
+                for r in warnings
+            ],
+        )
+    if samples:
+        names = {str(s.get("site_id")): s.get("site_name") for s in sites}
+        yield (
+            "异常订单样本",
+            ("订单号", "关联场站", "关联设备", "关联枪口", "停机原因"),
+            [
+                (
+                    r.get("order_no"),
+                    _with_id(names.get(str(r.get("site_id"))), r.get("site_id")),
+                    _with_id(r.get("device_code") or "桩", r.get("device_id")),
+                    _with_id(r.get("child_device_code") or "枪", r.get("child_device_id")),
+                    _stop_description(r),
+                )
+                for r in samples
+            ],
+        )
+    yield (
+        "四、设备资产质量与批次稳定性复盘",
+        (),
+        [
+            "把运营桩按固件版本、通信协议、硬件型号和桩品牌分组，可以看出哪些批次的故障更集中。采购选型和固件升级前，宜同时比较故障桩占比与在营规模，避免由一两台设备的表现推断整个批次。"
+        ],
     )
-    lines += [
-        "### 台账健康度与治理建议",
-        *map(_cell, q["stability_assessment"]["ledger_governance"]),
-        "",
-    ]
-    observations = [
-        x
-        for x in q["stability_assessment"]["insights"]
-        if x not in q["stability_assessment"]["ledger_governance"]
-    ]
+    stability = quality.get("stability_assessment") or {}
+    slices = stability.get("slices") or {}
+    if any(slices.values()):
+        yield (
+            "四维资产稳定性对照",
+            ("维度", "属性", "运营桩", "故障桩", "离线桩", "故障次数", "未恢复", "离线次数", "故障桩占比"),
+            [
+                (
+                    _DIMS[dim],
+                    *(
+                        r.get(k)
+                        for k in (
+                            "attribute_value",
+                            "total_operational_devices",
+                            "affected_fault_devices",
+                            "affected_offline_devices",
+                            "fault_event_count",
+                            "unrecovered_fault_count",
+                            "offline_event_count",
+                        )
+                    ),
+                    _percent(r.get("fault_device_ratio")),
+                )
+                for dim in _DIMS
+                for r in slices.get(dim) or ()
+            ],
+        )
+    yield "资产健康度总结与台账治理建议", (), stability.get("ledger_governance") or []
+    priorities = quality.get("next_period_priorities") or []
+    observations = [x for x in stability.get("insights") or () if x not in priorities]
     if observations:
-        lines += ["### 稳定性观察", *map(_cell, observations)]
+        yield "批次观察", (), observations
+    yield "下一周期优先建议", (), list(dict.fromkeys(priorities))
 
-    lines += ["", "### 下一周期优先建议", *("- " + _cell(x) for x in q["next_period_priorities"])]
+
+def _without_code(detail, code):
+    token = re.escape(code)
+    # 只移除明确的码位，不把正文中的数量或带前缀的编号一起删掉。
+    detail = re.sub(rf"(?:\[{token}\]|（{token}）|\({token}\))", "", detail)
+    return "" if detail.strip() == code else detail.strip(" ：:")
+
+
+def _fault_description(f):
+    code = f.get("error_code")
+    label = f.get("error_code_display") or format_fault_label(code, protocol=f.get("protocol"))
+    detail = str(f.get("error_reason") or "")
+    if code:
+        detail = _without_code(detail, str(code))
+    return f"{label}；{_reader_note(detail)}" if detail and detail not in label else label
+
+
+def _stop_description(r):
+    detail = str(r.get("stopped_reason_content") or "")
+    label = format_order_stop_label(r.get("stopped_reason_code"), content=detail, protocol=r.get("protocol"))
+    if label == "—":
+        return _reader_note(detail) or label
+    match = re.search(r"（原代码：(.*?)）$", label)
+    if match:
+        code = match[1]
+        detail = _without_code(detail, code)
+    return f"{label}；{_reader_note(detail)}" if detail and detail not in label else label
+
+
+def _reader_note(text):
+    if not isinstance(text, str):
+        return text
+    for token, label in _STATUS.items():
+        text = re.sub(rf"(?<![A-Za-z0-9_-]){token}(?![A-Za-z0-9_-])", label, text)
+    for old, new in (
+        ("标准故障字典映射：", ""),
+        ("按当前证据归集", "现有记录支持这一分类"),
+        ("暂无已归入的事件", "本周期未检出此类异常"),
+        ("主型号 ", "设备型号为 "),
+        ("三句话看本期运营", "本期运营全景"),
+        ("怎么看这些指标", "经营指标解读"),
+    ):
+        text = text.replace(old, new)
+    # 数字也可能是订单笔数、日期或设备编号；仅在明确的码位或十六进制告警中翻译。
+    code_token = r"0[xX][A-Fa-f0-9]+|404|187"
+    pattern = (
+        rf"(?<![A-Za-z0-9_.-])(?:(?:故障码|停机码|告警码)[：: ]*|\[)({code_token})(?![A-Za-z0-9_.-])\]?"
+        r"|(?<!原代码：)(?<![A-Za-z0-9_.-])(0[xX][A-Fa-f0-9]+)(?![A-Za-z0-9_.-])"
+    )
+
+    def translate(match):
+        code = match[1] or match[2]
+        return format_order_stop_label(code) if code == "187" else format_fault_label(code)
+
+    return re.sub(pattern, translate, text)
+
+
+def _markdown(sections, samples=()):
+    o = sections["overview"]
+    lines = [f"# {_TITLE}", "", _subtitle(o["meta"], sections["site_operations"], o["kpi_board"]), ""]
+    for title, headers, rows in _reading_blocks(sections, samples):
+        if title:
+            depth = "##" if title[1:2] == "、" else "###"
+            if title.startswith("【"):
+                depth = "####"
+            elif title in ("未恢复硬件故障清单", "持续失联设备盘点"):
+                depth = "#####"
+            lines += [f"{depth} {_cell(title)}", ""]
+        if headers:
+            lines.extend(_table(headers, rows))
+        else:
+            for paragraph in rows:
+                text = _cell(paragraph)
+                if title.startswith("【") and text.startswith("【"):
+                    text = "**" + text.replace("】", "】** ", 1)
+                lines += [text, ""]
     return "\n".join(lines)
