@@ -9,6 +9,7 @@ from itertools import zip_longest
 from zoneinfo import ZoneInfo
 
 from aiops_diagnostics.common.scalar_rules import as_datetime, format_stored_time, now_utc
+from aiops_diagnostics.health.rules import ORDER_STATUS
 from aiops_diagnostics.operator.periodic_availability import clean_periodic_data
 from aiops_diagnostics.operator.periodic_availability_attribution import (
     ATTRIBUTION_CATEGORIES,
@@ -135,7 +136,7 @@ def _format_compact_duration(seconds):
 def _format_status_breakdown(counts):
     if not counts:
         return "—"
-    labels = {"2": "启动失败", "3": "充电中断", "5": "异常结束"}
+    labels = {str(code): ORDER_STATUS[code] for code in (2, 3, 5)}
     counts = {str(k): v for k, v in counts.items()}
     return " / ".join(
         f"{labels.get(k, f'状态{k}')} {counts[k]}" for k in dict.fromkeys([*labels, *counts]) if k in counts

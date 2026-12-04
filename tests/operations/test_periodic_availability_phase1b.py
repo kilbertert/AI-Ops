@@ -624,7 +624,7 @@ def test_display_uses_beijing_minutes_compact_durations_and_measured_rates():
     ]
     assert (
         _format_status_breakdown({"6": 2, "2": 0, "3": 0, "5": 6})
-        == "启动失败 0 / 充电中断 0 / 异常结束 6 / 状态6 2"
+        == "不可控异常 0 / 异常已人工处理 0 / 可控异常结束 6 / 状态6 2"
     )
 
 
