@@ -339,7 +339,7 @@ def test_period_shortcuts_return_picker_contract_without_starting_a_job(tmp_path
         body = resp.json()
         assert body["type"] == "clarification" and body["shortcut_code"] == code
         assert body["missing_fields"] == ["period_type", "window_start", "window_end"]
-        assert body["export_formats"] == ["docx", "xlsx"]
+        assert body["export_formats"] == ["docx", "xlsx", "pdf"]
         assert body["default_export_format"] == "docx"
         assert body["submit_url"] == "/v1/site-ops/availability-reports"
         assert body["message"]

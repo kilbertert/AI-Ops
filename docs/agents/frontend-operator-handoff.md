@@ -48,12 +48,15 @@ order_no是可选的明确选单；无单问题也进入Java的SOP模型循环�
 
 ## 运维周期可用报告：同一份报告，两种下载入口
 
-点击已发布的 `periodic_availability_report` 或任何 `requires_period: true` 的动作时，打开周/月日期选择器，不发送聊天问题。按业务时区把含结束日的日期转为左闭右开区间 `[startDate 00:00+TZ, endDate+1d 00:00+TZ)`；未选场站时省略 `site_ids`，使用全部管辖场站。弹窗默认 .docx，可切换 .xlsx。
+点击已发布的 `periodic_availability_report` 或任何 `requires_period: true` 的动作时，打开周/月日期选择器，不发送聊天问题。按业务时区把含结束日的日期转为左闭右开区间 `[startDate 00:00+TZ, endDate+1d 00:00+TZ)`；未选场站时省略 `site_ids`，使用全部管辖场站。弹窗默认 .docx，可切换 .xlsx 或 .pdf。
 
-向 `POST /v1/site-ops/availability-reports` 提交周期和窗口；PC 需要自动投递时同时传 `export_format`。用返回的 `report_id` 轮询，完成后在聊天框展示 `summary_card.metrics` 的枪口时间可用率、真实无故障订单率、有效异常订单数及待处置资产数。保留空值“—”与 `cutoff_note`，不要按前端当前时间重算。
+向 `POST /v1/site-ops/availability-reports` 提交周期和窗口；PC 需要自动投递时同时传 `export_format`。用返回的 `report_id` 轮询，完成后直接渲染 `summary_card`：
+- 标题区显示 `date_range` 和 `site_name`，正文使用 `summary`；若有 `cutoff_note`，照原样显示，不按本机时间重算。
+- 从 `metrics` 依次取 `gun_time_availability`、`fault_free_order_rate`、`unrecovered_hardware_faults`、`continuous_offline_piles`，分别展示枪口时间可用率、无故障订单率、未恢复硬件故障数和持续离线桩数。百分比已格式化；“—”表示没有分母。按 `metric_statuses` 的同名键着色：`normal` 绿、`warning` 黄、`critical` 红、`unknown` 中性。
+- 按原序展示 `priority_actions`，空数组不显示建议区。附件入口使用 `report_file.title`、`format`、`url`，不拼接存储地址。
 
 - **PC**：当 `export.notify_file_center` 为真，调用一次 `notifyAndOpenFileCenter(-1)` 打开 `importRecords` 导出列表。仍在生成时继续轮询（若报告终态为 `failed`/`expired` 或服务重启恢复，后端会自动收敛 `export.status` 为 `failed`）；文件投递失败不等于报告失败，需要重试投递或换格式时才调用 `POST .../{report_id}/export`。注：报告文件名与标题日期段沿用落库 UTC 窗口起止日，未完结周期会显式附带截止时刻。
-- **移动端 H5/App**：带同一管家身份请求 `GET /v1/site-ops/availability-reports/{report_id}/file?format=docx|xlsx`，按附件响应保存。不缓存文件地址，不向外部浏览器透传令牌。旧客户端误把动作发到助手时，根据 `clarification.submit_url` 打开日期选择器。
+- **移动端 H5/App**：带同一管家身份请求 `GET /v1/site-ops/availability-reports/{report_id}/file?format=docx|xlsx|pdf`，按附件响应保存。不缓存文件地址，不向外部浏览器透传令牌。旧客户端误把动作发到助手时，根据 `clarification.submit_url` 打开日期选择器。
 
 ## 页面与配置
 
@@ -174,7 +177,7 @@ GET  https://api.mall.qushiyun.com/v1/shortcuts
 | 字段 | 前端行为 |
 |---|---|
 | `jump_path` 有值 | **本地跳转**，不发请求（管家端三个动作都是 `null`） |
-| `requires_period: true` | 点击后**打开周期可用报告选择器**（周/月日期范围 + 可选场站 + `.docx`/`.xlsx` 格式，直接提交 `POST /v1/site-ops/availability-reports`，不发聊天问答；见上文“运维周期可用报告”） |
+| `requires_period: true` | 点击后**打开周期可用报告选择器**（周/月日期范围 + 可选场站 + `.docx`/`.xlsx`/`.pdf` 格式，直接提交 `POST /v1/site-ops/availability-reports`，不发聊天问答；见上文“运维周期可用报告”） |
 | `requires_order: true` | 点击后**先弹订单选择器**（见下方"主流程与兜底"） |
 | 其余（三者均空/假） | **提示动作**：点击后带着 `code` 调助手入口（见 §3） |
 | `target_agent_version` | 管家端动作的平台行都是 `null`，**不要**据此做任何绑定假设 |

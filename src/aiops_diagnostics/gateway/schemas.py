@@ -184,7 +184,7 @@ class PeriodicAvailabilityReportRequest(BaseModel):
     """运营枪口在指定周期的可用性；两端时间都必须包含时区。"""
 
     model_config = ConfigDict(extra="forbid")
-    export_format: Literal["docx", "xlsx"] | None = None
+    export_format: Literal["docx", "xlsx", "pdf"] | None = None
     period_type: Literal["daily", "weekly", "monthly"]
     window_start: AwareDatetime
     window_end: AwareDatetime
@@ -210,7 +210,7 @@ class PeriodicAvailabilityReportRequest(BaseModel):
 
 class PeriodicReportExportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    format: Literal["docx", "xlsx"] = "docx"
+    format: Literal["docx", "xlsx", "pdf"] = "docx"
 
 
 MANAGED_APP_ID_PATTERN = r"^(?:[a-f0-9-]{36}|native-(?:operator|consumer)-[a-z0-9_-]{1,64})$"

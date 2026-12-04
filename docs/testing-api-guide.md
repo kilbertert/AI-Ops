@@ -387,11 +387,12 @@ GET R02轮询同一analysis_id（常见前缀为an_，必须从返回值复制�
 
 核对运营结论时，从 `sections.overview` 读取 `status_banner`（取证状态）、`plain_summary_lines`（三句摘要）与 `dispatch_priorities`（建议清单）。P0 优先上门处理未恢复故障或持续失联；P1 优先检查枪头和现场信号；P2 跟踪反复报错、重连，周报和月报另查设备可用却零订单的站点。这是派单建议，不会创建工单。
 
-`site_operations` 按严重度列出全部场站；未恢复故障的 `error_code_display` 同时显示内置字典译名和原码，`spare_parts_tag` 提示备件准备。模型不可用时，已知故障仍有字典解释，纯离线或冲突码不猜原因。`quality_insights.stability_assessment.ledger_governance` 给出台账缺失、品牌误填及故障桩占比最高的批次。上述字段为增量：既有指标、四段键名、摘要卡、导出对象和 Excel 四个工作表名称不变。
+`site_operations` 按严重度列出全部场站；未恢复故障的 `error_code_display` 同时显示内置字典译名和原码，`spare_parts_tag` 提示备件准备。模型不可用时，已知故障仍有字典解释，纯离线或冲突码不猜原因。`quality_insights.stability_assessment.ledger_governance` 给出台账缺失、品牌误填及故障桩占比最高的批次。上述字段为增量：既有指标、四段键名和 Excel 四个工作表名称不变。
 
-R03 的可选 `export_format` 为 `docx` 或 `xlsx`；传入时先登记下载中心，未配置则只提供直接下载。窗口尚未开始返回 `422 INVALID_TIME_WINDOW`。
-R04 的 `summary_card` 包含四项指标，周期未完结时显示 `cutoff_note`。报告完成与文件中心投递是两个状态：`export.status=generating` 时继续查询，不重复建单；`failed` 或 `direct_only` 时仍可用 `export.file_download_urls` 直接下载。
-需要另行投递时，R05 传 `{"format":"xlsx"}`（默认 `docx`）；R06 通过 `?format=docx` 或 `?format=xlsx` 下载。两者均要求当前管家身份，未完成返回 409，报告不存在或权限范围变化返回 404。
+R03 的可选 `export_format` 为 `docx`、`xlsx` 或 `pdf`；传入时先登记下载中心，未配置则只提供直接下载。窗口尚未开始返回 `422 INVALID_TIME_WINDOW`。
+R04 完成后核对 `summary_card`：`date_range` 与 `site_name` 表示统计范围；`summary` 为单段综述，`priority_actions` 按 P0 至 P2 顺序列出最多三条建议。周期未完结时显示 `cutoff_note`。
+`metrics.gun_time_availability`（枪口时间可用率）、`fault_free_order_rate`（无故障订单率）为两位小数的百分数字符串或“—”；`unrecovered_hardware_faults`（未恢复硬件故障数）和 `continuous_offline_piles`（持续离线桩数）为整数。`metric_statuses` 使用相同键。文件标题、格式和受控相对路径分别在 `report_file.title/format/url`。报告完成与文件中心投递是两个状态：`export.status=generating` 时继续查询，不重复建单；`failed` 或 `direct_only` 时仍可用 `export.file_download_urls` 直接下载。
+需要另行投递时，R05 传 `{"format":"xlsx"}`（默认 `docx`）；R06 使用卡片的相对路径或从 `export.file_download_urls` 选择任一格式（例如 `?format=pdf`）下载。两者均要求当前管家身份，未完成返回 409，报告不存在或权限范围变化返回 404。
 
 使用批量验证工具的周期报告 HTTP 模式时，JSON 回执的每个样本会保留已受理的 `report_id` 和已完成报告的 `ai_diagnosis_status`（不可用时为 `null`），不复制报告正文。样本的 `poll_timeout` 表示客户端未在等待预算内看到终态，不代表服务端任务失败；应使用原 `report_id` 和同一授权范围继续轮询，不要重复提交。
 

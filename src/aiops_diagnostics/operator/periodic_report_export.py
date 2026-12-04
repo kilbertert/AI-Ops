@@ -1,4 +1,4 @@
-"""把冻结的周期报告投影为摘要卡、Word 报告和 Excel 台账，不重新计算归因。"""
+"""把冻结的周期报告投影为摘要卡、Word、Excel 与 PDF 文件，不重新计算归因。"""
 
 from __future__ import annotations
 
@@ -8,11 +8,19 @@ from functools import partial
 from io import BytesIO
 from typing import Any
 from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from docx import Document
 from docx.enum.section import WD_ORIENT
 from docx.shared import Cm
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import cm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.platypus import LongTable, Paragraph, SimpleDocTemplate
 
 from aiops_diagnostics.common.scalar_rules import as_datetime
 from aiops_diagnostics.operator.periodic_availability import PERIODIC_ID_FIELDS, clean_periodic_text
@@ -25,7 +33,8 @@ from aiops_diagnostics.operator.periodic_fault_dictionary import (
 )
 from aiops_diagnostics.operator.report_export import _READONLY_DISCLAIMER, DOCX_CONTENT_TYPE
 
-EXPORT_FORMATS = ("docx", "xlsx")
+EXPORT_FORMATS = ("docx", "xlsx", "pdf")
+PDF_CONTENT_TYPE = "application/pdf"
 DEFAULT_EXPORT_FORMAT = "docx"
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -34,45 +43,209 @@ _TABS = ("汇总看板", "归因分布与批次切片", "场站运行排行", "�
 
 
 def _sections(result):
-    sections = result.get("sections", {})
-    overview = sections.get("overview", {})
-    kpi = {**result, **overview.get("kpi_board", {})}
-    funnel = {**result, **result.get("noise_funnel", {}), **overview.get("noise_funnel", {})}
-    return overview, kpi, funnel, sections.get("site_operations", result.get("sites", []))
+    sections = result.get("sections") or {}
+    overview = sections.get("overview") or {}
+    kpi = {**result, **(overview.get("kpi_board") or {})}
+    funnel = {
+        **result,
+        **(result.get("noise_funnel") or {}),
+        **(overview.get("noise_funnel") or {}),
+    }
+    sites = sections.get("site_operations")
+    if sites is None:
+        sites = result.get("sites")
+    return overview, kpi, funnel, list(sites or ())
+
+
+def periodic_file_url(report_id: str, fmt: str) -> str:
+    return f"/v1/site-ops/availability-reports/{report_id}/file?format={fmt}"
+
+
+def _finite_ratio(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _card_percent(ratio):
+    value = _finite_ratio(ratio)
+    return "—" if value is None else f"{value * 100:.2f}%"
+
+
+def _rate_status(ratio):
+    value = _finite_ratio(ratio)
+    if value is None:
+        return "unknown"
+    if value >= 0.90:
+        return "normal"
+    return "warning" if value >= 0.80 else "critical"
+
+
+def _site_label(site_ids, sites, clean):
+    if site_ids is None:
+        return "全部授权场站"
+    if len(site_ids) != 1:
+        return f"已选 {len(site_ids)} 个场站"
+    selected = str(site_ids[0])
+    fallback = sites[0] if len(sites) == 1 and sites[0].get("site_id") is None else {}
+    site = next((s for s in sites if str(s.get("site_id")) == selected), fallback)
+    return clean(site["site_name"]) if site.get("site_name") else clean(selected, key="site_id")
+
+
+def _card_summary(overview, kpi, funnel, faults, offline, cutoff, clean):
+    brief = overview.get("global_summary")
+    plain_lines = [str(line) for line in (overview.get("plain_summary_lines") or ()) if line is not None]
+    if (
+        isinstance(brief, str)
+        and brief.strip()
+        and brief not in ("".join(plain_lines), "\n".join(plain_lines))
+    ):
+        text = " ".join(clean(brief).split())
+        if text:
+            suffix = f" {cutoff}。" if cutoff and cutoff not in text else ""
+            limit = max(2, 200 - len(suffix))
+            if len(text) > limit:
+                stop = text.rfind("。", 0, limit)
+                text = text[: stop + 1] if stop >= 0 else text[: limit - 1] + "…"
+            return text + suffix
+
+    notes = []
+    if kpi.get("total_operational_devices") == 0:
+        notes.append("本期没有运营桩，无法统计枪口可用率。")
+    if kpi.get("total_valid_orders") == 0:
+        notes.append("本期没有有效订单，无法评估充电是否顺利。")
+    if faults or offline:
+        issues = [
+            label
+            for n, label in ((faults, f"{faults} 项硬件故障仍未恢复"), (offline, f"{offline} 台桩持续离线"))
+            if n
+        ]
+        notes.append("、".join(issues) + "，请优先到站检查供电和设备状态。")
+    priorities = overview.get("dispatch_priorities") or {}
+    abnormal = funnel.get("effective_abnormal_orders")
+    if priorities.get("P1"):
+        notes.append(f"{len(priorities['P1'])} 个场站看似在线，充电却不顺利，优先排查枪头与信号。")
+    elif abnormal:
+        notes.append(f"有 {abnormal} 笔有效异常订单，需核对停机原因。")
+    if priorities.get("P2"):
+        notes.append(f"{len(priorities['P2'])} 个场站需跟踪反复报错、重连或闲置情况。")
+    rates = tuple(_finite_ratio(kpi.get(k)) for k in _RATES)
+    if not notes:
+        if all(r == 1 for r in rates):
+            notes.append("本期设备运行平稳，有效订单均未因故障中断。")
+        elif any(r is not None for r in rates):
+            notes.append(
+                f"枪口时间可用率为{_card_percent(rates[0])}，无故障订单率为{_card_percent(rates[1])}。"
+            )
+        else:
+            notes.append("本期暂无足够数据评估运行情况。")
+    if cutoff:
+        notes.append(cutoff + "。")
+    return clean("".join(notes))
+
+
+def _priority_actions(priorities, fallback, has_anomalies, clean):
+    priorities = priorities or {}
+    actions = []
+    for level in ("P0", "P1", "P2"):
+        for row in priorities.get(level) or ():
+            if not isinstance(row, dict):
+                continue
+            parts = [
+                str(part).strip()
+                for part in (row.get("spare_parts_guidance"), row.get("action"))
+                if part is not None and str(part).strip()
+            ]
+            advice = " ".join(parts)
+            if not advice:
+                continue
+            site_name = row.get("site_name")
+            site_id = row.get("site_id")
+            if site_name:
+                label = f"【{clean(str(site_name))}】"
+            elif site_id is not None and str(site_id).strip():
+                label = f"【{clean(str(site_id), key='site_id')}】"
+            else:
+                label = ""
+            text = f"{level} {label}{clean(advice)}"
+            if text not in actions:
+                actions.append(text)
+            if len(actions) == 3:
+                return actions
+    if has_anomalies or any(bool(rows) for rows in priorities.values()):
+        for line in fallback or ():
+            if line is None:
+                continue
+            text = clean(str(line)).strip()
+            if text and text not in actions:
+                actions.append(text)
+            if len(actions) == 3:
+                break
+    return actions
 
 
 def build_periodic_summary_card(
-    *, report_id, period_type, window_start, window_end, result
+    *, report_id, period_type, window_start, window_end, result, site_ids=None, export_format=None
 ) -> dict[str, Any]:
+    result = result or {}
     overview, kpi, funnel, sites = _sections(result)
-    end = overview.get("meta", {}).get("effective_end", result.get("effective_end"))
+    end = (overview.get("meta") or {}).get("effective_end", result.get("effective_end"))
     actual, requested = as_datetime(end), as_datetime(window_end)
-    partial = actual is not None and requested is not None and actual < requested
-    faults = sum(len(site.get("unrecovered_hardware_faults", [])) for site in sites)
-    offline = sum(len(site.get("continuously_offline_devices", [])) for site in sites)
+    partial_window = actual is not None and requested is not None and actual < requested
+    faults = sum(len((site or {}).get("unrecovered_hardware_faults") or ()) for site in sites)
+    offline = sum(len((site or {}).get("continuously_offline_devices") or ()) for site in sites)
+    clean = partial(clean_periodic_text, preserve=_preserved_ids(result))
+
+    date_range = f"{str(window_start)[:10]} 至 {str(window_end)[:10]}"
+    cutoff = f"统计截至 {end}" if partial_window else None
+    active_format = export_format if export_format in EXPORT_FORMATS else DEFAULT_EXPORT_FORMAT
+    availability, order_rate = (_finite_ratio(kpi.get(k)) for k in _RATES)
+    has_anomalies = (
+        faults
+        or offline
+        or funnel.get("effective_abnormal_orders")
+        or funnel.get("effective_abnormal_events")
+        or any(r is not None and r < 1 for r in (availability, order_rate))
+    )
+    sections = result.get("sections") or {}
+    quality = sections.get("quality_insights") or {}
     return {
         "report_id": report_id,
         "period_type": period_type,
         "window_start": window_start,
         "window_end": window_end,
         "effective_end": end,
-        "is_partial_window": partial,
-        "cutoff_note": f"统计截至 {end}" if partial else None,
+        "is_partial_window": partial_window,
+        "cutoff_note": cutoff,
         "site_count": len(sites),
         "ai_diagnosis_status": result.get(
-            "ai_diagnosis_status", result.get("ai_diagnosis_trace", {}).get("status")
+            "ai_diagnosis_status", (result.get("ai_diagnosis_trace") or {}).get("status")
         ),
+        "date_range": date_range,
+        "site_name": _site_label(site_ids, sites, clean),
+        "summary": _card_summary(overview, kpi, funnel, faults, offline, cutoff, clean),
         "metrics": {
-            **{k: {"value": kpi.get(k), "display": _percent(kpi.get(k))} for k in _RATES},
-            "effective_abnormal_orders": {
-                "value": funnel.get("effective_abnormal_orders"),
-                "total_valid_orders": kpi.get("total_valid_orders"),
-            },
-            "pending_action_assets": {
-                "value": faults + offline,
-                "unrecovered_fault_count": faults,
-                "continuous_offline_count": offline,
-            },
+            "gun_time_availability": _card_percent(availability),
+            "fault_free_order_rate": _card_percent(order_rate),
+            "unrecovered_hardware_faults": faults,
+            "continuous_offline_piles": offline,
+        },
+        "metric_statuses": {
+            "gun_time_availability": _rate_status(availability),
+            "fault_free_order_rate": _rate_status(order_rate),
+            "unrecovered_hardware_faults": "critical" if faults else "normal",
+            "continuous_offline_piles": "critical" if offline else "normal",
+        },
+        "priority_actions": _priority_actions(
+            overview.get("dispatch_priorities") or {},
+            quality.get("next_period_priorities") or (),
+            has_anomalies,
+            clean,
+        ),
+        "report_file": {
+            "title": f"充电桩场地运维可用报告（{date_range}）",
+            "format": active_format,
+            "url": periodic_file_url(report_id, active_format),
         },
     }
 
@@ -97,12 +270,15 @@ def _cell(value, key="", *, preserve=()):
     return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", text)
 
 
-def _tables(result, card):
-    """按 Word 阅读顺序组织表；工作表编号决定同一份数据在 Excel 中的位置。"""
-    preserved = _collect_preserved_ids(
+def _preserved_ids(result):
+    return _collect_preserved_ids(
         {k: v for k, v in result.items() if k not in ("sections", "ai_diagnosis_trace")}
     )
-    cell = partial(_cell, preserve=preserved)
+
+
+def _tables(result, card):
+    """按阅读顺序组织表；工作表编号决定同一份数据在 Excel 中的位置。"""
+    cell = partial(_cell, preserve=_preserved_ids(result))
 
     def rows_for(records, keys):
         fields = keys.split()
@@ -148,7 +324,12 @@ def _tables(result, card):
             ),
         )
     )
-    board.append(("待处置故障与离线项", card["metrics"]["pending_action_assets"]["value"]))
+    board.append(
+        (
+            "待处置故障与离线项",
+            card["metrics"]["unrecovered_hardware_faults"] + card["metrics"]["continuous_offline_piles"],
+        )
+    )
     yield 0, "指标看板", ("指标", "结果"), board
     if notes := overview.get("kpi_explanations"):
         yield 0, "怎么看这些指标", ("说明",), [(cell(line),) for line in notes]
@@ -344,6 +525,74 @@ def _docx(title, tables):
     return buf.getvalue()
 
 
+def _pdf(title, tables):
+    font = "STSong-Light"
+    if font not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(UnicodeCIDFont(font))
+    buf = BytesIO()
+    margin = 1.4 * cm
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=landscape(A4),
+        title=title,
+        leftMargin=margin,
+        rightMargin=margin,
+        topMargin=margin,
+        bottomMargin=margin,
+    )
+    ink = colors.HexColor("#183652")
+    body = ParagraphStyle("正文", fontName=font, fontSize=9, leading=13, wordWrap="CJK")
+    header = ParagraphStyle("表头", parent=body, textColor=colors.white)
+    heading = ParagraphStyle(
+        "节",
+        parent=body,
+        fontSize=13,
+        leading=18,
+        spaceBefore=10,
+        spaceAfter=4,
+        textColor=ink,
+        keepWithNext=True,
+    )
+    chapter = ParagraphStyle("章", parent=heading, fontSize=16, leading=21)
+    cover = ParagraphStyle("标题", parent=chapter, fontSize=21, leading=27, spaceAfter=6)
+    note = ParagraphStyle("附注", parent=body, spaceBefore=10)
+
+    def paragraph(value, style):
+        return Paragraph(escape(str(value)), style)
+
+    story = [paragraph(title, cover)]
+    for _, name, headers, rows in tables:
+        story.append(paragraph(name, chapter if "、" in name[:2] else heading))
+        if not rows:
+            story.append(paragraph("本期无记录。", body))
+            continue
+        values = [headers, *rows]
+        # 给编号和叙述列更多空间，但不让一条长诊断挤掉其余列。
+        weights = [
+            max(30, min(110, max(pdfmetrics.stringWidth(str(v)[:60], font, 9) for v in col) + 8))
+            for col in zip(*values, strict=True)
+        ]
+        total = sum(weights)
+        story.append(
+            LongTable(
+                [[paragraph(v, header if i == 0 else body) for v in row] for i, row in enumerate(values)],
+                colWidths=[f"{100 * w / total}%" for w in weights],
+                repeatRows=1,
+                splitInRow=1,
+                style=[
+                    ("BACKGROUND", (0, 0), (-1, 0), ink),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#EEF3F7")]),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ],
+            )
+        )
+    story.append(paragraph(_READONLY_DISCLAIMER, note))
+    doc.build(story)
+    return buf.getvalue()
+
+
 _XML = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _PACKAGE = "http://schemas.openxmlformats.org/package/2006"
@@ -452,6 +701,8 @@ def render_periodic_availability_report(
     title = _cell(title)
     safe = re.sub(r"[^\w.（）+ -]", "-", title)[:174]
     tables = _tables(result, card)
+    if fmt == "pdf":
+        return f"{safe}.pdf", PDF_CONTENT_TYPE, _pdf(title, tables)
     if fmt == "xlsx":
         return f"{safe}.xlsx", XLSX_CONTENT_TYPE, _xlsx(title, tables)
     return f"{safe}.docx", DOCX_CONTENT_TYPE, _docx(title, tables)
