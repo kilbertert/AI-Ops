@@ -15,6 +15,13 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.56.0] - 2026-12-04
+
+### Added
+- **充电桩场地运维周期可用报告展示型摘要卡重构与 `.pdf` 导出支持（ADR-0408，#1959）**：
+  - **聊天卡片直出展示结构**：重构 `GET /v1/site-ops/availability-reports/{report_id}` 的 `summary_card`，直接交付 `date_range`、`site_name`（全部授权场站 / 单站名 / 已选场站数）、单段大白话 `summary`、4 项拆分指标 `metrics`（枪口时间可用率与无故障订单率保留 2 位小数、空分母保持“—”，独立展示未恢复硬件故障数与持续离线桩数）、配套红/黄/绿/中性状态灯 `metric_statuses`、按 P0→P1→P2 浓缩的至多 3 条 `priority_actions`，以及受鉴权附件入口 `report_file`（`title`/`format`/`url`），同时补齐非有限浮点与历史显式空值字段的 fail-closed 防护；
+  - **新增 `.pdf` 导出支持（保留 `.docx` 默认与 `.xlsx`）**：引入纯 Python `reportlab`（使用内置中文 CID 字体与横向跨页重复表头，零系统字体与 Office 依赖，完整锁定 `uv.lock` 与 `m2-live-03` 哈希依赖），同步扩展创建接口 `export_format`、导出接口 `format`、二进制直下端点 `?format=pdf`、快捷指令澄清与公开 `OpenAPI`；卡片与下载接口延续 ADR-0403 边界，仅暴露受鉴权网关相对路径，绝不泄露公网存储直链。
+
 ## [1.55.1] - 2026-12-03
 
 ### Fixed
