@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import timedelta
 from functools import partial
 from io import BytesIO
 from typing import Any
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
+from zoneinfo import ZoneInfo
 
 from docx import Document
 from docx.enum.section import WD_ORIENT
@@ -40,6 +42,31 @@ XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml
 
 _RATES = ("device_time_availability", "true_fault_free_order_rate")
 _TABS = ("汇总看板", "归因分布与批次切片", "场站运行排行", "待处置故障与离线清单")
+_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _display_datetime(value):
+    dt = as_datetime(value)
+    return dt.astimezone(_DISPLAY_TZ) if dt is not None else None
+
+
+def _format_display_range(window_start, window_end) -> str:
+    start_dt, end_dt = _display_datetime(window_start), _display_datetime(window_end)
+    if start_dt is None or end_dt is None:
+        return f"{str(window_start)[:10]} 至 {str(window_end)[:10]}"
+    start_date, end_date = start_dt.date(), end_dt.date()
+    if (
+        end_dt > start_dt
+        and (end_dt.hour, end_dt.minute, end_dt.second, end_dt.microsecond) == (0, 0, 0, 0)
+        and end_date > start_date
+    ):
+        end_date = end_date - timedelta(days=1)
+    return f"{start_date:%Y-%m-%d} 至 {end_date:%Y-%m-%d}"
+
+
+def _format_cutoff_note(effective_end) -> str:
+    end_dt = _display_datetime(effective_end)
+    return f"统计截至 {end_dt:%Y-%m-%d %H:%M}" if end_dt is not None else f"统计截至 {effective_end}"
 
 
 def _sections(result):
@@ -196,8 +223,8 @@ def build_periodic_summary_card(
     offline = sum(len((site or {}).get("continuously_offline_devices") or ()) for site in sites)
     clean = partial(clean_periodic_text, preserve=_preserved_ids(result))
 
-    date_range = f"{str(window_start)[:10]} 至 {str(window_end)[:10]}"
-    cutoff = f"统计截至 {end}" if partial_window else None
+    date_range = _format_display_range(window_start, window_end)
+    cutoff = _format_cutoff_note(end) if partial_window else None
     active_format = export_format if export_format in EXPORT_FORMATS else DEFAULT_EXPORT_FORMAT
     availability, order_rate = (_finite_ratio(kpi.get(k)) for k in _RATES)
     has_anomalies = (
@@ -695,7 +722,7 @@ def render_periodic_availability_report(
         result=result,
     )
     label = {"weekly": "周报", "monthly": "月报", "daily": "日报"}.get(period_type, "周期报告")
-    title = f"运维可用{label} {str(window_start)[:10]} 至 {str(window_end)[:10]}"
+    title = f"运维可用{label} {card['date_range']}"
     if card["cutoff_note"]:
         title += f"（{card['cutoff_note']}）"
     title = _cell(title)

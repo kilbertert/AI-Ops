@@ -63,7 +63,7 @@ def test_summary_keeps_measured_values_and_cutoff(result):
         **META,
         "effective_end": result["effective_end"],
         "is_partial_window": True,
-        "cutoff_note": "统计截至 " + result["effective_end"],
+        "cutoff_note": "统计截至 2026-07-01 09:00",
         "site_count": 1,
         "ai_diagnosis_status": "skipped_customer_edge",
         "date_range": date_range,
@@ -368,6 +368,41 @@ def test_prefixed_ids_and_gun_code_preserved_verbatim():
 def test_rejects_unknown_format():
     with pytest.raises(ValueError, match="format"):
         render_periodic_availability_report(result={}, fmt="csv", **META)
+
+
+def test_utc_stored_beijing_windows_format_inclusive_dates_and_readable_cutoff():
+    monthly = build_periodic_summary_card(
+        report_id="par_dec",
+        period_type="monthly",
+        window_start="2026-11-30T16:00:00+00:00",
+        window_end="2026-12-31T16:00:00+00:00",
+        result={"effective_end": "2026-12-04T03:48:08.407008+00:00"},
+        export_format="pdf",
+    )
+    assert monthly["date_range"] == "2026-12-01 至 2026-12-31"
+    assert monthly["report_file"]["title"] == "充电桩场地运维可用报告（2026-12-01 至 2026-12-31）"
+    assert monthly["cutoff_note"] == "统计截至 2026-12-04 11:48"
+    assert "统计截至 2026-12-04 11:48。" in monthly["summary"]
+
+    weekly = build_periodic_summary_card(
+        report_id="par_wk",
+        period_type="weekly",
+        window_start="2026-11-29T16:00:00+00:00",
+        window_end="2026-12-06T16:00:00+00:00",
+        result={"effective_end": "2026-12-06T16:00:00+00:00"},
+    )
+    assert weekly["date_range"] == "2026-11-30 至 2026-12-06"
+    assert weekly["cutoff_note"] is None
+
+    filename, _, _ = render_periodic_availability_report(
+        report_id="par_dec",
+        period_type="monthly",
+        window_start="2026-11-30T16:00:00+00:00",
+        window_end="2026-12-31T16:00:00+00:00",
+        result={"effective_end": "2026-12-04T03:48:08.407008+00:00"},
+        fmt="pdf",
+    )
+    assert filename == "运维可用月报 2026-12-01 至 2026-12-31（统计截至 2026-12-04 11-48）.pdf"
 
 
 def test_summary_card_handles_non_finite_nulls_whitespace_and_numeric_site_id():
