@@ -195,6 +195,27 @@ def test_rendered_documents(result, fmt):
                 ("运营大盘", "异常场站", "亚健康", "批次稳定性"), chapter_titles, strict=True
             )
         )
+        for name in ("Normal", "Title", "Heading 1", "Heading 2"):
+            assert doc.styles[name].element.xpath(
+                "./w:rPr/w:rFonts[@w:ascii='Microsoft YaHei']"
+                "[@w:hAnsi='Microsoft YaHei'][@w:eastAsia='Microsoft YaHei']"
+            )
+        kpis = doc.tables[0]
+        assert [c.text for c in kpis.rows[0].cells] == [
+            "0.00%\n运营枪时可用率",
+            "0.00%\n真实无故障订单率",
+            "1\n未恢复硬件故障",
+            "1\n持续离线桩数",
+        ]
+        assert all(
+            cell._tc.xpath("./w:tcPr/w:tcBorders/w:top[@w:color='DC2626']") for cell in kpis.rows[0].cells
+        )
+        assert all(t.rows[0]._tr.xpath("./w:trPr/w:tblHeader") for t in doc.tables[1:])
+        assert not any(t.rows[0].cells[0].text == "说明" for t in doc.tables)
+        faults = next(t for t in doc.tables if t.cell(0, len(t.columns) - 1).text == "诊断与实操建议")
+        assert len(faults.columns) == 7 and faults.cell(1, 1).text.endswith(f"ID: {SNOWFLAKE}")
+        causes = next(t for t in doc.tables if t.rows[0].cells[-1].text == "证据链")
+        assert len(causes.rows) == 2 and causes.cell(1, 0).text == "硬件本体故障"
         dispatch_table = next(t for t in doc.tables if t.cell(0, 0).text == "优先级")
         assert [r.cells[0].text for r in dispatch_table.rows[1:]] == ["P0", "P1", "P2"]
         assert all(
@@ -207,6 +228,14 @@ def test_rendered_documents(result, fmt):
         assert mime == PDF_CONTENT_TYPE and data.startswith(b"%PDF-")
         pages = PdfReader(BytesIO(data)).pages
         assert len(pages) >= 1
+        for n, page in enumerate(pages, 1):
+            assert f"第 {n} 页" in page.extract_text() and "只读报告" in page.extract_text()
+        first = pages[0].extract_text()
+        assert all(
+            label in first
+            for label in ("运营枪时可用率", "真实无故障订单率", "未恢复硬件故障", "持续离线桩数")
+        )
+
         text = "".join(page.extract_text() for page in pages)
         # 阅读器把可换行的单元格拆成多行；重组提取文本核对完整内容。
         text = text.replace("\n", "")
@@ -253,9 +282,17 @@ def test_rendered_documents(result, fmt):
                 for word in ("北站", "急停按钮动作故障", "原代码：0x01", "无需备件", "2.0 小时")
             )
             styles = ET.fromstring(z.read("xl/styles.xml"))
-            assert styles.find(".//{*}xf[@numFmtId='49']") is not None
+            assert styles.find("{*}cellXfs")[1].get("numFmtId") == "49"
+            first_rows = ET.fromstring(z.read("xl/worksheets/sheet1.xml")).findall(".//{*}row")
+            assert first_rows[0][0].get("s") != first_rows[1][0].get("s")
 
+    assert "分母状态" not in text and not re.search(r"\d{4}-\d\d-\d\dT|\+00:00|\d+\.\d{4}%", text)
+    if fmt in ("docx", "pdf"):
+        assert "均为 0 的分类：" in text
     for expected in (
+        "2026-07-01 07:00",
+        "2026-07-01 08:00",
+        "启动失败 1 / 充电中断 0 / 异常结束 0",
         "只读",
         "客户边缘不调用模型",
         "统计截至",
@@ -339,6 +376,9 @@ def test_prefixed_ids_and_gun_code_preserved_verbatim():
         },
     }
     expected_ids = (
+        "2081678153754288129",
+        "2127896781380714497",
+        "2127896781380714499",
         "OD202607011234567890",
         "ORD-2026070112345678",
         "TP_1234567890123456",
@@ -450,6 +490,74 @@ def test_summary_card_handles_non_finite_nulls_whitespace_and_numeric_site_id():
     assert null_nested["priority_actions"] == ["P0 【2081678153754288129】检查断路器", "安排常规巡检"]
 
 
+def test_exports_tolerate_non_finite_scalars_and_null_nested_sections():
+    dirty_payload = {
+        "device_time_availability": float("nan"),
+        "true_fault_free_order_rate": True,
+        "unavailable_gun_seconds": float("nan"),
+        "sections": {
+            "overview": {
+                "meta": None,
+                "plain_summary_lines": None,
+                "dispatch_priorities": {
+                    "P0": [{"site_id": "2081678153754288129", "action": "检查断路器"}],
+                    "P1": None,
+                    "P2": None,
+                },
+            },
+            "site_operations": [
+                {
+                    "site_id": "2081678153754288129",
+                    "site_name": "容错站",
+                    "device_time_availability": float("inf"),
+                    "true_fault_free_order_rate": False,
+                    "unrecovered_hardware_faults": None,
+                    "continuously_offline_devices": [
+                        {"device_code": "DEV-01", "offline_seconds": float("nan")},
+                        {"device_code": "DEV-02", "offline_seconds": float("inf")},
+                        {"device_code": "DEV-03", "offline_seconds": float("-inf")},
+                        {"device_code": "DEV-04", "offline_seconds": True},
+                    ],
+                }
+            ],
+            "root_cause_distribution": {
+                "categories": [
+                    {
+                        "label": "证据不足/未知原因",
+                        "event_count": 1,
+                        "affected_abnormal_orders": 0,
+                        "percentage": float("nan"),
+                        "summary": "异常百分比兜底",
+                        "evidence_chain": [],
+                    }
+                ]
+            },
+            "quality_insights": {
+                "sub_health_warnings": None,
+                "stability_assessment": None,
+                "next_period_priorities": None,
+            },
+        },
+    }
+    for fmt in ("docx", "xlsx", "pdf"):
+        _, _, content = render_periodic_availability_report(result=dirty_payload, fmt=fmt, **META)
+        assert content
+        if fmt == "pdf":
+            text = "".join(p.extract_text() for p in PdfReader(BytesIO(content)).pages).replace("\n", "")
+        elif fmt == "docx":
+            doc = Document(BytesIO(content))
+            text = "\n".join(p.text for p in doc.paragraphs) + "\n".join(
+                c.text for t in doc.tables for r in t.rows for c in r.cells
+            )
+        else:
+            with ZipFile(BytesIO(content)) as z:
+                text = "\n".join(
+                    z.read(n).decode("utf-8") for n in z.namelist() if n.startswith("xl/worksheets/sheet")
+                )
+        assert "容错站" in text and "DEV-01" in text
+        assert not re.search(r"\b(nan|inf)\b|nan%|inf%", text.lower())
+
+
 def test_exports_follow_frozen_site_order_and_keep_tail_records():
     sites = [
         {
@@ -469,7 +577,7 @@ def test_exports_follow_frozen_site_order_and_keep_tail_records():
             pages = PdfReader(BytesIO(content)).pages
             text = "".join(page.extract_text() for page in pages).replace("\n", "")
             assert re.findall(r"一分钟诊断 (\d+)", text) == [str(n) for n in range(32, 0, -1)]
-            assert text.count("2,925,595 秒（约 33.9 天）") == len(sites)
+            assert text.count("约 33.9 天") == len(sites)
             continue
         if fmt == "xlsx":
             with ZipFile(BytesIO(content)) as z:
@@ -485,14 +593,19 @@ def test_exports_follow_frozen_site_order_and_keep_tail_records():
                 site_column = column(3, "B")
                 inventory = column(4, "B")
                 durations = column(4, "I")
+                xml = ET.fromstring(z.read("xl/worksheets/sheet4.xml"))
+                seconds = [c.findtext("{*}v") for c in xml.findall(".//{*}c") if c.get("r").startswith("H")]
+                assert seconds.count("2925595") == len(sites)
         else:
             doc = Document(BytesIO(content))
             tables = {t.rows[0].cells[-1].text: t for t in doc.tables}
-            site_column = [r.cells[1].text for r in tables["场站一分钟诊断"].rows[1:]]
+            site_column = [r.cells[0].text.split("\n")[0] for r in tables["场站一分钟诊断"].rows[1:]]
             inventory = [
-                r.cells[1].text for key in ("诊断与实操建议", "失联时长") for r in tables[key].rows[1:]
+                r.cells[0].text.split("\n")[0]
+                for key in ("诊断与实操建议", "失联时长")
+                for r in tables[key].rows[1:]
             ]
             durations = [r.cells[-1].text for r in tables["失联时长"].rows[1:]]
         assert [v for v in site_column if v in expected] == expected
         assert [v for v in inventory if v in expected] == expected * 2
-        assert durations.count("2,925,595 秒（约 33.9 天）") == len(sites)
+        assert durations.count("约 33.9 天") == len(sites)

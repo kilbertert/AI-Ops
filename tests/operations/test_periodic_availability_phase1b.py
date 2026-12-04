@@ -1,6 +1,7 @@
 """以注入的模型回合检验工具交互、预算、归因守恒和退化交付。"""
 
 import json
+import re
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
@@ -10,7 +11,13 @@ import pytest
 from aiops_diagnostics.common.model_request import ModelRequestError, ModelTurnResult, ToolCall
 from aiops_diagnostics.operator import periodic_availability_attribution as ai
 from aiops_diagnostics.operator import periodic_availability_runner as runner
-from aiops_diagnostics.operator.periodic_availability_report import assemble_periodic_report
+from aiops_diagnostics.operator.periodic_availability_report import (
+    _format_compact_duration,
+    _format_display_datetime,
+    _format_status_breakdown,
+    _percent,
+    assemble_periodic_report,
+)
 from operations.test_periodic_availability import DEVICE, END, START, fault, outage, report
 
 
@@ -479,7 +486,11 @@ def test_dispatch_zero_order_dead_site_first_and_idle_only_in_long_windows(perio
     assert "瘫痪" in ops[0]["site_summary"] and "3.0 小时" in ops[0]["site_summary"]
     queue = sections["overview"]["dispatch_priorities"]
     assert [r["site_name"] for r in queue["P1"]] == ["难充站"] and "不要盲目" in queue["P1"][0]["action"]
+    assert queue["P1"][0]["spare_parts_guidance"] == "【现场排查】枪头清洁工具与锁扣/针脚备件"
     p2 = {r["site_name"]: r for r in queue["P2"]}
+    assert p2["抽风站"]["spare_parts_guidance"] == "【重点跟踪】无需备件，结合历史告警核查"
+    if idle_flag:
+        assert p2["平稳站"]["spare_parts_guidance"] == "【巡检确认】无需备件"
     assert ("平稳站" in p2) == idle_flag
     assert "高危抽风" in p2["抽风站"]["reason"] and "接地线" in p2["抽风站"]["action"]
     q = sections["quality_insights"]
@@ -488,7 +499,7 @@ def test_dispatch_zero_order_dead_site_first_and_idle_only_in_long_windows(perio
     assert "原代码：404" in warning["top_error_codes_display"] and "电压波动" in warning["advice"]
     ledger = "".join(q["stability_assessment"]["ledger_governance"])
     assert all(
-        key in ledger for key in ("固件版本", "设备型号", "桩品牌", "100.0%", "4 台", "故障桩占比最高")
+        key in ledger for key in ("固件版本", "设备型号", "桩品牌", "100.00%", "4 台", "故障桩占比最高")
     )
     assert "补录" in "".join(q["next_period_priorities"]) and "补录" in "".join(
         q["stability_assessment"]["insights"]
@@ -588,3 +599,78 @@ def test_p0_dispatch_queue_matches_severity_order_and_ai_cluster_propagates_to_c
     uf = busy_site["unrecovered_hardware_faults"][0]
     assert uf["category"] == "site_common_cause"
     assert uf["diagnosis_note"] == "同站停电联动触发急停保护。"
+
+
+def test_display_uses_beijing_minutes_compact_durations_and_measured_rates():
+    assert _format_display_datetime("2026-11-30T16:35:59.123456+00:00") == "2026-12-01 00:35"
+    assert _format_display_datetime(None) == "—"
+    assert [_format_compact_duration(n) for n in (None, 0, 59, 60, 3599, 3600, 86400, 2925595)] == [
+        "—",
+        "0 秒",
+        "59 秒",
+        "约 1 分钟",
+        "约 60 分钟",
+        "约 1.0 小时",
+        "约 1.0 天",
+        "约 33.9 天",
+    ]
+    assert [_percent(r) for r in (None, float("nan"), float("inf"), 0, 0.90577, 0.8378, 0.0606)] == [
+        "—",
+        "—",
+        "—",
+        "0.00%",
+        "90.58%",
+        "83.78%",
+        "6.06%",
+    ]
+    assert (
+        _format_status_breakdown({"6": 2, "2": 0, "3": 0, "5": 6})
+        == "启动失败 0 / 充电中断 0 / 异常结束 6 / 状态6 2"
+    )
+
+
+def test_markdown_ranks_all_sites_but_only_expands_relevant_evidence():
+    devices = [
+        dict(DEVICE, site_id=str(i), device_id=f"d{i}", site_name=f"示例站{i}", child_device_id="a", type=1)
+        for i in range(4)
+    ]
+    baseline = report(
+        assets=devices,
+        faults=[dict(fault(-600, None), **devices[1], error_code="0x01")],
+        offline=[dict(outage(-120, None), **devices[2])],
+        orders=[dict(devices[3], status=5)],
+    )
+    result = assemble_periodic_report(baseline, ai.AttributionOutcome("skipped_customer_edge"))
+    md, sections = result["report_markdown"], result["sections"]
+    assert md.startswith("# 充电桩场地运维可用日报（2026-07-01 至 2026-07-01）")
+    assert len(sections["overview"]["plain_summary_lines"]) == 3
+    assert not re.search(r"\d{4}-\d\d-\d\dT|\+00:00", md)
+    ranking, detail = md.split("### 2.1")[1].split("### 2.2")
+    assert all(
+        s["total_operational_devices"] == s["total_operational_guns"] == 1
+        for s in sections["site_operations"]
+    )
+    for rank, s in enumerate(sections["site_operations"], 1):
+        assert f"| {rank} | {s['site_name']} |" in ranking
+    assert "#### 示例站0" not in detail and all(f"#### 示例站{i}" in detail for i in (1, 2, 3))
+    assert md.count("| 桩 | 枪 |") == md.count("| 桩 | 规格 |") == 1
+    assert "2026-07-01 07:50" in detail and "2026-07-01 07:58" in detail
+    assert "仍有跨窗未恢复故障" in detail and "本期未检出高频" in detail
+    assert "| 证据不足/未知原因 | 0 | 1 | 0.00% |" in detail
+    assert "| 硬件本体故障 | 0 |" not in detail and "均为 0 的分类：硬件本体故障" in detail
+    assert "受影响设备最多的组为" not in md and "| 场站 | 设备 |" not in detail
+    assert "分母状态" not in md
+    queue = {row["site_name"]: row for row in sections["overview"]["dispatch_priorities"]["P0"]}
+    fault_row, offline_row = queue["示例站1"], queue["示例站2"]
+    assert fault_row["spare_parts_guidance"] == "【无需备件】急停按钮动作故障（0x01）"
+    assert "旋转复位急停按钮" in fault_row["action"] and fault_row["action"].endswith(
+        "处置完成后现场试充验证。"
+    )
+    assert "【现场排查】携带测电笔/万用表" in offline_row["spare_parts_guidance"]
+    assert "持续失联 1 台" in offline_row["reason"] and "4G/网络通信" in offline_row["action"]
+
+
+def test_no_assets_explains_missing_denominator_without_empty_tables():
+    md = assemble_periodic_report(report(), ai.AttributionOutcome("skipped_no_anomalies"))["report_markdown"]
+    assert "无运营枪口（分母为 0）" in md and "NO_OPERATIONAL_GUNS" not in md
+    assert md.count("| ---") > 0 and md.count("\n| ---") == 1
