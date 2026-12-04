@@ -31,7 +31,7 @@ from reportlab.pdfbase.ttfonts import TTFError, TTFont, shapeStr
 from reportlab.platypus import CondPageBreak, LongTable, Paragraph, SimpleDocTemplate, Table
 
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE, language_spec
-from aiops_diagnostics.common.scalar_rules import as_datetime
+from aiops_diagnostics.common.scalar_rules import DEFAULT_DISPLAY_TIMEZONE, as_datetime
 from aiops_diagnostics.operator.periodic_availability import (
     PERIODIC_ID_FIELDS,
     clean_periodic_data,
@@ -68,7 +68,12 @@ from aiops_diagnostics.operator.periodic_fault_dictionary import (
     format_fault_label,
     format_order_stop_label,
 )
-from aiops_diagnostics.operator.periodic_report_copy import ledger_label, report_copy, report_language
+from aiops_diagnostics.operator.periodic_report_copy import (
+    ledger_label,
+    report_copy,
+    report_language,
+    report_timezone,
+)
 from aiops_diagnostics.operator.report_export import DOCX_CONTENT_TYPE
 
 EXPORT_FORMATS = ("docx", "xlsx", "pdf")
@@ -223,9 +228,11 @@ def build_periodic_summary_card(
     site_ids=None,
     export_format=None,
     language: str | None = None,
+    timezone: str | None = None,
 ) -> dict[str, Any]:
     result = result or {}
     language = report_language(result, language)
+    display_tz = report_timezone(result, timezone)
     copy = report_copy(language)
     overview, kpi, funnel, sites = _sections(result)
     end = (overview.get("meta") or {}).get("effective_end", result.get("effective_end"))
@@ -235,8 +242,8 @@ def build_periodic_summary_card(
     offline = sum(len((site or {}).get("continuously_offline_devices") or ()) for site in sites)
     clean = partial(clean_periodic_text, preserve=_preserved_ids(result))
 
-    date_range = _format_display_range(window_start, window_end, language)
-    cutoff = copy["cutoff"].format(time=_format_display_datetime(end)) if partial_window else None
+    date_range = _format_display_range(window_start, window_end, language, display_tz)
+    cutoff = copy["cutoff"].format(time=_format_display_datetime(end, display_tz)) if partial_window else None
     active_format = export_format if export_format in EXPORT_FORMATS else DEFAULT_EXPORT_FORMAT
     availability, order_rate = (_finite_ratio(kpi.get(k)) for k in _RATES)
     has_anomalies = (
@@ -316,11 +323,11 @@ def build_periodic_summary_card(
     }
 
 
-def _cell(value, key="", *, preserve=(), language=DEFAULT_LANGUAGE):
+def _cell(value, key="", *, preserve=(), language=DEFAULT_LANGUAGE, timezone=DEFAULT_DISPLAY_TIMEZONE):
     if key in _RATES or key == "fault_device_ratio":
         return _percent(value)
     if key in ("fault_time", "offline_time", "generated_at"):
-        return _format_display_datetime(value)
+        return _format_display_datetime(value, timezone)
     if value is None or (isinstance(value, float) and not math.isfinite(value)):
         return "—"
     if key == "percentage":
@@ -372,11 +379,11 @@ def _export_quality(result, language=DEFAULT_LANGUAGE):
     return quality
 
 
-def _ledger_tables(result, card, language):
+def _ledger_tables(result, card, language, timezone=DEFAULT_DISPLAY_TIMEZONE):
     """按阅读顺序组织表；工作表编号决定同一份数据在 Excel 中的位置。"""
     c = report_copy(language)
     original = language == DEFAULT_LANGUAGE
-    cell = partial(_cell, preserve=_preserved_ids(result), language=language)
+    cell = partial(_cell, preserve=_preserved_ids(result), language=language, timezone=timezone)
 
     def rows_for(records, keys):
         fields = keys.split()
@@ -388,9 +395,9 @@ def _ledger_tables(result, card, language):
     status_text = _STATUS.get(status, "状态未知") if original else c[_STATUS_KEYS.get(status, "unknown")]
     meta = [
         ("报告编号", cell(card["report_id"])),
-        ("请求开始", _format_display_datetime(card["window_start"])),
-        ("请求结束（不含）", _format_display_datetime(card["window_end"])),
-        ("统计截至", _format_display_datetime(card["effective_end"])),
+        ("请求开始", _format_display_datetime(card["window_start"], timezone)),
+        ("请求结束（不含）", _format_display_datetime(card["window_end"], timezone)),
+        ("统计截至", _format_display_datetime(card["effective_end"], timezone)),
         ("场站数", card["site_count"]),
         ("AI 归因状态", cell(status_text if status else None)),
     ]
@@ -1273,11 +1280,20 @@ def _xlsx(title, tables, language):
 
 
 def render_periodic_availability_report(
-    *, report_id, period_type, window_start, window_end, result, fmt="docx", language: str | None = None
+    *,
+    report_id,
+    period_type,
+    window_start,
+    window_end,
+    result,
+    fmt="docx",
+    language: str | None = None,
+    timezone: str | None = None,
 ) -> tuple[str, str, bytes]:
     if fmt not in EXPORT_FORMATS:
         raise ValueError("unsupported export format")
     language = report_language(result, language)
+    display_tz = report_timezone(result, timezone)
     c = report_copy(language)
     card = build_periodic_summary_card(
         report_id=report_id,
@@ -1286,6 +1302,7 @@ def render_periodic_availability_report(
         window_end=window_end,
         result=result,
         language=language,
+        timezone=display_tz,
     )
     label = _PERIOD.get(period_type, "周期报告")
     prefix = (
@@ -1318,7 +1335,7 @@ def render_periodic_availability_report(
         return (
             f"{safe}.xlsx",
             XLSX_CONTENT_TYPE,
-            _xlsx(title, _ledger_tables(result, card, language), language),
+            _xlsx(title, _ledger_tables(result, card, language, display_tz), language),
         )
     overview, kpi, funnel, sites = _sections(result)
     meta = dict(
@@ -1326,6 +1343,7 @@ def render_periodic_availability_report(
         window_start=window_start,
         window_end=window_end,
         effective_end=card["effective_end"],
+        timezone=display_tz,
     )
     # 持久化的报告可能只有基线；只投影已有实测值，不补造批次或分类结果。
     quality = _export_quality(result, language)
@@ -1345,17 +1363,19 @@ def render_periodic_availability_report(
         quality_insights=quality,
     )
     clean = partial(clean_periodic_data, preserve=_preserved_ids(result), max_string_length=None)
-    tables = _reading_blocks(clean(sections), clean(result.get("abnormal_order_samples") or []), language)
+    tables = _reading_blocks(
+        clean(sections), clean(result.get("abnormal_order_samples") or []), language, display_tz
+    )
     record = [
         (ledger_label("报告编号", language), _cell(report_id)),
-        (ledger_label("统计截至", language), _format_display_datetime(card["effective_end"])),
+        (ledger_label("统计截至", language), _format_display_datetime(card["effective_end"], display_tz)),
     ]
     for key, label in (("rule_version", "统计规则版本"), ("generated_at", "生成时间")):
         if value := meta.get(key, result.get(key)):
-            record.append((ledger_label(label, language), _cell(value, key)))
+            record.append((ledger_label(label, language), _cell(value, key, timezone=display_tz)))
     headers = ("核算记录", "内容") if language == DEFAULT_LANGUAGE else (c["metric"], c["value"])
     tables = chain(tables, [(ledger_label("报告信息", language), headers, record)])
-    subtitle = _subtitle(meta, sites, kpi, language)
+    subtitle = _subtitle(meta, sites, kpi, language, display_tz)
     print_title = c["title"]
     if fmt == "pdf":
         return f"{safe}.pdf", PDF_CONTENT_TYPE, _pdf(print_title, subtitle, card, tables, language)

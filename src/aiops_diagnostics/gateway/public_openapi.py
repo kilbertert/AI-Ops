@@ -482,6 +482,16 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
                         + ", ".join(SUPPORTED_LANGUAGES)
                         + "；遵循HTTP语言协商，结果language以实际返回为准",
                     },
+                    {
+                        "name": "Timezone",
+                        "in": "header",
+                        "required": False,
+                        "schema": {"type": "string", "default": "Asia/Shanghai"},
+                        "description": (
+                            "可选IANA展示时区（如 Asia/Shanghai、Asia/Bangkok、Europe/Berlin）；"
+                            "周期报告在建单时锁定展示时区，非法或留空回退 Asia/Shanghai"
+                        ),
+                    },
                 ]
             )
         responses = {

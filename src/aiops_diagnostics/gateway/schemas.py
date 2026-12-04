@@ -19,6 +19,7 @@ from pydantic import (
     model_validator,
 )
 
+from aiops_diagnostics.common.scalar_rules import parse_iana_timezone
 from aiops_diagnostics.identity.order_identity import ORDER_ID_ATOM
 from aiops_diagnostics.operator import operator_tools
 from aiops_diagnostics.publication.agent_lifecycle import SAFE_ID, AgentConfig
@@ -191,6 +192,19 @@ class PeriodicAvailabilityReportRequest(BaseModel):
     site_ids: list[Annotated[str, Field(pattern=SAFE_ID.pattern)]] | None = Field(
         default=None, max_length=1000
     )
+    timezone: str | None = None
+
+    @field_validator("timezone", mode="before")
+    @classmethod
+    def _validate_optional_timezone(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        parsed = parse_iana_timezone(value)
+        if parsed is None:
+            raise ValueError("timezone must be a valid IANA timezone name")
+        return parsed
 
     @field_validator("window_start", "window_end", mode="before")
     @classmethod

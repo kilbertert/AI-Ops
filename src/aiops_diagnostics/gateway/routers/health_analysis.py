@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Response, status
 
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
 from aiops_diagnostics.conversation.faq import PLATFORM_OPERATOR
-from aiops_diagnostics.gateway.dependencies import GatewayDeps, request_language
+from aiops_diagnostics.gateway.dependencies import GatewayDeps, request_language, request_timezone
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.schemas import (
     HealthReportJobRequest,
@@ -141,9 +141,11 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         payload: PeriodicAvailabilityReportRequest,
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
         language: str = Depends(request_language),  # noqa: B008
+        timezone: str = Depends(request_timezone),  # noqa: B008
     ) -> dict[str, Any]:
         if payload.window_start >= now_utc():
             raise StandardAPIError(422, "INVALID_TIME_WINDOW", "报告时间窗尚未开始")
+        display_timezone = payload.timezone or timezone
         try:
             job = context.runtime.start_periodic_availability_report(
                 caller,
@@ -152,6 +154,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 window_start=payload.window_start,
                 window_end=payload.window_end,
                 language=language,
+                display_timezone=display_timezone,
                 **(
                     {"export_format": payload.export_format, "download_center": context.download_center}
                     if payload.export_format

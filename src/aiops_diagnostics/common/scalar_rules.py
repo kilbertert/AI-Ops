@@ -39,7 +39,9 @@ wire 字段是对外形状；``chat_execution`` 与 ``operator_cpms`` 对
 from __future__ import annotations
 
 import re
+import string
 from datetime import UTC, datetime, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 #: 跨环境/租户/宿主与草稿共用的标识引用正则（下沉自 onboarding.drafts，ADR-0376）。
 REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -168,6 +170,40 @@ def parse_stored_time(value: object) -> datetime:
         raise ValueError(f"stored time must be ISO-8601 text, got {type(value).__name__}")
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+DEFAULT_DISPLAY_TIMEZONE = "Asia/Shanghai"
+_MAX_TIMEZONE_CHARS = 64
+_TIMEZONE_SEGMENT_CHARS = frozenset(string.ascii_letters + string.digits + "_+-")
+
+
+def parse_iana_timezone(value: object) -> str | None:
+    """校验并返回标准 IANA 时区名；空白、超长、含路径穿越或非法名称一律返回 ``None``。"""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > _MAX_TIMEZONE_CHARS or ".." in candidate:
+        return None
+    segments = candidate.split("/")
+    if not (1 <= len(segments) <= 3) or any(
+        not segment or any(ch not in _TIMEZONE_SEGMENT_CHARS for ch in segment) for segment in segments
+    ):
+        return None
+    try:
+        ZoneInfo(candidate)
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+    return candidate
+
+
+def resolve_display_timezone(value: object, *, default: str = DEFAULT_DISPLAY_TIMEZONE) -> str:
+    """解析展示时区，非法或缺失时回退到默认展示时区（``Asia/Shanghai``）。"""
+    return parse_iana_timezone(value) or default
+
+
+def display_zone(value: object = None, *, default: str = DEFAULT_DISPLAY_TIMEZONE) -> ZoneInfo:
+    """返回解析后的展示 ``ZoneInfo``，仅用于人类可读日期/时间格式化。"""
+    return ZoneInfo(resolve_display_timezone(value, default=default))
 
 
 def readable_time(iso: object) -> str:
