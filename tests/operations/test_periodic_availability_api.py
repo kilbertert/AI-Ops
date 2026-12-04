@@ -445,3 +445,99 @@ def test_file_center_records_remain_in_job_language(client, monkeypatch):
     )
     assert retry.status_code == 502 and pending[1]["result"] == c["pending"]
     assert updates[1]["result"] == f"{c['failed']}(UPLOAD_FAILED)" and updates[1]["state"] == 3
+
+
+def test_periodic_report_locks_request_timezone_across_card_markdown_and_exports(client, monkeypatch):
+    from operations.test_periodic_report_i18n import file_text
+
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *args: nullcontext(None))
+    monkeypatch.setattr(
+        runner,
+        "read_baseline",
+        lambda *args: {
+            "assets": [
+                {
+                    "site_id": "S-1",
+                    "site_name": "Bangkok Hub",
+                    "device_id": "D-1",
+                    "device_code": "CHG-BKK-01",
+                    "gun_count": 2,
+                    "is_operational": 1,
+                }
+            ],
+            "orders": [],
+            "faults": [
+                {
+                    "site_id": "S-1",
+                    "device_id": "D-1",
+                    "gun_no": "01",
+                    "error_code": "0x02",
+                    "fault_time": "2026-07-01T02:30:00+00:00",
+                    "recover_time": None,
+                }
+            ],
+            "offline": [],
+        },
+    )
+    # 泰国时间 2026-07-01 00:00 (+07:00) 至 2026-07-08 00:00 (+07:00)
+    bkk_body = {
+        "period_type": "weekly",
+        "window_start": "2026-07-01T00:00:00+07:00",
+        "window_end": "2026-07-08T00:00:00+07:00",
+    }
+    created = client.post(
+        PATH,
+        json=bkk_body,
+        headers={**_headers(), "Accept-Language": "en", "Timezone": "Asia/Bangkok"},
+    )
+    assert created.status_code == 202, created.text
+    rid = created.json()["report_id"]
+    _poll(client, rid)
+
+    # 即使后续以不同 Timezone 请求头轮询与下载，仍锁定建单时的 Asia/Bangkok
+    other_headers = {**_headers(), "Accept-Language": "zh", "Timezone": "America/New_York"}
+    body = client.get(f"{PATH}/{rid}", headers=other_headers).json()
+    assert body["result"]["sections"]["overview"]["meta"]["timezone"] == "Asia/Bangkok"
+    assert body["summary_card"]["date_range"] == "2026-07-01 to 2026-07-07"
+    # 02:30 UTC == 09:30 Asia/Bangkok（而不是 10:30 Asia/Shanghai）
+    assert "2026-07-01 09:30" in body["result"]["report_markdown"]
+    assert "2026-07-01 10:30" not in body["result"]["report_markdown"]
+    for fmt, url in body["export"]["file_download_urls"].items():
+        resp = client.get(url, headers=other_headers)
+        assert resp.status_code == 200
+        text = file_text(resp.content, fmt)
+        assert "2026-07-01 09:30" in text
+        assert "2026-07-01 10:30" not in text
+        assert "2026-07-01" in resp.headers["content-disposition"]
+        assert "2026-07-07" in resp.headers["content-disposition"]
+
+
+def test_periodic_report_timezone_precedence_and_validation(client, monkeypatch):
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *args: nullcontext(None))
+    monkeypatch.setattr(
+        runner, "read_baseline", lambda *args: dict(assets=[], orders=[], faults=[], offline=[])
+    )
+    # 1. 非法 Timezone 请求头安全回退 Asia/Shanghai，不阻断建单
+    invalid_header = client.post(PATH, json=BODY, headers={**_headers(), "Timezone": "../etc/passwd"})
+    assert invalid_header.status_code == 202
+    polled = _poll(client, invalid_header.json()["report_id"])
+    assert polled["result"]["sections"]["overview"]["meta"]["timezone"] == "Asia/Shanghai"
+
+    # 2. 请求体显式传入合法 timezone 优先于请求头
+    body_override = client.post(
+        PATH,
+        json={**BODY, "timezone": "America/Sao_Paulo"},
+        headers={**_headers(), "Timezone": "Asia/Shanghai"},
+    )
+    assert body_override.status_code == 202
+    polled_override = _poll(client, body_override.json()["report_id"])
+    assert polled_override["result"]["sections"]["overview"]["meta"]["timezone"] == "America/Sao_Paulo"
+
+    # 3. 请求体显式传入非法 timezone 触发 422 INVALID_REQUEST
+    bad_body = client.post(
+        PATH,
+        json={**BODY, "timezone": "Mars/Olympus"},
+        headers=_headers(),
+    )
+    assert bad_body.status_code == 422
+    assert bad_body.json()["error"]["code"] == "INVALID_REQUEST"

@@ -13,7 +13,7 @@ status: active
 ## 决定
 
 - **11 语种统一受 `i18n.py` 权威清单约束**：周期报告正文（`periodic_report_copy.py`）、36 条内置设备故障/停机字典与 6 类归因（`periodic_fault_dictionary_i18n.py`）、Stage-2 提示词、摘要卡、DOCX/XLSX/PDF 及下载中心状态均覆盖全部 11 种 `SUPPORTED_LANGUAGES`（`zh`、`zh-Hant`、`en`、`de`、`fr`、`es`、`pt`、`vi`、`mn`、`th`、`km`）。`zh` 保持零回归；非中文输出保持零中文正文泄漏，上游原始站名、设备编码、长编号与停机原文原样保真。
-- **建单语言全链路锁定**：建单时从 `Accept-Language` 解析并固化至 `async_jobs.language` 与 `overview.meta.language`；后续轮询展示卡、直链下载与下载中心导出均读取建单语言，不随后续请求头漂移。
+- **建单语言与展示时区全链路锁定**：建单时从 `Accept-Language` 解析并固化至 `async_jobs.language` 与 `overview.meta.language`；同时支持 HTTP 请求头 `Timezone`（及可选请求体 `timezone`，标准 IANA 时区名，留空或非法请求头回退 `Asia/Shanghai`，非法请求体返 422）并固化至 `overview.meta.timezone`（零 DDL 迁移）。底层统计仍严格按 UTC 瞬时值计算，后续轮询展示卡、直链下载与下载中心导出均沿用建单语言与建单展示时区，不随后续请求头漂移，旧数据无该字段时自动回退 `Asia/Shanghai`。
 - **分层内置多脚本 TTF + `uharfbuzz` 塑形**：在 `src/aiops_diagnostics/operator/fonts/` 随包内置 6 个开源 SIL OFL Noto TTF（`NotoSans`、`NotoSansThai`、`NotoSansKhmer` 常规/粗体，共 1.32 MB），引入 `uharfbuzz` 启用泰语/高棉语 OpenType GSUB/GPOS 塑形，按字符集内联切换字体并在超长泰/高棉词串合法音节边界插入极微隐形断词点以避免 `splitLongWords` 破坏私用区字形；客户机 Gateway OCI 镜像底层安装 `fonts-wqy-zenhei`（保持增量应用 wheel 精简），CJK 按 `msyh -> NotoCJK -> wqy-zenhei -> STSong-Light` 解析，禁用会导致 PDFium 繁中乱码的 `MSung-Light`。
 
 ## 被否掉的替代形态

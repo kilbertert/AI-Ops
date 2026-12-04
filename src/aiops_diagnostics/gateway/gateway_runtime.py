@@ -16,7 +16,12 @@ from typing import Any, Protocol, runtime_checkable
 from aiops_diagnostics.common.caller_location import CallerLocation
 from aiops_diagnostics.common.config import Settings
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE
-from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
+from aiops_diagnostics.common.scalar_rules import (
+    DEFAULT_DISPLAY_TIMEZONE,
+    format_stored_time,
+    now_utc,
+    resolve_display_timezone,
+)
 from aiops_diagnostics.consumer import consumer_chat_service
 from aiops_diagnostics.consumer.consumer_photo import PhotoStore
 from aiops_diagnostics.conversation.conversation_store import (
@@ -304,9 +309,11 @@ class GatewayRuntime:
         window_start: datetime,
         window_end: datetime,
         language: str = DEFAULT_LANGUAGE,
+        display_timezone: str = DEFAULT_DISPLAY_TIMEZONE,
         export_format: str | None = None,
         download_center: DownloadCenterClient | None = None,
     ) -> dict[str, Any]:
+        resolved_timezone = resolve_display_timezone(display_timezone)
         job = self.store.create_analysis_job(
             context.scope_fingerprint,
             kind="periodic_availability",
@@ -354,6 +361,7 @@ class GatewayRuntime:
                 download_center,
                 export_format,
                 record_id,
+                resolved_timezone,
             )
         except RuntimeError:
             self._end_analysis_job(
@@ -383,6 +391,7 @@ class GatewayRuntime:
         download_center: DownloadCenterClient | None = None,
         export_format: str | None = None,
         record_id: str | None = None,
+        display_timezone: str = DEFAULT_DISPLAY_TIMEZONE,
     ) -> None:
         started = time.monotonic()
         try:
@@ -399,6 +408,7 @@ class GatewayRuntime:
                 window_start=window_start,
                 window_end=window_end,
                 language=language,
+                display_timezone=display_timezone,
             )
         except Exception as exc:
             self._end_analysis_job(
@@ -432,6 +442,7 @@ class GatewayRuntime:
                 result=result,
                 fmt=export_format,
                 language=language,
+                timezone=display_timezone,
             )
             tenant_id = context.effective_tenant_id
             url = download_center.upload_file(

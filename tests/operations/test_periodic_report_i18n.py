@@ -298,3 +298,26 @@ def test_pdf_preserves_shaped_glyphs_and_filename_end_date(language):
     text = file_text(pdf, "pdf")
     assert "\uffff" not in text and "\ufffd" not in text, f"corrupted glyph in {language} PDF"
     assert "2026-07-01" in name and name.endswith(".pdf") and len(name.encode("utf-8")) <= 255
+
+
+def test_parse_and_resolve_display_timezone_handles_valid_and_malformed_inputs():
+    from aiops_diagnostics.common.scalar_rules import (
+        DEFAULT_DISPLAY_TIMEZONE,
+        parse_iana_timezone,
+        resolve_display_timezone,
+    )
+
+    assert parse_iana_timezone("Asia/Shanghai") == "Asia/Shanghai"
+    assert parse_iana_timezone("  Europe/Berlin ") == "Europe/Berlin"
+    assert parse_iana_timezone("America/Sao_Paulo") == "America/Sao_Paulo"
+    assert parse_iana_timezone("UTC") == "UTC"
+    for bad in (None, "", "   ", "../etc/passwd", "/etc/localtime", "Mars/Olympus", "A" * 65, 123):
+        assert parse_iana_timezone(bad) is None
+        assert resolve_display_timezone(bad) == DEFAULT_DISPLAY_TIMEZONE
+
+
+def test_legacy_report_without_meta_timezone_defaults_to_asia_shanghai():
+    r = assemble_periodic_report(measured(), AttributionOutcome("skipped_customer_edge"), language="en")
+    r["sections"]["overview"]["meta"].pop("timezone", None)
+    card = build_periodic_summary_card(**export_args(r), language="en")
+    assert card["date_range"] == "2026-07-01 to 2026-07-01"

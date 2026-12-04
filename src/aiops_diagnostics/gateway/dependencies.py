@@ -19,6 +19,10 @@ from aiops_diagnostics.common.http_auth import (
     validate_internal_token,
 )
 from aiops_diagnostics.common.i18n import resolve_language
+from aiops_diagnostics.common.scalar_rules import (
+    DEFAULT_DISPLAY_TIMEZONE,
+    parse_iana_timezone,
+)
 from aiops_diagnostics.conversation.faq import (
     PLATFORM_UNAVAILABLE,
     FAQError,
@@ -54,6 +58,21 @@ def request_language(
 ) -> str:
     """Resolve the presentation language for one request (presentation only)."""
     return resolve_language(accept_language)
+
+
+def request_timezone(
+    timezone_header: Annotated[str | None, Header(alias="Timezone")] = None,
+) -> str:
+    """Resolve the presentation IANA timezone from ``Timezone`` header (presentation only)."""
+    if timezone_header is None or not timezone_header.strip():
+        return DEFAULT_DISPLAY_TIMEZONE
+    parsed = parse_iana_timezone(timezone_header)
+    if parsed is None:
+        _LOGGER.warning(
+            "invalid_request_timezone header=%r fallback=%s", timezone_header[:80], DEFAULT_DISPLAY_TIMEZONE
+        )
+        return DEFAULT_DISPLAY_TIMEZONE
+    return parsed
 
 
 def localized_copy_language(

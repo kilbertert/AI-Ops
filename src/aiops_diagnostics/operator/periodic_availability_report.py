@@ -7,7 +7,13 @@ from html import escape
 from itertools import zip_longest
 
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE, effective_language
-from aiops_diagnostics.common.scalar_rules import as_datetime, format_stored_time, now_utc
+from aiops_diagnostics.common.scalar_rules import (
+    DEFAULT_DISPLAY_TIMEZONE,
+    as_datetime,
+    format_stored_time,
+    now_utc,
+    resolve_display_timezone,
+)
 from aiops_diagnostics.operator.periodic_availability import clean_periodic_data
 from aiops_diagnostics.operator.periodic_availability_attribution import (
     ATTRIBUTION_CATEGORIES,
@@ -33,6 +39,7 @@ from aiops_diagnostics.operator.periodic_report_copy import (
     _format_status_breakdown,
     ledger_label,
     report_copy,
+    report_timezone,
 )
 
 _UNKNOWN = "insufficient_evidence"
@@ -133,9 +140,16 @@ def _funnel_rows(funnel, language=DEFAULT_LANGUAGE):
 
 
 def assemble_periodic_report(
-    baseline, attribution, *, language=DEFAULT_LANGUAGE, generated_at=None, tenant_id=None
+    baseline,
+    attribution,
+    *,
+    language=DEFAULT_LANGUAGE,
+    generated_at=None,
+    tenant_id=None,
+    timezone=DEFAULT_DISPLAY_TIMEZONE,
 ):
     language = effective_language(language)
+    display_tz = resolve_display_timezone(timezone)
     copy = report_copy(language) if language != DEFAULT_LANGUAGE else None
     stamp = generated_at or now_utc()
     if isinstance(stamp, datetime):
@@ -143,6 +157,7 @@ def assemble_periodic_report(
     meta = {
         **{k: baseline[k] for k in ("window_start", "window_end", "period_type", "rule_version")},
         "language": language,
+        "timezone": display_tz,
         "generated_at": stamp,
         "effective_end": baseline["effective_end"],
     }
@@ -258,7 +273,14 @@ def assemble_periodic_report(
             for row in site["continuously_offline_devices"]
         ]
         record, rank, diagnosis = _dispatch_site(
-            site, faults, offline, warnings[sid], baseline["period_type"], baseline["effective_end"], language
+            site,
+            faults,
+            offline,
+            warnings[sid],
+            baseline["period_type"],
+            baseline["effective_end"],
+            language,
+            display_tz,
         )
         if record and rank:
             dispatch_by_site[sid] = (rank, record)
@@ -494,7 +516,7 @@ _PART_KITS = {
 }
 
 
-def _local_dispatch(site, faults, offline, warnings, level, language):
+def _local_dispatch(site, faults, offline, warnings, level, language, timezone=DEFAULT_DISPLAY_TIMEZONE):
     c = report_copy(language)
     name = site.get("site_name") or site["site_id"]
     orders = site["total_valid_orders"]
@@ -521,7 +543,7 @@ def _local_dispatch(site, faults, offline, warnings, level, language):
         first = kits[first_kit] if first_kit else faults[0]
         facts.append(
             c["case_fault"].format(
-                time=_format_display_datetime(first.get("fault_time")),
+                time=_format_display_datetime(first.get("fault_time"), timezone),
                 device=first.get("device_code") or first["device_id"],
                 fault=first["error_code_display"],
             )
@@ -537,7 +559,7 @@ def _local_dispatch(site, faults, offline, warnings, level, language):
         facts.append(
             c["offline_fact"].format(
                 device=first.get("device_code") or first["device_id"],
-                time=_format_display_datetime(first.get("offline_time")),
+                time=_format_display_datetime(first.get("offline_time"), timezone),
                 duration=first["offline_duration_display"],
             )
         )
@@ -586,7 +608,16 @@ def _local_dispatch(site, faults, offline, warnings, level, language):
     )
 
 
-def _dispatch_site(site, faults, offline, warnings, period, cutoff, language=DEFAULT_LANGUAGE):
+def _dispatch_site(
+    site,
+    faults,
+    offline,
+    warnings,
+    period,
+    cutoff,
+    language=DEFAULT_LANGUAGE,
+    timezone=DEFAULT_DISPLAY_TIMEZONE,
+):
     devices = site["total_operational_devices"]
     model = next((m["device_type_name"] for m in site["device_models"] if m["device_type_name"]), None)
     avail, rate = site["device_time_availability"], site["true_fault_free_order_rate"]
@@ -607,7 +638,7 @@ def _dispatch_site(site, faults, offline, warnings, period, cutoff, language=DEF
     )
     if language != DEFAULT_LANGUAGE:
         level = "P0" if faults or offline else "P1" if hard_to_charge else "P2" if warnings or idle else None
-        return _local_dispatch(site, faults, offline, warnings, level, language)
+        return _local_dispatch(site, faults, offline, warnings, level, language, timezone)
     intro = f"站内共有 {devices} 台运营桩" + (f"，以 {model} 型号为主" if model else "，型号尚待补录")
     intro += (
         f"，本期设备在线通电时间占比为 {_percent(avail)}"
@@ -632,7 +663,7 @@ def _dispatch_site(site, faults, offline, warnings, period, cutoff, language=DEF
             elapsed = _format_compact_duration((until - since).total_seconds()) if since and until else None
             dev_label = f"{f['device_code']} 号桩" if f.get("device_code") else "现场设备"
             details.append(
-                f"{_format_display_datetime(f['fault_time'])}，"
+                f"{_format_display_datetime(f['fault_time'], timezone)}，"
                 f"{dev_label}报出{f['error_code_display']}，"
                 + (f"已持续{elapsed}仍未恢复" if elapsed else "截至统计时仍未恢复")
             )
@@ -653,7 +684,9 @@ def _dispatch_site(site, faults, offline, warnings, period, cutoff, language=DEF
             duration = _format_compact_duration(r["offline_seconds"])
             facts.append(f"{len(offline)} 台桩持续失联，最长{duration}")
             off_label = f"{r['device_code']} 号桩" if r.get("device_code") else "失联设备"
-            details.append(f"{off_label}自 {_format_display_datetime(r['offline_time'])} 起已失联{duration}")
+            details.append(
+                f"{off_label}自 {_format_display_datetime(r['offline_time'], timezone)} 起已失联{duration}"
+            )
             if not any("万用表" in t for t in tools):
                 tools.append("万用表")
             steps.append("请现场电工先核对失联桩的空开供电，再查看通信指示灯")
@@ -886,10 +919,11 @@ def _duration_detail(seconds):
     return f"约 {n / 86400:.1f} 天（{int(n) if n.is_integer() else n:,} 秒）"
 
 
-def _subtitle(meta, sites, kpi, language=DEFAULT_LANGUAGE):
+def _subtitle(meta, sites, kpi, language=DEFAULT_LANGUAGE, timezone=None):
+    tz = resolve_display_timezone(timezone or (meta or {}).get("timezone"))
     end = as_datetime(meta.get("window_end"))
     cutoff = as_datetime(meta.get("effective_end"))
-    dates = _format_display_range(meta.get("window_start"), meta.get("window_end"), language)
+    dates = _format_display_range(meta.get("window_start"), meta.get("window_end"), language, tz)
     if language != DEFAULT_LANGUAGE:
         c = report_copy(language)
         parts = [
@@ -899,10 +933,10 @@ def _subtitle(meta, sites, kpi, language=DEFAULT_LANGUAGE):
             f"{c['guns']}: {kpi.get('total_operational_guns', '—')}",
         ]
         if end and cutoff and cutoff < end:
-            parts.append(c["cutoff"].format(time=_format_display_datetime(cutoff)))
+            parts.append(c["cutoff"].format(time=_format_display_datetime(cutoff, tz)))
         return " | ".join(parts)
     if end and cutoff and cutoff < end:
-        dates += f"（统计截至 {_format_display_datetime(cutoff)}）"
+        dates += f"（统计截至 {_format_display_datetime(cutoff, tz)}）"
     return (
         f"统计周期：{dates}｜ 运营范围：全部授权场站（共 {len(sites)} 个场站 / "
         f"{kpi.get('total_operational_devices', '—')} 台运营桩 / "
@@ -996,10 +1030,11 @@ def _warning_comment(warnings):
     return "".join(sentences)
 
 
-def _reading_blocks(sections, samples=(), language=DEFAULT_LANGUAGE):
+def _reading_blocks(sections, samples=(), language=DEFAULT_LANGUAGE, timezone=None):
     """三个阅读版本共用正文顺序与行集合；没有表头的块直接排自然段。"""
+    tz = report_timezone({"sections": sections}, timezone)
     if language != DEFAULT_LANGUAGE:
-        yield from _local_blocks(sections, samples, language)
+        yield from _local_blocks(sections, samples, language, tz)
         return
     o = sections["overview"]
     sites = sections.get("site_operations") or []
@@ -1082,7 +1117,7 @@ def _reading_blocks(sections, samples=(), language=DEFAULT_LANGUAGE):
                         _with_id(f.get("device_code"), f.get("device_id")),
                         _with_id(f.get("child_device_code"), f.get("child_device_id")),
                         _fault_description(f),
-                        _format_display_datetime(f.get("fault_time")),
+                        _format_display_datetime(f.get("fault_time"), tz),
                         f.get("category_label"),
                         " ".join(
                             dict.fromkeys(t for t in (f.get("diagnosis_note"), f.get("ops_action")) if t)
@@ -1100,7 +1135,7 @@ def _reading_blocks(sections, samples=(), language=DEFAULT_LANGUAGE):
                         _with_id(r.get("device_code"), r.get("device_id")),
                         r.get("spec"),
                         r.get("protocol"),
-                        _format_display_datetime(r.get("offline_time")),
+                        _format_display_datetime(r.get("offline_time"), tz),
                         _duration_detail(r.get("offline_seconds")),
                     )
                     for r in offline
@@ -1483,7 +1518,7 @@ def split_station_lead(text, language):
     return "", text
 
 
-def _local_blocks(sections, samples, language):
+def _local_blocks(sections, samples, language, timezone=DEFAULT_DISPLAY_TIMEZONE):
     c = report_copy(language)
 
     def headers(*keys):
@@ -1554,7 +1589,7 @@ def _local_blocks(sections, samples, language):
                             )
                             if v
                         ),
-                        _format_display_datetime(r.get("fault_time")),
+                        _format_display_datetime(r.get("fault_time"), timezone),
                         r.get("category_label"),
                         r.get("diagnosis_note") or r.get("ops_action"),
                     )
@@ -1570,7 +1605,7 @@ def _local_blocks(sections, samples, language):
                         _with_id(r.get("device_code"), r.get("device_id")),
                         r.get("spec"),
                         r.get("protocol"),
-                        _format_display_datetime(r.get("offline_time")),
+                        _format_display_datetime(r.get("offline_time"), timezone),
                         format_duration_human(r.get("offline_seconds"), language=language),
                     )
                     for r in offline

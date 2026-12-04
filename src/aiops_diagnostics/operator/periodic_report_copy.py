@@ -2,10 +2,14 @@
 
 import math
 from datetime import timedelta
-from zoneinfo import ZoneInfo
 
 from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE, effective_language, localized_pack
-from aiops_diagnostics.common.scalar_rules import as_datetime
+from aiops_diagnostics.common.scalar_rules import (
+    DEFAULT_DISPLAY_TIMEZONE,
+    as_datetime,
+    display_zone,
+    resolve_display_timezone,
+)
 from aiops_diagnostics.health.rules import ORDER_STATUS
 from aiops_diagnostics.operator.periodic_fault_dictionary import format_duration_human
 
@@ -3815,16 +3819,21 @@ def report_language(result, language):
     return effective_language(language or meta.get("language") or result.get("language") or DEFAULT_LANGUAGE)
 
 
-_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
+def report_timezone(result, timezone=None) -> str:
+    meta = ((result or {}).get("sections") or {}).get("overview") or {}
+    meta = meta.get("meta") or {}
+    return resolve_display_timezone(timezone or meta.get("timezone") or (result or {}).get("timezone"))
 
 
-def _display_datetime(value):
+def _display_datetime(value, timezone=DEFAULT_DISPLAY_TIMEZONE):
     dt = as_datetime(value)
-    return dt.astimezone(_DISPLAY_TZ) if dt is not None else None
+    return dt.astimezone(display_zone(timezone)) if dt is not None else None
 
 
-def _format_display_range(window_start, window_end, language=DEFAULT_LANGUAGE) -> str:
-    start_dt, end_dt = _display_datetime(window_start), _display_datetime(window_end)
+def _format_display_range(
+    window_start, window_end, language=DEFAULT_LANGUAGE, timezone=DEFAULT_DISPLAY_TIMEZONE
+) -> str:
+    start_dt, end_dt = _display_datetime(window_start, timezone), _display_datetime(window_end, timezone)
     if start_dt is None or end_dt is None:
         return "—"
     start_date, end_date = start_dt.date(), end_dt.date()
@@ -3839,8 +3848,8 @@ def _format_display_range(window_start, window_end, language=DEFAULT_LANGUAGE) -
     return report_copy(language)["range"].format(start=f"{start_date:%Y-%m-%d}", end=f"{end_date:%Y-%m-%d}")
 
 
-def _format_display_datetime(value):
-    dt = _display_datetime(value)
+def _format_display_datetime(value, timezone=DEFAULT_DISPLAY_TIMEZONE):
+    dt = _display_datetime(value, timezone)
     return f"{dt:%Y-%m-%d %H:%M}" if dt else "—"
 
 

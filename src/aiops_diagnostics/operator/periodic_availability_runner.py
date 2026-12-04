@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from aiops_diagnostics.common.config import Settings
-from aiops_diagnostics.common.scalar_rules import now_utc
+from aiops_diagnostics.common.scalar_rules import DEFAULT_DISPLAY_TIMEZONE, now_utc
 from aiops_diagnostics.data.periodic_availability_source import read_baseline
 from aiops_diagnostics.data.sources import scoped_mysql_source
 from aiops_diagnostics.identity.query_scope import resolve_query_scope
@@ -32,6 +32,7 @@ def compute_report(
     window_start: datetime,
     window_end: datetime,
     language="zh",
+    display_timezone: str = DEFAULT_DISPLAY_TIMEZONE,
 ) -> dict[str, Any]:
     scope = resolve_query_scope(caller)
     sites = intersect_sites(site_ids, scope.site_ids) if scope.user_id is None else ()
@@ -77,5 +78,9 @@ def compute_report(
                     language=language,
                 )
     return assemble_periodic_report(
-        report, outcome, language=language, tenant_id=getattr(scope, "tenant_id", None)
+        report,
+        outcome,
+        language=language,
+        tenant_id=getattr(scope, "tenant_id", None),
+        timezone=display_timezone,
     )
