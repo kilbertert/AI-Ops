@@ -35,6 +35,7 @@ from aiops_diagnostics.gateway.gateway_store import (
 )
 from aiops_diagnostics.identity.scope_context import ScopeContext
 from aiops_diagnostics.operator import operator_cpms
+from aiops_diagnostics.operator.periodic_report_copy import report_language
 from aiops_diagnostics.operator.periodic_report_export import (
     DEFAULT_EXPORT_FORMAT,
     EXPORT_FORMATS,
@@ -399,7 +400,7 @@ def _analysis_job_response(job: dict[str, Any], language: str) -> dict[str, Any]
 
 
 def _periodic_report_response(job: dict[str, Any], language: str) -> dict[str, Any]:
-    body = _analysis_job_response(job, language)
+    body = _analysis_job_response(job, job.get("language") or language)
     body["report_id"] = body.pop("analysis_id")
     body["period_type"] = body.pop("card")
     export = {
@@ -419,6 +420,7 @@ def _periodic_report_response(job: dict[str, Any], language: str) -> dict[str, A
                 **{k: body[k] for k in ("report_id", "period_type", "window_start", "window_end", "result")},
                 site_ids=body.get("site_ids"),
                 export_format=export.get("format") or DEFAULT_EXPORT_FORMAT,
+                language=job.get("language") or report_language(body["result"], language),
             )
     body["export"] = export
     return body

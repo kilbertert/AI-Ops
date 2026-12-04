@@ -1,15 +1,13 @@
 """周期报告装配：模型提供解释，所有计数、关联与百分比均来自冻结的基线。"""
 
-import math
 import re
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime
 from html import escape
 from itertools import zip_longest
-from zoneinfo import ZoneInfo
 
+from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE, effective_language
 from aiops_diagnostics.common.scalar_rules import as_datetime, format_stored_time, now_utc
-from aiops_diagnostics.health.rules import ORDER_STATUS
 from aiops_diagnostics.operator.periodic_availability import clean_periodic_data
 from aiops_diagnostics.operator.periodic_availability_attribution import (
     ATTRIBUTION_CATEGORIES,
@@ -20,8 +18,21 @@ from aiops_diagnostics.operator.periodic_availability_attribution import (
 )
 from aiops_diagnostics.operator.periodic_fault_dictionary import (
     DEFAULT_FAULT_DICTIONARY,
+    attribution_category_label,
+    format_duration_human,
     format_fault_label,
     format_order_stop_label,
+    localize_entry,
+    spare_parts_tag_label,
+)
+from aiops_diagnostics.operator.periodic_report_copy import (
+    _finite_number,
+    _format_compact_duration,
+    _format_display_datetime,
+    _format_display_range,
+    _format_status_breakdown,
+    ledger_label,
+    report_copy,
 )
 
 _UNKNOWN = "insufficient_evidence"
@@ -87,69 +98,15 @@ _TITLE = "充电桩场地运维周期可用报告"
 _DISPATCH_HEADERS = ("优先级", "场站名称", "核心问题现象（客观事实）", "备件/工具提示", "第一步现场行动")
 
 
-_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
-
-
-def _display_datetime(value):
-    dt = as_datetime(value)
-    return dt.astimezone(_DISPLAY_TZ) if dt is not None else None
-
-
-def _format_display_range(window_start, window_end) -> str:
-    start_dt, end_dt = _display_datetime(window_start), _display_datetime(window_end)
-    if start_dt is None or end_dt is None:
-        return "—"
-    start_date, end_date = start_dt.date(), end_dt.date()
-    if (
-        end_dt > start_dt
-        and (end_dt.hour, end_dt.minute, end_dt.second, end_dt.microsecond) == (0, 0, 0, 0)
-        and end_date > start_date
-    ):
-        end_date = end_date - timedelta(days=1)
-    return f"{start_date:%Y-%m-%d} 至 {end_date:%Y-%m-%d}"
-
-
-def _format_display_datetime(value):
-    dt = _display_datetime(value)
-    return f"{dt:%Y-%m-%d %H:%M}" if dt else "—"
-
-
-def _finite_number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        return None
-    return float(value)
-
-
-def _format_compact_duration(seconds):
-    value = _finite_number(seconds)
-    if value is None or value < 0:
-        return "—"
-    if value >= 86400:
-        return f"约 {value / 86400:.1f} 天"
-    if value >= 3600:
-        return f"约 {value / 3600:.1f} 小时"
-    if value >= 60:
-        return f"约 {value / 60:.0f} 分钟"
-    return f"{int(value)} 秒"
-
-
-def _format_status_breakdown(counts):
-    if not counts:
-        return "—"
-    labels = {str(code): ORDER_STATUS[code] for code in (2, 3, 5)}
-    counts = {str(k): v for k, v in counts.items()}
-    return " / ".join(
-        f"{labels.get(k, f'状态{k}')} {counts[k]}" for k in dict.fromkeys([*labels, *counts]) if k in counts
-    )
-
-
-def _board_rows(kpi):
+def _board_rows(kpi, language=DEFAULT_LANGUAGE):
     for key, label in _KPI.items():
         value = kpi.get(key)
         if key == "reason_code":
             if not value:
                 continue
-            if value == "NO_OPERATIONAL_GUNS":
+            if language != DEFAULT_LANGUAGE:
+                value = report_copy(language)["scope_empty" if value == "SCOPE_EMPTY" else "no_assets"]
+            elif value == "NO_OPERATIONAL_GUNS":
                 value = "无运营枪口（分母为 0）"
             elif value == "SCOPE_EMPTY":
                 value = "本期范围内没有授权场站"
@@ -158,6 +115,9 @@ def _board_rows(kpi):
         elif key == "unavailable_gun_seconds":
             label = "枪口累计不可用时长"
             n = _finite_number(value)
+            if language != DEFAULT_LANGUAGE:
+                yield label, format_duration_human(n, language=language) if n is not None and n >= 0 else "—"
+                continue
             value = (
                 f"{_format_compact_duration(n)}（{int(round(n)):,} 秒）"
                 if n is not None and n >= 60
@@ -166,19 +126,23 @@ def _board_rows(kpi):
         yield label, value
 
 
-def _funnel_rows(funnel):
+def _funnel_rows(funnel, language=DEFAULT_LANGUAGE):
     for key, label in _FUNNEL.items():
         value = funnel.get(key)
-        yield label, _format_status_breakdown(value) if key == "status_breakdown" else value
+        yield label, _format_status_breakdown(value, language) if key == "status_breakdown" else value
 
 
-def assemble_periodic_report(baseline, attribution, *, language="zh", generated_at=None, tenant_id=None):
-    del language
+def assemble_periodic_report(
+    baseline, attribution, *, language=DEFAULT_LANGUAGE, generated_at=None, tenant_id=None
+):
+    language = effective_language(language)
+    copy = report_copy(language) if language != DEFAULT_LANGUAGE else None
     stamp = generated_at or now_utc()
     if isinstance(stamp, datetime):
         stamp = format_stored_time(stamp)
     meta = {
         **{k: baseline[k] for k in ("window_start", "window_end", "period_type", "rule_version")},
+        "language": language,
         "generated_at": stamp,
         "effective_end": baseline["effective_end"],
     }
@@ -208,18 +172,18 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
             if ai.get("category") in ATTRIBUTION_CATEGORIES and ai.get("evidence_chain"):
                 category, chain, summary = (
                     ai["category"],
-                    [_reader_note(t) for t in ai["evidence_chain"]],
-                    _reader_note(ai.get("summary", "")),
+                    [_reader_note(t, language) for t in ai["evidence_chain"]],
+                    _reader_note(ai.get("summary", ""), language),
                 )
             elif id_key == "cluster_id":
-                info = _fault_info(row["error_code"], protocols.get(sid, {}).get(dev))
+                info = _fault_info(row["error_code"], protocols.get(sid, {}).get(dev), language)
                 category, chain, summary = info["category"], info["evidence_chain"], info["ops_action"]
             else:
                 category, chain, summary = _UNKNOWN, [], ""
             events[category] += 1
             by_device[sid, dev].add(category)
             if chain:
-                text = "；".join(chain)
+                text = ("; " if copy else "；").join(chain)
                 chain_first.setdefault((category, text), cid)
                 chain_counts[category][text] += 1
             clusters.append(
@@ -236,13 +200,17 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
         verified_ai = ai.get("category") in ATTRIBUTION_CATEGORIES and bool(ai.get("evidence_chain"))
         explicit_note = attribution.unrecovered_fault_notes.get(cid)
         if verified_ai or explicit_note:
-            note_text = explicit_note or c.get("summary") or "；".join(c.get("evidence_chain", ()))
+            note_text = (
+                explicit_note
+                or c.get("summary")
+                or ("; " if copy else "；").join(c.get("evidence_chain", ()))
+            )
             cluster_cat = c["category"] if verified_ai else None
             annotated[_fault_key(c)].append((c, note_text, cluster_cat, tuple(c.get("evidence_chain", ()))))
     faults_by_site = defaultdict(list)
     for f in indexed_unrecovered_faults(baseline):
         sid, fid = str(f["site_id"]), f["fault_id"]
-        info = _fault_info(f["error_code"], protocols.get(sid, {}).get(str(f["device_id"])))
+        info = _fault_info(f["error_code"], protocols.get(sid, {}).get(str(f["device_id"])), language)
         note = attribution.unrecovered_fault_notes.get(fid)
         category = attribution.unrecovered_fault_categories.get(fid)
         matched_chain = None
@@ -261,8 +229,8 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
             dict(
                 f,
                 **info,
-                category_label=ATTRIBUTION_CATEGORIES[info["category"]],
-                diagnosis_note=_reader_note(note) or info["ops_action"],
+                category_label=attribution_category_label(info["category"], language),
+                diagnosis_note=_reader_note(note, language) or info["ops_action"],
             )
         )
 
@@ -270,7 +238,7 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
     for r in baseline.get("full_sub_health_candidates", baseline["sub_health_candidates"]):
         sid, dev = str(r["site_id"]), str(r["device_id"])
         warnings[sid].append(
-            _warning(r, protocols.get(sid, {}).get(dev), attribution.sub_health_advice.get(dev))
+            _warning(r, protocols.get(sid, {}).get(dev), attribution.sub_health_advice.get(dev), language)
         )
     dispatch_by_site = {}
     stations = []
@@ -281,11 +249,16 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
             affected[next(iter(cats)) if len(cats) == 1 else _UNKNOWN] += n
         faults = faults_by_site[sid]
         offline = [
-            dict(row, offline_duration_display=_format_compact_duration(row["offline_seconds"]))
+            dict(
+                row,
+                offline_duration_display=_format_compact_duration(row["offline_seconds"])
+                if not copy
+                else format_duration_human(row["offline_seconds"], language=language),
+            )
             for row in site["continuously_offline_devices"]
         ]
         record, rank, diagnosis = _dispatch_site(
-            site, faults, offline, warnings[sid], baseline["period_type"], baseline["effective_end"]
+            site, faults, offline, warnings[sid], baseline["period_type"], baseline["effective_end"], language
         )
         if record and rank:
             dispatch_by_site[sid] = (rank, record)
@@ -308,10 +281,12 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
                 predominant_models=site["device_models"],
                 unrecovered_hardware_faults=faults,
                 continuously_offline_devices=offline,
-                site_summary=diagnosis + (_reader_note(attribution.site_narratives.get(sid)) or ""),
+                site_summary=(" " if copy else "").join(
+                    filter(None, (diagnosis, _reader_note(attribution.site_narratives.get(sid), language)))
+                ),
                 diagnosis_lead=record["diagnosis_lead"]
                 if record
-                else "核对异常订单的停机记录"
+                else (copy["act1"] if copy else "核对异常订单的停机记录")
                 if site["effective_abnormal_orders"]
                 else "",
                 idle_only=bool(record and record.get("idle_only")),
@@ -333,13 +308,25 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
         if entry:
             rank, record = entry
             priorities[rank].append(record)
-    overview.update(_overview(baseline, priorities, attribution))
+    overview.update(
+        _overview(baseline, priorities, attribution)
+        if not copy
+        else _local_overview(baseline, priorities, attribution, language)
+    )
     total = baseline["effective_abnormal_events"]
     chains = {
         cat: [
-            f"{text}（{chain_first[cat, text]} 等 {count} 起）"
-            if count > 1
-            else f"{text}（{chain_first[cat, text]}）"
+            (
+                f"{text} ({chain_first[cat, text]}; ×{count})"
+                if count > 1
+                else f"{text} ({chain_first[cat, text]})"
+            )
+            if copy
+            else (
+                f"{text}（{chain_first[cat, text]} 等 {count} 起）"
+                if count > 1
+                else f"{text}（{chain_first[cat, text]}）"
+            )
             for text, count in counts.items()
         ]
         for cat, counts in chain_counts.items()
@@ -347,16 +334,19 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
     categories = [
         dict(
             category=k,
-            label=label,
+            label=attribution_category_label(k, language),
             event_count=events[k],
             affected_abnormal_orders=affected[k],
             percentage=round(100 * events[k] / total, 2) if total else 0,
-            summary=(_reader_note(attribution.category_summaries.get(k)) or _CAUSE_MEANINGS[k])
+            summary=(
+                _reader_note(attribution.category_summaries.get(k), language)
+                or (copy[k] if copy else _CAUSE_MEANINGS[k])
+            )
             if events[k]
-            else "本周期未检出此类异常。",
+            else (copy["no_cause"] if copy else "本周期未检出此类异常。"),
             evidence_chain=chains.get(k, []),
         )
-        for k, label in ATTRIBUTION_CATEGORIES.items()
+        for k in ATTRIBUTION_CATEGORIES
     ]
     if (
         sum(r["event_count"] for r in categories) != total
@@ -364,8 +354,8 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
     ):
         raise ValueError("六类归因分布与基线不守恒")
     slices = baseline.get("full_stability_slices", baseline["stability_slices"])
-    governance, repairs = _ledger(slices)
-    insights = [_reader_note(t) for t in attribution.stability_insights]
+    governance, repairs = _localized_ledger(slices, copy) if copy else _ledger(slices)
+    insights = [_reader_note(t, language) for t in attribution.stability_insights]
     quality = dict(
         sub_health_warnings=sorted(
             (w for group in warnings.values() for w in group),
@@ -378,9 +368,11 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
         },
         next_period_priorities=[
             *(
-                [_reader_note(t) for t in attribution.next_period_priorities]
+                [_reader_note(t, language) for t in attribution.next_period_priorities]
                 or [
-                    "优先复核本期派单，核对故障是否已恢复，再比较反复报错的设备是否好转。"
+                    (copy["act0"] if any(priorities.values()) else copy["act_ok"])
+                    if copy
+                    else "优先复核本期派单，核对故障是否已恢复，再比较反复报错的设备是否好转。"
                     if any(priorities.values())
                     else "下期沿用相同口径比较设备可用时间和充电表现。"
                 ]
@@ -411,6 +403,7 @@ def assemble_periodic_report(baseline, attribution, *, language="zh", generated_
                 preserve=_collect_preserved_ids(baseline),
                 max_string_length=None,
             ),
+            language=language,
         ),
     )
 
@@ -419,10 +412,19 @@ def _fault_key(fault):
     return tuple(str(fault[k]) for k in ("site_id", "device_id", "child_device_id", "error_code"))
 
 
-def _fault_info(code, protocol):
-    entry = DEFAULT_FAULT_DICTIONARY.lookup_fault(code, protocol=protocol)
+def _fault_info(code, protocol, language=DEFAULT_LANGUAGE):
+    entry = DEFAULT_FAULT_DICTIONARY.lookup_fault(code, protocol=protocol, language=language)
     category = entry.root_cause_category if entry else _UNKNOWN
-    label = format_fault_label(code, protocol=protocol)
+    label = format_fault_label(code, protocol=protocol, language=language)
+    if language != DEFAULT_LANGUAGE:
+        return dict(
+            category=category,
+            standard_error_name=entry.standard_name if entry else label,
+            error_code_display=label,
+            evidence_chain=[label] if category != _UNKNOWN else [],
+            spare_parts_tag=entry.spare_parts_tag if entry else spare_parts_tag_label("现场排查", language),
+            ops_action=entry.ops_action if entry else report_copy(language)["act0"],
+        )
     return {
         "category": category,
         "standard_error_name": entry.standard_name if entry else "未收录故障码",
@@ -433,11 +435,34 @@ def _fault_info(code, protocol):
     }
 
 
-def _warning(row, protocol, ai_advice):
+def _warning(row, protocol, ai_advice, language=DEFAULT_LANGUAGE):
     codes = row.get("top_error_codes") or ()
     entries = dict.fromkeys(
         e for code in codes for e in DEFAULT_FAULT_DICTIONARY.lookup_fault_entries(code, protocol=protocol)
     )
+    if language != DEFAULT_LANGUAGE:
+        c = report_copy(language)
+        actions = ([_reader_note(ai_advice, language)] if ai_advice else []) + [
+            localize_entry(e, language).ops_action for e in entries
+        ]
+        if (_finite_number(row.get("trigger_count")) or 0) >= 50:
+            actions.insert(0, c["warning_high"])
+        return dict(
+            row,
+            site_name=row.get("site_name") or c["unknown"],
+            risk_pattern_label=c[
+                {
+                    "both": "risk_both",
+                    "high_frequency_self_healing_jitter": "risk_fault",
+                    "frequent_offline_reconnect": "risk_offline",
+                }.get(row.get("risk_pattern"), "p2")
+            ],
+            top_error_codes_display="; ".join(
+                format_fault_label(code, protocol=protocol, language=language) for code in codes
+            )
+            or "—",
+            advice=" ".join(actions) or c["act2"],
+        )
     advice = [_reader_note(ai_advice)] if ai_advice else []
     if (_finite_number(row.get("trigger_count")) or 0) >= 50:
         advice.append("高危抽风：本周期累计触发至少 50 次，请优先跟踪。")
@@ -457,11 +482,132 @@ def _warning(row, protocol, ai_advice):
     )
 
 
-def _dispatch_site(site, faults, offline, warnings, period, cutoff):
+# 以字典的标准码（不是译后的名称）选择备件；别名与组合位仍由协议字典解析。
+_PART_KITS = {
+    "0x02": "rectifier",
+    "0x08": "meter",
+    "0x40": "contactor",
+    "0x200": "cable",
+    "ConnectorLockFailure": "lock",
+    "PowerMeterFailure": "meter",
+    "PowerSwitchFailure": "switch",
+}
+
+
+def _local_dispatch(site, faults, offline, warnings, level, language):
+    c = report_copy(language)
+    name = site.get("site_name") or site["site_id"]
+    orders = site["total_valid_orders"]
+    availability = _percent(site["device_time_availability"])
+    if not level:
+        text = c["site_quiet"].format(site=name, devices=site["total_operational_devices"], orders=orders)
+        if site["effective_abnormal_orders"]:
+            text += " " + c["act1"]
+        return None, None, text
+    idle = level == "P2" and not warnings
+    action = c["act_idle" if idle else "act" + level[-1]]
+    facts = []
+    tools = []
+    if faults:
+        kits = {}
+        for f in faults:
+            protocol = (site.get("device_protocols") or {}).get(str(f.get("device_id")))
+            for entry in DEFAULT_FAULT_DICTIONARY.lookup_fault_entries(
+                f.get("error_code"), protocol=protocol
+            ):
+                if kit := _PART_KITS.get(entry.raw_codes[0]):
+                    kits.setdefault(kit, f)
+        first_kit = next(iter(kits), None)
+        first = kits[first_kit] if first_kit else faults[0]
+        facts.append(
+            c["case_fault"].format(
+                time=_format_display_datetime(first.get("fault_time")),
+                device=first.get("device_code") or first["device_id"],
+                fault=first["error_code_display"],
+            )
+        )
+        action = c["check_" + first_kit] if first_kit else first["ops_action"]
+        tools.extend(c["part_" + kit] for kit in kits)
+        if not tools and any(
+            f["spare_parts_tag"] != spare_parts_tag_label("无需备件", language) for f in faults
+        ):
+            tools.append(c["tool_meter"])
+    if offline:
+        first = max(offline, key=lambda row: row.get("offline_seconds") or 0)
+        facts.append(
+            c["offline_fact"].format(
+                device=first.get("device_code") or first["device_id"],
+                time=_format_display_datetime(first.get("offline_time")),
+                duration=first["offline_duration_display"],
+            )
+        )
+        tools.append(c["tool_meter"])
+    elif level == "P1":
+        facts.append(
+            c["case_p1"].format(
+                orders=orders, abnormal=site["effective_abnormal_orders"], availability=availability
+            )
+        )
+        tools.append(c["tool_connector"])
+    elif warnings and level == "P2":
+        worst = max(warnings, key=lambda row: row["trigger_count"])
+        facts.append(
+            c["warning_fact"].format(
+                device=worst.get("device_code") or worst["device_id"],
+                faults=worst["fault_trigger_count"],
+                resets=worst["offline_reconnect_count"],
+            )
+        )
+        tools.append(c["tool_log"])
+    elif idle:
+        facts.append(c["idle_fact"])
+    parts = "; ".join(dict.fromkeys(tools)) or spare_parts_tag_label("无需备件", language)
+    reason = " ".join(facts)
+    text = " ".join(
+        (
+            c["site_scope"].format(site=name, availability=availability, orders=orders),
+            reason,
+            action,
+            c["site_kit"].format(parts=parts),
+        )
+    )
+    return (
+        dict(
+            site_id=site["site_id"],
+            site_name=name,
+            reason=reason,
+            spare_parts_guidance=parts,
+            action=action,
+            diagnosis_lead=c["lead" + level[-1]],
+            idle_only=idle,
+        ),
+        level,
+        text,
+    )
+
+
+def _dispatch_site(site, faults, offline, warnings, period, cutoff, language=DEFAULT_LANGUAGE):
     devices = site["total_operational_devices"]
     model = next((m["device_type_name"] for m in site["device_models"] if m["device_type_name"]), None)
     avail, rate = site["device_time_availability"], site["true_fault_free_order_rate"]
     orders, abnormal = site["total_valid_orders"], site["effective_abnormal_orders"]
+    gun_issue = any(
+        entry.raw_codes[0] in {"187", "69", "EVDisconnected"}
+        for code in site.get("abnormal_stop_codes", {})
+        if (entry := DEFAULT_FAULT_DICTIONARY.lookup_order_stop(code))
+    )
+    idle = (
+        period in ("weekly", "monthly") and site["total_operational_guns"] > 0 and avail == 1 and not orders
+    )
+    hard_to_charge = (
+        orders
+        and avail is not None
+        and avail >= 0.98
+        and (gun_issue or (rate is not None and rate < 0.90 and abnormal >= 2))
+    )
+    if language != DEFAULT_LANGUAGE:
+        level = "P0" if faults or offline else "P1" if hard_to_charge else "P2" if warnings or idle else None
+        return _local_dispatch(site, faults, offline, warnings, level, language)
     intro = f"站内共有 {devices} 台运营桩" + (f"，以 {model} 型号为主" if model else "，型号尚待补录")
     intro += (
         f"，本期设备在线通电时间占比为 {_percent(avail)}"
@@ -472,14 +618,6 @@ def _dispatch_site(site, faults, offline, warnings, period, cutoff):
         f"；共记录 {orders} 笔有效订单，其中 {abnormal} 笔出现异常。"
         if orders
         else "；本周期尚无有效充电订单。"
-    )
-    gun_issue = any(
-        entry.raw_codes[0] in {"187", "69", "EVDisconnected"}
-        for code in site.get("abnormal_stop_codes", {})
-        if (entry := DEFAULT_FAULT_DICTIONARY.lookup_order_stop(code))
-    )
-    idle = (
-        period in ("weekly", "monthly") and site["total_operational_guns"] > 0 and avail == 1 and not orders
     )
     details = []
     if faults or offline:
@@ -534,12 +672,7 @@ def _dispatch_site(site, faults, offline, warnings, period, cutoff):
             lead = "暂不拆机换件，先在晚间高峰测压" + ("并核查失联供电" if offline else "")
         elif faults and all("急停按钮动作" in x["standard_error_name"] for x in faults) and not offline:
             lead = "无需备件，确认安全后联系现场复位急停按钮"
-    elif (
-        orders
-        and avail is not None
-        and avail >= 0.98
-        and (gun_issue or (rate is not None and rate < 0.90 and abnormal >= 2))
-    ):
+    elif hard_to_charge:
         level, parts = "P1", "枪头清洁工具、锁扣与针脚备件"
         reason = f"设备在线通电时间占 {_percent(avail)}，但 {orders} 笔有效订单中有 {abnormal} 笔异常"
         lead = "警惕假在线，先查枪头与针脚，不盲目换主板"
@@ -753,10 +886,21 @@ def _duration_detail(seconds):
     return f"约 {n / 86400:.1f} 天（{int(n) if n.is_integer() else n:,} 秒）"
 
 
-def _subtitle(meta, sites, kpi):
+def _subtitle(meta, sites, kpi, language=DEFAULT_LANGUAGE):
     end = as_datetime(meta.get("window_end"))
     cutoff = as_datetime(meta.get("effective_end"))
-    dates = _format_display_range(meta.get("window_start"), meta.get("window_end"))
+    dates = _format_display_range(meta.get("window_start"), meta.get("window_end"), language)
+    if language != DEFAULT_LANGUAGE:
+        c = report_copy(language)
+        parts = [
+            dates,
+            c["selected"].format(n=len(sites)),
+            f"{c['devices']}: {kpi.get('total_operational_devices', '—')}",
+            f"{c['guns']}: {kpi.get('total_operational_guns', '—')}",
+        ]
+        if end and cutoff and cutoff < end:
+            parts.append(c["cutoff"].format(time=_format_display_datetime(cutoff)))
+        return " | ".join(parts)
     if end and cutoff and cutoff < end:
         dates += f"（统计截至 {_format_display_datetime(cutoff)}）"
     return (
@@ -766,7 +910,7 @@ def _subtitle(meta, sites, kpi):
     )
 
 
-def _dispatch_rows(priorities):
+def _dispatch_rows(priorities, language=DEFAULT_LANGUAGE):
     idle = []
     for level in ("P0", "P1", "P2"):
         for row in priorities.get(level) or ():
@@ -777,6 +921,18 @@ def _dispatch_rows(priorities):
             else:
                 yield (level, row)
     if idle:
+        if language != DEFAULT_LANGUAGE:
+            names = ", ".join(str(r.get("site_name") or r.get("site_id") or "—") for r in idle)
+            yield (
+                "P2",
+                dict(
+                    idle[0],
+                    site_name=f"{report_copy(language)['idle']} ({len(idle)}): {names}"
+                    if len(idle) > 1
+                    else names,
+                ),
+            )
+            return
         names = "、".join(r["site_name"] for r in idle)
         yield (
             "P2",
@@ -840,8 +996,11 @@ def _warning_comment(warnings):
     return "".join(sentences)
 
 
-def _reading_blocks(sections, samples=()):
+def _reading_blocks(sections, samples=(), language=DEFAULT_LANGUAGE):
     """三个阅读版本共用正文顺序与行集合；没有表头的块直接排自然段。"""
+    if language != DEFAULT_LANGUAGE:
+        yield from _local_blocks(sections, samples, language)
+        return
     o = sections["overview"]
     sites = sections.get("site_operations") or []
     kpi, funnel = o.get("kpi_board") or {}, o.get("noise_funnel") or {}
@@ -1136,8 +1295,20 @@ def _stop_description(r):
     return f"{label}；{_reader_note(detail)}" if detail and detail not in label else label
 
 
-def _reader_note(text):
+def _reader_note(text, language=DEFAULT_LANGUAGE):
     if not isinstance(text, str):
+        return text
+    if language != DEFAULT_LANGUAGE:
+        for token in _STATUS:
+            if token == "completed" and text.strip() != token:
+                continue
+            text = re.sub(
+                rf"(?<![A-Za-z0-9_-]){token}(?![A-Za-z0-9_-])",
+                report_copy(language)[_STATUS_KEYS[token]],
+                text,
+            )
+        for marker in ("标准故障字典映射：", "按当前证据归集", "主型号 "):
+            text = text.replace(marker, "")
         return text
     for token, label in _STATUS.items():
         text = re.sub(rf"(?<![A-Za-z0-9_-]){token}(?![A-Za-z0-9_-])", label, text)
@@ -1164,15 +1335,20 @@ def _reader_note(text):
     return re.sub(pattern, translate, text)
 
 
-def _markdown(sections, samples=()):
+def _markdown(sections, samples=(), language=DEFAULT_LANGUAGE):
     o = sections["overview"]
-    lines = [f"# {_TITLE}", "", _subtitle(o["meta"], sections["site_operations"], o["kpi_board"]), ""]
-    for title, headers, rows in _reading_blocks(sections, samples):
+    lines = [
+        f"# {_TITLE if language == DEFAULT_LANGUAGE else report_copy(language)['title']}",
+        "",
+        _subtitle(o["meta"], sections["site_operations"], o["kpi_board"], language),
+        "",
+    ]
+    for title, headers, rows in _reading_blocks(sections, samples, language):
         if title:
-            depth = "##" if title[1:2] == "、" else "###"
-            if title.startswith("【"):
+            depth = "##" if block_kind(title, language) == "chapter" else "###"
+            if block_kind(title, language) == "station":
                 depth = "####"
-            elif title in ("未恢复硬件故障清单", "持续失联设备盘点"):
+            elif title in (report_copy(language)["unrecovered"], report_copy(language)["offline"]):
                 depth = "#####"
             lines += [f"{depth} {_cell(title)}", ""]
         if headers:
@@ -1180,7 +1356,348 @@ def _markdown(sections, samples=()):
         else:
             for paragraph in rows:
                 text = _cell(paragraph)
-                if title.startswith("【") and text.startswith("【"):
-                    text = "**" + text.replace("】", "】** ", 1)
+                if block_kind(title, language) == "station":
+                    lead, body = split_station_lead(text, language)
+                    text = f"**{lead}** {body}" if lead else body
                 lines += [text, ""]
     return "\n".join(lines)
+
+
+_STATUS_KEYS = {
+    "completed": "status_done",
+    "skipped_no_anomalies": "status_clean",
+    "skipped_customer_edge": "status_edge",
+    "degraded_model_unavailable": "status_model",
+    "degraded_timeout_or_budget": "status_budget",
+}
+
+
+def _local_banner(status, copy):
+    key = {
+        "completed": "banner_done",
+        "skipped_no_anomalies": "banner_clean",
+        "skipped_customer_edge": "banner_edge",
+    }.get(status, "banner_other")
+    return copy[key]
+
+
+def _local_overview(b, priorities, attribution, language):
+    c = report_copy(language)
+    lines = [
+        c["overview1"].format(
+            sites=len(b["sites"]),
+            guns=b["total_operational_guns"],
+            orders=b["total_valid_orders"],
+            availability=_percent(b["device_time_availability"]),
+        ),
+        c["overview2"].format(
+            rate=_percent(b["true_fault_free_order_rate"]), abnormal=b["effective_abnormal_orders"]
+        ),
+    ]
+    if not b["total_operational_guns"]:
+        lines[0] = c["scope_empty" if b.get("reason_code") == "SCOPE_EMPTY" else "no_assets"]
+    if not b["total_valid_orders"]:
+        lines[1] = c["no_orders"]
+    lines[0] += " " + c["density"].format(
+        raw=b["noise_funnel"]["raw_abnormal_orders"],
+        stops=b["noise_funnel"]["stripped_business_stops"],
+        clusters=b["folded_fault_clusters"],
+        outages=b["in_window_offline_events"],
+    )
+    lines[1] += " " + c["dispatch_counts"].format(
+        p0=len(priorities["P0"]),
+        p1=len(priorities["P1"]),
+        p2=len(priorities["P2"]),
+        idle=sum(row["idle_only"] for row in priorities["P2"]),
+    )
+    return dict(
+        status_banner=_local_banner(attribution.status, c),
+        plain_summary_lines=lines,
+        global_summary=_reader_note(attribution.global_summary, language) or " ".join(lines),
+        dispatch_priorities=priorities,
+        unavailable_gun_seconds_display=format_duration_human(
+            b["unavailable_gun_seconds"], language=language
+        ),
+        kpi_explanations=[c["interpret"]],
+        kpi_interpretation=c["interpret"],
+        dispatch_intro=c["dispatch_intro"],
+    )
+
+
+def _localized_ledger(slices, c):
+    groups = slices.get("device_type_name") or []
+    largest = max(groups, key=lambda row: row["total_operational_devices"], default=None)
+    profile = ""
+    if largest:
+        name = largest["attribute_value"]
+        profile = (
+            c["batch_finding"].format(
+                model=c["unknown"] if name == "未知" else name,
+                devices=largest["total_operational_devices"],
+                affected=largest["affected_fault_devices"],
+                share=_percent(largest["fault_device_ratio"]),
+            )
+            + " "
+        )
+    missing = []
+    for dim, label in _LOCAL_DIMS.items():
+        count = sum(
+            r["total_operational_devices"]
+            for r in slices.get(dim, ())
+            if r["attribute_value"] == "未知"
+            or dim == "pile_brand"
+            and _protocol_as_brand(r["attribute_value"])
+        )
+        if count:
+            missing.append(f"{c[label]}: {count}")
+    gaps = f"{c['unknown']} ({', '.join(missing)}). " if missing else ""
+    return [
+        profile + c["asset_health"],
+        (gaps + c["asset_ledger"] if gaps or not groups else c["ledger_clean"]),
+    ], []
+
+
+_LOCAL_DIMS = {
+    "firmware_version": "firmware",
+    "protocol": "protocol",
+    "device_type_name": "model",
+    "pile_brand": "brand",
+}
+
+
+def block_kind(title, language):
+    c = report_copy(language)
+    if title in (c["ch1"], c["ch2"], c["ch3"], c["ch4"]):
+        return "chapter"
+    if title.startswith("【" if language == DEFAULT_LANGUAGE else "["):
+        return "station"
+    return "section"
+
+
+def split_station_lead(text, language):
+    left, right = ("【", "】") if language == DEFAULT_LANGUAGE else ("[", "]")
+    if text.startswith(left):
+        lead, sep, body = text.partition(right)
+        if sep:
+            return lead + sep, body.lstrip()
+    return "", text
+
+
+def _local_blocks(sections, samples, language):
+    c = report_copy(language)
+
+    def headers(*keys):
+        return tuple(c[key] for key in keys)
+
+    o = sections["overview"]
+    sites = sections.get("site_operations") or []
+    k = o.get("kpi_board") or {}
+    f = o.get("noise_funnel") or {}
+    q = sections.get("quality_insights") or {}
+    if banner := o.get("status_banner"):
+        yield "", (), [banner]
+    lines = o.get("plain_summary_lines") or []
+    yield c["ch1"], (), lines
+    if (brief := o.get("global_summary")) and brief != " ".join(lines):
+        yield "", (), [brief]
+    yield (
+        c["board"],
+        headers("metric", "value"),
+        [(ledger_label(label, language), value) for label, value in _board_rows(k, language)],
+    )
+    yield (
+        c["funnel"],
+        headers("stage", "count"),
+        [(ledger_label(label, language), value) for label, value in _funnel_rows(f, language)],
+    )
+    yield "", (), [c["interpret"]]
+    yield c["dispatch"], (), [c["dispatch_intro"]]
+    dispatch = [
+        (
+            level,
+            r.get("site_name") or r.get("site_id"),
+            r.get("reason"),
+            r.get("spare_parts_guidance"),
+            r.get("action"),
+        )
+        for level, r in _dispatch_rows(o.get("dispatch_priorities") or {}, language)
+    ]
+    yield (
+        "",
+        headers("priority", "site", "reason", "parts", "action"),
+        dispatch or [("—", "—", c["none"], "—", "—")],
+    )
+    yield c["ch2"], (), [c["site_intro"]]
+    for s in sites:
+        name = s.get("site_name") or s.get("site_id") or c["unknown"]
+        if s.get("idle_only"):
+            continue
+        level = s.get("dispatch_level") or c["site"]
+        lead = s.get("diagnosis_lead") or c["lead_ok"]
+        yield f"[{level}] {name}", (), [f"[{lead}] {s.get('site_summary') or c['act_ok']}"]
+        if faults := s.get("unrecovered_hardware_faults"):
+            yield (
+                c["unrecovered"],
+                headers("device", "gun", "code", "time", "category", "action"),
+                [
+                    (
+                        _with_id(r.get("device_code"), r.get("device_id")),
+                        _with_id(r.get("child_device_code"), r.get("child_device_id")),
+                        " / ".join(
+                            str(v)
+                            for v in (
+                                r.get("error_code_display")
+                                or format_fault_label(
+                                    r.get("error_code"), protocol=r.get("protocol"), language=language
+                                ),
+                                r.get("error_reason"),
+                            )
+                            if v
+                        ),
+                        _format_display_datetime(r.get("fault_time")),
+                        r.get("category_label"),
+                        r.get("diagnosis_note") or r.get("ops_action"),
+                    )
+                    for r in faults
+                ],
+            )
+        if offline := s.get("continuously_offline_devices"):
+            yield (
+                c["offline"],
+                headers("device", "model", "protocol", "time", "duration"),
+                [
+                    (
+                        _with_id(r.get("device_code"), r.get("device_id")),
+                        r.get("spec"),
+                        r.get("protocol"),
+                        _format_display_datetime(r.get("offline_time")),
+                        format_duration_human(r.get("offline_seconds"), language=language),
+                    )
+                    for r in offline
+                ],
+            )
+    yield (
+        c["tabs"].split("~")[2],
+        headers(
+            "site", "priority", "devices", "guns", "valid", "availability", "rate", "unrecovered", "offline"
+        ),
+        [
+            (
+                _with_id(s.get("site_name"), s.get("site_id")),
+                s.get("dispatch_level") or "—",
+                s.get("total_operational_devices"),
+                s.get("total_operational_guns"),
+                s.get("total_valid_orders"),
+                _percent(s.get("device_time_availability")),
+                _percent(s.get("true_fault_free_order_rate")),
+                len(s.get("unrecovered_hardware_faults") or ()),
+                len(s.get("continuously_offline_devices") or ()),
+            )
+            for s in sites
+        ],
+    )
+    yield c["ch3"], (), [c["cause_intro"]]
+    causes = (sections.get("root_cause_distribution") or {}).get("categories") or []
+    yield (
+        c["causes"],
+        headers("category", "count", "orders", "share", "diagnosis", "evidence"),
+        [
+            (
+                r["label"],
+                r["event_count"],
+                r["affected_abnormal_orders"],
+                _percent_points(r["percentage"]),
+                r["summary"],
+                "; ".join(r.get("evidence_chain") or ()),
+            )
+            for r in causes
+        ],
+    )
+    yield (
+        "",
+        (),
+        [
+            c["cause_comment"].format(
+                events=f.get("effective_abnormal_events", "—"),
+                unknown=next((r["event_count"] for r in causes if r.get("category") == _UNKNOWN), "—"),
+            ),
+            c["warning_comment"],
+        ],
+    )
+    yield (
+        c["warnings"],
+        headers("site", "device", "reason", "fault_count", "reconnect_count", "code", "action"),
+        [
+            (
+                _with_id(r.get("site_name"), r.get("site_id")),
+                _with_id(r.get("device_code"), r.get("device_id")),
+                r.get("risk_pattern_label"),
+                r.get("fault_trigger_count"),
+                r.get("offline_reconnect_count"),
+                r.get("top_error_codes_display"),
+                r.get("advice"),
+            )
+            for r in q.get("sub_health_warnings") or ()
+        ],
+    )
+    if samples:
+        yield (
+            c["samples"],
+            headers("order_no", "site", "device", "gun", "stop_raw", "code"),
+            [
+                (
+                    r.get("order_no"),
+                    r.get("site_id"),
+                    _with_id(r.get("device_code"), r.get("device_id")),
+                    _with_id(r.get("child_device_code"), r.get("child_device_id")),
+                    r.get("stopped_reason_content"),
+                    format_order_stop_label(
+                        r.get("stopped_reason_code"),
+                        content=r.get("stopped_reason_content"),
+                        protocol=r.get("protocol"),
+                        language=language,
+                    ),
+                )
+                for r in samples
+            ],
+        )
+    yield c["ch4"], (), [c["asset_intro"]]
+    st = q.get("stability_assessment") or {}
+    slices = st.get("slices") or {}
+    yield (
+        c["slices"],
+        headers(
+            "dimension",
+            "attribute",
+            "devices",
+            "affected_devices",
+            "offline_devices",
+            "faults",
+            "unrecovered",
+            "offline_events",
+            "fault_share",
+        ),
+        [
+            (
+                c[label],
+                c["unknown"] if r["attribute_value"] == "未知" else r["attribute_value"],
+                *(
+                    r.get(k)
+                    for k in (
+                        "total_operational_devices",
+                        "affected_fault_devices",
+                        "affected_offline_devices",
+                        "fault_event_count",
+                        "unrecovered_fault_count",
+                        "offline_event_count",
+                    )
+                ),
+                _percent(r.get("fault_device_ratio")),
+            )
+            for dim, label in _LOCAL_DIMS.items()
+            for r in slices.get(dim) or ()
+        ],
+    )
+    yield c["ledger"], (), st.get("ledger_governance") or [c["asset_health"], c["asset_ledger"]]
+    if notes := list(dict.fromkeys([*(st.get("insights") or []), *(q.get("next_period_priorities") or [])])):
+        yield c["action"], (), notes
