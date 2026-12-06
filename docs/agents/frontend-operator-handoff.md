@@ -50,12 +50,26 @@ order_no是可选的明确选单；无单问题也进入Java的SOP模型循环�
 
 点击已发布的 `periodic_availability_report` 或任何 `requires_period: true` 的动作时，打开周/月日期选择器，不发送聊天问题。按业务时区把含结束日的日期转为左闭右开区间 `[startDate 00:00+TZ, endDate+1d 00:00+TZ)`；未选场站时省略 `site_ids`，使用全部管辖场站。弹窗默认 .docx，可切换 .xlsx 或 .pdf。
 
-向 `POST /v1/site-ops/availability-reports` 提交周期和窗口；PC 需要自动投递时同时传 `export_format`。用返回的 `report_id` 轮询，完成后直接渲染 `summary_card`：
+向 `POST /v1/site-ops/availability-reports` 提交 `period_type`、`window_start`、`window_end`，并在请求体用 `timezone` 显式传入所选业务 IANA 时区（如 `Asia/Bangkok`）。窗口的数字偏移用于确定统计起止时刻，不会自动选定展示时区。未传 `timezone` 时可用 `Timezone` 请求头；请求体优先，两者皆未提供或仅有无效请求头时回退到 `Asia/Shanghai`。无效请求体时区返回 422。PC 需要自动投递时同时传 `export_format`。
+
+例如，曼谷 7 月 1 日至 7 日（含结束日）的周报：
+
+```json
+{
+  "period_type": "weekly",
+  "window_start": "2026-07-01T00:00:00+07:00",
+  "window_end": "2026-07-08T00:00:00+07:00",
+  "timezone": "Asia/Bangkok"
+}
+```
+
+用返回的 `report_id` 轮询，完成后直接渲染 `summary_card`。展示时区在建单时锁定，轮询、直链下载及下载中心导出不会因后续请求头或设备时区而改变；旧报告缺少该字段时回退到 `Asia/Shanghai`。详见 [ADR-0409](../adr/0409-periodic-report-11-language-i18n-and-bundled-pdf-fonts.md)。
+
 - 标题区显示 `date_range` 和 `site_name`，正文使用 `summary`；若有 `cutoff_note`，照原样显示，不按本机时间重算。
 - 从 `metrics` 依次取 `gun_time_availability`、`fault_free_order_rate`、`unrecovered_hardware_faults`、`continuous_offline_piles`，分别展示枪口时间可用率、无故障订单率、未恢复硬件故障数和持续离线桩数。百分比已格式化；“—”表示没有分母。按 `metric_statuses` 的同名键着色：`normal` 绿、`warning` 黄、`critical` 红、`unknown` 中性。
 - 按原序展示 `priority_actions`，空数组不显示建议区。附件入口使用 `report_file.title`、`format`、`url`，不拼接存储地址。
 
-- **PC**：当 `export.notify_file_center` 为真，调用一次 `notifyAndOpenFileCenter(-1)` 打开 `importRecords` 导出列表。仍在生成时继续轮询（若报告终态为 `failed`/`expired` 或服务重启恢复，后端会自动收敛 `export.status` 为 `failed`）；若当前环境未配置公司下载中心（如 `export.status="direct_only"`）或投递失败，直接使用 `summary_card.report_file.url` 或 `export.file_download_urls` 带原管家令牌下载，需要重试投递或换格式时再调用 `POST .../{report_id}/export`。注：展示 `date_range`、`cutoff_note` 及报告文件名统一按北京时间（`Asia/Shanghai`）换算左闭右开整日区间与截止分钟。
+- **PC**：当 `export.notify_file_center` 为真，调用一次 `notifyAndOpenFileCenter(-1)` 打开 `importRecords` 导出列表。仍在生成时继续轮询（若报告终态为 `failed`/`expired` 或服务重启恢复，后端会自动收敛 `export.status` 为 `failed`）；若当前环境未配置公司下载中心（如 `export.status="direct_only"`）或投递失败，直接使用 `summary_card.report_file.url` 或 `export.file_download_urls` 带原管家令牌下载，需要重试投递或换格式时再调用 `POST .../{report_id}/export`。下载时保留服务端提供的文件名，不按浏览器时区重写。
 - **移动端 H5/App**：带同一管家身份请求 `GET /v1/site-ops/availability-reports/{report_id}/file?format=docx|xlsx|pdf`，按附件响应保存。不缓存文件地址，不向外部浏览器透传令牌。旧客户端误把动作发到助手时，根据 `clarification.submit_url` 打开日期选择器。
 
 ## 页面与配置
@@ -71,6 +85,7 @@ Dify试用使用运营个人会话与独立凭据交换，不等同App密码登�
 2. 选择权限范围内历史订单，POST→Java按SOP选工具→GET→页面回答，同一QA与快照对应。
 3. 另一主体/越权单、取消/撤回/过期拒交付，不把数据源缺失报成正常。
 4. 实际Dify保存/试用/发布/全关/恢复改变节点工具权限；再核旧provider引用及退役条件。
+5. 在获准测试环境的 PC/H5 跑一份非上海时区报告：确认建单携带 `timezone`，更换轮询请求头后曼谷周报仍显示 7 月 1 日至 7 日；核对直链文件（PC 也核对下载中心）保留该日期范围与文件名。
 
 [旧前端链排查](operator-frontend-chain.md)保留2026-09至10月的诊断证据，不能沿用其中旧登录失败或共享会话请求。
 
