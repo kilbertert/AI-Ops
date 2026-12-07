@@ -15,13 +15,23 @@ from aiops_diagnostics.common.private_files import (
 )
 
 
-def requires_local_proof(action, role=None, capability=None):
-    return action in {"operator-candidate-run", "operator-complete"} or (
-        role in (None, "customer-edge")
-        and (
-            action in {"start", "publication-operator-start"}
-            or action == "business-step"
-            and capability in {"order", "offline"}
+def requires_local_proof(action, role=None, capability=None, payload=None):
+    oci_consumer_open = (
+        action == "consumer-open"
+        and isinstance(payload, dict)
+        and isinstance(payload.get("candidate"), dict)
+        and "runtime_sha256" in payload["candidate"]
+    )
+    return (
+        action in {"operator-candidate-run", "operator-complete", "operator-validation-evidence"}
+        or oci_consumer_open
+        or (
+            role in (None, "customer-edge")
+            and (
+                action in {"start", "publication-operator-start"}
+                or action == "business-step"
+                and capability in {"order", "offline"}
+            )
         )
     )
 

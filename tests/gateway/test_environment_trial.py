@@ -478,36 +478,22 @@ def test_installed_trial_uses_private_model_only_for_an_authorized_unconfigured_
     assert calls == [True]
 
 
-def test_cold_installed_edge_brokers_candidate_without_model_keys(
-    tmp_path,
-    monkeypatch,
-    published_consumer_dsl,  # noqa: F811
-):
+@pytest.fixture
+def cold_trial_apps(tmp_path, monkeypatch, published_consumer_dsl):  # noqa: F811
     import json
     import os
     import shutil
-    import socket
     import subprocess
-    from pathlib import Path
 
     from execution.test_scoped_agent_runner import _provider
     from operations.test_onboarding_v21_wizard_worker import prepare_trial_bundle
 
     from aiops_diagnostics import __version__
-    from aiops_diagnostics.common.local_trial_dispatch import local_proof
-    from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
-    from aiops_diagnostics.common.private_files import write_private_text
-    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
-    from aiops_diagnostics.execution.remote_tool_protocol import CANDIDATE_HEADER, candidate_tool_key
     from aiops_diagnostics.gateway.gateway_api import create_gateway_app
     from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
-    from aiops_diagnostics.gateway.native_agent_runtime import resolve_native_model_transport
     from aiops_diagnostics.onboarding import host_release_agent as host
     from aiops_diagnostics.onboarding import wizard_target_seed
-    from aiops_diagnostics.onboarding.validation_ssh_runner import broker_operator
-    from aiops_diagnostics.operator import operator_cpms
-    from gateway.test_native_turn_relay import serving
-    from gateway.test_remote_tool_endpoint import _make_edge_app, _signed_request
+    from gateway.test_remote_tool_endpoint import _make_edge_app
 
     env, tenant = "edge-test", "tenant-test"
     for key in ("OPT_BASE", "ETC_BASE", "VAR_BASE", "SYSTEMD_DIR"):
@@ -564,6 +550,7 @@ def test_cold_installed_edge_brokers_candidate_without_model_keys(
         for k, v in {
             "ENVIRONMENT": env,
             "ROLE": "customer-edge",
+            "CHAT_ROUTE_BINDINGS_FILE": db,
             "DATABASE_FILE": db,
             "SERVER_CONFIG_FILE": cfg,
             "DATA_HOME": var,
@@ -571,7 +558,6 @@ def test_cold_installed_edge_brokers_candidate_without_model_keys(
             patch.setenv("AIOPS_GATEWAY_" + k, str(v))
         es = GatewayServerSettings.from_env()
     edge_app = create_gateway_app(settings=es)
-    edge = edge_app.state.gateway
     cd = tmp_path / "control"
     cd.mkdir()
     center_app, cs, _ = _make_edge_app(
@@ -587,6 +573,33 @@ def test_cold_installed_edge_brokers_candidate_without_model_keys(
     cs.internal_token_secret = es.internal_token_secret
     ct.agent_manager.allowed_models = {"deepseek-v4-1-flash-261017"}
     ct.runtime._native_model_transport = lambda _: (_provider(), "fixture-control-key")
+    return out, root, edge_app, center_app
+
+
+def test_cold_installed_edge_brokers_candidate_without_model_keys(tmp_path, monkeypatch, cold_trial_apps):
+    import json
+    import os
+    import socket
+    import sqlite3
+    from pathlib import Path
+
+    from aiops_diagnostics.common.local_trial_dispatch import local_proof
+    from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
+    from aiops_diagnostics.common.private_files import write_private_text
+    from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+    from aiops_diagnostics.execution.remote_tool_protocol import CANDIDATE_HEADER, candidate_tool_key
+    from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
+    from aiops_diagnostics.gateway.native_agent_runtime import resolve_native_model_transport
+    from aiops_diagnostics.onboarding.validation_ssh_runner import broker_operator
+    from aiops_diagnostics.operator import operator_cpms
+    from gateway.test_native_turn_relay import serving
+    from gateway.test_remote_tool_endpoint import _signed_request
+
+    out, root, edge_app, center_app = cold_trial_apps
+    edge, ct = edge_app.state.gateway, center_app.state.gateway
+    es, cs = edge.settings, ct.settings
+    env, tenant = es.environment, "tenant-test"
+    cfg, receipt, db = root / "production.env", root / "runtime/installed-receipt.json", es.database_file
     company_token = "fixture-exclusive-company-token"
     subject = ["operator"]
 
@@ -829,6 +842,68 @@ def test_cold_installed_edge_brokers_candidate_without_model_keys(
             subject[0] = "operator"
             edge.operator_cpms._expire_candidate(run)
             assert post(ec, es, read).status_code == 403
+
+            def active_runs():
+                with sqlite3.connect(db) as conn:
+                    runs = conn.execute(
+                        "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued', 'running')"
+                    ).fetchone()[0]
+                    qas = conn.execute(
+                        "SELECT COUNT(*) FROM assistant_questions WHERE status IN ('queued', 'running')"
+                    ).fetchone()[0]
+                    return runs + qas
+
+            abandoned = post(ec, es, start).json()["candidate"]
+            assert active_runs() == 2
+            edge.operator_cpms._expire_candidate(abandoned["run_id"])
+            assert active_runs() == 0
+
+            # 180s TTL 到期早于 300s 候选定时器触发：_prune 先清理任务时也必须把问答表收敛到终态。
+            pruned = post(ec, es, start).json()["candidate"]
+            assert active_runs() == 2
+            with sqlite3.connect(db) as conn:
+                conn.execute(
+                    "UPDATE agent_runs SET expires_at = '2000-01-01T00:00:00Z' WHERE run_id = ?",
+                    (pruned["run_id"],),
+                )
+            with edge.operator_cpms.lock:
+                edge.operator_cpms._prune()
+            edge.operator_cpms._expire_candidate(pruned["run_id"])
+            assert active_runs() == 0
+
+            for after_success in (False, True):
+                candidate = post(ec, es, start).json()["candidate"]
+                inferred = post(cc, cs, {"action": "operator-candidate-run", **candidate}).json()
+                assert inferred["status"] == "succeeded" and active_runs() == 2
+                with monkeypatch.context() as patch:
+                    if after_success:
+                        update = edge.store.update_assistant_question
+
+                        def reject_delivery(qa_id, update=update, run_id=candidate["run_id"], **kw):
+                            if kw["status"] == "completed":
+                                assert edge.agent_run_store.get(run_id).state == "succeeded"
+                                return False
+                            return update(qa_id, **kw)
+
+                        patch.setattr(edge.store, "update_assistant_question", reject_delivery)
+                    else:
+                        subject[0] = "revoked"
+                    assert (
+                        post(
+                            ec,
+                            es,
+                            {
+                                "action": "operator-complete",
+                                **inferred,
+                                "app_id": candidate["app_id"],
+                                "candidate_token": candidate["candidate_token"],
+                            },
+                        ).status_code
+                        == 403
+                    )
+                subject[0] = "operator"
+                assert edge.agent_run_store.get(candidate["run_id"]).state == "failed"
+                assert active_runs() == 0
             # 取数期间撤权：即使 CPMS 已返回，也不向控制面发送证据。
             second = post(ec, es, start).json()["candidate"]
             signed2, body2 = _signed_request(

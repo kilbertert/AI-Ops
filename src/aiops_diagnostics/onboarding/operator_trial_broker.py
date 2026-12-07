@@ -379,7 +379,8 @@ def complete(context, payload):
                 raise OperatorRefused("OPERATOR_TRIAL_FAILED")
             return {"status": "completed", "trial_id": task.qa_id}
         except Exception:
-            store.refuse(run_id, "candidate_failed")
+            if not store.fail(run_id, "candidate_failed"):
+                store.refuse(run_id, "candidate_failed")
             context.store.update_assistant_question(
                 task.qa_id, status="failed", error_code="OPERATOR_TRIAL_FAILED"
             )

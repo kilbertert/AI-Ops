@@ -549,7 +549,9 @@ def _dispatch_kb(
     )
 
 
-def _dispatch_self_validate(wp: dict[str, Any], hooks: WizardRuntimeHooks) -> dict[str, Any]:
+def _dispatch_self_validate(
+    wp: dict[str, Any], context, path, identity, hooks: WizardRuntimeHooks
+) -> dict[str, Any]:
     required_keys = {
         "environment",
         "tenant_id",
@@ -572,12 +574,17 @@ def _dispatch_self_validate(wp: dict[str, Any], hooks: WizardRuntimeHooks) -> di
             raise wizard_validation.WizardValidationRefused("ENVIRONMENT_WIZARD_INVALID")
     runner = hooks.validator_runner
     if runner is None:
-        base_gw = wp["company_gateway_url"]
+        _require_enrolled_host(path, identity, wp["environment"])
+        base_gw = wizard_runtime.validation_gateway(
+            path, wp["environment"], wp["tenant_id"], wp["company_gateway_url"]
+        )
 
         def runner(cases_payload: dict[str, Any]) -> dict[str, Any]:
             enriched = {**cases_payload, "company_gateway_url": base_gw}
             return wizard_runtime.run_live_self_validation(
                 enriched,
+                context=context,
+                registry_path=path,
                 http_caller=hooks.http_caller,
             )
 
@@ -979,7 +986,7 @@ def dispatch_wizard(
         if action in {"kb_upload", "kb_install_starter_faq"}:
             return _dispatch_kb(action, wp, context, path, hooks)
         if action == "self_validate":
-            return _dispatch_self_validate(wp, hooks)
+            return _dispatch_self_validate(wp, context, path, identity, hooks)
         if action == "publish_environment":
             return _dispatch_publish_environment(wp, path, identity, hooks)
         if action == "post_publish_smoke":

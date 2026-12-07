@@ -103,6 +103,37 @@ def observed(context, value):
     return draft, request, source, dsl, knowledge_scope
 
 
+def candidate_callback(base, scope, token, action, http_caller=None, **kwargs):
+    def refused(_):
+        return ValueError("candidate target refused or unavailable")
+
+    url = base + "/v1/internal/consumer-data/agent"
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    body = {"action": action, "candidate": scope, **kwargs}
+    if http_caller is not None:
+        http_code, raw = http_caller("POST", url, headers, body)
+        if http_code != 200:
+            raise refused(http_code)
+        return json.loads(raw)
+    return request_json(
+        RequestSpec(
+            url,
+            method="POST",
+            headers=headers,
+            body=json.dumps(body).encode(),
+            timeout=25,
+            max_read_bytes=131072,
+            follow_redirects=False,
+        ),
+        mapping=ErrorMapping(
+            **dict.fromkeys(
+                ("auth_rejected", "http_error", "unavailable", "invalid_body", "invalid_envelope"),
+                refused,
+            )
+        ),
+    )
+
+
 class RemoteCandidate:
     def __init__(self, context, scope, token):
         if not isinstance(token, str) or not token.startswith(PREFIX) or len(token) > 128:
@@ -122,26 +153,7 @@ class RemoteCandidate:
         self.call("claim")
 
     def call(self, action, **kwargs):
-        def refused(_):
-            return ValueError("candidate target refused or unavailable")
-
-        return request_json(
-            RequestSpec(
-                self.snapshot[0]["gateway_url"] + "/v1/internal/consumer-data/agent",
-                method="POST",
-                headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
-                body=json.dumps({"action": action, "candidate": self.scope, **kwargs}).encode(),
-                timeout=25,
-                max_read_bytes=131072,
-                follow_redirects=False,
-            ),
-            mapping=ErrorMapping(
-                **dict.fromkeys(
-                    ("auth_rejected", "http_error", "unavailable", "invalid_body", "invalid_envelope"),
-                    refused,
-                )
-            ),
-        )
+        return candidate_callback(self.snapshot[0]["gateway_url"], self.scope, self.token, action, **kwargs)
 
     def authorize(self, *, allow_closed=False):
         from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable

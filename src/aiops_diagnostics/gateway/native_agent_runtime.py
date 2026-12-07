@@ -881,8 +881,9 @@ class NativeAgentTrial:
             operation=OPERATION_CONSUMER_NATIVE,
             language=language,
         )
-        runtime.agent_run_store.bind_qa(run.run_id, trial_id)
         try:
+            if not runtime.agent_run_store.bind_qa(run.run_id, trial_id):
+                raise ChatRunUnavailable("TRIAL_BIND_FAILED", "原生草稿试运行绑定失败", http_status=503)
             guard.verify_current(runtime.gateway_settings)
             if order:
                 guard.authorize_order(runtime, order)
@@ -935,6 +936,10 @@ class NativeAgentTrial:
                 (),
                 language,
             )
+        except Exception:
+            if not runtime.agent_run_store.fail(run.run_id, "trial_failed"):
+                runtime.agent_run_store.refuse(run.run_id, "trial_failed")
+            raise
         finally:
             runtime._qa_registrations.pop(trial_id, None)
             guard.close()

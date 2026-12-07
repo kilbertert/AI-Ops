@@ -371,7 +371,14 @@ def prune_tasks(service: Any) -> None:
     for key in list(service.tasks):
         run = service.context.agent_run_store.get(key)
         if run is None or expired(run) or run.state in {"failed", "revoked", "expired"}:
-            del service.tasks[key]
+            task = service.tasks.pop(key, None)
+            if task is not None and task.candidate_token:
+                service.candidate_authorizations.pop(key, None)
+                if not service.context.agent_run_store.fail(key, "candidate_expired"):
+                    service.context.agent_run_store.refuse(key, "candidate_expired")
+                service.context.store.update_assistant_question(
+                    task.qa_id, status="failed", error_code="ENVIRONMENT_TRIAL_EXPIRED"
+                )
 
 
 def expire_candidate(service: Any, run_id: str) -> None:
@@ -380,7 +387,8 @@ def expire_candidate(service: Any, run_id: str) -> None:
         task = service.tasks.get(run_id)
         if task is not None and task.candidate_token:
             service.tasks.pop(run_id, None)
-            service.context.agent_run_store.refuse(run_id, "candidate_expired")
+            if not service.context.agent_run_store.fail(run_id, "candidate_expired"):
+                service.context.agent_run_store.refuse(run_id, "candidate_expired")
             service.context.store.update_assistant_question(
                 task.qa_id, status="failed", error_code="ENVIRONMENT_TRIAL_EXPIRED"
             )

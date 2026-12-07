@@ -20,6 +20,7 @@ from aiops_diagnostics.dify import (
 )
 from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig
+from aiops_diagnostics.execution.operator_profiles import edge_model_profile
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import candidate_knowledge, drafts, plans, registry, tasks
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
@@ -225,18 +226,26 @@ def render(settings, payload, node_file, *, allow_renewal=False):
     from aiops_diagnostics.consumer.consumer_publication import flags_of
 
     consumer_target.update(flags_of(consumer["consumer_source"]["workflow"]))
+    op_cred = _private_json(model["credential_file"])[0]
+    con_cred = _private_json(consumer_model["credential_file"])[0]
+    if config is None:
+        op_profile = edge_model_profile(model, op_cred)
+        con_profile = edge_model_profile(consumer_model, con_cred)
+        legacy = {}
+    else:
+        op_profile = {**model, "credential_file": root + "/operator-model.json"}
+        con_profile = {**consumer_model, "credential_file": root + "/consumer-model.json"}
+        legacy = {"agent-runs.json": config, "operator-model.json": op_cred, "consumer-model.json": con_cred}
     bodies = {
-        **({"agent-runs.json": config} if config is not None else {}),
+        **legacy,
         "operator-manifest.json": manifest,
         "operator-profiles.json": {
             "schema": "operator-profiles/1",
             "profiles": [
                 {
                     "id": "operator-" + draft["id"],
-                    "model": {**model, "credential_file": root + "/operator-model.json"},
-                    "consumer_models": [{**consumer_model, "credential_file": root + "/consumer-model.json"}]
-                    if consumer_model != model
-                    else [],
+                    "model": op_profile,
+                    "consumer_models": [con_profile] if consumer_model != model else [],
                     "target": target,
                 }
             ],
@@ -251,8 +260,6 @@ def render(settings, payload, node_file, *, allow_renewal=False):
             "consumer_app_id": consumer_target["app_id"],
             "enabled": False,
         },
-        "operator-model.json": _private_json(model["credential_file"])[0],
-        "consumer-model.json": _private_json(consumer_model["credential_file"])[0],
     }
     result = {
         "schema": "aiops-environment-runtime/1",

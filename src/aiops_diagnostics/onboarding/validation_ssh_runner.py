@@ -108,6 +108,17 @@ def local_trial(root, target, environment, payload, *, control=False):
 
 
 def broker_operator(root, target, spec, opened, *, call):
+    settle_operator(
+        spec,
+        opened,
+        control_run=lambda candidate: call(
+            root, {}, "", {**candidate, "action": "operator-candidate-run"}, control=True
+        ),
+        complete=lambda payload: call(root, target, spec["environment"], payload),
+    )
+
+
+def settle_operator(spec, opened, *, control_run, complete):
     candidate = opened["candidate"]
     if not isinstance(candidate, dict) or set(candidate) != {
         "app_id",
@@ -130,17 +141,14 @@ def broker_operator(root, target, spec, opened, *, call):
     ) != (spec["environment"], spec["tenant_id"], spec["operator_app"], opened["trial_id"], opened["run_id"]):
         raise ValueError("candidate does not match staged validation")
     result = {"status": "failed"}
-    central = call(root, {}, "", {**candidate, "action": "operator-candidate-run"}, control=True)
+    central = control_run(candidate)
     if (central["run_id"], central["trial_id"]) != (candidate["run_id"], candidate["trial_id"]):
         raise ValueError("candidate result mismatch")
     if central.get("status") not in {"failed", "succeeded"}:
         raise ValueError("unconfirmed candidate result")
     if central["status"] == "succeeded":
         result = {"status": "succeeded", "raw_answer": central["raw_answer"]}
-    call(
-        root,
-        target,
-        spec["environment"],
+    complete(
         {
             "action": "operator-complete",
             **{k: candidate[k] for k in ("app_id", "trial_id", "run_id", "candidate_token")},

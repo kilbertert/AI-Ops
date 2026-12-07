@@ -50,14 +50,13 @@ def descriptor(value):
         "workspace_id",
         "app_id",
         "knowledge_base_id",
-        "task_id",
-        "plan_id",
-        "workflow_sha256",
         "order_no",
     }
+    legacy = fields | {"task_id", "plan_id", "workflow_sha256"}
+    oci = fields | {"runtime_sha256", "spec_fingerprint"}
     if (
         not isinstance(value, dict)
-        or set(value) != fields
+        or set(value) not in (legacy, oci)
         or any(
             not isinstance(v, str) or len(v) > 128 or (not v and k != "order_no") for k, v in value.items()
         )
@@ -67,9 +66,11 @@ def descriptor(value):
 
     if value["order_no"] and not is_order_identifier(value["order_no"]):
         raise ValueError("invalid candidate order")
-    if len(value["workflow_sha256"]) != 64 or any(
-        c not in "0123456789abcdef" for c in value["workflow_sha256"]
-    ):
+    if set(value) == oci:
+        if not all(re.fullmatch(r"[0-9a-f]{64}", value[k]) for k in ("runtime_sha256", "spec_fingerprint")):
+            raise ValueError("invalid candidate installation")
+        return dict(value)
+    if not re.fullmatch(r"[0-9a-f]{64}", value["workflow_sha256"]):
         raise ValueError("invalid candidate workflow")
     if not re.fullmatch(r"task_[0-9a-f]{32}", value["task_id"]) or not re.fullmatch(
         r"plan_[0-9a-f]{32}", value["plan_id"]
@@ -80,8 +81,12 @@ def descriptor(value):
 
 def installed(context, scope):
     """只接受原安装器的停用实例；不收养未知部署或更换数据源。"""
+    from aiops_diagnostics.onboarding.projection import oci_runtime
+    from aiops_diagnostics.onboarding.wizard_target_seed import config_root
+    from aiops_diagnostics.publication.agent_spec import AgentSpec
+
     settings = context.settings
-    root = Path("/etc/aiops-access-" + settings.environment)
+    root = Path(config_root(settings.environment))
     application = Path("/opt/aiops-access-" + settings.environment)
     if (
         scope["environment"] != settings.environment
@@ -96,7 +101,32 @@ def installed(context, scope):
     tenant = next((t for t in row["tenants"] if t["id"] == scope["tenant_id"]), None) if row else None
     if tenant is None:
         raise ValueError("candidate tenant not registered")
-    build = json.loads((application / "current/manifest.json").read_bytes())
+    manifest = application / "current/manifest.json"
+    receipt = root / "runtime/installed-receipt.json"
+    if receipt.exists() or receipt.is_symlink():
+        if (
+            "runtime_sha256" not in scope
+            or settings.role != "customer-edge"
+            or manifest.exists()
+            or manifest.is_symlink()
+        ):
+            raise ValueError("candidate installation unavailable")
+        _, seed, _ = oci_runtime(
+            root, settings.environment, scope["runtime_sha256"], tenant=scope["tenant_id"]
+        )
+        if (seed["workspace_id"], seed["consumer_app_id"], seed["consumer_kb_id"]) != (
+            scope["workspace_id"],
+            scope["app_id"],
+            scope["knowledge_base_id"],
+        ) or AgentSpec.from_dict(seed["consumer_agent_spec"]).fingerprint() != scope["spec_fingerprint"]:
+            raise ValueError("candidate installation changed")
+        return row["cpms_base_url"], tuple(
+            hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in (root / "production.env", root / "registry/environment.json", receipt)
+        )
+    if "runtime_sha256" in scope:
+        raise ValueError("candidate receipt required")
+    build = json.loads(manifest.read_bytes())
     if tenant["enabled"] or build["version"] != __import__("aiops_diagnostics").__version__:
         raise ValueError("candidate installation changed")
     return row["cpms_base_url"], tuple(
@@ -200,8 +230,9 @@ class CandidateLeases:
     def call(self, token, body):
         if not isinstance(body, dict) or set(body) - {"action", "candidate", "resource", "order_no"}:
             raise ValueError("invalid candidate request")
+        identifier = hashlib.sha256(token.encode()).hexdigest()
         with self.lock:
-            lease = self.leases.get(hashlib.sha256(token.encode()).hexdigest())
+            lease = self.leases.get(identifier)
         if lease is None or descriptor(body.get("candidate")) != lease.scope:
             raise ValueError("candidate not found")
         with lease.lock:
@@ -209,6 +240,8 @@ class CandidateLeases:
             if action == "close":
                 # 撤销不依赖正向授权；身份失效也必须不可逆地关闭本轮能力。
                 lease.state = "closed"
+                if "runtime_sha256" in lease.scope:
+                    self.forget(identifier)
             caller = self.check(lease)
             if action == "claim":
                 if lease.state != "open":

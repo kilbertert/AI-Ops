@@ -88,7 +88,9 @@ def register(app, context):
                 raise TrialRefused("ENVIRONMENT_TRIAL_INVALID")
             from aiops_diagnostics.common.local_trial_dispatch import consume_proof, requires_local_proof
 
-            if requires_local_proof(action, getattr(context.settings, "role", ""), payload.get("capability")):
+            if requires_local_proof(
+                action, getattr(context.settings, "role", ""), payload.get("capability"), payload=payload
+            ):
                 consume_proof(context.settings, request.headers.get("X-AIOps-Local-Dispatch", ""), raw)
             if action in {"operator-candidate-run", "operator-complete"}:
                 from aiops_diagnostics.onboarding import operator_trial_broker
@@ -156,6 +158,29 @@ def register(app, context):
                         "error_code": str(exc),
                     }
                 return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            if action == "operator-validation-evidence":
+                from aiops_diagnostics.onboarding.business import operator_evidence
+
+                if (
+                    set(payload) != {"trial_id", "capability", "case", "spec"}
+                    or payload["capability"] not in {"order", "offline"}
+                    or not isinstance(payload["trial_id"], str)
+                    or not isinstance(payload["case"], dict)
+                    or not isinstance(payload["spec"], dict)
+                ):
+                    raise TrialRefused("ENVIRONMENT_TRIAL_INVALID")
+                spec, trial_id = payload["spec"], payload["trial_id"]
+                current = await asyncio.to_thread(
+                    read, context, {"app_id": spec["operator_app"], "trial_id": trial_id}
+                )
+                if current["status"] != "completed":
+                    raise TrialRefused("ENVIRONMENT_TRIAL_NOT_COMPLETED")
+                proof = await asyncio.to_thread(
+                    operator_evidence, context, payload["capability"], trial_id, payload["case"], spec
+                )
+                return JSONResponse(
+                    {"state": "passed", "evidence": proof}, headers={"Cache-Control": "no-store"}
+                )
             if action == "consumer-validation-evidence":
                 from aiops_diagnostics.onboarding.business import ValidationRefused
                 from aiops_diagnostics.onboarding.consumer_trial import validation_evidence

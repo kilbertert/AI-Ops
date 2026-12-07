@@ -8,16 +8,18 @@
    短生命期 SSH 隧道执行受限 SQL，并立刻以 ``aiops_ro`` 复验；
 3. ``upload_to_kb_service``：直连 ``kb-service`` 为客户隔离租户空间自动创建/复用对客与管家知识库，
    执行 ``multipart/form-data`` 文档上传、触发解析并轮询切片完成；
-4. ``run_live_self_validation``：通过正式公网 ``https://<api_domain>/v1/assistant/questions``
-   以真实标准问句跑通三能力自验。
+4. ``run_live_self_validation``：仅使用绑定冷安装制品的候选能力，正式发布前不开放普通问答。
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import mimetypes
 import re
+import subprocess
+import tarfile
 import time
 import uuid
 from collections.abc import Callable
@@ -43,7 +45,6 @@ from aiops_diagnostics.onboarding import (
     db_remediation,
     discovery,
     host_enrollment,
-    public_smoke,
     registry,
 )
 
@@ -647,64 +648,278 @@ def upload_to_kb_service(
     }
 
 
-def run_live_self_validation(
-    cases_payload: dict[str, Any],
-    *,
-    http_caller: public_smoke.HttpCaller | None = None,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> dict[str, Any]:
-    """向正式公网 HTTPS 入口并发/顺序运行三能力标准问句并聚合通过结论。"""
-    base = str(cases_payload.get("company_gateway_url") or "").strip().rstrip("/")
-    tid = str(cases_payload.get("tenant_id") or "").strip()
-    consumer_session = str(cases_payload.get("consumer_session") or "").strip()
-    operator_token = str(cases_payload.get("operator_token") or "").strip()
-    if operator_token.lower().startswith("bearer "):
-        operator_token = operator_token[7:].strip()
-    cases = cases_payload.get("cases") or {}
-    caller = http_caller or public_smoke._default_http_caller
+def validation_gateway(path, env, tenant, url):
+    """公司登录和候选令牌只能发往该停用租户登记的入口。"""
+    for row in registry.load(path)["environments"]:
+        if (
+            row["id"] == env
+            and not row["enabled"]
+            and url.rstrip("/") == row["gateway_url"] == row["company_gateway_url"]
+            and any(t["id"] == tenant and not t["enabled"] for t in row["tenants"])
+        ):
+            return row["gateway_url"]
+    raise WizardRuntimeError("ENVIRONMENT_VALIDATION_TARGET_MISMATCH")
 
-    op_headers = {
-        "Authorization": f"Bearer {operator_token}",
-        "X-Business-Entry": "operator",
-        "tenant-id": tid,
-    }
-    probes = {
-        "consumer": (
-            {"third-session": consumer_session, "tenant-id": tid},
-            str((cases.get("consumer") or {}).get("question") or ""),
-        ),
-        "order": (
-            op_headers,
-            str((cases.get("order") or {}).get("question") or ""),
-        ),
-        "offline": (
-            op_headers,
-            str((cases.get("offline") or {}).get("question") or ""),
-        ),
-    }
 
-    def _run_probe(hdrs: dict[str, str], question: str) -> dict[str, Any]:
-        return public_smoke._poll_formal_qa(
-            caller,
-            base,
-            hdrs,
-            question,
-            timeout_seconds=90.0,
-            poll_interval_seconds=2.0,
-            sleep_fn=sleep_fn,
+class _SeedConsumer:
+    def __init__(self, context, scope, base, token, http_caller):
+        self.context, self.scope = context, scope
+        self.base, self.token, self.http_caller = base, token, http_caller
+        self.closed = False
+
+    def call(self, action, **kwargs):
+        from aiops_diagnostics.onboarding.consumer_trial import candidate_callback
+
+        return candidate_callback(self.base, self.scope, self.token, action, self.http_caller, **kwargs)
+
+    def identity(self, action, state):
+        from aiops_diagnostics.execution.agent_runs import scope_from_json
+
+        result = self.call(action)
+        caller = scope_from_json(result["scope_json"])
+        if (
+            result["candidate"] != self.scope
+            or result["state"] != state
+            or caller.effective_tenant_id != self.scope["tenant_id"]
+            or caller.delegated
+            or caller.data_scope.type != "self"
+            or not caller.subject.c_user_id
+        ):
+            raise ValueError("invalid consumer candidate")
+        return caller
+
+    def authorize(self):
+        current = self.identity("check", "claimed")
+        if current.scope_fingerprint != self.caller.scope_fingerprint:
+            raise ValueError("consumer candidate changed")
+        return current
+
+    def require_order(self, order):
+        if not order or order != self.scope["order_no"]:
+            raise ValueError("candidate order not selected")
+        self.authorize()
+
+    def read(self, resource, order):
+        self.require_order(order)
+        result = self.call("read", resource=resource, order_no=order)
+        self.authorize()
+        return result
+
+    def require_knowledge(self):
+        self.authorize()
+
+    def knowledge(self, query, trial_id):
+        from aiops_diagnostics.consumer.consumer_documents import context_from_chunks
+        from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, KnowledgeSearchGuard
+
+        self.require_knowledge()
+        tenant = knowledge_tenant(self.scope["tenant_id"], self.scope["environment"])
+        client = KbServiceClient(self.context.settings.kb_service_base_url, tenant_id=tenant)
+        result = KnowledgeSearchGuard(
+            client,
+            tenant_id=tenant,
+            agent_version=self.scope["spec_fingerprint"],
+            knowledge_base_ids=(self.scope["knowledge_base_id"],),
+            media_signer=self.context.runtime.media_signer,
+            session_id=trial_id,
+        ).search(query)
+        self.authorize()
+        return context_from_chunks(result)
+
+    def close(self):
+        if not self.closed:
+            self.call("close")
+            self.closed = True
+
+
+def _consumer_validation(context, edge, base, sha, seed, case, session, http_caller):
+    from types import SimpleNamespace
+
+    from aiops_diagnostics.execution.run_deliverability import deliverable
+    from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
+    from aiops_diagnostics.onboarding.candidate_trial import PREFIX, descriptor
+    from aiops_diagnostics.onboarding.consumer_trial import CandidateTurnGuard
+    from aiops_diagnostics.onboarding.wizard_validation import DEFAULT_CONSUMER_STARTER_FAQ_FILENAME
+    from aiops_diagnostics.publication.agent_spec import AgentSpec
+
+    spec = AgentSpec.from_dict(seed["consumer_agent_spec"])
+    scope = descriptor(
+        {
+            **{k: seed[k] for k in ("environment", "tenant_id", "workspace_id")},
+            "app_id": seed["consumer_app_id"],
+            "knowledge_base_id": seed["consumer_kb_id"],
+            "spec_fingerprint": spec.fingerprint(),
+            "order_no": case["order_no"],
+            "runtime_sha256": sha,
+        }
+    )
+    opened = edge({"action": "consumer-open", "candidate": scope, "third_session": session})
+    token = opened["token"]
+    if (
+        not isinstance(token, str)
+        or not token.startswith(PREFIX)
+        or len(token) != len(PREFIX) + 43
+        or not all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in token[len(PREFIX) :])
+    ):
+        raise ValueError("invalid candidate token")
+    adapter = _SeedConsumer(context, scope, base, token, http_caller)
+    trial_id = "tr_" + uuid.uuid4().hex
+    try:
+        if opened["candidate"] != scope or spec.model not in context.agent_manager.allowed_models:
+            raise ValueError("candidate installation mismatch")
+        adapter.caller = adapter.identity("claim", "claimed")
+        trial = NativeAgentTrial(
+            spec, SimpleNamespace(**scope), case["question"], draft=True, guard=CandidateTurnGuard(adapter)
         )
+        try:
+            result = trial.execute(context.runtime, trial_id, adapter.caller, case["order_no"], "zh")
+        except Exception:
+            # 原生试运行先签发，再复核身份和打开模型；准备失败也要退出排空计数。
+            run = context.agent_run_store.by_qa(trial_id)
+            if run:
+                context.agent_run_store.fail(run.run_id, "candidate_failed")
+            raise
+        run = context.agent_run_store.by_qa(trial_id)
+        if result.status != "completed" or not run or not deliverable(run) or not run.snapshot:
+            raise ValueError("consumer validation incomplete")
+        calls = run.snapshot["calls"]
+        found_sources = [
+            s
+            for c in calls
+            if c["tool"] == "knowledge" and c["result"]["status"] == "found"
+            for s in c["result"]["sources"]
+            if isinstance(s, dict) and s.get("retrieved_reference_id")
+        ]
+        sources = {s["retrieved_reference_id"] for s in found_sources}
+        ref_id = case["reference_id"]
+        if ref_id == "starter-faq":
+            ref_matched = any(
+                s.get("retrieved_reference_id") == ref_id
+                or str(s.get("document_name") or "").strip() == DEFAULT_CONSUMER_STARTER_FAQ_FILENAME
+                or str(s.get("title") or "").strip() == DEFAULT_CONSUMER_STARTER_FAQ_FILENAME
+                for s in found_sources
+            )
+        elif ref_id == "uploaded-faq":
+            ref_matched = bool(sources)
+        else:
+            ref_matched = ref_id in sources
+        if (
+            not sources
+            or not ref_matched
+            or not any(
+                c["tool"] == "status"
+                and c["result"]["status"] == "found"
+                and case["order_no"] in c["result"]["order_ids"]
+                for c in calls
+            )
+        ):
+            raise ValueError("consumer validation evidence required")
+        return run.run_id
+    finally:
+        adapter.close()
+
+
+def run_live_self_validation(
+    cases_payload, *, context, registry_path, http_caller=None, edge_trial_caller=None
+):
+    """三路并发使用停用环境的候选能力；不提交正式问答或改变准入。"""
+    from aiops_diagnostics.onboarding import operator_trial_broker, wizard_target_seed
+    from aiops_diagnostics.onboarding.validation_ssh_runner import settle_operator
+
+    env, tid = cases_payload["environment"], cases_payload["tenant_id"]
+    base = validation_gateway(registry_path, env, tid, cases_payload["company_gateway_url"])
+    if context.settings.role == "customer-edge":
+        raise WizardRuntimeError("ENVIRONMENT_VALIDATION_CONTROL_REQUIRED")
+    try:
+        path = wizard_target_seed._wizard_dir(registry_path, env) / "runtime-bundle.tar"
+        validate_private_file(path)
+        with path.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            stream.seek(0)
+            with tarfile.open(fileobj=stream, mode="r:") as bundle:
+                member = bundle.getmember("runtime/gateway-seed.json")
+                if not member.isfile() or member.size > 1048576:
+                    raise ValueError("invalid seed")
+                seed = json.load(bundle.extractfile(member))
+        if seed["native_seed_contract"] != 3 or (
+            seed["environment"],
+            seed["tenant_id"],
+            seed["registrations"]["gateway_url"],
+        ) != (env, tid, base):
+            raise ValueError("invalid seed identity")
+        wizard_target_seed.checked_consumer_seed(seed)
+    except (ValueError, RuntimeError, KeyError, TypeError, OSError, tarfile.TarError) as exc:
+        raise WizardRuntimeError("ENVIRONMENT_VALIDATION_SEED_INVALID") from exc
+
+    edge = edge_trial_caller
+    if edge is None:
+        connection = host_enrollment.load_enrolled_host_connection(registry_path, env)
+
+        def edge(payload):
+            proc = host_enrollment.run_pinned_ssh(
+                connection,
+                [
+                    "docker",
+                    "exec",
+                    "-i",
+                    "aiops-access-" + env,
+                    "/opt/aiops/venv/bin/aiops-admin",
+                    "--config",
+                    f"/etc/aiops-access-{env}/production.env",
+                    "environment-trial-dispatch",
+                ],
+                stdin_text=json.dumps(payload),
+            )
+            if proc.returncode or len(proc.stdout) > 65536:
+                raise WizardRuntimeError("ENVIRONMENT_VALIDATION_EDGE_REFUSED")
+            return json.loads(proc.stdout)
+
+    def validate(capability):
+        case = cases_payload["cases"][capability]
+        try:
+            if capability == "consumer":
+                run_id = _consumer_validation(
+                    context, edge, base, sha, seed, case, cases_payload["consumer_session"], http_caller
+                )
+            else:
+                spec = {"environment": env, "tenant_id": tid, "operator_app": seed["operator_app_id"]}
+                bearer = cases_payload["operator_token"]
+                opened = edge(
+                    {
+                        "action": "start",
+                        "app_id": spec["operator_app"],
+                        "runtime_sha256": sha,
+                        "company_token": bearer[7:].strip()
+                        if bearer.lower().startswith("bearer ")
+                        else bearer,
+                        "question": case["question"],
+                    }
+                )
+                settle_operator(
+                    spec,
+                    opened,
+                    control_run=lambda c: operator_trial_broker.control_run(context, c),
+                    complete=edge,
+                )
+                proof = edge(
+                    {
+                        "action": "operator-validation-evidence",
+                        "capability": capability,
+                        "trial_id": opened["trial_id"],
+                        "case": case,
+                        "spec": spec,
+                    }
+                )
+                run_id = opened["run_id"]
+                if proof["state"] != "passed" or (
+                    proof["evidence"]["trial_id"],
+                    proof["evidence"]["run_id"],
+                ) != (opened["trial_id"], run_id):
+                    raise ValueError("candidate evidence mismatch")
+            return {"state": "passed", "run_id": run_id, "reason": ""}
+        except (ValueError, RuntimeError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            return {"state": "failed", "run_id": "", "reason": "ENVIRONMENT_VALIDATION_CANDIDATE_REFUSED"}
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = {key: pool.submit(_run_probe, hdrs, q) for key, (hdrs, q) in probes.items()}
-        results = {key: futures[key].result() for key in ("consumer", "order", "offline")}
-
-    return {
-        "capabilities": {
-            key: {
-                "state": "passed" if results[key].get("passed") else "failed",
-                "run_id": str(results[key].get("qa_id") or ""),
-                "reason": str(results[key].get("reason") or ""),
-            }
-            for key in ("consumer", "order", "offline")
-        }
-    }
+        capabilities = ("consumer", "order", "offline")
+        return {"capabilities": dict(zip(capabilities, pool.map(validate, capabilities), strict=True))}

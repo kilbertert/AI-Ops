@@ -437,7 +437,7 @@ def _environment_dispatch(context, *, trial=False):
             from aiops_diagnostics.common.local_trial_dispatch import local_proof, requires_local_proof
 
             proof_required = getattr(settings, "database_file", None) is not None and requires_local_proof(
-                payload.get("action"), capability=payload.get("capability")
+                payload.get("action"), capability=payload.get("capability"), payload=payload
             )
             with (
                 local_proof(settings, raw) if proof_required else nullcontext(None) as proof,
