@@ -6,9 +6,7 @@ import time
 
 from aiops_diagnostics.common.bounded_http import ErrorMapping, RequestSpec, request_json
 from aiops_diagnostics.consumer.consumer_publication import frozen_settings, workflow_of
-from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
 from aiops_diagnostics.dify import (
-    IMPORT_NAMESPACE,
     ConsoleApiError,
     ConsoleApiSettings,
     DifyConsoleAdmin,
@@ -17,7 +15,7 @@ from aiops_diagnostics.dify import (
     workflow_content,
 )
 from aiops_diagnostics.execution.agent_runs import scope_from_json
-from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+from aiops_diagnostics.execution.chat_execution import ENGINE_NATIVE, ChatRunUnavailable
 from aiops_diagnostics.execution.chat_route_bindings import RouteBinding
 from aiops_diagnostics.execution.run_deliverability import deliverable
 from aiops_diagnostics.execution.turn_guard import (
@@ -26,9 +24,11 @@ from aiops_diagnostics.execution.turn_guard import (
     verify_callback_turn_active,
 )
 from aiops_diagnostics.gateway import gateway_db
+from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
 from aiops_diagnostics.onboarding import candidate_knowledge, drafts, plans, tasks
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
 from aiops_diagnostics.onboarding.candidate_trial import PREFIX, descriptor
+from aiops_diagnostics.publication.dify_dsl_sync import compile_dsl_to_agent_spec
 
 
 def candidate_workflow_sha(dsl):
@@ -225,7 +225,7 @@ class CandidateTurnGuard:
 
     封装 ``RemoteCandidate`` / ``LocalConsumer`` 候选租约，满足 ``execution.turn_guard.TurnGuard``
     协议：跳过本机 ``require_registered``、按候选租约远程/本地复核身份与安装快照、要求候选执行必须
-    产生工具调用证据、以确定性 ``uuid5`` 创建临时应用并禁用公开站点，结束时无条件关闭租约。
+    产生工具调用证据，并在结束时关闭租约。
     """
 
     def __init__(self, adapter, *, caller=None, binding=None):
@@ -295,38 +295,6 @@ class CandidateTurnGuard:
             raise ChatRunUnavailable("CHATFLOW_LIVE_DISABLED", "候选未启用此查询")
         return self.adapter.read(resource, order_no)
 
-    def prepare_temp_app(self, admin, workspace_id: str, trial_id: str, dsl: str, *, on_app_id=None) -> str:
-        from uuid import UUID, uuid5
-
-        request_id = str(UUID(trial_id.removeprefix("tr_")))
-        app_id = str(uuid5(UUID(IMPORT_NAMESPACE), workspace_id + ":" + request_id))
-        # 先回传确定性 app_id 再发起远端导入：即使导入响应丢失，finally 仍可定点回收临时应用。
-        if on_app_id is not None:
-            on_app_id(app_id)
-        created = admin._call(
-            workspace_id,
-            "/console/api/apps/imports",
-            method="POST",
-            body={
-                "mode": "yaml-content",
-                "yaml_content": dsl,
-                "name": "WF01 trial " + trial_id,
-                "request_id": request_id,
-            },
-        )
-        if created.get("app_id") != app_id or created.get("status") not in {
-            "completed",
-            "completed-with-warnings",
-        }:
-            raise ValueError("candidate temporary application unconfirmed")
-        admin._call(
-            workspace_id,
-            "/console/api/apps/" + app_id + "/site-enable",
-            method="POST",
-            body={"enable_site": False},
-        )
-        return app_id
-
     def close(self) -> None:
         self.adapter.close()
 
@@ -369,7 +337,7 @@ class CandidateTrials:
                 raise ValueError("candidate trials busy")
         adapter = RemoteCandidate(self.context, payload["candidate"], payload["token"])
         try:
-            _, _, source, dsl, _ = adapter.snapshot
+            dsl = adapter.snapshot[3]
             scope = adapter.scope
             target = {
                 **{k: scope[k] for k in ("environment", "tenant_id", "app_id")},
@@ -392,20 +360,16 @@ class CandidateTrials:
                 scope["tenant_id"],
                 "consumer",
                 "candidate_consumer_service",
-                "dify",
+                ENGINE_NATIVE,
                 "",
                 0,
                 app_id=scope["app_id"],
                 state="draft",
             )
-            draft = ConsumerTrial(
-                dsl,
-                source,
-                route,
-                content,
-                payload["question"],
-                draft=True,
-                guard=CandidateTurnGuard(adapter),
+            spec = compile_dsl_to_agent_spec(dsl, entry="consumer", consumer_settings=content)
+            # 候选只经租约回读，不登记为管理台可读取的 Studio 草稿。
+            draft = NativeAgentTrial(
+                spec, route, payload["question"], draft=True, guard=CandidateTurnGuard(adapter)
             )
             trial = self.context.runtime.start_trial(
                 adapter.caller.subject.b_user_id, scope["order_no"], draft, "zh", run_context=adapter.caller
@@ -465,17 +429,24 @@ class CandidateTrials:
         if trial is None:
             raise ValueError("candidate trial missing")
         if trial["status"] == "completed":
-            run = self.context.dify_run_store.by_qa(payload["trial_id"])
-            snapshot = self.context.dify_run_store.snapshot(run.run_id) if run else None
+            run = self.context.agent_run_store.by_qa(payload["trial_id"])
+            snapshot = run.snapshot if run else None
             report = (trial.get("result") or {}).get("report", {})
             if (
                 run is None
                 or not deliverable(run)
                 or not snapshot
+                or not run.exec_config_confirmed
                 or run.scope_fingerprint != caller.scope_fingerprint
+                or run.app_id != adapter.scope["app_id"]
+                or report.get("native_run_id") != run.run_id
+                or report.get("agent_spec_sha256") != run.expected_agent_version
+                or not snapshot.get("trial")
                 or report.get("source_app_id") != adapter.scope["app_id"]
                 or report.get("summary")
-                != "\n\n".join(b["text"] for b in snapshot["blocks"] if b.get("kind") == "text")
+                != "\n\n".join(
+                    b["text"] for b in snapshot["rendered_result"]["blocks"] if b.get("kind") == "text"
+                )
             ):
                 raise ValueError("candidate result unavailable")
         adapter.authorize(allow_closed=True)
@@ -493,7 +464,7 @@ def run_started(context, payload):
     """窗口起点探针：被测 run 行是否已落库。只读，不做过期收敛，不触发任何授权。"""
     if set(payload) != {"trial_id"} or not isinstance(payload["trial_id"], str):
         raise ValueError("candidate run probe invalid")
-    return {"run_started": context.dify_run_store.by_qa(payload["trial_id"]) is not None}
+    return {"run_started": context.agent_run_store.by_qa(payload["trial_id"]) is not None}
 
 
 def validation_evidence(context, payload):
@@ -506,8 +477,8 @@ def validation_evidence(context, payload):
     adapter = context.consumer_candidate_trials.leases[payload["trial_id"]]
     if adapter.caller.scope_fingerprint != payload["expected_scope"]:
         raise ValueError("validation consumer identity changed")
-    run = context.dify_run_store.by_qa(payload["trial_id"])
-    calls = (context.dify_run_store.context(run.run_id) or {}).get("calls", [])
+    run = context.agent_run_store.by_qa(payload["trial_id"])
+    calls = (run.snapshot or {}).get("calls", [])
     order = adapter.scope["order_no"]
     status = [
         c
@@ -523,7 +494,7 @@ def validation_evidence(context, payload):
         for s in c["result"].get("sources", [])
     ]
     references = {s.get("retrieved_reference_id") for s in sources}
-    snapshot = context.dify_run_store.snapshot(run.run_id) or {}
+    snapshot = (run.snapshot or {}).get("rendered_result") or {}
     displayed = {b.get("reference_id") for b in snapshot.get("blocks", []) if b.get("kind") == "reference"}
     if not order or not status or payload["expected_reference"] not in references & displayed:
         from aiops_diagnostics.onboarding.business import ValidationRefused
@@ -542,7 +513,8 @@ def validation_evidence(context, payload):
             "tools": ["knowledge", "status"],
             "objects": [order, payload["expected_reference"]],
             "scope_fingerprint": run.scope_fingerprint,
-            "workflow_id": run.workflow_id,
+            # 候选草稿没有发布 ID；使用已复核的工作流摘要标明证据来源。
+            "workflow_id": "draft:" + adapter.scope["workflow_sha256"],
             "app_id": adapter.scope["app_id"],
         },
     }

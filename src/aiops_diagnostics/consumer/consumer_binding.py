@@ -1,8 +1,4 @@
-"""已签发答复的绑定判据：**按签发时那一版交付**，撤回/换凭据才拒。
-
-放在独立模块里，是因为它同时被 `consumer_chat_service`（worker 与回读）和
-`consumer_knowledge`（取数回调）使用 —— 两者互相 import 会形成包内循环。
-"""
+"""已签发答复与媒体授权的绑定判据。"""
 
 from __future__ import annotations
 
@@ -130,3 +126,24 @@ def deliverable_binding(runtime, caller, run):
     if identity(pinned) != run.binding_digest:
         raise ChatRunUnavailable("CHATFLOW_BINDING_CHANGED", "pinned binding differs", http_status=410)
     return require_pinned(runtime, caller, pinned)
+
+
+def version_key(binding) -> str:
+    return f"{binding.agent_id}#v{binding.agent_version_no}"
+
+
+def fingerprint(binding):
+    return identity(binding)
+
+
+def current(runtime, caller, binding):
+    if not runtime.gateway_settings.consumer_chatflow_enabled:
+        raise chat_execution.ChatRunUnavailable("CHATFLOW_DISABLED", "chatflow disabled", http_status=404)
+    selected = chat_execution.select_binding(
+        runtime.gateway_settings, caller, scenario=chat_execution.SCENARIO_CONSUMER_SERVICE
+    )
+    if selected != binding:
+        raise chat_execution.ChatRunUnavailable(
+            "CHATFLOW_BINDING_CHANGED", "chatflow binding changed", http_status=410
+        )
+    return selected

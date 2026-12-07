@@ -410,18 +410,6 @@ class OperatorNativeTurnGuard:
             "OPERATOR_CONSUMER_DATA_DISABLED", "管家运行请使用 CPMS 受控工具", http_status=403
         )
 
-    def prepare_temp_app(
-        self,
-        admin: Any,
-        workspace_id: str,
-        trial_id: str,
-        dsl: str,
-        *,
-        on_app_id: Callable[[str], None] | None = None,
-    ) -> str:
-        del admin, workspace_id, trial_id, dsl, on_app_id
-        raise ChatRunUnavailable("TRIAL_NOT_SUPPORTED", "原生运行无需创建临时 Dify 应用", http_status=400)
-
     def close(self) -> None:
         return None
 
@@ -582,6 +570,7 @@ def run_consumer_native_turn(
     caller_location: CallerLocation | None = None,
     conversation_context: Mapping[str, Any] | None = None,
     guard: TurnGuard | None = None,
+    edge_owned_run: bool = False,
     tool_executor: ScopedToolExecutor | None = None,
     model_step: Callable[..., ModelTurnResult] | None = None,
     qa_events: Any = None,
@@ -627,7 +616,7 @@ def run_consumer_native_turn(
         runtime=runtime,
         caller=caller,
         run=run,
-        agent_run_store=runtime.agent_run_store,
+        agent_run_store=None if edge_owned_run else runtime.agent_run_store,
         qa_events=qa_events,
         cancel_check=cancel_check,
         **inputs,
@@ -866,24 +855,24 @@ class NativeAgentTrial:
         cancel_event = threading.Event()
         registration = _TrialRegistration(route_type=ROUTE_TRIAL, interrupt=cancel_event.set)
         runtime._qa_registrations[trial_id] = registration
-        run = runtime.agent_run_store.issue_native(
-            scope=scope,
-            order_no=order,
-            environment=binding.environment,
-            app_id=binding.app_id,
-            agent_id=binding.agent_id or "trial",
-            gateway_version=__version__,
-            expected_agent_version=self.spec.fingerprint(),
-            chat_binding=binding.key,
-            execution_manifest=self.spec.canonical_json(),
-            route_revision=binding.route_revision,
-            publication_app_id=binding.app_id,
-            operation=OPERATION_CONSUMER_NATIVE,
-            language=language,
-        )
+        run = None
         try:
-            if not runtime.agent_run_store.bind_qa(run.run_id, trial_id):
-                raise ChatRunUnavailable("TRIAL_BIND_FAILED", "原生草稿试运行绑定失败", http_status=503)
+            run = runtime.agent_run_store.issue_native(
+                scope=scope,
+                order_no=order,
+                environment=binding.environment,
+                app_id=binding.app_id,
+                agent_id=binding.agent_id or "trial",
+                gateway_version=__version__,
+                expected_agent_version=self.spec.fingerprint(),
+                chat_binding=binding.key,
+                execution_manifest=self.spec.canonical_json(),
+                route_revision=binding.route_revision,
+                publication_app_id=binding.app_id,
+                operation=OPERATION_CONSUMER_NATIVE,
+                qa_id=trial_id,
+                language=language,
+            )
             guard.verify_current(runtime.gateway_settings)
             if order:
                 guard.authorize_order(runtime, order)
@@ -937,7 +926,7 @@ class NativeAgentTrial:
                 language,
             )
         except Exception:
-            if not runtime.agent_run_store.fail(run.run_id, "trial_failed"):
+            if run is not None and not runtime.agent_run_store.fail(run.run_id, "trial_failed"):
                 runtime.agent_run_store.refuse(run.run_id, "trial_failed")
             raise
         finally:

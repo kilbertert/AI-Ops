@@ -766,7 +766,7 @@ def test_steps_3_to_5_keep_public_admission_closed_until_publish(tmp_path, monke
         )
         assert close_res.status_code == 200 and len(edge.consumer_candidate_leases.leases) == 0
 
-        # 中心签发后模型不可用 / bind_qa 异常 / starter-faq 命中无关文档：均须拒绝且不留阻塞排空的在飞运行。
+        # 中心签发后模型不可用 / 原子签发异常 / starter-faq 命中无关文档：均须拒绝且不留阻塞排空的在飞运行。
         def unavailable(_):
             raise ValueError("fixture model unavailable")
 
@@ -778,18 +778,18 @@ def test_steps_3_to_5_keep_public_admission_closed_until_publish(tmp_path, monke
             ("not-the-retrieved-chunk", "none", "evidence required"),
             ("starter-faq", "none", "evidence required"),
             ("faq1", "provider", "model unavailable"),
-            ("faq1", "bind_qa", "bind boom"),
+            ("faq1", "issue_native", "issue boom"),
         ):
             case = {"order_no": order, "reference_id": case_ref, "question": "充电枪拔不出来"}
             callbacks.clear()
             with monkeypatch.context() as patch, pytest.raises((ValueError, RuntimeError), match=error):
                 if fault_mode == "provider":
                     patch.setattr(control.runtime, "_native_model_transport", unavailable)
-                elif fault_mode == "bind_qa":
+                elif fault_mode == "issue_native":
                     patch.setattr(
                         control.runtime.agent_run_store,
-                        "bind_qa",
-                        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("bind boom")),
+                        "issue_native",
+                        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("issue boom")),
                     )
                 wizard_runtime._consumer_validation(
                     control,

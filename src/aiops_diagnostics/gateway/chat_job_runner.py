@@ -14,11 +14,7 @@ from typing import Any
 
 from aiops_diagnostics.common.caller_location import CallerLocation
 from aiops_diagnostics.common.turn_metadata import TurnCompletionMetadata
-from aiops_diagnostics.dify import (
-    DifyRunStore,
-    DifyWorkflowClient,
-    load_workflow_key,
-)
+from aiops_diagnostics.dify import DifyRunStore
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.identity.scope_context import ScopeContext
 
@@ -63,7 +59,6 @@ def settle_dify_cancelled(
 
 def settle_retracted_runs(runtime: Any, *, route: Any) -> dict[str, Any]:
     """收敛撤回时冻结的路由代次；之后发布或恢复的任务不属于本次操作。"""
-    # DifyWorkflowClient / DifyRunStore / load_workflow_key 已从 aiops_diagnostics.dify 门面导入
     from aiops_diagnostics.execution import chat_data_grant
 
     store = DifyRunStore(runtime.store.path)
@@ -88,13 +83,6 @@ def settle_retracted_runs(runtime: Any, *, route: Any) -> dict[str, Any]:
             runtime.store.update_assistant_question(run.qa_id, status="cancelled")
         if registration is not None and registration.interrupt is not None:
             runtime._interrupt_registered_turn(registration)
-        elif run.task_id and run.kind == "chat" and run.app_id == route.app_id:
-            with contextlib.suppress(Exception):
-                DifyWorkflowClient(runtime.gateway_settings.dify_chat_base_url).stop(
-                    workflow_key=load_workflow_key(route.workflow_key_ref),
-                    task_id=run.task_id,
-                    user=f"aiops:{run.grant_id}",
-                )
         settled.append(run.run_id)
     if runtime.agent_run_store is not None and getattr(route, "engine", None) == chat_execution.ENGINE_NATIVE:
         with runtime.agent_run_store._connection() as connection:

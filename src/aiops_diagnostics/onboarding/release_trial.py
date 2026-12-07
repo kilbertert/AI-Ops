@@ -1,19 +1,22 @@
-"""正式配置启用前沿原试跑执行；只消费目标已发布app级key。"""
+"""正式配置启用前沿原试跑执行；以冻结的客服规范和原生工具证据核验。"""
 
 import hashlib
 import json
 import time
-from types import SimpleNamespace
 
 from aiops_diagnostics.common.private_files import validate_private_file, write_private_text
-from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
+from aiops_diagnostics.common.redaction import contains_secret
+from aiops_diagnostics.execution.agent_runs import EXPIRED, NATIVE_NODE_BUILD, NATIVE_NODE_ID
+from aiops_diagnostics.execution.chat_execution import ENGINE_NATIVE
 from aiops_diagnostics.execution.chat_route_bindings import RouteBinding
 from aiops_diagnostics.execution.run_deliverability import SUCCEEDED, deliverable
+from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial, render_consumer_native_answer
 from aiops_diagnostics.onboarding import business
 from aiops_diagnostics.onboarding import registry as environment_registry
 from aiops_diagnostics.onboarding.candidate_trial import consumer_identity
 from aiops_diagnostics.onboarding.consumer_trial import CandidateTurnGuard
 from aiops_diagnostics.onboarding.release import read_record
+from aiops_diagnostics.publication.agent_spec import compile_consumer_workflow_to_spec
 
 
 class ReleaseExpired(ValueError):
@@ -124,7 +127,7 @@ def _reconfirm(context, doc, trial_id):
     row = next(r for r in body["environments"] if r["id"] == doc["environment"])
     if any(t["id"] == doc["tenant_id"] and t["enabled"] for t in row["tenants"]):
         raise ValueError("release validation requires closed admission")
-    return caller, case["cases"]["consumer"]
+    return caller, case["cases"]["consumer"], stored["run_id"]
 
 
 class LocalConsumer:
@@ -218,7 +221,7 @@ class LocalConsumer:
         result = fn(
             base, order, tenant_id=self.caller.effective_tenant_id, user_id=self.caller.subject.c_user_id
         )
-        self.authorize()
+        self.require_order(order)
         return {"status": "found", "snapshot": result, "order_ids": [order]}
 
     def close(self):
@@ -231,8 +234,6 @@ def start(context, payload):
 
 
 def _start(context, payload):
-    import yaml
-
     doc = document(context, payload["operation"])
     state = read_record(context.settings, doc["id"])
     if state["phase"] != "prepared":
@@ -248,21 +249,18 @@ def _start(context, payload):
         doc["tenant_id"],
         "consumer",
         "candidate_consumer_service",
-        "dify",
+        ENGINE_NATIVE,
         state["versions"]["consumer"]["agent_id"],
         state["versions"]["consumer"]["version_no"],
         app_id=app["app_id"],
         state="draft",
     )
-    trial = ConsumerTrial(
-        yaml.safe_dump({"workflow": app["workflow"]}),
-        SimpleNamespace(app_id=app["app_id"], workspace_id=doc["workspace_id"]),
+    trial = NativeAgentTrial(
+        compile_consumer_workflow_to_spec(app["workflow"], consumer_settings=app["settings"]),
         route,
-        app["settings"],
         case["cases"]["consumer"]["question"],
         draft=True,
         guard=CandidateTurnGuard(adapter),
-        published=lambda: (app["app_id"], app["workflow_id"], app["key"]),
     )
     file = trial_path(context, doc["id"], "consumer")
     if file.exists():
@@ -270,9 +268,24 @@ def _start(context, payload):
         old = json.loads(file.read_text())
         if old["spec"] != spec or old["case_sha256"] != case_sha or not old.get("result"):
             raise ValueError("formal consumer start unconfirmed or changed")
-        return old["result"]
+        result = old["result"]
+        if result.get("status") in {"awaiting_control", "completed"}:
+            proof = read(context, {"operation": doc["id"], **result})
+            if proof.get("state") != "passed" or proof.get("run_id") != result["run_id"]:
+                raise ValueError("formal consumer start unconfirmed or changed")
+            if result["status"] == "awaiting_control":
+                result["status"] = "completed"
+                write_private_text(file, json.dumps(old))
+        return result
     intent = {"spec": spec, "case_sha256": case_sha}
     write_private_text(file, json.dumps(intent))
+    if (
+        getattr(context.settings, "role", "") == "customer-edge"
+        and getattr(context.runtime, "_native_model_step", None) is None
+    ):
+        from aiops_diagnostics.onboarding import release_consumer_broker
+
+        return release_consumer_broker.open_candidate(context, adapter, trial, file, intent)
     result = context.runtime.start_trial(
         adapter.caller.subject.c_user_id, adapter.scope["order_no"], trial, "zh", run_context=adapter.caller
     )
@@ -294,7 +307,7 @@ def read(context, payload, *, reconfirm=False):
     trial_id = payload["trial_id"]
     adapter = context.consumer_candidate_trials.leases.get(trial_id)
     order_no = expected_reference = None
-    live = False
+    anchored_run_id = None
     # reconfirm=True 时跳过live快路：复证只核持久锚点的历史事实，180s交付窗
     # 不借进来；普通read维持deliverable语义（结果此刻还能不能交付）。
     if (
@@ -304,18 +317,17 @@ def read(context, payload, *, reconfirm=False):
         and adapter.doc["id"] == doc["id"]
     ):
         try:
-            # 原ConsumerTrial会在结束关闭数据能力；完成读回核原scope/现行知识/原run。
+            # 原生试运行会在结束关闭数据能力；完成读回核原scope/现行知识/原run。
             caller = adapter.current()
             order_no, expected_reference = (
                 adapter.scope["order_no"],
                 adapter.case["cases"]["consumer"]["reference_id"],
             )
-            live = True
         except ValueError:
             # 租约自身的300s窗关闭不吞错也不放大：交给持久锚点重核同一证据面。
             order_no = None
     if order_no is None:
-        caller, item = _reconfirm(context, doc, trial_id)
+        caller, item, anchored_run_id = _reconfirm(context, doc, trial_id)
         order_no, expected_reference = item["order_no"], item["reference_id"]
     context.runtime._require_chat_order_visible(caller, order_no)
     if payload["expected_reference"] != expected_reference:
@@ -325,41 +337,43 @@ def read(context, payload, *, reconfirm=False):
         raise ValueError("release trial missing")
     if trial["status"] != "completed":
         return {"state": trial["status"]}
-    run = context.dify_run_store.by_qa(trial_id)
+    run = context.agent_run_store.by_qa(trial_id)
+    if anchored_run_id is None:
+        verified_run = run is not None and deliverable(run)
+    else:
+        verified_run = (
+            run is not None
+            and run.run_id == anchored_run_id
+            and run.completed_at is not None
+            and (run.state == SUCCEEDED or (run.state == EXPIRED and run.reason == "ttl_elapsed"))
+        )
     if (
-        run is None
+        not verified_run
         or run.app_id != doc["apps"]["consumer"]["app_id"]
-        or run.workflow_id != doc["apps"]["consumer"]["workflow_id"]
+        or run.expected_agent_version
+        != compile_consumer_workflow_to_spec(
+            doc["apps"]["consumer"]["workflow"], consumer_settings=doc["apps"]["consumer"]["settings"]
+        ).fingerprint()
+        or not run.exec_config_confirmed
         or run.scope_fingerprint != caller.scope_fingerprint
-        # 活租约路径保持deliverable（180s交付窗）；锚点复验只核「同一成功run曾完成」
-        # 的历史事实，不把交付TTL伪装成证据存在性。
-        or (not deliverable(run) if live else run.state != SUCCEEDED)
     ):
         raise ValueError("release run identity mismatch")
-    calls = (context.dify_run_store.context(run.run_id) or {}).get("calls", [])
-    sources = {
-        s.get("retrieved_reference_id")
-        for c in calls
-        if c["tool"] == "knowledge" and (c.get("result") or {}).get("status") == "found"
-        for s in c["result"].get("sources", [])
-    }
-    snapshot = context.dify_run_store.snapshot(run.run_id) or {}
-    displayed = {b.get("reference_id") for b in snapshot.get("blocks", []) if b.get("kind") == "reference"}
-    if expected_reference not in sources & displayed or not any(
-        c["tool"] == "status" and order_no in (c.get("result") or {}).get("order_ids", []) for c in calls
-    ):
-        raise ValueError("formal business proof missing")
+    require_business_proof(run.snapshot or {}, order_no, expected_reference)
     from aiops_diagnostics.knowledge.delegated_knowledge_client import for_application
 
     for_application(
         context.runtime, doc["tenant_id"], doc["apps"]["consumer"]["app_id"]
     ).list_knowledge_bases()
+    return _record_consumer_proof(context, doc, run, trial_id)
+
+
+def _record_consumer_proof(context, doc, run, trial_id):
     result = {
         "operation": doc["id"],
         "trial_id": trial_id,
         "state": "passed",
         "run_id": run.run_id,
-        "workflow_id": run.workflow_id,
+        "workflow_id": doc["apps"]["consumer"]["workflow_id"],
         "app_id": run.app_id,
         "observed_at": time.time(),
         "scope_fingerprint": run.scope_fingerprint,
@@ -370,6 +384,25 @@ def read(context, payload, *, reconfirm=False):
         json.dumps(result),
     )
     return result
+
+
+def require_business_proof(snapshot, order_no, expected_reference):
+    calls = snapshot.get("calls", [])
+    sources = {
+        s.get("retrieved_reference_id")
+        for c in calls
+        if c["tool"] == "knowledge" and (c.get("result") or {}).get("status") == "found"
+        for s in c["result"].get("sources", [])
+    }
+    rendered = snapshot.get("rendered_result") or {}
+    displayed = {b.get("reference_id") for b in rendered.get("blocks", []) if b.get("kind") == "reference"}
+    if expected_reference not in sources & displayed or not any(
+        c["tool"] == "status"
+        and (c.get("result") or {}).get("status") == "found"
+        and order_no in c["result"].get("order_ids", [])
+        for c in calls
+    ):
+        raise ValueError("formal business proof missing")
 
 
 def complete(context, payload):
@@ -504,3 +537,73 @@ def _start_operator(context, payload):
         file, json.dumps({**intent, "result": {k: v for k, v in result.items() if k != "candidate"}})
     )
     return result
+
+
+def complete_consumer(ctx, payload):
+    from aiops_diagnostics.onboarding import release_consumer_broker as broker
+
+    with ctx.consumer_candidate_trials.lock:
+        fields = {"candidate", "candidate_token", "status"}
+        if payload.get("status") == "succeeded":
+            fields |= {"raw_answer", "evidence_sha256"}
+        if set(payload) != fields:
+            raise ValueError("invalid release completion")
+        lease = broker._lease(ctx, payload["candidate"], payload["candidate_token"])
+        run, adapter = lease.run, lease.adapter
+        try:
+            adapter.authorize()
+            if payload["status"] == "failed":
+                broker._fail(ctx, lease)
+                return {"status": "failed", "trial_id": run.qa_id}
+            if (
+                payload["status"] != "succeeded"
+                or lease.state != "closed"
+                or ctx.agent_run_store.get(run.run_id).state != "running"
+            ):
+                raise ValueError("release candidate not completed")
+            item = adapter.case["cases"]["consumer"]
+            adapter.require_order(run.order_no)
+            adapter.require_knowledge()
+            raw = payload["raw_answer"]
+            if not isinstance(raw, str) or contains_secret(
+                raw, (lease.token, adapter.case["consumer_session"])
+            ):
+                raise ValueError("invalid release answer")
+            rendered = render_consumer_native_answer(raw, {"calls": lease.calls}, question=item["question"])
+            if broker.evidence_digest(lease.calls, rendered) != payload["evidence_sha256"]:
+                raise ValueError("release evidence changed")
+            snapshot = {
+                "trial": True,
+                "entry": "consumer",
+                "calls": lease.calls,
+                "answer": raw,
+                "rendered_result": rendered,
+                "agent_spec_fingerprint": run.expected_agent_version,
+            }
+            require_business_proof(snapshot, run.order_no, item["reference_id"])
+            adapter.authorize()
+            if (
+                not ctx.agent_run_store.complete(
+                    run.run_id, snapshot=snapshot, actual_node_id=NATIVE_NODE_ID, node_build=NATIVE_NODE_BUILD
+                )
+                or ctx.agent_run_store.complete_loop(
+                    run.run_id,
+                    observed_agent_version=run.expected_agent_version,
+                    actual_node_id=NATIVE_NODE_ID,
+                )[0]
+                != "completed"
+            ):
+                raise ValueError("release trial not settled")
+            _record_consumer_proof(ctx, adapter.doc, run, run.qa_id)
+            if not ctx.store.update_standard_diagnosis(
+                run.qa_id,
+                status="completed",
+                result={"status": "completed", "report": {"native_run_id": run.run_id}},
+            ):
+                raise ValueError("release trial not settled")
+            return {"status": "completed", "trial_id": run.qa_id}
+        except Exception:
+            broker._fail(ctx, lease)
+            raise
+        finally:
+            broker._forget(ctx, lease)

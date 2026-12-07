@@ -396,6 +396,7 @@ def create_gateway_app(
     # commands (`aiops-gateway devices`) open the same database and must not
     # end live work; that mistake is what #492 fixed.
     selected_store.recover_interrupted_jobs()
+    AgentRunStore(selected_store.path).recover_interrupted_runs()
     selected_runtime = runtime or GatewayRuntime.from_settings(selected_store, selected_settings)
     # 试运行运营商站点范围解析器：未配置或配置不可读时为 None（fail closed，落空集合）。
     trial_scope: Any = None

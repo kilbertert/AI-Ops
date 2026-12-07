@@ -1,7 +1,7 @@
 """Gateway 侧的 Dify 单向外部协议适配器公开门面（ADR-0376）。
 
 所有非 ``dify`` 包只应从本门面或 ``aiops_diagnostics.dify.ports`` 导入
-``DifyWorkspacePort``、``DifyStudioPort``、``DifyChatRuntimePort`` 及相关协议契约，
+``DifyWorkspacePort``、``DifyStudioPort`` 及相关协议契约，
 禁止直接深入内部实现子模块。
 
 独立部署的 Dify 旁路进程位于 ``services/``：
@@ -61,7 +61,6 @@ from aiops_diagnostics.dify.ports import (
     SUPPORTED_DSL_MINOR,
     WORKFLOW_ID_PATTERN,
     WORKSPACE_CREDENTIAL_NAME,
-    ChatflowReply,
     ConsoleApiError,
     ConsoleApiSettings,
     CreatedWorkspace,
@@ -69,8 +68,6 @@ from aiops_diagnostics.dify.ports import (
     DifyAppBinding,
     DifyAppRegistry,
     DifyAppRegistryError,
-    DifyChatflowClient,
-    DifyChatRuntimePort,
     DifyConsoleAdmin,
     DifyDatasetAction,
     DifyDatasetPlan,
@@ -93,8 +90,6 @@ from aiops_diagnostics.dify.ports import (
     DifyRunSpec,
     DifyRunStore,
     DifyStudioPort,
-    DifyWorkflowClient,
-    DifyWorkflowError,
     DifyWorkspaceError,
     DifyWorkspacePort,
     DifyWorkspaces,
@@ -115,7 +110,6 @@ from aiops_diagnostics.dify.ports import (
     TrialInitiator,
     TrialRefused,
     TrialResult,
-    WorkflowRun,
     WorkspaceUnavailable,
     build_trial_scope,
     bundled_template,
@@ -168,7 +162,6 @@ from aiops_diagnostics.dify.ports import (
 __all__ = [
     "CHANNEL_CONNECTED",
     "CHANNEL_PENDING",
-    "ChatflowReply",
     "ConsoleApiError",
     "ConsoleApiSettings",
     "CreatedWorkspace",
@@ -199,6 +192,7 @@ __all__ = [
     "DIFY_WORKSPACE_CREATING",
     "DIFY_WORKSPACE_FAILED",
     "DIFY_WORKSPACE_HEADER",
+    "WORKFLOW_ID_PATTERN",
     "DIFY_WORKSPACE_UNKNOWN",
     "DIFY_WORKSPACE_UNRESOLVED",
     "DUAL_ENTRIES",
@@ -209,8 +203,6 @@ __all__ = [
     "DifyAppBinding",
     "DifyAppRegistry",
     "DifyAppRegistryError",
-    "DifyChatRuntimePort",
-    "DifyChatflowClient",
     "DifyConsoleAdmin",
     "DifyDatasetAction",
     "DifyDatasetPlan",
@@ -233,8 +225,6 @@ __all__ = [
     "DifyRunSpec",
     "DifyRunStore",
     "DifyStudioPort",
-    "DifyWorkflowClient",
-    "DifyWorkflowError",
     "DifyWorkspaceError",
     "DifyWorkspacePort",
     "DifyWorkspaces",
@@ -267,9 +257,7 @@ __all__ = [
     "TrialInitiator",
     "TrialRefused",
     "TrialResult",
-    "WORKFLOW_ID_PATTERN",
     "WORKSPACE_CREDENTIAL_NAME",
-    "WorkflowRun",
     "WorkspaceUnavailable",
     "build_trial_scope",
     "bundled_template",

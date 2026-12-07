@@ -8,8 +8,8 @@
 import pytest
 from execution.test_app_runtime_dify_entry import dify_chat
 
-from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+from aiops_diagnostics.execution.turn_guard import StudioTrialTurnGuard
 from consumer.test_consumer_agent_flow import candidate
 from consumer.test_consumer_flow_contract import BASE
 
@@ -150,15 +150,13 @@ def test_draft_preview_requires_the_copy_to_still_be_managed(draft_env):
 
     context = draft_env["context"]
     _, route, _ = gateway_api._managed_app_draft(context, APP)
-    trial = ConsumerTrial("", None, route, {"content": {}, "knowledge_base_ids": ["kb-own"]}, "q", draft=True)
-    trial.require_current(draft_env["settings"])
-    with draft_env["settings"].database_file.open("rb"):
-        pass
+    guard = StudioTrialTurnGuard(route, draft=True)
+    guard.verify_current(draft_env["settings"])
     store = SelfServiceStore(draft_env["settings"].database_file)
     with store.connection() as db:
         db.execute("DELETE FROM operator_apps WHERE app_id=?", (APP,))
     with pytest.raises(ValueError, match="no longer managed"):
-        trial.require_current(draft_env["settings"])
+        guard.verify_current(draft_env["settings"])
 
 
 def test_draft_preview_is_refused_for_an_unknown_or_operator_app(draft_env):

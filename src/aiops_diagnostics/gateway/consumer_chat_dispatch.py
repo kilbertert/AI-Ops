@@ -498,7 +498,6 @@ def _require_current_native_agent_qa(context, caller, qa, request, *, hooks: Cha
 
 
 def _require_current_chat_order(context, caller, qa, request, *, hooks: ChatDispatchHooks):
-    from aiops_diagnostics.consumer import consumer_chat_service
     from aiops_diagnostics.operator import operator_cpms
     from aiops_diagnostics.operator.cpms_task_store import CANDIDATE_PREFIX
 
@@ -513,7 +512,7 @@ def _require_current_chat_order(context, caller, qa, request, *, hooks: ChatDisp
     if internal.startswith(
         (
             operator_cpms.PREFIX,
-            consumer_chat_service.PREFIX,
+            "consumer-chatflow:",  # 撤回的历史答复不可再交付
             chat_execution.CHAT_RUN_PREFIX,
             chat_execution.DIFY_RUN_PREFIX,
         )

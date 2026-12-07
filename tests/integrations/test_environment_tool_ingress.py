@@ -16,6 +16,9 @@ from pathlib import Path
 
 import pytest
 
+from aiops_diagnostics.onboarding import release_consumer_broker as broker
+from aiops_diagnostics.onboarding.release_governance import render_tool_ingress_conf
+
 pytestmark = pytest.mark.nginx
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +60,15 @@ def test_native_pilot_refuses_unscoped_ingress(role, gateway, sources):
         render_native(role, gateway, sources)
 
 
+def test_tool_ingress_matches_release_renderer():
+    assert render("http://127.0.0.1:8788", ["127.0.0.1"]) == render_tool_ingress_conf(
+        renderer["LOCATIONS"].read_text(),
+        (ROOT / "ops/nginx/dify-consumer-callback.conf").read_text(),
+        local_port=8788,
+        sources=["127.0.0.1"],
+    )
+
+
 def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
     binary = shutil.which("nginx")
     if not binary:
@@ -91,7 +103,9 @@ def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
             pass
 
         def do_GET(self):  # noqa: N802
-            seen.append((self.path, dict(self.headers)))
+            seen.append(
+                (self.path, dict(self.headers), self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            )
             ok = self.headers.get("Authorization") == "Bearer fixture-run"
             self.send_response(200 if ok else 401)
             self.end_headers()
@@ -231,18 +245,42 @@ def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
         assert seen[-1][1]["X-AIOps-Candidate-Token"] == "fixture"
         path = "/v1/internal/consumer-data/agent"
         assert call(base, path, token="") == 401
-        assert call(base, path, **{"X-Third-Session": "forged", "X-AIOps-Source-Key": "forged"}) == 200
-        assert seen[-1][1]["Content-Type"] == "application/json"
-        assert not {"x-third-session", "x-aiops-source-key"} & {h.lower() for h in seen[-1][1]}
+        payload = b'{"question": "status"}'
+        timestamp = str(int(time.time()))
+        secret = "fixture-callback-key"
+        signature = broker.callback_signature(secret, "fixture-run", timestamp, payload)
+        signed = {broker.TIMESTAMP_HEADER: timestamp, broker.SIGNATURE_HEADER: signature}
+        forged = {"X-Third-Session": "forged", "X-AIOps-Source-Key": "forged"}
+        assert call(base, path, payload=payload, **signed, **forged) == 200
+        _, headers, body = seen[-1]
+        assert headers["Content-Type"] == "application/json"
+        assert {key: headers[key] for key in signed} == signed
+        assert not {h.lower() for h in forged} & {h.lower() for h in headers}
+        broker.verify_callback_signature(
+            secret,
+            headers["Authorization"].removeprefix("Bearer "),
+            headers[broker.TIMESTAMP_HEADER],
+            headers[broker.SIGNATURE_HEADER],
+            body,
+        )
+        for sibling, method in (
+            ("consumer-data/status", "POST"),
+            ("consumer-data/billing", "POST"),
+            ("consumer-data/knowledge", "POST"),
+            ("consumer-knowledge", "POST"),
+            ("consumer-knowledge/catalogue", "GET"),
+        ):
+            assert call(base, "/v1/internal/" + sibling, method=method, **signed) == 200
+            assert not {h.lower() for h in signed} & {h.lower() for h in seen[-1][1]}
         assert call(base, "/v1/internal/execution-node/capabilities") == 404
-        assert call(base, "/v1/internal/charging-status/dify-read") == 200
+        assert call(base, "/v1/internal/charging-status/dify-read") == 404
         prefix = "/v1/internal/operator-runs/run_probe"
         assert call(base, prefix + "/cpms/chSite/page", "GET") == 404
         before = len(seen)
         for bad in (prefix + "/cpms/unknown", prefix + "/tools/not_declared/evidence", "/v1/internal/admin"):
             assert call(base, bad) == 404
         assert call(base, path, "GET") == 405
-        assert call(base, "/v1/internal/charging-status/dify-read", "GET") == 405
+        assert call(base, "/v1/internal/charging-status/dify-read", "GET") == 404
         assert call(base, prefix + "/cpms/chSite/page", "HEAD") == 404
         assert call(base, "/v1/internal/consumer-knowledge/catalogue", "HEAD") == 405
         assert call(base, "/v1/assistant/questions") == 418

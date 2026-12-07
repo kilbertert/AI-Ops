@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from aiops_diagnostics.common.caller_location import extract_caller_location
-from aiops_diagnostics.consumer import consumer_chat_service
+from aiops_diagnostics.consumer import consumer_binding
 from aiops_diagnostics.consumer.presentation import (
     consumer_clarification_message,
     is_order_status_question,
@@ -249,9 +249,9 @@ def _try_consumer_chatflow_route(
             conversation = context.conversation_store.create(
                 scope_fingerprint=caller.scope_fingerprint,
                 business_entry="consumer",
-                agent_version_key=consumer_chat_service.version_key(service_binding),
+                agent_version_key=consumer_binding.version_key(service_binding),
             )
-        if conversation["agent_version_key"] != consumer_chat_service.version_key(service_binding):
+        if conversation["agent_version_key"] != consumer_binding.version_key(service_binding):
             raise StandardAPIError(
                 409,
                 "CHATFLOW_NEW_CONVERSATION_REQUIRED",

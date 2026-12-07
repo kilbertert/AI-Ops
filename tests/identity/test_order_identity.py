@@ -242,6 +242,7 @@ _ALLOWED_ALPHABET_LITERALS = {
     "gateway/metrics_store.py": 2,  # 租户 id / 指标 id
     "gateway/native_turn_projection.py": 3,  # token 扫描 / 保真白名单 / 资产候选，订单复用 order_identity
     "execution/remote_tool_protocol.py": 1,  # 本轮安装验收能力 oct_ 的随机后缀，非订单号
+    "onboarding/release_consumer_broker.py": 1,  # 正式试跑一次性凭据，非订单号
     "onboarding/operator_trial_broker.py": 1,  # 安装验收 run_id，非订单号
     "identity/native_edge_admission.py": 1,  # 原生边缘运行编号 run_id，非订单号
     "identity/scope_context.py": 1,  # 路径段

@@ -9,7 +9,7 @@
 3. ``data/`` 的仓内依赖仅允许 ``common`` / ``identity`` / ``data``（ADR-0400）。
 4. ``S1b`` 读源与 B 端域（``{operator, health, data}``）对 ``S1a`` C 端/会话/知识域
    （``{consumer, conversation, knowledge}``）的导入边严格为 **0**（ADR-0400）。
-5. ``consumer/consumer_agent.py`` 与 ``consumer/consumer_trial.py`` 不得残留 ``.candidate`` 属性特判
+5. ``consumer/consumer_agent.py`` 与 ``gateway/native_agent_runtime.py`` 不得残留 ``.candidate`` 属性特判
    （停用候选逻辑须经 ``execution/turn_guard.py`` 的 ``TurnGuard`` 协议注入）。
 6. ``gateway/routers/internal_callbacks.py`` 不得反向导入 ``aiops_diagnostics.onboarding``
    （前缀路由经注册式 ``CatalogueTokenDispatcher`` / ``ConsumerCallbackDispatcher`` 装配）。
@@ -160,9 +160,9 @@ def test_domain_isolation_scanner_catches_absolute_relative_and_lazy_imports(tmp
 
 
 def test_consumer_core_has_no_trial_candidate_special_cases() -> None:
-    """``consumer_agent.py`` 与 ``consumer_trial.py`` 零 ``.candidate`` 特判（统一经 ``TurnGuard`` 注入）。"""
+    """客服工具与原生试用通过 TurnGuard 注入候选权限，不特判 .candidate。"""
     offenders: list[str] = []
-    for rel in ("consumer/consumer_agent.py", "consumer/consumer_trial.py"):
+    for rel in ("consumer/consumer_agent.py", "gateway/native_agent_runtime.py"):
         path = PACKAGE_ROOT / rel
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

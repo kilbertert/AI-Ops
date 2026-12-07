@@ -1,92 +1,10 @@
-"""原 API 驱动 Chatflow 作业：用户/会话隔离、完成与取消、版本和正文守卫。"""
+"""原生客服会话、版本与终局读回。"""
 
 import json
-import time
-import uuid
 
 from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
 
-from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
-
-
-class Client:
-    calls = []
-    stops = []
-    before = None
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def run(self, **kwargs):
-        self.calls.append(kwargs)
-        conversation = kwargs["conversation_id"] or str(uuid.uuid4())
-        run, task, message = (str(uuid.uuid4()) for _ in range(3))
-        kwargs["on_started"](run, task, conversation, message)
-        if type(self).before:
-            type(self).before()
-        return ChatflowReply(run, task, conversation, message, "请先核对设备提示。", {})
-
-    def stop(self, **kwargs):
-        self.stops.append(kwargs)
-        return True
-
-
-def configure(env, monkeypatch):
-    Client.calls = []
-    Client.stops = []
-    Client.before = None
-    from execution.test_scoped_agent_runner import _consumer_spec, _provider
-
-    from aiops_diagnostics.common.model_request import ModelTurnResult
-
-    env["settings"].consumer_chatflow_enabled = True
-    env["settings"].chat_execution_bindings_file = str(env["bindings"])
-    spec = _consumer_spec(
-        tenant_id="TENANT-A", environment="env-a", kb_ids=(), live_status=False, live_billing=False
-    )
-    document = {
-        "schema": "aiops-chat-execution/1",
-        "bindings": [
-            {
-                "environment": "env-a",
-                "tenant_id": "TENANT-A",
-                "entry": "consumer",
-                "scenario": "consumer_service",
-                "agent_id": "agt_12345678",
-                "agent_version_no": 1,
-                "app_id": "11111111-2222-3333-4444-555555555555",
-                "engine": "native",
-                "agent_spec": spec.to_dict(),
-            }
-        ],
-    }
-    env["bindings"].write_text(json.dumps(document))
-    runtime = env["app"].state.gateway.runtime
-    runtime._native_model_transport = lambda _spec: (_provider(), "fixture")
-
-    def step(*, messages, **kwargs):
-        Client.calls.append(messages.copy())
-        if Client.before:
-            Client.before()
-        return ModelTurnResult(content="请先核对设备提示。", finish_reason="stop")
-
-    runtime._native_model_step = step
-
-
-def ask(env, *, conversation=None, headers=HEADERS):
-    payload = {"question": "怎么开始充电？"}
-    if conversation:
-        payload["conversation_id"] = conversation
-    return env["client"].post("/v1/assistant/questions", headers=headers, json=payload)
-
-
-def done(env, qa):
-    for _ in range(100):
-        response = env["client"].get("/v1/assistant/questions/" + qa, headers=HEADERS)
-        if response.status_code != 200 or response.json()["status"] not in ["queued", "running"]:
-            return response
-        time.sleep(0.01)
-    raise AssertionError("job did not settle")
+from consumer.consumer_test_helpers import Client, ask, configure, done
 
 
 def test_original_api_creates_and_reuses_a_scope_bound_conversation(tmp_path, monkeypatch):
@@ -225,7 +143,7 @@ def test_failed_upstream_never_falls_back_or_reuses_failed_conversation(tmp_path
         assert len(Client.calls) == 2 and env["upstream"].calls == 0
 
 
-def test_thai_and_khmer_start_a_chatflow(tmp_path, monkeypatch):
+def test_thai_and_khmer_start_a_native_turn(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         configure(env, monkeypatch)
         for language in ["th", "km"]:

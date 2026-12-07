@@ -283,8 +283,8 @@ def test_old_customer_http_still_answers_after_new_tenant_install_and_registrati
 ):
     from pathlib import Path
 
+    from consumer.consumer_test_helpers import done
     from consumer.test_consumer_agent import ask, wire
-    from consumer.test_consumer_chat_service import done
     from execution.test_app_runtime_dify_entry import dify_chat
 
     from aiops_diagnostics.dify.self_service_store import SelfServiceStore

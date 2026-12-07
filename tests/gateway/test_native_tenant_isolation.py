@@ -437,8 +437,12 @@ def test_cancel_native_trial_waits_for_timeout_handoff_before_returning(tmp_path
     rt = _runtime(tmp_path, dispatcher=dispatcher)
     caller = _context()
 
+    closed = Event()
+
     class StubNativeDraft:
         engine = chat_execution.ENGINE_NATIVE
+
+        guard = SimpleNamespace(close=closed.set)
 
         def fingerprint(self) -> str:
             return "fp-race"
@@ -474,6 +478,7 @@ def test_cancel_native_trial_waits_for_timeout_handoff_before_returning(tmp_path
         timeout_thread.join(3)
         cancel_thread.join(3)
         assert not cancel_thread.is_alive()
+        assert closed.is_set()
         assert cancel_result[0]["status"] == "failed"
         assert cancel_result[0]["error_code"] == "NATIVE_QUEUE_TIMEOUT"
         # Trial gate is already released; immediate retry succeeds (no TRIAL_BUSY)

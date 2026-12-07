@@ -19,13 +19,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from aiops_diagnostics import dify as dify_facade
 from aiops_diagnostics.dify import (
-    DifyChatRuntimePort,
-    DifyRunSpec,
-    DifyRunStore,
     DifyStudioPort,
     DifyWorkspacePort,
     DifyWorkspaces,
@@ -207,7 +202,6 @@ def test_dify_facade_and_edge_entries_import_without_site_packages() -> None:
         "import sys\n"
         f"sys.path[:0] = [{src_dir!r}, {bridge_dir!r}, {login_dir!r}]\n"
         "from aiops_diagnostics.dify import (\n"
-        "    DifyChatRuntimePort,\n"
         "    DifyInnerApi,\n"
         "    DifyStudioPort,\n"
         "    DifyWorkspacePort,\n"
@@ -236,10 +230,10 @@ def test_dify_facade_and_edge_entries_import_without_site_packages() -> None:
     )
 
 
-def test_dify_facade_exports_three_deep_module_ports() -> None:
+def test_dify_facade_exports_management_ports() -> None:
     assert dify_facade.DifyWorkspacePort is dify_ports.DifyWorkspacePort
     assert dify_facade.DifyStudioPort is dify_ports.DifyStudioPort
-    assert dify_facade.DifyChatRuntimePort is dify_ports.DifyChatRuntimePort
+    assert not hasattr(dify_facade, "DifyChatRuntimePort")
 
 
 def test_dify_workspace_port_delegates_resolve_and_grant(tmp_path: Path) -> None:
@@ -296,57 +290,3 @@ def test_dify_studio_port_workflow_extraction_and_settings(tmp_path: Path) -> No
         "    edges: []\n"
     )
     assert wf == {"graph": {"nodes": [{"id": "n1", "data": {"title": "start"}}], "edges": []}}
-
-
-def test_dify_chat_runtime_port_manages_runs_and_chatflow(tmp_path: Path) -> None:
-    db = tmp_path / "gateway.db"
-    runs = DifyRunStore(db)
-    calls: list[tuple[str, str]] = []
-
-    class FakeChatflow:
-        def run(self, **kwargs):
-            calls.append(("run", kwargs["query"]))
-            return SimpleNamespace(answer="ok")
-
-        def upload_photo(self, **kwargs):
-            calls.append(("upload", kwargs["user"]))
-            return "file-1"
-
-        def stop(self, **kwargs):
-            calls.append(("stop", kwargs["task_id"]))
-            return True
-
-    port = DifyChatRuntimePort(run_store=runs, chatflow_client=FakeChatflow())  # type: ignore[arg-type]
-    run = port.runs.issue_spec(
-        DifyRunSpec(
-            run_id="run-1",
-            qa_id="qa-1",
-            scope_fingerprint="fp",
-            scope_json="{}",
-            binding_key="bk",
-            order_no="ORD-1",
-            environment="test",
-            tenant_id="T1",
-            app_id="app-1",
-            workflow_id="wf-1",
-            grant_id="g-1",
-        )
-    )
-    assert port.still_valid(run) is True
-    assert port.upload_photo(key="k", user="u1", image=b"png") == "file-1"
-    assert port.stop_chatflow(key="k", task_id="t-1", user="u1") is True
-    assert (
-        port.run_chatflow(
-            key="k",
-            workflow_id="wf-1",
-            user="u1",
-            query="hi",
-            inputs={},
-            on_started=lambda *_: None,
-        ).answer
-        == "ok"
-    )
-    assert calls == [("upload", "u1"), ("stop", "t-1"), ("run", "hi")]
-
-    with pytest.raises(ValueError, match="DifyRunStore"):
-        _ = DifyChatRuntimePort().runs

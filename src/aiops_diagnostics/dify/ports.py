@@ -1,12 +1,11 @@
-"""Dify 外部协议适配器三大深模块门面（ADR-0376）。
+"""Dify 外部协议适配器管理与编排门面（ADR-0376）。
 
 本模块收口 ``aiops_diagnostics.dify`` 的全部对外契约，把原 20+ 内部协议/存储子模块
-聚合为三个按生命周期职责划分的深模块端口：
+聚合为按生命周期职责划分的深模块端口：
 
 - :class:`DifyWorkspacePort`：工作区解析、租约占位、成员入组、目录同步与就绪检查；
 - :class:`DifyStudioPort`：应用详情/导入导出、工作流发布、Service Key 幂等签发、
   外部知识连接/数据集同步/检索适配与调试身份；
-- :class:`DifyChatRuntimePort`：Chatflow/Workflow 流式调用、传图、停止与 ``DifyRunStore``。
 
 包外调用方只允许从 ``aiops_diagnostics.dify`` 或 ``aiops_diagnostics.dify.ports``
 导入，禁止越过门面直连内部实现模块（由 ``tests/dify/test_dify_adapter_seam.py`` 静态锁定）。
@@ -15,7 +14,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,17 +27,6 @@ from aiops_diagnostics.dify.dify_app_registry import (
     DifyAppRegistry,
     DifyAppRegistryError,
     validate_bindings,
-)
-from aiops_diagnostics.dify.dify_chat_workflow import (
-    WORKFLOW_ID_PATTERN,
-    DifyWorkflowClient,
-    DifyWorkflowError,
-    WorkflowRun,
-    load_workflow_key,
-)
-from aiops_diagnostics.dify.dify_chatflow import (
-    ChatflowReply,
-    DifyChatflowClient,
 )
 from aiops_diagnostics.dify.dify_console_admin import (
     ConsoleApiError,
@@ -58,6 +45,7 @@ from aiops_diagnostics.dify.dify_dsl_client import (
     DIFY_TOOL_PROVIDERS_PATH,
     DIFY_WORKFLOW_PUBLISH_PATH,
     DIFY_WORKSPACE_HEADER,
+    WORKFLOW_ID_PATTERN,
     DifyDslAuthRejected,
     DifyDslClient,
     DifyDslError,
@@ -278,6 +266,7 @@ from aiops_diagnostics.dify.service_keys import (
     KeyOperations,
     key_file_for_app,
     key_path,
+    load_workflow_key,
 )
 from aiops_diagnostics.dify.service_keys import (
     ensure as ensure_service_key,
@@ -641,132 +630,8 @@ class DifyStudioPort:
         return debug_dify_identity(settings)
 
 
-class DifyChatRuntimePort:
-    """Dify Chatflow/Workflow 流式调用、传图、停止与执行账本深模块门面。"""
-
-    def __init__(
-        self,
-        *,
-        base_url: str = "",
-        run_store: DifyRunStore | None = None,
-        chatflow_client: DifyChatflowClient | None = None,
-        workflow_client: DifyWorkflowClient | None = None,
-    ) -> None:
-        self._base_url = base_url
-        self._run_store = run_store
-        self._chatflow_client = chatflow_client
-        self._workflow_client = workflow_client
-
-    @classmethod
-    def from_settings(
-        cls,
-        settings: Any,
-        *,
-        run_store: DifyRunStore | None = None,
-        chatflow_client: DifyChatflowClient | None = None,
-        workflow_client: DifyWorkflowClient | None = None,
-    ) -> DifyChatRuntimePort:
-        db_file = getattr(settings, "database_file", None)
-        return cls(
-            base_url=str(getattr(settings, "dify_chat_base_url", "") or ""),
-            run_store=run_store or (DifyRunStore(Path(db_file)) if db_file else None),
-            chatflow_client=chatflow_client,
-            workflow_client=workflow_client,
-        )
-
-    @property
-    def runs(self) -> DifyRunStore:
-        if self._run_store is None:
-            raise ValueError("DifyChatRuntimePort requires DifyRunStore")
-        return self._run_store
-
-    @property
-    def chatflow(self) -> DifyChatflowClient:
-        if self._chatflow_client is None:
-            if not self._base_url:
-                raise ValueError("DifyChatRuntimePort requires base_url for DifyChatflowClient")
-            self._chatflow_client = DifyChatflowClient(self._base_url)
-        return self._chatflow_client
-
-    @property
-    def workflow(self) -> DifyWorkflowClient:
-        if self._workflow_client is None:
-            if not self._base_url:
-                raise ValueError("DifyChatRuntimePort requires base_url for DifyWorkflowClient")
-            self._workflow_client = DifyWorkflowClient(self._base_url)
-        return self._workflow_client
-
-    def run_chatflow(
-        self,
-        *,
-        key: str,
-        workflow_id: str,
-        user: str,
-        query: str,
-        inputs: dict[str, Any],
-        conversation_id: str = "",
-        photo_id: str = "",
-        agent_final_node: str = "",
-        on_started: Callable[[str, str, str, str], None],
-    ) -> ChatflowReply:
-        return self.chatflow.run(
-            key=key,
-            workflow_id=workflow_id,
-            user=user,
-            query=query,
-            inputs=inputs,
-            conversation_id=conversation_id,
-            photo_id=photo_id,
-            agent_final_node=agent_final_node,
-            on_started=on_started,
-        )
-
-    def upload_photo(
-        self,
-        *,
-        key: str,
-        user: str,
-        image: bytes,
-    ) -> str:
-        return self.chatflow.upload_photo(
-            key=key,
-            user=user,
-            image=image,
-        )
-
-    def stop_chatflow(self, *, key: str, task_id: str, user: str) -> bool:
-        return self.chatflow.stop(key=key, task_id=task_id, user=user)
-
-    def run_workflow(
-        self,
-        *,
-        workflow_key: str,
-        workflow_id: str,
-        inputs: dict[str, Any],
-        user: str,
-        on_started: Callable[[str, str], None],
-    ) -> WorkflowRun:
-        return self.workflow.run(
-            workflow_key=workflow_key,
-            workflow_id=workflow_id,
-            inputs=inputs,
-            user=user,
-            on_started=on_started,
-        )
-
-    def stop_workflow(self, *, workflow_key: str, task_id: str, user: str) -> bool:
-        return self.workflow.stop(workflow_key=workflow_key, task_id=task_id, user=user)
-
-    def load_workflow_key(self, path: str | Path) -> str:
-        return load_workflow_key(path)
-
-    def still_valid(self, run: DifyRun, *, now: datetime | None = None) -> bool:
-        return still_valid(run, now=now)
-
-
 __all__ = [
-    # 三大深模块端口
-    "DifyChatRuntimePort",
+    # 管理与编排端口
     "DifyStudioPort",
     "DifyWorkspacePort",
     # Workspace 契约
@@ -821,6 +686,7 @@ __all__ = [
     "DIFY_TOOL_PROVIDERS_PATH",
     "DIFY_WORKFLOW_PUBLISH_PATH",
     "DIFY_WORKSPACE_HEADER",
+    "WORKFLOW_ID_PATTERN",
     "DeclaredTool",
     "DifyAppBinding",
     "DifyAppRegistry",
@@ -878,7 +744,6 @@ __all__ = [
     # Chat Runtime / 执行账本 / 试用 / 双端与受管目录存储契约
     "CHANNEL_CONNECTED",
     "CHANNEL_PENDING",
-    "ChatflowReply",
     "DIFY_RUN_CANCELLED",
     "DIFY_RUN_EXPIRED",
     "DIFY_RUN_FAILED",
@@ -889,13 +754,10 @@ __all__ = [
     "DUAL_LABELS",
     "DUAL_SCENARIOS",
     "DUAL_SCOPES",
-    "DifyChatflowClient",
     "DifyRun",
     "DifyRunError",
     "DifyRunSpec",
     "DifyRunStore",
-    "DifyWorkflowClient",
-    "DifyWorkflowError",
     "DualEntryError",
     "ENTRY_DRAFT",
     "ENTRY_FAILED",
@@ -908,8 +770,6 @@ __all__ = [
     "TrialInitiator",
     "TrialRefused",
     "TrialResult",
-    "WORKFLOW_ID_PATTERN",
-    "WorkflowRun",
     "build_trial_scope",
     "entries_for_scope",
     "entry_channel_state",

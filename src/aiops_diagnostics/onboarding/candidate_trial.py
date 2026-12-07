@@ -18,7 +18,7 @@ from aiops_diagnostics.onboarding import registry as environment_registry
 PREFIX = "ect_"
 
 
-async def callback(context, request, token):
+async def callback(context, request, token, *, call=None):
     from starlette.concurrency import run_in_threadpool
     from starlette.responses import JSONResponse
 
@@ -30,7 +30,7 @@ async def callback(context, request, token):
                 if len(raw) > 6000:
                     return JSONResponse({"error": {"code": "INVALID_REQUEST"}}, status_code=413)
         result = await run_in_threadpool(
-            context.consumer_candidate_leases.call,
+            call or context.consumer_candidate_leases.call,
             token,
             json.loads(raw, object_pairs_hook=environment_registry._unique_object),
         )

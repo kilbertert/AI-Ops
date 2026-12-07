@@ -15,7 +15,7 @@ from aiops_diagnostics.consumer.billing import (
     read_billing_record,
 )
 from aiops_diagnostics.data.charging_status import ChargingStatusError
-from consumer.test_consumer_chat_service import done
+from consumer.consumer_test_helpers import done
 from consumer.test_consumer_live_context import ask, wire
 
 

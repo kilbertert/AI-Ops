@@ -17,16 +17,11 @@ from aiops_diagnostics.consumer import (
 from aiops_diagnostics.consumer.knowledge_access import catalogue_workspace
 from aiops_diagnostics.data.charging_status import ChargingStatusError
 from aiops_diagnostics.dify import (
-    DIFY_RUN_RUNNING,
-    DIFY_RUN_SUCCEEDED,
     DifyWorkspaceError,
 )
 from aiops_diagnostics.execution import (
     chat_data_grant,
     chat_execution,
-)
-from aiops_diagnostics.execution.agent_runs import (
-    scope_from_json,
 )
 from aiops_diagnostics.gateway.dependencies import GatewayDeps
 from aiops_diagnostics.gateway.errors import StandardAPIError
@@ -98,7 +93,6 @@ def _match_prefix_dispatcher(dispatchers: Any, token: str) -> Any | None:
 
 def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     del deps
-    selected_settings = context.settings
     from aiops_diagnostics.gateway import native_turn_control
 
     native_turn_control.register(app, context)
@@ -224,59 +218,3 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
         except (ValueError, OSError, ChargingStatusError) as exc:
             raise api._runtime_unavailable("KNOWLEDGE_UNAVAILABLE", "knowledge unavailable", exc) from exc
-
-    @app.post("/v1/internal/charging-status/dify-read")
-    def dify_chat_read(
-        response: Response,
-        authorization: Annotated[str | None, Header()] = None,
-    ) -> dict[str, Any]:
-        """Dify Workflow 一次性取数授权回调端点。"""
-        response.headers["Cache-Control"] = "no-store"
-        token = (authorization or "").removeprefix("Bearer ").strip()
-        grants = chat_data_grant.DataGrantStore(context.store.path)
-        try:
-            grant = chat_data_grant.usable(grants.by_token(token))
-        except chat_data_grant.DataGrantError as exc:
-            raise StandardAPIError(401, exc.code, "data grant refused") from exc
-        runs = context.dify_run_store
-        run = runs.by_qa(grant.qa_id)
-        if run is None:
-            raise StandardAPIError(401, "GRANT_UNKNOWN", "data grant refused")
-        if (run.order_no, run.environment, run.workflow_id) != (
-            grant.order_no,
-            grant.environment,
-            grant.workflow_id,
-        ) or not api._same_tenant_as_grant(run.tenant_id, grant.tenant_id):
-            raise StandardAPIError(401, "GRANT_SCOPE_MISMATCH", "data grant refused")
-        api._require_dify_grant_visible(context, run)
-        latest = runs.get(run.run_id)
-        if latest is None or latest.state not in {DIFY_RUN_RUNNING, DIFY_RUN_SUCCEEDED}:
-            raise StandardAPIError(403, "DIFY_RUN_NOT_ACTIVE", "dify run is not active")
-        try:
-            current = chat_data_grant.usable(grants.by_id(grant.grant_id))
-        except chat_data_grant.DataGrantError as exc:
-            raise StandardAPIError(401, exc.code, "data grant refused") from exc
-        api._require_dify_binding_current(context, run)
-
-        existing = runs.snapshot(run.run_id)
-        if existing is not None:
-            return existing
-        if not grants.consume(current.grant_id):
-            raise StandardAPIError(409, "GRANT_ALREADY_CONSUMED", "data grant already used")
-        try:
-            snapshot = api._authorized_charging_snapshot(
-                selected_settings, scope_from_json(run.scope_json), grant.order_no
-            )
-        except (ChargingStatusError, StandardAPIError) as exc:
-            raise StandardAPIError(502, "CHARGING_STATUS_UNAVAILABLE", "charging status unavailable") from exc
-        api._require_dify_grant_visible(context, run)
-        try:
-            chat_data_grant.usable(grants.by_id(grant.grant_id))
-        except chat_data_grant.DataGrantError as exc:
-            raise StandardAPIError(401, exc.code, "data grant refused") from exc
-        latest_now = runs.get(run.run_id)
-        if latest_now is None or latest_now.state != DIFY_RUN_RUNNING:
-            raise StandardAPIError(403, "DIFY_RUN_NOT_ACTIVE", "dify run is not active")
-        api._require_dify_binding_current(context, run)
-        runs.store_snapshot(run.run_id, snapshot)
-        return snapshot

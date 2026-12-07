@@ -429,7 +429,10 @@ def _environment_dispatch(context, *, trial=False):
             connection = http.client.HTTPConnection(
                 host,
                 port,
-                timeout=220 if payload.get("action") in {"business-step", "operator-candidate-run"} else 30,
+                timeout=220
+                if payload.get("action")
+                in {"business-step", "operator-candidate-run", "publication-consumer-run"}
+                else 30,
                 source_address=("::1" if ":" in host else "127.0.0.1", 0),
             )
             from contextlib import closing, nullcontext

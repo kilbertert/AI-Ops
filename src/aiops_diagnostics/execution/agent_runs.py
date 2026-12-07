@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -358,8 +358,7 @@ class AgentRunStore:
     ``failed`` / ``revoked`` / ``expired``。每一次状态变化都是一条带条件的 UPDATE，
     靠受影响行数判定谁赢 —— 这就是「原子领取」，不需要锁表或队列。
 
-    **重启不改写任何状态**：上一进程留下的 ``running`` 仍是 ``running``，绝不变回
-    ``issued``（那会让同一笔授权被读第二次）。它会在有效期后变成 ``expired``。
+    打开账本不改写状态。仅 Gateway 启动时终止上个进程遗留的原生运行。
     """
 
     def __init__(self, path: Path) -> None:
@@ -445,6 +444,8 @@ class AgentRunStore:
         publication_app_id: str = "",
         operation: str = "operator_agent",
         language: str | None = None,
+        qa_id: str | None = None,
+        connection: sqlite3.Connection | None = None,
         ttl_seconds: int = RUN_TTL_SECONDS,
     ) -> AgentRun:
         """为中心受控原生运行器签发运行记录（ADR-0385，零 DDL 复用 ``agent_runs``）。
@@ -456,7 +457,9 @@ class AgentRunStore:
         run_id = "run_" + secrets.token_urlsafe(32)
         now = now_utc()
         now_text = format_stored_time(now)
-        with self._connection(write=True) as connection:
+        with (
+            nullcontext(connection) if connection is not None else self._connection(write=True)
+        ) as connection:
             connection.execute(
                 """
                 INSERT INTO agent_runs (
@@ -464,8 +467,8 @@ class AgentRunStore:
                     environment, app_id, agent_id, expected_node_id, actual_node_id,
                     node_build, state, gateway_version, created_at, expires_at, claimed_at,
                     expected_agent_version, observed_agent_version, exec_config_state,
-                    chat_binding, execution_manifest, route_revision, publication_app_id, language
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    chat_binding, execution_manifest, route_revision, publication_app_id, language, qa_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -492,11 +495,20 @@ class AgentRunStore:
                     route_revision,
                     publication_app_id or app_id,
                     language,
+                    qa_id,
                 ),
             )
-        run = self.get(run_id)
+            run = _read_run(connection, run_id)
         assert run is not None
         return run
+
+    def recover_interrupted_runs(self) -> None:
+        with self._connection(write=True) as connection:
+            connection.execute(
+                "UPDATE agent_runs SET state = ?, reason = 'gateway_restarted' "
+                "WHERE expected_node_id = ? AND state IN (?, ?)",
+                (FAILED, NATIVE_NODE_ID, ISSUED, RUNNING),
+            )
 
     def bind_qa(self, run_id: str, qa_id: str) -> bool:
         """把一条 run 钉到承载它的 QA 上。
@@ -610,11 +622,12 @@ class AgentRunStore:
         """该租户的管家端有没有一条真实成功运行——渠道"已接入"的观测证据。
 
         管家端诊断走节点执行器或中心原生运行器：``app_id`` 是节点/应用身份，租户归属在
-        ``scope_json.caller.tenant_id``（公司账号的 organ）。控制台试运行不记在此表。
+        ``scope_json.caller.tenant_id``（公司账号的 organ）。原生试运行也写入此表，但不能充当正式渠道证据。
         """
         with self._connection() as connection:
             row = connection.execute(
                 "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE state = ?"
+                " AND COALESCE(json_extract(snapshot_json, '$.trial'), 0) = 0"
                 " AND json_extract(scope_json, '$.caller.tenant_id') = ?)",
                 (SUCCEEDED, tenant_id),
             ).fetchone()
@@ -625,6 +638,7 @@ class AgentRunStore:
         with self._connection() as connection:
             row = connection.execute(
                 "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE state = ?"
+                " AND COALESCE(json_extract(snapshot_json, '$.trial'), 0) = 0"
                 " AND operation = ?"
                 " AND json_extract(scope_json, '$.effective_tenant_id') = ?)",
                 (SUCCEEDED, OPERATION_CONSUMER_NATIVE, tenant_id),

@@ -42,14 +42,30 @@ from aiops_diagnostics.common.private_files import (
     PrivatePathError,
     ensure_private_directory,
     protect_private_file,
+    validate_private_file,
     write_private_text,
 )
 from aiops_diagnostics.common.setup_errors import SetupRefused as SetupRefused
-from aiops_diagnostics.dify.dify_chat_workflow import load_workflow_key
 from aiops_diagnostics.gateway import gateway_db, gateway_schema
 
 #: Dify 1.17.1 `BaseApiKeyListResource.max_keys`。超过即 400 `max_keys_exceeded`。
 MAX_KEYS = 10
+
+
+def load_workflow_key(path: str | Path | None) -> str:
+    """读该 app 的 service key。文件必须私有（0600），内容只有一行 token。"""
+    if not path:
+        raise ValueError("dify workflow key is not configured")
+    declared = Path(str(path)).expanduser().absolute()
+    try:
+        validate_private_file(declared)
+        raw = declared.read_text(encoding="utf-8").strip()
+    except (OSError, PrivatePathError) as exc:
+        raise ValueError("dify workflow key is unavailable") from exc
+    if not raw or len(raw) > 512 or any(ch.isspace() for ch in raw):
+        # 一个带空白的凭据多半是把说明文字也粘进去了；拒绝比发出去更好。
+        raise ValueError("dify workflow key is malformed")
+    return raw
 
 
 def key_file_for_app(key_dir: str | Path, app_id: str) -> str:

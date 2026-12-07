@@ -12,8 +12,8 @@ from aiops_diagnostics.execution.chat_execution import SCENARIO_CONSUMER_SERVICE
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
 from aiops_diagnostics.publication.agent_manifest import admin_context
+from consumer.consumer_test_helpers import done
 from consumer.test_consumer_agent_flow import candidate as _v6_candidate
-from consumer.test_consumer_chat_service import done
 from consumer.test_consumer_knowledge_flow import ask, setup, wire
 
 APP = "11111111-2222-3333-4444-555555555555"
@@ -112,7 +112,6 @@ def prepare(env, monkeypatch, tmp_path):
     context.agent_manager.publish(admin_context("TENANT-A"), agent.agent_id, expected_revision=agent.revision)
     runtime.dify_app_registry.put(DifyAppBinding("TENANT-A", "consumer", APP, "WF01"))
     Console.versions, Console.publishes, Console.draft = {}, 0, _default_v6_workflow()
-    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyDslClient", Console)
     monkeypatch.setattr("aiops_diagnostics.gateway.dify_publish_ops.DifyDslClient", Console)
     monkeypatch.setattr("aiops_diagnostics.publication.dify_dsl_sync.DifyDslClient", Console)
     return runtime, kb, content, ChatRouteBindingStore(env["db"])

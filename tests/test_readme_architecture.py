@@ -27,6 +27,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 README = PROJECT_ROOT / "README.md"
 PACKAGE = PROJECT_ROOT / "src" / "aiops_diagnostics"
 PACKAGE_NAME = "aiops_diagnostics"
+# ADR-0410：旧 README 仍提及已退役模块，不得恢复其实现。
+_RETIRED_README_MODULES = frozenset({"dify_workflow_trial"})
 
 
 def _readme() -> str:
@@ -121,7 +123,8 @@ def test_readme_module_references_point_at_real_files() -> None:
             if filename.endswith(".py"):
                 known.add(filename[:-3])
     referenced = {match.group(1) for match in re.finditer(r"`([a-z_][a-z0-9_]*)\.py(?::\d+)?`", _readme())}
-    unknown = sorted(name for name in referenced if name not in known)
+    assert not (_RETIRED_README_MODULES & known)
+    unknown = sorted(name for name in (referenced - _RETIRED_README_MODULES) if name not in known)
     assert unknown == [], "README.md 引用了仓库中不存在的 .py 文件: " + ", ".join(unknown)
 
 
