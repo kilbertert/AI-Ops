@@ -704,3 +704,80 @@ def test_baseline_only_export_keeps_translated_sub_health_details():
     assert len(warnings.rows) == 2
     assert warnings.cell(1, 2).text == "频繁报错自愈"
     assert warnings.cell(1, 5).text == "交流输入过压/欠压保护（原代码：0x2000）"
+
+
+def test_persisted_inventory_is_folded_before_summary_and_all_files(result):
+    from aiops_diagnostics.operator import periodic_report_export as export
+
+    site = result["sections"]["site_operations"][0]
+    first = site["unrecovered_hardware_faults"][0]
+    legacy = dict(first, fault_time="2026-07-01T00:00:02+00:00")
+    legacy.pop("open_record_count")
+    site["unrecovered_hardware_faults"] = [legacy] * 7280 + [first]
+    assert build_periodic_summary_card(result=result, **META)["metrics"]["unrecovered_hardware_faults"] == 1
+    (merged,) = export._dedupe_open_faults(site["unrecovered_hardware_faults"])
+    assert (merged["fault_time"], merged["latest_fault_time"], merged["open_record_count"]) == (
+        first["fault_time"],
+        legacy["fault_time"],
+        7281,
+    )
+    assert export._dedupe_open_faults([merged, legacy])[0]["open_record_count"] == 7282
+    from operations.test_periodic_report_i18n import file_text
+
+    for fmt in ("pdf", "docx", "xlsx"):
+        _, _, blob = render_periodic_availability_report(result=result, fmt=fmt, **META)
+        assert "重复未闭合7,281条" in re.sub(r"\s+", "", file_text(blob, fmt))
+    assert "open_record_count" not in legacy and first["open_record_count"] == 1
+
+
+def test_export_cache_is_single_flight_content_keyed_and_bounded(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from time import sleep
+
+    from aiops_diagnostics.operator import periodic_report_export as export
+
+    calls = []
+    rendering = False
+
+    def render(report_id, period, start, end, result, fmt, language, timezone):
+        nonlocal rendering
+        assert not rendering
+        rendering = True
+        sleep(0.002)
+        calls.append((report_id, result.copy(), fmt, language, timezone))
+        rendering = False
+        return ("report", "test", bytes(result.get("size", 1)))
+
+    def get(report_id="a", result=None, **kw):
+        return render_periodic_availability_report(
+            **{**META, "report_id": report_id, **kw}, result=result or {}
+        )
+
+    export._clear_export_cache()
+    monkeypatch.setattr(export, "_render_file", render)
+    try:
+        gate = Barrier(4)
+
+        def concurrent(key):
+            gate.wait()
+            return get(key)
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(concurrent, ("a", "b", "a", "b")))
+        assert len(calls) == 2
+        for key in ("a", "b", "c", "d", "a", "e", "b"):
+            get(key)
+        assert len(calls) == 6  # b was the least recently read when e arrived
+        get("b", result={"v": 1})
+        get("b", fmt="pdf")
+        get("b", language="en")
+        get("b", timezone="UTC")
+        assert len(calls) == 10
+        export._clear_export_cache()
+        monkeypatch.setattr(export, "_EXPORT_CACHE_BYTES", 8)
+        for key, size in (("a", 4), ("b", 4), ("a", 4), ("c", 4), ("b", 4), ("d", 9), ("d", 9)):
+            get(key, result={"size": size})
+        assert len(calls) == 16
+    finally:
+        export._clear_export_cache()

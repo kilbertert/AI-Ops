@@ -50,7 +50,7 @@ from aiops_diagnostics.execution.chat_route_bindings import (
     ChatRouteBindingStore,
     RouteBindingError,
 )
-from aiops_diagnostics.execution.operator_run_logs import read_tenant_runs
+from aiops_diagnostics.execution.operator_run_logs import read_tenant_page
 from aiops_diagnostics.gateway import gateway_db, gateway_schema
 from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
 from aiops_diagnostics.publication.agent_lifecycle import (
@@ -96,16 +96,6 @@ _SCENARIO_BY_ENTRY: dict[str, str] = {
     "operator": SCENARIO_OPERATOR,
     "consumer": SCENARIO_CONSUMER,
 }
-
-
-class _ReadonlyRunStore:
-    """面向 `app-run-logs` 的物理只读 SQLite 句柄（`?mode=ro`，绝不触发 schema 写检查）。"""
-
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
-
-    def _connection(self):
-        return gateway_db.connection(self.path, readonly=True)
 
 
 class AppBundleError(ValueError):
@@ -1068,11 +1058,13 @@ def _handle_app_knowledge_grant(payload: dict[str, Any], *, etc_root: Path, var_
 
 
 def _is_valid_run_id(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and value.startswith("run_")
-        and len(value) == 47
-        and bool(REFERENCE_PATTERN.fullmatch(value[4:]))
+    return isinstance(value, str) and (
+        (value.startswith("run_") and len(value) == 47 and bool(REFERENCE_PATTERN.fullmatch(value[4:])))
+        or (
+            value.startswith("par_")
+            and len(value) == 36
+            and all(ch in "0123456789abcdef" for ch in value[4:])
+        )
     )
 
 
@@ -1097,6 +1089,7 @@ def _handle_app_run_logs(payload: dict[str, Any], *, etc_root: Path, var_root: P
 
     # 物理只读连接（?mode=ro）：严禁调用 _resolve_gateway_db / gateway_schema.ensure。
     with gateway_db.connection(db_path, readonly=True) as conn:
+        conn.execute("BEGIN")
         app_rows = conn.execute(
             "SELECT tenant_id, entry FROM operator_apps WHERE app_id = ?",
             (app_id,),
@@ -1112,14 +1105,16 @@ def _handle_app_run_logs(payload: dict[str, Any], *, etc_root: Path, var_root: P
             if row["tenant_id"] != tenant_id or row["entry"] != "operator":
                 return {"ok": False, "refused": "SETUP_APP_FORBIDDEN"}
 
-    items, has_more = read_tenant_runs(
-        _ReadonlyRunStore(db_path),
-        tenant_id,
-        app_id,
-        page=page,
-        limit=limit,
-        run_id=run_id,
-    )
+        # 历史未登记应用仍可按 publication_app_id 查旧运行，不能据此读取整租户的周期报告。
+        items, has_more = read_tenant_page(
+            conn,
+            tenant_id,
+            app_id,
+            page=page,
+            limit=limit,
+            run_id=run_id,
+            include_periodic=bool(app_rows or route_rows),
+        )
     if run_id is not None:
         if not items:
             return {"ok": False, "refused": "OPERATOR_RUN_NOT_FOUND"}

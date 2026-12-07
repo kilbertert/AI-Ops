@@ -20,7 +20,7 @@ class LogPage(BaseModel):
 class LogDetail(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
-    run_id: str = Field(pattern=r"^run_[A-Za-z0-9_-]{43}$")
+    run_id: str = Field(pattern=r"^(?:run_[A-Za-z0-9_-]{43}|par_[0-9a-f]{32})$")
 
 
 def register(app, context, service, session):

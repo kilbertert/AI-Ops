@@ -7,6 +7,7 @@ from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE, effective_language, 
 from aiops_diagnostics.common.scalar_rules import (
     DEFAULT_DISPLAY_TIMEZONE,
     as_datetime,
+    as_integer,
     display_zone,
     resolve_display_timezone,
 )
@@ -15,6 +16,7 @@ from aiops_diagnostics.operator.periodic_fault_dictionary import format_duration
 
 REPORT_COPY = {
     "en": {
+        "repeated_open": " ({n:,} repeated unresolved records)",
         "title": "Charging network availability report",
         "daily": "Daily report",
         "weekly": "Weekly report",
@@ -355,6 +357,7 @@ REPORT_COPY = {
         "site_kit": ("Plan the field visit with the following equipment in mind: {parts}."),
     },
     "zh": {
+        "repeated_open": "（重复未闭合 {n:,} 条）",
         "title": "充电桩场地运维周期可用报告",
         "daily": "日报",
         "weekly": "周报",
@@ -603,6 +606,7 @@ REPORT_COPY = {
         "site_kit": "本次到站可按以下清单准备：{parts}。",
     },
     "zh-Hant": {
+        "repeated_open": "（重複未結案 {n:,} 筆）",
         "title": "充電站營運維護與可用率報告",
         "daily": "日報",
         "weekly": "週報",
@@ -859,6 +863,7 @@ REPORT_COPY = {
         "site_kit": "安排到場時，可依下列清單準備：{parts}。",
     },
     "de": {
+        "repeated_open": " ({n:,} wiederholte offene Meldungen)",
         "title": "Verfügbarkeitsbericht für das Ladenetz",
         "daily": "Tagesbericht",
         "weekly": "Wochenbericht",
@@ -1235,6 +1240,7 @@ REPORT_COPY = {
         "site_kit": ("Für den Einsatz vor Ort ist folgende Ausrüstung einzuplanen: {parts}."),
     },
     "fr": {
+        "repeated_open": " ({n:,} signalements répétés non résolus)",
         "title": "Rapport de disponibilité du réseau de recharge",
         "daily": "Rapport quotidien",
         "weekly": "Rapport hebdomadaire",
@@ -1607,6 +1613,7 @@ REPORT_COPY = {
         "site_kit": ("Voici le matériel à prévoir pour l’intervention : {parts}."),
     },
     "es": {
+        "repeated_open": " ({n:,} registros repetidos sin resolver)",
         "title": "Informe de disponibilidad de la red de recarga",
         "daily": "Informe diario",
         "weekly": "Informe semanal",
@@ -1981,6 +1988,7 @@ REPORT_COPY = {
         "site_kit": ("Para la visita, tenga en cuenta el siguiente material: {parts}."),
     },
     "pt": {
+        "repeated_open": " ({n:,} registos repetidos por resolver)",
         "title": "Relatório de disponibilidade da rede de recarga",
         "daily": "Relatório diário",
         "weekly": "Relatório semanal",
@@ -2351,6 +2359,7 @@ REPORT_COPY = {
         "site_kit": ("Para a visita ao local, leve em conta o seguinte material: {parts}."),
     },
     "vi": {
+        "repeated_open": " ({n:,} bản ghi lặp lại chưa được xử lý)",
         "title": "Báo cáo mức độ sẵn sàng của mạng lưới trạm sạc",
         "daily": "Báo cáo ngày",
         "weekly": "Báo cáo tuần",
@@ -2702,6 +2711,7 @@ REPORT_COPY = {
         "site_kit": ("Để chuẩn bị cho chuyến kiểm tra tại trạm, cần lưu ý danh mục sau: {parts}."),
     },
     "mn": {
+        "repeated_open": " (шийдэгдээгүй давтан бүртгэл: {n:,})",
         "title": "Цэнэглэх сүлжээний бэлэн байдлын тайлан",
         "daily": "Өдрийн тайлан",
         "weekly": "Долоо хоногийн тайлан",
@@ -3063,6 +3073,7 @@ REPORT_COPY = {
         "site_kit": ("Газар дээрх үзлэгт бэлтгэхдээ дараах жагсаалтыг харгалзана: {parts}."),
     },
     "th": {
+        "repeated_open": " (รายการซ้ำที่ยังไม่แก้ไข {n:,} รายการ)",
         "title": "รายงานความพร้อมให้บริการ ของเครือข่ายสถานีชาร์จ",
         "daily": "รายงานประจำวัน",
         "weekly": "รายงานประจำสัปดาห์",
@@ -3368,6 +3379,7 @@ REPORT_COPY = {
         "site_kit": ("สำหรับการเข้าพื้นที่ครั้งนี้ ควรเตรียมรายการต่อไปนี้ไว้: {parts}"),
     },
     "km": {
+        "repeated_open": " (កំណត់ត្រាដដែលដែលមិនទាន់ដោះស្រាយ៖ {n:,})",
         "title": "របាយការណ៍ស្តីពី ភាពរួចរាល់នៃបណ្តាញសាក",
         "daily": "របាយការណ៍ប្រចាំថ្ងៃ",
         "weekly": "របាយការណ៍ប្រចាំសប្តាហ៍",
@@ -3812,6 +3824,11 @@ def report_copy(language=DEFAULT_LANGUAGE):
     if tag not in REPORT_COPY:
         raise KeyError(tag)
     return localized_pack(REPORT_COPY, tag)
+
+
+def open_fault_suffix(row, language=DEFAULT_LANGUAGE):
+    count = as_integer(row.get("open_record_count")) or 1
+    return report_copy(language)["repeated_open"].format(n=count) if count > 1 else ""
 
 
 def report_language(result, language):

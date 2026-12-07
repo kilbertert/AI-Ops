@@ -166,7 +166,7 @@ def render_container_systemd_unit(env: str) -> str:
             "--tmpfs /tmp:rw,noexec,nosuid,size=64m",
             "--security-opt no-new-privileges:true",
             "--cap-drop ALL",
-            "--memory 384m --cpus 0.5 --pids-limit 64",
+            "--memory 512m --cpus 0.5 --pids-limit 64",
             f"-v {etc_dir}:{etc_dir}:ro",
             f"-v {var_dir}:{var_dir}:rw",
             "-e LANG=C.UTF-8",

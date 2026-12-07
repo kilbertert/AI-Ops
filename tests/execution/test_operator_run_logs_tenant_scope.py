@@ -297,3 +297,99 @@ def test_read_tenant_runs_executes_zero_sqlite_writes(tmp_path: Path, monkeypatc
     assert items[0]["state"] == "expired"
     assert forbidden == []
     assert run_store.peek(run_id) == before
+
+
+def test_periodic_page_is_globally_ordered_and_reads_only_metadata(tmp_path, monkeypatch):
+    db = tmp_path / "gateway.db"
+    gw = GatewayStore(db)
+    runs = AgentRunStore(db)
+    scope = _make_scope()
+    agent = _issue_operator_run(runs, gw, _make_config(), scope=scope)
+    states = ("queued", "running", "completed", "failed", "expired", "running", "queued")
+    jobs = []
+    for _ in states:
+        job = gw.create_analysis_job(
+            scope.scope_fingerprint,
+            tenant_id=TENANT_A,
+            kind="periodic_availability",
+            card="weekly",
+            rule_version="v1",
+            site_ids=("PRIVATE",),
+            window_start="2026-11-30T00:00:00+08:00",
+            window_end="2026-12-07T00:00:00+08:00",
+        )
+        jobs.append(job["diagnosis_id"])
+    stamp = "2026-11-30T00:00:00+00:00"
+    with runs._connection(write=True) as conn:
+        conn.execute("UPDATE agent_runs SET created_at=?", (stamp,))
+        for idx, (rid, status) in enumerate(zip(jobs, states, strict=True)):
+            conn.execute(
+                "UPDATE async_jobs SET created_at=?,status=?,started_at=?,completed_at=?,expires_at=?,"
+                "error_code=?, error_message='PRIVATE',result_json='PRIVATE' WHERE diagnosis_id=?",
+                (
+                    stamp,
+                    status,
+                    None if status == "queued" else "2026-11-30T00:00:01+00:00",
+                    "2026-11-30T00:00:03+00:00" if status in {"completed", "failed", "expired"} else None,
+                    stamp if idx >= 2 else None,
+                    "X" * 130 if status == "failed" else None,
+                    rid,
+                ),
+            )
+    original = gateway_db.connection
+
+    @contextmanager
+    def guarded(path, *, readonly):
+        assert readonly
+        with original(path, readonly=True) as conn:
+            conn.set_authorizer(
+                lambda op, table, col, *_: (
+                    sqlite3.SQLITE_DENY
+                    if op == sqlite3.SQLITE_READ
+                    and table == "async_jobs"
+                    and col in {"result_json", "error_message", "site_ids_json", "question"}
+                    else sqlite3.SQLITE_OK
+                )
+            )
+            yield conn
+
+    monkeypatch.setattr(gateway_db, "connection", guarded)
+    items = []
+    for page in range(1, 5):
+        rows, more = read_tenant_runs(runs, TENANT_A, APP_A, page=page, limit=2)
+        assert more is (page < 4)
+        items.extend(rows)
+    assert [r["run_id"] for r in items] == sorted([agent, *jobs], reverse=True)
+    by_id = {r["run_id"]: r for r in items}
+    for rid in jobs:
+        r = by_id[rid]
+        assert set(r) == set(by_id[agent])
+        assert r["question"] == "运维周期可用报告（周报 2026-11-30 至 2026-12-06）"
+        assert r["source"] == "periodic_report" and "PRIVATE" not in str(r)
+    assert [by_id[i]["state"] for i in jobs] == [
+        "issued",
+        "running",
+        "succeeded",
+        "failed",
+        "expired",
+        "expired",
+        "expired",
+    ]
+    success = by_id[jobs[2]]
+    assert success["elapsed_ms"] == 2000 and success["delivery_mode"] == "diagnosis"
+    assert success["result_expired"] is False
+    assert [e["phase"] for e in success["trace"]] == ["dispatch", "dispatch", "completed"]
+    assert by_id[jobs[3]]["reason"] == "X" * 128 and by_id[jobs[3]]["delivery_mode"] is None
+    assert by_id[jobs[3]]["result_expired"] is True
+    assert by_id[jobs[5]]["result_expired"] is True
+    assert by_id[jobs[5]]["trace"][-1]["phase"] == "expired"
+    assert read_tenant_runs(runs, TENANT_B, APP_B, run_id=jobs[0]) == ([], False)
+
+
+def test_periodic_projection_allows_legacy_database_without_async_jobs(tmp_path):
+    db = tmp_path / "legacy.db"
+    store = AgentRunStore(db)
+    with store._connection(write=True) as conn:
+        conn.execute("DROP TABLE async_jobs")
+    assert read_tenant_runs(store, TENANT_A, APP_A) == ([], False)
+    assert read_tenant_runs(store, TENANT_A, APP_A, run_id="par_" + "a" * 32) == ([], False)

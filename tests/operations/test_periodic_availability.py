@@ -89,9 +89,16 @@ def test_incident_fold_is_transitive_and_scoped_to_code_and_gun():
     assert clusters[1]["all_recovered"] is True
 
 
-def test_open_inventory_uses_null_recovery_and_actual_duration_without_threshold():
+@pytest.mark.parametrize("separate", [{"error_code": "F"}, {"child_device_id": "b"}])
+def test_open_inventory_uses_null_recovery_and_actual_duration_without_threshold(separate):
     r = report(
-        faults=[fault(-5, None), fault(3600, None), fault(3601, None), fault(150, 3700)],
+        faults=[
+            dict(fault(3600, None), device_code=None),
+            fault(-5, None),
+            dict(fault(0, None), **separate),
+            fault(3601, None),
+            fault(150, 3700),
+        ],
         offline=[
             outage(-7200, None),
             outage(-30, None),
@@ -100,7 +107,13 @@ def test_open_inventory_uses_null_recovery_and_actual_duration_without_threshold
         ],
     )
     station = r["sites"][0]
-    assert len(station["unrecovered_hardware_faults"]) == 2
+    merged, other = station["unrecovered_hardware_faults"]
+    assert merged["fault_time"] == fault(-5, None)["fault_time"].isoformat()
+    assert merged["latest_fault_time"] == fault(3600, None)["fault_time"].isoformat()
+    assert merged["device_code"] == "D"
+    assert merged["open_record_count"] == 2
+    assert other["open_record_count"] == 1 and "latest_fault_time" not in other
+    assert all(other[key] == value for key, value in separate.items())
     assert [(x["device_id"], x["offline_seconds"]) for x in station["continuously_offline_devices"]] == [
         ("d", 10800),
         ("new", 1),

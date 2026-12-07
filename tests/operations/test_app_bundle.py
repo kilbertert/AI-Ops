@@ -1096,6 +1096,17 @@ def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
         language="zh",
     )
 
+    periodic = gw_store.create_analysis_job(
+        scope_a.scope_fingerprint,
+        tenant_id=d["tenant_id"],
+        kind="periodic_availability",
+        card="weekly",
+        site_ids=("PRIVATE-SITE",),
+        rule_version="v1",
+        window_start="2026-11-30",
+        window_end="2026-12-07",
+    )["diagnosis_id"]
+
     # 1. 物理只读（0444 权限 + SQLite authorizer 拒绝写 SQL + 禁止调用 gateway_schema.ensure）
     monkeypatch.setattr(
         app_bundle.gateway_schema,
@@ -1140,8 +1151,20 @@ def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
         assert listed["ok"] is True
         assert listed["page"] == 1
         assert listed["has_more"] is False
-        assert [item["run_id"] for item in listed["items"]] == [run_ok.run_id]
-        assert listed["items"][0]["question"] == "排查捷佳订单异常"
+        periodic_item, agent_item = listed["items"]
+        assert [periodic_item["run_id"], agent_item["run_id"]] == [periodic, run_ok.run_id]
+        query = {
+            "environment": d["env"],
+            "tenant_id": d["tenant_id"],
+            "app_id": d["native_op"],
+            "run_id": periodic,
+        }
+        assert _call(d, "app-run-logs", query) == {"ok": True, "item": periodic_item}
+        assert _call(d, "app-run-logs", dict(query, app_id="aaaaaaaa-1111-2222-3333-444444444444")) == {
+            "ok": False,
+            "refused": "OPERATOR_RUN_NOT_FOUND",
+        }
+        assert agent_item["question"] == "排查捷佳订单异常"
         assert "PRIVATE" not in json.dumps(listed, ensure_ascii=False)
         assert "emp-jiejia-1" not in json.dumps(listed, ensure_ascii=False)
         assert forbidden == []
@@ -1157,7 +1180,7 @@ def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
             },
         )
         assert detail["ok"] is True
-        assert detail["item"] == listed["items"][0]
+        assert detail["item"] == agent_item
 
         # 2. 跨租户 run_id 不可查，返回 OPERATOR_RUN_NOT_FOUND
         missing = _call(

@@ -38,6 +38,7 @@ from aiops_diagnostics.operator.periodic_report_copy import (
     _format_display_range,
     _format_status_breakdown,
     ledger_label,
+    open_fault_suffix,
     report_copy,
     report_timezone,
 )
@@ -230,8 +231,9 @@ def assemble_periodic_report(
         category = attribution.unrecovered_fault_categories.get(fid)
         matched_chain = None
         if not note or category not in ATTRIBUTION_CATEGORIES:
+            fault_times = tuple(t for t in (f.get("fault_time"), f.get("latest_fault_time")) if t)
             for c, cluster_note, cluster_cat, cluster_chain in annotated.get(_fault_key(f), ()):
-                if c["first_fault_time"] <= f["fault_time"] <= c["last_fault_time"]:
+                if any(c["first_fault_time"] <= t <= c["last_fault_time"] for t in fault_times):
                     if not note and cluster_note:
                         note = cluster_note
                     if category not in ATTRIBUTION_CATEGORIES and cluster_cat in ATTRIBUTION_CATEGORIES:
@@ -1315,7 +1317,8 @@ def _fault_description(f):
     detail = str(f.get("error_reason") or "")
     if code:
         detail = _without_code(detail, str(code))
-    return f"{label}；{_reader_note(detail)}" if detail and detail not in label else label
+    reason = f"{label}；{_reader_note(detail)}" if detail and detail not in label else label
+    return reason + open_fault_suffix(f)
 
 
 def _stop_description(r):
@@ -1588,7 +1591,8 @@ def _local_blocks(sections, samples, language, timezone=DEFAULT_DISPLAY_TIMEZONE
                                 r.get("error_reason"),
                             )
                             if v
-                        ),
+                        )
+                        + open_fault_suffix(r, language),
                         _format_display_datetime(r.get("fault_time"), timezone),
                         r.get("category_label"),
                         r.get("diagnosis_note") or r.get("ops_action"),

@@ -12,7 +12,7 @@ from aiops_diagnostics.common.redaction import (
     SENSITIVE_KEY,
     redact_text,
 )
-from aiops_diagnostics.common.scalar_rules import as_integer, format_stored_time
+from aiops_diagnostics.common.scalar_rules import as_datetime, as_integer, format_stored_time
 from aiops_diagnostics.data.periodic_availability_source import TEXT_CHARS
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.operator.device_offline import instant, merged
@@ -216,6 +216,28 @@ def _sample(row):
     return clean_periodic_data(result, preserve=preserve)
 
 
+def merge_open_fault(inventory, row):
+    """按物理故障键累加未闭合行；已聚合的冻结报告可再次投影，不改变原记录。"""
+    device_id = "" if row.get("device_id") is None else str(row.get("device_id"))
+    child_id = "" if row.get("child_device_id") is None else str(row.get("child_device_id"))
+    code = "" if row.get("error_code") is None else str(row.get("error_code")).strip()
+    reason = "" if row.get("error_reason") is None else str(row.get("error_reason")).strip()
+    key = (device_id, child_id, code or reason)
+    count = max(1, as_integer(row.get("open_record_count")) or 1)
+    if key not in inventory:
+        inventory[key] = dict(row, open_record_count=count)
+        return
+    current = inventory[key]
+    current["open_record_count"] += count
+    for field, choose in (("latest_fault_time", max), ("fault_time", min)):
+        times = [as_datetime(r.get(field) or r.get("fault_time")) for r in (current, row)]
+        if valid := [t for t in times if t is not None]:
+            current[field] = format_stored_time(choose(valid))
+    for field in ("device_code", "child_device_code", "error_reason", "firmware_version", "site_name"):
+        if not current.get(field) and row.get(field):
+            current[field] = row[field]
+
+
 def _site(site_id, inputs, start, end, historical_cutoff):
     assets, orders, faults, offline = inputs
     name = next((r["site_name"] for rows in inputs for r in rows if r.get("site_name")), None)
@@ -270,7 +292,7 @@ def _site(site_id, inputs, start, end, historical_cutoff):
 
     intervals = defaultdict(list)
     open_devices = {}
-    open_faults = []
+    open_faults = {}
     triggers = []
     offline_starts = []
     stats = defaultdict(Counter)
@@ -313,11 +335,13 @@ def _site(site_id, inputs, start, end, historical_cutoff):
                 if start <= began < end:
                     triggers.append((row, began, recovered is not None and recovered <= end))
                 if recovered is None or (historical_cutoff and not closed):
-                    open_faults.append(
+                    merge_open_fault(
+                        open_faults,
                         {
                             **{k: row.get(k) for k in _FAULT_FIELDS},
+                            "site_name": row.get("site_name"),
                             "fault_time": format_stored_time(began),
-                        }
+                        },
                     )
             else:
                 if start <= began < end:
@@ -402,7 +426,7 @@ def _site(site_id, inputs, start, end, historical_cutoff):
         "fault_clusters": _clusters(triggers),
         "offline_events": sorted(offline_starts, key=lambda r: (r["offline_time"], str(r["device_id"]))),
         "unrecovered_hardware_faults": sorted(
-            open_faults, key=lambda r: (str(r["device_id"]), r["fault_time"], str(r["error_code"]))
+            open_faults.values(), key=lambda r: (str(r["device_id"]), r["fault_time"], str(r["error_code"]))
         ),
         "continuously_offline_devices": [
             {
