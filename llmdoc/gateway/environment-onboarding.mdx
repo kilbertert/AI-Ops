@@ -36,20 +36,27 @@ code:
 
 # 环境开通流水线
 
-问题：一个新业务环境如何从「登记草稿」走到「正式服务客户」。控制端是 41 上的中央 Gateway
+**新客户机冷装与 Day-2 升级/回滚**：在环境向导分别执行基础设施准备、验证和发布；已开通环境的
+升级与回滚走「版本与发版」。制品统一从 [Gateway OCI 分发手册](../../ops/environments/gateway/README.md)
+所述的阿里云 ACR 按 `@sha256` 拉取不可变 OCI 镜像。发布不等于业务验收。
+
+下文记载任务账本与候选阶段边界；V1 worker、安装器和 `tenant-onboard` 编排仅用于历史候选审计
+与兼容回归，不作为新客户常规冷装或 Day-2 升级/回滚步骤。
+
+控制端是 41 上的中央 Gateway
 （任务账本 + admin `environment-*` 命令族 + `/v1/dify/management/environment*` 管理面），
 目标端是受管主机上的独立最小安装（`aiops-access-<环境>`）。ADR-0339 起环境域全部收敛在
 `src/aiops_diagnostics/onboarding/` 包（严格无环分层）——原 gateway/、dify/、publication/、
 consumer/ 下的 `environment_*` 模块均已改名迁入，旧路径不再存在。阶段合同分散在
 `docs/agents/environment-registry.md`（D 编号阶段）与 `ops/environments/gateway/install.md`
-（安装侧 D30→D43），本页只记跨阶段不变量与各域分工——逐字段输入形状以源码与手册为准。
+（历史 V1 安装侧 D30→D43），本页只记跨阶段不变量与各域分工——逐字段输入形状以源码与手册为准。
 
 ## 核心不变量
 
 - **候选 ≠ 现役**。候选安装/登记/验证全程停用在独立根，正式目录的准入、路由、凭据一个不动；
   「安装过」不证明「可服务」。发布（D43）是把已验证冻结内容推成现役的独立决定，
   与安装、登记、验证各步分开，绝不在同一动作里暗合。
-- **执行端在 dev-host，不在目标**。命令面只有一个 `environment-task-worker` oneshot
+- **历史 V1 任务 worker 在 dev-host，不在目标**。命令面只有一个 `environment-task-worker` oneshot
   （dev-host 侧单次/受控轮询入口；原 `ops/` 下 `aiops-site-preflight` 模板已按 ADR-0379 退役），内部按任务动作分派到
   `task_ssh_runner`/`validation_ssh_runner`/`publication_ssh_runner` 三个模块，经
   `dev-host exec`（SSH）发出；站点⇄安装两条认领面按持久游标**严格交替**（ADR-0326）——
@@ -57,7 +64,7 @@ consumer/ 下的 `environment_*` 模块均已改名迁入，旧路径不再存�
   `environment-task-dispatch` 是中央半边、固定在 41 以 `aiops41` 身份跑，目标主机上的任务
   执行体是安装包内的 `installer/task.py`；`environment-trial-dispatch` 跑在目标机
   （control 形态在 41）。没有远程常驻 daemon。
-- **执行端重核安装器身份**：worker 先查任务修订是 `origin/main` 祖先（merge-base），再用
+- **历史 V1 worker 重核安装器身份**：worker 先查任务修订是 `origin/main` 祖先（merge-base），再用
   `ops/environments/gateway/build-installer.sh` 重建安装器、sha256 比对一致才搬运
   （`dev-host cp`）；tar 成员白名单制——包外文件不执行。
 - **任务账本是唯一状态真值**：waiting→queued→executing/running(lease)→checking→
@@ -117,7 +124,7 @@ consumer/ 下的 `environment_*` 模块均已改名迁入，旧路径不再存�
 
 ## 编排、采用、恢复与用户入口
 
-- **tenant-onboard 编排**（ADR-0336，`orchestration`）：持久父任务沿既有 `advance_candidates`
+- **历史 V1 tenant-onboard 编排**（ADR-0336，`orchestration`）：持久父任务沿既有 `advance_candidates`
   唤醒串联 candidate-prepare→install→register→[validate]，不新增 daemon。同摘要续签只在
   草稿+目录+制品引用+授权**逐位未漂移**时发生（各阶段有剩余窗口下限），否则
   `ENVIRONMENT_TASK_PLAN_EXPIRED`/`ENVIRONMENT_MANAGEMENT_FORBIDDEN`；**绝不自动发布**——
@@ -174,4 +181,4 @@ ASSERTED ScopeContext，不走请求身份；其余特权命令面见 [gateway-r
 - `src/aiops_diagnostics/onboarding/candidate_trial.py`（`ect_` 目标租约）
 - `src/aiops_diagnostics/onboarding/release.py`（发布真值 = 原 Agent 版本 + route CAS）
 - `src/aiops_diagnostics/admin/onboarding.py`（`environment-*` 命令族实现；`admin_cli.py` 只是装配壳）
-- `ops/environments/gateway/install.md`（安装侧阶段手册，D30→D43）、`docs/agents/environment-registry.md`（D 阶段合同）
+- `ops/environments/gateway/install.md`（历史 V1 安装侧阶段手册，D30→D43）、`docs/agents/environment-registry.md`（D 阶段合同）
