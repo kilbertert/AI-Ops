@@ -219,37 +219,31 @@ def test_tls_extension_preserves_company_routes_and_restricts_tools(tmp_path):
             assert len(seen) == before
         assert call(base, "/v1/internal/remote-tools/execute", token=None, **{peer_header: "fixture"}) == 401
         assert seen[-1][1][peer_header] == "fixture"
+        assert (
+            call(
+                base,
+                "/v1/internal/remote-tools/execute",
+                token=None,
+                **{"X-AIOps-Candidate-Token": "fixture"},
+            )
+            == 401
+        )
+        assert seen[-1][1]["X-AIOps-Candidate-Token"] == "fixture"
         path = "/v1/internal/consumer-data/agent"
         assert call(base, path, token="") == 401
         assert call(base, path, **{"X-Third-Session": "forged", "X-AIOps-Source-Key": "forged"}) == 200
         assert seen[-1][1]["Content-Type"] == "application/json"
         assert not {"x-third-session", "x-aiops-source-key"} & {h.lower() for h in seen[-1][1]}
-        assert call(base, "/v1/internal/execution-node/capabilities") == 200
+        assert call(base, "/v1/internal/execution-node/capabilities") == 404
         assert call(base, "/v1/internal/charging-status/dify-read") == 200
         prefix = "/v1/internal/operator-runs/run_probe"
-        from aiops_diagnostics.operator import operator_tools
-
-        for tool in operator_tools.tools():
-            route = tool.path_template
-            for name in tool.inputs:
-                route = route.replace("{" + name + "}", "example")
-            assert call(base, prefix + "/cpms" + route, "GET") == 200
-            assert (
-                call(
-                    base,
-                    prefix + f"/tools/{tool.name}/authorization",
-                    **{"X-AI-Ops-Exec-Config": "digest", "X-AI-Ops-Tool-Contract": "contract"},
-                )
-                == 200
-            )
-            assert seen[-1][1]["X-AI-Ops-Exec-Config"] == "digest"
-            assert seen[-1][1]["X-AI-Ops-Tool-Contract"] == "contract"
+        assert call(base, prefix + "/cpms/chSite/page", "GET") == 404
         before = len(seen)
         for bad in (prefix + "/cpms/unknown", prefix + "/tools/not_declared/evidence", "/v1/internal/admin"):
             assert call(base, bad) == 404
         assert call(base, path, "GET") == 405
         assert call(base, "/v1/internal/charging-status/dify-read", "GET") == 405
-        assert call(base, prefix + "/cpms/chSite/page", "HEAD") == 405
+        assert call(base, prefix + "/cpms/chSite/page", "HEAD") == 404
         assert call(base, "/v1/internal/consumer-knowledge/catalogue", "HEAD") == 405
         assert call(base, "/v1/assistant/questions") == 418
         assert call(base, "/upms/user/info", "GET") == 418

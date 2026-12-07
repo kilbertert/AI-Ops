@@ -392,7 +392,6 @@ def remote_publish_operator_studio(
             tenant_id=tenant_id,
             environment=env,
             entry="operator",
-            config_file=f"/etc/aiops-access-{env}/runtime/agent-runs.json",
             manifest_file=str(tpl_file),
         )
         try:
@@ -696,7 +695,6 @@ def remote_publish(
                     tenant_id=tenant_id,
                     environment=env,
                     entry="operator",
-                    config_file=f"/etc/aiops-access-{env}/runtime/agent-runs.json",
                     manifest_file=str(tpl_file),
                 )
                 try:

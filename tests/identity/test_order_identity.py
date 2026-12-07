@@ -227,7 +227,7 @@ _ALLOWED_ALPHABET_LITERALS = {
     "onboarding/self_service_identity.py": 1,  # 租户编号（原 dify/self_service_identity.py）
     "execution/chat_execution.py": 1,  # 冻结快照中的知识库键
     "gateway/routers/files.py": 1,  # 附件上传表单中的 conversation_id 格式白名单，非订单号
-    "gateway/schemas.py": 11,  # 拒绝码 / conv_ / code / agent_id / knowledge / tenant ×2 /
+    "gateway/schemas.py": 10,  # conv_ / code / agent_id / knowledge / tenant ×2 /
     #                          kb_ids / agt_ ×2 / code（ADR-0375/0377 退役旧发布与试运行模型）
     "gateway/user_ingress_manifest.py": 1,  # signed_id 签名媒体 URI 形状正则（order_no 已复用 ORDER_ID_ATOM）
     "common/environment_registry.py": 1,  # 审计操作人 ACTOR_PATTERN，非订单（租户复用 REFERENCE_PATTERN）
@@ -236,12 +236,13 @@ _ALLOWED_ALPHABET_LITERALS = {
     "onboarding/container_registry.py": 4,  # OCI 镜像引用/Registry/仓库路径/slug 白名单，非订单号
     "onboarding/data_preflight.py": 2,  # SQL 库表/用户名标识符与 MySQL 客户端主机白名单，非订单号
     "onboarding/host_enrollment.py": 3,  # 动态客户主机环境/主机名/SSH用户白名单，非订单号
-    "onboarding/release_governance.py": 1,  # Nginx 工具路径参数占位正则，非订单号
     "onboarding/task_ssh_runner.py": 1,  # 登记资产只读探针的租户编号，与环境目录合同一致
     "gateway/gateway_config.py": 2,  # 主机名 / 端点名
     "gateway/gateway_store.py": 1,  # scope 指纹与其他 store 字段
     "gateway/metrics_store.py": 2,  # 租户 id / 指标 id
     "gateway/native_turn_projection.py": 3,  # token 扫描 / 保真白名单 / 资产候选，订单复用 order_identity
+    "execution/remote_tool_protocol.py": 1,  # 本轮安装验收能力 oct_ 的随机后缀，非订单号
+    "onboarding/operator_trial_broker.py": 1,  # 安装验收 run_id，非订单号
     "identity/native_edge_admission.py": 1,  # 原生边缘运行编号 run_id，非订单号
     "identity/scope_context.py": 1,  # 路径段
     "operator/attachments.py": 1,  # 附件 file_id 格式校验，非订单号

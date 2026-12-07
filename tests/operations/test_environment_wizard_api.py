@@ -37,9 +37,9 @@ from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding.infra_orchestrator import (
     InfraProvisionRefused,
     plan_egress_allowlist,
-    plan_execution_node,
     provision_environment_infra,
     render_customer_nginx_extensions,
+    validate_gateway_url,
 )
 
 
@@ -235,7 +235,6 @@ def test_wizard_full_13_action_end_to_end_and_security_guards(tmp_path: Path, mo
         db_executor=lambda env, stmts: executed_sqls.append((env, stmts)),
         db_reverify_runner=lambda _env: {"ready": True, "checks": []},
         allowlist_runner=lambda _plan: {"ok": True},
-        node_runner=lambda _plan: {"ok": True},
         nginx_runner=lambda _plan: {"ok": True},
         live_probe=lambda _url: {"anon_assistant_status": 401, "upms_tenant_list_status": 200},
         kb_uploader=lambda role, kb_id, fname, raw: (
@@ -667,7 +666,7 @@ def test_infra_orchestrator_enforces_validation_and_live_probe_contract() -> Non
     with pytest.raises(InfraProvisionRefused, match="INVALID_IP"):
         plan_egress_allowlist("jiejia", "not-an-ip")
     with pytest.raises(InfraProvisionRefused, match="HTTPS_REQUIRED"):
-        plan_execution_node("jiejia", gateway_url="http://api.juxichongdian.cn")
+        validate_gateway_url("http://api.customer.example")
 
     nginx = render_customer_nginx_extensions(
         "jiejia",
@@ -686,14 +685,12 @@ def test_infra_orchestrator_enforces_validation_and_live_probe_contract() -> Non
         gateway_url="https://api.juxichongdian.cn",
         allow_sources=["47.110.1.1"],
         allowlist_runner=lambda p: {"ok": True},
-        node_runner=lambda p: {"ok": True},
         nginx_runner=lambda p: {"ok": True},
         live_probe=lambda url: {"anon_assistant_status": 401, "upms_tenant_list_status": 200},
     )
     assert ok_res["passed"] is True
     assert [s["step"] for s in ok_res["steps"]] == [
         "allowlist",
-        "execution_node",
         "customer_nginx",
         "live_probe",
     ]
@@ -706,7 +703,6 @@ def test_infra_orchestrator_enforces_validation_and_live_probe_contract() -> Non
         api_domain="api.juxichongdian.cn",
         gateway_url="https://api.juxichongdian.cn",
         allowlist_runner=lambda p: {"ok": True},
-        node_runner=lambda p: {"ok": True},
         nginx_runner=lambda p: {"ok": False, "rolled_back": True, "reason": "NGINX_TEST_FAILED"},
         live_probe=lambda url: probe_called.__setitem__("n", 1) or {},
     )
@@ -721,7 +717,6 @@ def test_infra_orchestrator_enforces_validation_and_live_probe_contract() -> Non
         api_domain="api.juxichongdian.cn",
         gateway_url="https://api.juxichongdian.cn",
         allowlist_runner=lambda p: {"ok": True},
-        node_runner=lambda p: {"ok": True},
         nginx_runner=lambda p: {"ok": True},
         live_probe=lambda url: {"anon_assistant_status": 200, "upms_tenant_list_status": 200},
     )

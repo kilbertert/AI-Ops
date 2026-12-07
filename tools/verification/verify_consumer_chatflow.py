@@ -21,8 +21,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools/experiments/m2_close/m3node"))
-import verify_dify_chat_entry as stack  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dify_acceptance_stack as stack  # noqa: E402
 
 from aiops_diagnostics.dify.dify_chatflow import DifyChatflowClient  # noqa: E402
 
@@ -340,13 +340,6 @@ def isolated(args):
         command[2:2] = ["-p", "127.0.0.1::3000", "-p", "127.0.0.1::5001"]
     if args.prompt_browser or args.operator_browser:
         command[2:2] = ["-p", "127.0.0.1::5004"]
-    if args.operator_browser:
-        command[2:2] = [
-            "-e",
-            "PROMPT_NODE_CLASSES=" + os.environ["PROMPT_NODE_CLASSES"],
-            "-e",
-            "M3NODE_DEPS=" + os.environ["M3NODE_DEPS"],
-        ]
     try:
         process = subprocess.Popen(command)
         browser_checked = False

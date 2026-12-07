@@ -18,8 +18,6 @@ from aiops_diagnostics.execution.agent_runs import (
     AgentRun,
     AgentRunConfig,
     AgentRunConfigError,
-    AgentRunDispatchError,
-    SnailDispatcher,
 )
 from aiops_diagnostics.identity.scope_context import ScopeContext
 from aiops_diagnostics.operator import operator_tools
@@ -73,9 +71,6 @@ class ChatRunUnavailable(RuntimeError):
     """本场景不能走节点，或节点的结果此刻不能交付。
 
     ``code`` 是回给调用方的稳定错误码，``http_status`` 是它在 HTTP 面的形状。
-    与 `AgentRunDispatchError` 的区别：后者是「平台那一跳失败」，这个是「这一条请求
-    不该/不能交给节点」或「这条结果不能再交出去」。两者在聊天入口都**落到失败终态**，
-    不回落。
     """
 
     def __init__(
@@ -645,64 +640,6 @@ def _delegation_binding(settings: GatewaySettingsLike) -> ChatBinding:
 # --------------------------------------------------------------------------
 
 
-def issue_for_store(
-    *,
-    store: Any,
-    settings: GatewaySettingsLike,
-    binding: ChatBinding,
-    caller: ScopeContext,
-    order_no: str,
-    gateway_version: str,
-    language: str | None = None,
-) -> tuple[AgentRun, AgentRunConfig]:
-    """签发一条**绑定在案**的 run，并返回本次使用的配置（派发需要它）。"""
-    from aiops_diagnostics.execution import execution_manifest
-
-    if binding.environment != str(getattr(settings, "execution_environment", "") or ""):
-        raise ChatRunUnavailable("AGENT_RUN_ENVIRONMENT_MISMATCH", "agent run unavailable", retryable=True)
-    try:
-        config = AgentRunConfig.load(Path(binding.config_file))
-    except AgentRunConfigError as exc:
-        raise ChatRunUnavailable(
-            "AGENT_RUN_CONFIG_UNAVAILABLE", "agent run unavailable", retryable=True
-        ) from exc
-    if config.environment != binding.environment:
-        raise ChatRunUnavailable("AGENT_RUN_ENVIRONMENT_MISMATCH", "agent run unavailable", retryable=True)
-    try:
-        manifest = (
-            execution_manifest.from_text(binding.manifest_text)
-            if binding.manifest_text
-            else execution_manifest.load(binding.manifest_file)
-        )
-    except execution_manifest.ExecutionManifestError as exc:
-        raise ChatRunUnavailable("EXEC_CONFIG_UNAVAILABLE", "agent run unavailable", retryable=True) from exc
-    if manifest is None:
-        # 签发时也做非空防御：`AgentRunStore.complete` 对没有期望身份的记录会按旧协议
-        # 直接转 succeeded，「节点只领了业务」于是变成成功。聊天路线不接受这份旧语义。
-        raise ChatRunUnavailable("EXEC_CONFIG_UNAVAILABLE", "agent run unavailable", retryable=True)
-    run = store.issue(
-        scope=caller,
-        order_no=order_no,
-        config=config,
-        gateway_version=gateway_version,
-        expected_agent_version=manifest.identity,
-        chat_binding=binding.key,
-        execution_manifest=binding.manifest_text or None,
-        route_revision=binding.route_revision,
-        language=language,
-    )
-    return run, config
-
-
-def dispatch_run(*, store: Any, config: AgentRunConfig, run: AgentRun, dispatcher: Any = None) -> None:
-    """派发一次。失败把记录钉成 failed 并抛 `ChatRunUnavailable`。"""
-    try:
-        (dispatcher or SnailDispatcher()).dispatch(config, run.run_id)
-    except AgentRunDispatchError as exc:
-        store.fail(run.run_id, "platform_unavailable")
-        raise ChatRunUnavailable("AGENT_RUN_UNAVAILABLE", "agent run unavailable") from exc
-
-
 def settled_run(*, store: Any, run_id: str) -> AgentRun:
     """等一条已经派发的 run 落定，并断言它真的成功了。
 
@@ -894,9 +831,7 @@ __all__ = [
     "answer_matches_snapshot",
     "binding_for_key",
     "callback_config",
-    "dispatch_run",
     "final_release",
-    "issue_for_store",
     "load_bindings",
     "select_binding",
     "settled_run",

@@ -16,7 +16,6 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from aiops_diagnostics.common.private_files import (
     ensure_private_directory,
@@ -37,8 +36,7 @@ ENV_RELEASE_STATE_SCHEMA = "aiops-environment-releases/1"
 _RELEASE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _ENV_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-_NODE_PLACEHOLDER_RE = re.compile(r"\$\{(AIOPS_[A-Z0-9_]+)\}")
-_TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
+_INGRESS_PLACEHOLDER_RE = re.compile(r"\$\{(AIOPS_[A-Z0-9_]+)\}")
 _TOOL_INGRESS_REALIP_RE = re.compile(
     r'if\s*\(\s*\$realip_remote_addr\s*!~\s*(?P<q>["\'])\^\((?P<alts>[^"\'\r\n]+)\)\$(?P=q)\s*\)'
 )
@@ -449,39 +447,6 @@ def extract_allowed_tool_sources(tool_conf: str) -> list[str]:
     return expected or []
 
 
-def _extract_tool_names_and_paths(tools_json_text: str) -> tuple[str, str]:
-    """按 `render_node_callback.py` 完全一致的逐工具精确正则规则推导工具名与路径白名单。"""
-    try:
-        body = json.loads(tools_json_text)
-    except json.JSONDecodeError as exc:
-        raise ValueError("OPERATOR_TOOLS_DECLARATION_INVALID") from exc
-    if not isinstance(body, dict) or not isinstance(body.get("tools"), list) or not body["tools"]:
-        raise ValueError("OPERATOR_TOOLS_DECLARATION_INVALID")
-    names: list[str] = []
-    paths: list[str] = []
-    seen: set[str] = set()
-    for item in body["tools"]:
-        if not isinstance(item, dict):
-            raise ValueError("OPERATOR_TOOLS_DECLARATION_INVALID")
-        name = str(item.get("name") or "").strip()
-        if not _TOOL_NAME_RE.fullmatch(name) or name in seen:
-            raise ValueError(f"OPERATOR_TOOL_NAME_INVALID:{name}")
-        seen.add(name)
-        req = item.get("request")
-        if not isinstance(req, dict):
-            raise ValueError(f"OPERATOR_TOOL_REQUEST_INVALID:{name}")
-        method = str(req.get("method") or "GET").strip()
-        if method != "GET":
-            raise ValueError(f"OPERATOR_TOOL_METHOD_INVALID:{name}")
-        path_template = str(req.get("path_template") or "")
-        if not path_template.startswith("/") or ".." in path_template or "?" in path_template:
-            raise ValueError(f"OPERATOR_TOOL_PATH_INVALID:{name}")
-        names.append(name)
-        escaped = re.escape(path_template.lstrip("/"))
-        paths.append(re.sub(r"\\\{[a-z_]{1,32}\\\}", "[A-Za-z0-9_-]{1,80}", escaped))
-    return "|".join(names), "|".join(paths)
-
-
 def render_operator_tool_defs_from_json(tools_json_text: str) -> list[dict[str, str]]:
     return [
         {"name": t.name, "description": t.description, "input_schema": t.input_schema()}
@@ -489,80 +454,7 @@ def render_operator_tool_defs_from_json(tools_json_text: str) -> list[dict[str, 
     ]
 
 
-def render_node_egress_callback_conf(tools_json_text: str, locations_tpl: str, *, gateway_url: str) -> str:
-    """共享节点的固定环境出口；只能代理声明工具，不提供CONNECT或任意URL。"""
-    gateway = gateway_url
-    origin = urlsplit(gateway)
-    host = origin.hostname or ""
-    canonical_netloc = f"{host}:{origin.port}" if origin.port else host
-    if (
-        origin.scheme != "https"
-        or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", host)
-        or not 1 <= (origin.port or 443) <= 65535
-        or origin.netloc != canonical_netloc
-        or origin.path
-        or origin.query
-        or origin.fragment
-        or gateway != f"{origin.scheme}://{canonical_netloc}"
-    ):
-        raise ValueError("环境出口须为固定HTTPS源，不含凭据、路径或query")
-    names, paths = _extract_tool_names_and_paths(tools_json_text)
-    values = {
-        "AIOPS_PRODUCTION_GATEWAY": gateway,
-        "AIOPS_NODE_TOOL_NAMES": names,
-        "AIOPS_NODE_TOOL_PATHS": paths,
-    }
-    routes = _NODE_PLACEHOLDER_RE.sub(lambda m: values[m[1]], locations_tpl)
-    routes = re.sub(
-        r"limit_except (GET|POST) \{ deny all; \}",
-        lambda m: f"if ($request_method != {m[1]}) {{ return 405; }}",
-        routes,
-    ).replace(
-        f"proxy_pass {gateway};",
-        f"proxy_pass {gateway};\n        proxy_set_header Host {origin.netloc};\n"
-        "        proxy_set_header X-AI-Ops-Node-Build $http_x_ai_ops_node_build;",
-    )
-    return f"""pid /tmp/nginx.pid;
-error_log /dev/null;
-events {{ worker_connections 128; }}
-http {{
-    access_log off;
-    client_body_temp_path /tmp/client;
-    proxy_temp_path /tmp/proxy;
-    fastcgi_temp_path /tmp/fastcgi;
-    uwsgi_temp_path /tmp/uwsgi;
-    scgi_temp_path /tmp/scgi;
-    server {{
-        listen 9443 ssl;
-        ssl_certificate /etc/aiops-tls/server.crt;
-        ssl_certificate_key /etc/aiops-tls/server.key;
-        ssl_protocols TLSv1.2 TLSv1.3;
-        # location匹配的是解码/规范化URI；声明路径必须与原始路径相同。
-        set $aiops_callback_path $request_uri;
-        if ($request_uri ~ "^([^?]*)") {{ set $aiops_callback_path $1; }}
-        if ($aiops_callback_path != $uri) {{ return 400; }}
-        client_max_body_size 256k;
-        proxy_pass_request_headers off;
-        proxy_http_version 1.1;
-        proxy_ssl_server_name on;
-        proxy_ssl_name {host};
-        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
-        proxy_ssl_verify on;
-        proxy_ssl_verify_depth 3;
-        proxy_connect_timeout 5s;
-        proxy_send_timeout 45s;
-        proxy_next_upstream off;
-        proxy_cache off;
-        proxy_buffering off;
-{routes}
-        location / {{ return 404; }}
-    }}
-}}
-"""
-
-
 def render_tool_ingress_conf(
-    tools_json_text: str,
     locations_tpl: str,
     consumer_tpl: str,
     *,
@@ -579,18 +471,15 @@ def render_tool_ingress_conf(
         if not isinstance(source, str) or str(ipaddress.IPv4Address(source)) != source:
             raise ValueError("来源必须为规范IPv4地址，不接受网段或转发头")
 
-    tool_names_pattern, tool_paths_pattern = _extract_tool_names_and_paths(tools_json_text)
     allowed = "|".join(source.replace(".", "[.]") for source in sources)
     values = {
         "AIOPS_PRODUCTION_GATEWAY": gateway,
-        "AIOPS_NODE_TOOL_NAMES": tool_names_pattern,
-        "AIOPS_NODE_TOOL_PATHS": tool_paths_pattern,
     }
-    missing = {m.group(1) for m in _NODE_PLACEHOLDER_RE.finditer(locations_tpl)} - set(values)
+    missing = {m.group(1) for m in _INGRESS_PLACEHOLDER_RE.finditer(locations_tpl)} - set(values)
     if missing:
         raise ValueError(f"TOOL_INGRESS_PLACEHOLDER_MISSING:{','.join(sorted(missing))}")
 
-    node = _NODE_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], locations_tpl)
+    node = _INGRESS_PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], locations_tpl)
     node = re.sub(
         r"limit_except (GET|POST) \{ deny all; \}",
         lambda m: f"if ($request_method != {m[1]}) {{ return 405; }}",
@@ -686,6 +575,20 @@ def _git_output(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]
     )
 
 
+def revision_tool_locations(root: Path, revision: str) -> str:
+    current = _git_output(root, "show", f"{revision}:deploy/gateway-tool-ingress.conf.template")
+    if current.returncode == 0:
+        return current.stdout
+    legacy = _git_output(
+        root, "show", f"{revision}:deploy/node-runtime/gateway-callback-locations.conf.template"
+    )
+    from aiops_diagnostics.onboarding.host_release_agent import extract_relay_location
+
+    if legacy.returncode:
+        raise ValueError("RELEASE_REMOTE_TOOL_LOCATION_MISSING")
+    return extract_relay_location(legacy.stdout)
+
+
 def collect_git_annotated_releases(
     repo_root: Path,
     *,
@@ -778,19 +681,12 @@ def collect_git_annotated_releases(
             if conf_proc.returncode == 0 and inc_proc.returncode == 0
             else ""
         )
-        tools_proc = _git_output(
-            repo_root, "show", f"{revision}:src/aiops_diagnostics/operator/operator_tools.json"
-        )
-        locs_proc = _git_output(
-            repo_root, "show", f"{revision}:deploy/node-runtime/gateway-callback-locations.conf.template"
-        )
         consumer_proc = _git_output(repo_root, "show", f"{revision}:ops/nginx/dify-consumer-callback.conf")
         tool_ingress_sha256 = ""
-        if tools_proc.returncode == 0 and locs_proc.returncode == 0 and consumer_proc.returncode == 0:
+        if consumer_proc.returncode == 0:
             try:
                 canonical_tool_conf = render_tool_ingress_conf(
-                    tools_proc.stdout,
-                    locs_proc.stdout,
+                    revision_tool_locations(repo_root, revision),
                     consumer_proc.stdout,
                     local_port=8788,
                     sources=["127.0.0.1"],

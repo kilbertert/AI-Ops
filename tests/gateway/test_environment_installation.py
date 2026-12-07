@@ -23,6 +23,10 @@ from gateway.test_environment_tasks import ADMIN, prepared  # noqa: F401
 @pytest.fixture
 def installation_state(wiring, tmp_path):  # noqa: F811
     settings, payload, node, output, fixture, *_ = wiring
+    # 不依赖 Java 节点凭据；旧配置的兼容路径由 runtime 测试覆盖。
+    target = json.loads(node.read_text())
+    target.pop("config_file")
+    write_private_text(node, json.dumps(target))
     path, ref, client, _ = fixture
     with gateway_db.connection(drafts._database(path), write=True) as conn:
         source = tasks._row(conn, payload["consumer_task"])

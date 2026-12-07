@@ -776,3 +776,62 @@ def test_positional_constructor_compatibility_preserved_for_settings_and_http_gr
     assert http.bind_host == "0.0.0.0"
     assert http.port == 9000
     assert http.role == GATEWAY_ROLE_COMPAT
+
+
+def test_model_profile_requires_credentials_except_on_customer_edge(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from execution.test_m3_gateway_exec_config import _write_manifest
+
+    from aiops_diagnostics.common.private_files import write_private_text
+    from aiops_diagnostics.execution import operator_profiles
+
+    model = {
+        "plugin": "test",
+        "name": "model",
+        "provider": "fixture",
+        "completion_params": {"max_tokens": 256},
+        "capabilities": {"function_calling_type": "tool_call", "max_tokens_to_sample": 256},
+    }
+    row = {
+        "id": "operator-test",
+        "target": {
+            "environment": "test",
+            "entry": "operator",
+            "manifest_file": str(_write_manifest(tmp_path)),
+        },
+        "model": model,
+    }
+    path = tmp_path / "profiles.json"
+    settings = SimpleNamespace(
+        role="customer-edge", execution_environment="test", operator_profiles_file=str(path)
+    )
+
+    def load():
+        write_private_text(path, json.dumps({"schema": "operator-profiles/1", "profiles": [row]}))
+        return operator_profiles.profiles(settings)
+
+    assert load()["operator-test"]["model"] == model
+    settings.role = "control-plane"
+    with pytest.raises(ValueError, match="missing credentials"):
+        load()
+    settings.role = "customer-edge"
+    model["capabilities"]["max_tokens_to_sample"] = 128
+    with pytest.raises(ValueError, match="budget"):
+        load()
+    model["capabilities"]["max_tokens_to_sample"] = 256
+    row["extra"] = [{"api_key": "fixture"}]
+    with pytest.raises(ValueError, match="inline model key"):
+        load()
+    del row["extra"]
+    del model["capabilities"]
+    model["credential_file"] = str(
+        write_private_text(
+            tmp_path / "legacy.json",
+            json.dumps(
+                {"api_key": "synthetic", "function_calling_type": "tool_call", "max_tokens_to_sample": 512}
+            ),
+        )
+    )
+    assert load()["operator-test"]["model"] == model

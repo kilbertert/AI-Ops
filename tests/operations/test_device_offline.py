@@ -218,8 +218,7 @@ def test_card_with_zero_new_incidents_keeps_details_and_private_refs_off_wire(mo
 
 def test_cached_offline_tool_rechecks_device_scope(tmp_path, monkeypatch):
     from aiops_diagnostics.data.sources import SourceError
-    from aiops_diagnostics.operator import offline_tool, operator_cpms
-    from operations.test_operator_agent import call_tool, finish
+    from aiops_diagnostics.operator import offline_tool
     from operations.test_operator_cpms import HEADERS, environment, terminal
 
     data = run([event("2026-10-30T00:00:00Z")])
@@ -235,27 +234,22 @@ def test_cached_offline_tool_rechecks_device_scope(tmp_path, monkeypatch):
         f["candidate"]["enabled"].append(offline_tool.NAME)
         f["publish"](f["route"].route_revision)
 
-        def dispatch(_, config, run_id):
+        def model(messages):
             nonlocal changed
-            _, headers, _ = call_tool(f, run_id, offline_tool.NAME)
-            task = f["ctx"].operator_cpms.tasks[run_id]
+            result = yield offline_tool.NAME, {}
+            assert result["status"] == "found"
             changed = True
-            response = f["client"].get(
-                task.proxy_url + "/v1/internal/operator-runs/" + run_id + "/cpms/aiops/device-offline",
-                headers={"Authorization": "Bearer " + task.grant},
-            )
-            assert response.status_code == 403, response.text
-            assert "PILE" not in response.text
-            changed = False
-            finish(f, run_id, headers, "记录只提供离线线索。", [offline_tool.NAME])
+            yield offline_tool.NAME, {}
+            raise AssertionError("设备范围改变后仍继续推理")
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post("/v1/assistant/questions", headers=HEADERS, json={"question": "最近离线情况"})
             .json()
         )
-        assert terminal(f, first["qa_id"]).json()["status"] == "completed"
+        assert terminal(f, first["qa_id"]).json()["status"] == "failed"
+        assert changed
 
 
 def test_ranking_does_not_present_partial_device_duration_as_complete():
@@ -335,10 +329,8 @@ def test_legacy_card_long_window_keeps_summary_without_new_details(monkeypatch):
 
 
 def test_multiple_historical_orders_require_explicit_choice(tmp_path, monkeypatch):
-    from execution.test_m2_close_contract import NODE_A_TOKEN
 
-    from aiops_diagnostics.operator import offline_tool, operator_cpms
-    from operations.test_operator_agent import call_tool, finish
+    from aiops_diagnostics.operator import offline_tool
     from operations.test_operator_cpms import HEADERS, ORDER, environment, terminal
 
     data = run([event("2026-10-30T00:00:00Z")], [order(ORDER), order("SECOND")])
@@ -349,34 +341,16 @@ def test_multiple_historical_orders_require_explicit_choice(tmp_path, monkeypatc
         f["publish"](f["route"].route_revision)
         seen = []
 
-        def dispatch(_, config, run_id):
+        def model(messages):
             if not seen:
-                _, head, _ = call_tool(f, run_id, offline_tool.NAME)
-                finish(f, run_id, head, "有两笔关联订单，请确认要分析哪笔。", [offline_tool.NAME])
-            else:
-                head = {"Authorization": "Bearer " + NODE_A_TOKEN}
-                published = (
-                    f["client"]
-                    .post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-                    .json()
-                )
-                head.update(
-                    {
-                        "X-AI-Ops-Exec-Config": published["sha256"],
-                        "X-AI-Ops-Tool-Contract": "request-target/1",
-                    }
-                )
-                refused = f["client"].post(
-                    f"/v1/internal/operator-runs/{run_id}/tools/cpms_order_detail/authorization",
-                    headers=head,
-                    json={"arguments": {"order_no": ORDER}},
-                )
-                assert refused.status_code == 403
-                assert refused.json()["error"]["code"] == "OPERATOR_ORDER_NOT_REFERENCED"
-                finish(f, run_id, head, "请提供要分析的订单号。", [])
-            seen.append(run_id)
+                yield offline_tool.NAME, {}
+                seen.append(True)
+                return "有两笔关联订单，请确认要分析哪笔。"
+            refused = yield "cpms_order_detail", {"order_no": ORDER}
+            assert refused["code"] == "OPERATOR_ORDER_NOT_REFERENCED"
+            return "请提供要分析的订单号。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post("/v1/assistant/questions", headers=HEADERS, json={"question": "最近离线情况"})

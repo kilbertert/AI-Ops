@@ -476,7 +476,19 @@ def _start_operator(context, payload):
             or not previous.get("result")
         ):
             raise ValueError("formal operator start unconfirmed or changed")
-        return previous["result"]
+        result = previous["result"]
+        if result.get("status") == "awaiting_control":
+            try:
+                current = environment_trial.read(
+                    context, {"app_id": doc["apps"]["operator"]["app_id"], "trial_id": result["trial_id"]}
+                )
+            except (ValueError, RuntimeError, OSError, KeyError) as exc:
+                raise ValueError("formal operator start unconfirmed or changed") from exc
+            if current.get("status") != "completed":
+                raise ValueError("formal operator start unconfirmed or changed")
+            result["status"] = "completed"
+            write_private_text(file, json.dumps(previous))
+        return result
     intent = {"spec": payload["spec"], "case_sha256": digest}
     write_private_text(file, json.dumps(intent))
     result = environment_trial.start(
@@ -488,5 +500,7 @@ def _start_operator(context, payload):
             "question": case["cases"][capability]["question"],
         },
     )
-    write_private_text(file, json.dumps({**intent, "result": result}))
+    write_private_text(
+        file, json.dumps({**intent, "result": {k: v for k, v in result.items() if k != "candidate"}})
+    )
     return result

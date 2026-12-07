@@ -36,7 +36,7 @@ from aiops_diagnostics.operator import operator_agent
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
 from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
 
-NATIVE_SEED_CONTRACT = 2
+NATIVE_SEED_CONTRACT = 3
 
 
 class WizardProvisionError(RuntimeError):
@@ -132,6 +132,10 @@ def _environment_tenants(registry_path, environment):
     )
 
 
+def config_root(environment):
+    return Path("/etc") / f"aiops-access-{environment}"
+
+
 def _build_environment_registry_doc(
     *,
     environment: str,
@@ -151,7 +155,7 @@ def _build_environment_registry_doc(
                 "enabled": enabled,
                 "gateway_url": gw,
                 "cpms_base_url": f"{gw}/charging-pile",
-                "config_ref": f"/etc/aiops-access-{environment}/production.env",
+                "config_ref": str(config_root(environment) / "production.env"),
                 "tenants": [{"id": str(t["id"]), "enabled": bool(t.get("enabled"))} for t in tenants]
                 if tenants
                 else [{"id": tenant_id, "enabled": enabled}],
@@ -252,19 +256,22 @@ def checked_consumer_seed(seed_doc):
         "consumer_app_id",
         "operator_manifest_text",
         "consumer_kb_id",
-        "agent_runs_path",
         "key_dir",
     ):
         if not isinstance(seed_doc.get(key), str) or not seed_doc[key].strip():
             raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
+    if seed_doc.get("native_seed_contract") == 2 and not (
+        isinstance(seed_doc.get("agent_runs_path"), str) and seed_doc["agent_runs_path"].strip()
+    ):
+        raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
     con_app_id = seed_doc["consumer_app_id"]
     con_workflow_id = str(seed_doc.get("consumer_workflow_id") or "")
-    if seed_doc.get("native_seed_contract") == NATIVE_SEED_CONTRACT and not con_workflow_id:
+    if seed_doc.get("native_seed_contract") in (2, NATIVE_SEED_CONTRACT) and not con_workflow_id:
         raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
     consumer_kb_id = seed_doc["consumer_kb_id"]
     settings = consumer_seed_settings(seed_doc)
     consumer_snapshot = {"app_id": con_app_id, "workflow_id": con_workflow_id, "consumer_service": settings}
-    if seed_doc.get("native_seed_contract") == NATIVE_SEED_CONTRACT and (
+    if seed_doc.get("native_seed_contract") in (2, NATIVE_SEED_CONTRACT) and (
         not isinstance(seed_doc.get("consumer_agent_spec"), dict)
         or not isinstance(seed_doc.get("native_operator_model"), str)
         or not seed_doc["native_operator_model"].strip()
@@ -309,7 +316,7 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
     consumer_kb_id = str(seed_doc["consumer_kb_id"])
     if seed_doc.get("engine", ENGINE_NATIVE) != ENGINE_NATIVE:
         raise WizardProvisionError("ROUTE_ENGINE_RETIRED")
-    if seed_doc.get("native_seed_contract") != NATIVE_SEED_CONTRACT:
+    if seed_doc.get("native_seed_contract") not in (2, NATIVE_SEED_CONTRACT):
         raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
 
     consumer_snapshot = checked_consumer_seed(seed_doc)

@@ -22,7 +22,6 @@ from aiops_diagnostics.onboarding import drafts
 JOB_STATUS_SCHEMA = "aiops-wizard-job/1"
 INFRA_STEPS = (
     "allowlist",
-    "execution_node",
     "cold_install_and_onboard",
     "customer_nginx",
     "live_probe",
@@ -30,7 +29,6 @@ INFRA_STEPS = (
 PUBLISH_STEPS = (
     "enable_registry",
     "sync_target_runtime",
-    "activate_node_route",
 )
 RELEASE_PROBE_STEPS = ("probe_target",)
 UPGRADE_STEPS = (

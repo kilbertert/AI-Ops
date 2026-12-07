@@ -131,6 +131,85 @@ def _render_container_env(env: str, image_ref: str, port: int, uid: int, gid: in
     )
 
 
+_RELAY_PATH = "/v1/internal/remote-tools/execute"
+_RETAINED_TOOL_PATHS = {
+    _RELAY_PATH,
+    "/v1/internal/consumer-knowledge",
+    "/v1/internal/consumer-knowledge/catalogue",
+    "/v1/internal/charging-status/dify-read",
+    *("/v1/internal/consumer-data/" + cap for cap in ("agent", "knowledge", "status", "billing")),
+}
+
+
+def _location_end(lines, start):
+    """仅处理受管模板的逐行 location，遇到嵌套 location 或不完整边界即拒绝。"""
+    depth = 1
+    for end in range(start + 1, len(lines)):
+        code = lines[end].partition("#")[0].strip()
+        if re.search(r"\b(?:location|include)\b", code):
+            break
+        depth += code.count("{") - code.count("}")
+        if depth <= 0:
+            if depth == 0 and code == "}":
+                return end + 1
+            break
+    raise ValueError("RELEASE_REMOTE_TOOL_LOCATION_MISSING")
+
+
+def extract_relay_location(template):
+    lines = template.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.strip() == f"location = {_RELAY_PATH} {{"]
+    if len(starts) != 1:
+        raise ValueError("RELEASE_REMOTE_TOOL_LOCATION_MISSING")
+    start = starts[0]
+    return "".join(lines[start : _location_end(lines, start)])
+
+
+def _rollback_tool_include(raw):
+    """只恢复生成器的外层拒绝规则和精确工具入口；原始备份保持原样。"""
+    text = raw.decode()
+    lines = text.splitlines(keepends=True)
+    wrapper = "location ^~ /v1/internal/ {"
+    default = "location ~ ^/v1/internal/ { return 404; }"
+    result, kept = [], set()
+    opened = closed = deny = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        code = line.partition("#")[0].strip()
+        if not code:
+            pass
+        elif code == wrapper and not opened:
+            opened = True
+        elif not opened or closed:
+            raise ValueError("INVALID_TOOL_INGRESS_BACKUP")
+        elif code == "}" and deny:
+            closed = True
+        elif deny:
+            raise ValueError("INVALID_TOOL_INGRESS_BACKUP")
+        elif code == default:
+            deny = True
+        elif code.startswith("location ") and code.endswith("{"):
+            end = _location_end(lines, i)
+            exact = re.fullmatch(r"location\s+=\s+(/[^\s{}]+)\s*\{", code)
+            if exact and exact[1] in _RETAINED_TOOL_PATHS:
+                if exact[1] in kept:
+                    raise ValueError("INVALID_TOOL_INGRESS_BACKUP")
+                kept.add(exact[1])
+                result.extend(lines[i:end])
+            i = end
+            continue
+        elif not re.fullmatch(
+            r"(?:access_log|error_log|client_max_body_size|proxy_[a-z_]+)\s+[^;{}]+;", code
+        ):
+            raise ValueError("INVALID_TOOL_INGRESS_BACKUP")
+        result.append(line)
+        i += 1
+    if _RELAY_PATH not in kept or not closed:
+        raise ValueError("RELEASE_REMOTE_TOOL_LOCATION_MISSING")
+    return "".join(result).encode()
+
+
 def _restore_nginx_backup(
     bak_dir: Path | None, env: str, api_domain: str, *, failed_candidate: bool = False
 ) -> bool:
@@ -162,14 +241,23 @@ def _restore_nginx_backup(
     # 用户入口与代理 include 成对恢复；单边被接管时不破坏现有依赖。
     restore_user = not failed_candidate or not any(drifted(name, dst) for name, dst in user_files)
     entries = (*user_files, tool_file) if restore_user else (tool_file,)
+    if failed_candidate:
+        entries = tuple((name, dst) for name, dst in entries if not drifted(name, dst))
     restored = False
+    tool_name, _ = tool_file
+    tool_src = bak_dir / tool_name
+    safe_tool = None
+    if tool_file in entries and tool_src.is_file():
+        safe_tool = _rollback_tool_include(tool_src.read_bytes())
     for name, dst in entries:
-        if failed_candidate and drifted(name, dst):
-            continue
         src = bak_dir / name
         if src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
-            _write_atomic(dst, src.read_bytes(), (src.stat().st_mode & 0o777) or 0o644)
+            _write_atomic(
+                dst,
+                safe_tool if name == tool_name else src.read_bytes(),
+                (src.stat().st_mode & 0o777) or 0o644,
+            )
             restored = True
         elif failed_candidate and marker(name).is_file() and dst.is_file():
             dst.unlink()
@@ -469,13 +557,19 @@ def cmd_sync_nginx(payload: dict[str, Any]) -> dict[str, Any]:
     pinc_dst.parent.mkdir(parents=True, exist_ok=True)
     bak.mkdir(parents=True, exist_ok=True)
     os.chmod(bak, 0o700)
+    backed_up: list[str] = []
     if uconf_existed:
         shutil.copy2(uconf_dst, bak / "aiops-user-ingress.conf")
+        backed_up.append("aiops-user-ingress.conf")
     if pinc_existed:
         shutil.copy2(pinc_dst, bak / "environment-user-ingress-proxy.inc")
+        backed_up.append("environment-user-ingress-proxy.inc")
     if has_tconf_stage and tconf_existed:
         shutil.copy2(tconf_dst, bak / "aiops-tool-ingress.conf")
+        _rollback_tool_include(tconf_cur)
+        backed_up.append("aiops-tool-ingress.conf")
 
+    applied: list[str] = []
     for selected, existed, dst, content in (
         (user_changed, uconf_existed, uconf_dst, uconf_new),
         (user_changed, pinc_existed, pinc_dst, pinc_new),
@@ -486,7 +580,13 @@ def cmd_sync_nginx(payload: dict[str, Any]) -> dict[str, Any]:
         if existed or (not dst.exists() and not dst.is_symlink()):
             staged = bak / f"{dst.name}.applied.sha256"
             _write_atomic(staged, hashlib.sha256(content).hexdigest() + "\n", 0o600)
+            applied.append(dst.name)
         _write_atomic(dst, content, 0o644)
+    _write_atomic(
+        bak / "nginx-backup-manifest.json",
+        json.dumps({"backed_up": backed_up, "applied": applied}, sort_keys=True) + "\n",
+        0o600,
+    )
     chk = subprocess.run([nginx_bin, "-t"], capture_output=True, text=True)
     if chk.returncode != 0:
         _restore_nginx_backup(bak, env, api_domain, failed_candidate=True)
@@ -563,8 +663,17 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
     manifest_path = _etc_root(env) / "runtime/operator-manifest.json"
     manifest_backup = bak_dir / "operator-manifest.json.bak"
     manifest_changed = False
+    receipt_file = manifest_path.with_name("installed-receipt.json")
+    receipt_backup = bak_dir / "installed-receipt.json.bak"
+    if receipt_file.is_symlink():
+        raise RuntimeError("INSTALLATION_RECEIPT_PATH_INVALID")
+    receipt = _read_json(receipt_file) if receipt_file.exists() else None
+    if receipt is not None:
+        _write_atomic(receipt_backup, receipt_file.read_bytes(), 0o600)
 
     def _auto_rollback() -> None:
+        if receipt is not None:
+            _write_atomic(receipt_file, receipt_backup.read_bytes(), 0o600, owner=(uid, gid))
         if manifest_changed:
             _write_atomic(manifest_path, manifest_backup.read_bytes(), 0o600, owner=(uid, gid))
         if ctr_bak.is_file():
@@ -601,6 +710,11 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("OPERATOR_MANIFEST_PATH_INVALID")
             original = manifest_path.read_bytes()
             manifest = json.loads(original)
+            if (
+                receipt is not None
+                and receipt["runtime_files"]["operator-manifest.json"] != hashlib.sha256(original).hexdigest()
+            ):
+                raise ValueError("INSTALLATION_RECEIPT_DRIFT")
             if manifest.get("tools") != new_tools:
                 _write_atomic(manifest_backup, original, 0o600)
                 manifest["tools"] = new_tools
@@ -630,6 +744,24 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
             }
         )
         if old_inst.get("runtime_mode") == "docker" and old_img_ref:
+            nginx_backup_files: list[str] = []
+            nginx_applied_files: list[str] = []
+            if nginx_changed:
+                manifest_bak = bak_dir / "nginx-backup-manifest.json"
+                if not manifest_bak.is_symlink() and manifest_bak.is_file():
+                    manifest_doc = json.loads(manifest_bak.read_text(encoding="utf-8"))
+                    nginx_backup_files = list(manifest_doc.get("backed_up") or [])
+                    nginx_applied_files = list(manifest_doc.get("applied") or [])
+                else:
+                    for name in (
+                        "aiops-user-ingress.conf",
+                        "environment-user-ingress-proxy.inc",
+                        "aiops-tool-ingress.conf",
+                    ):
+                        if (bak_dir / name).is_file():
+                            nginx_backup_files.append(name)
+                        if (bak_dir / f"{name}.applied.sha256").is_file():
+                            nginx_applied_files.append(name)
             new_inst["previous_release"] = {
                 "runtime_mode": "docker",
                 "version": str(old_inst.get("version") or ""),
@@ -637,12 +769,23 @@ def cmd_switch(payload: dict[str, Any]) -> dict[str, Any]:
                 "image_ref": old_img_ref,
                 "image_digest": str(old_inst.get("image_digest") or ""),
                 "nginx_backup_dir": str(bak_dir) if nginx_changed else "",
+                "nginx_backup_files": nginx_backup_files,
+                "nginx_applied_files": nginx_applied_files,
                 "manifest_backup_path": str(manifest_backup) if manifest_changed else "",
+                "receipt_backup_path": str(receipt_backup) if receipt is not None else "",
+                "tag": old_inst.get("tag", ""),
                 "unit_backup_path": str(unit_bak) if unit_bak.is_file() else "",
                 "recorded_at": time.time(),
             }
 
         _write_atomic(inst_f, json.dumps(new_inst, ensure_ascii=False, indent=2) + "\n", 0o600)
+        if receipt is not None:
+            receipt.update(version=target_ver, revision=target_rev, tag=target_tag, image_digest=image_digest)
+            if manifest_changed:
+                receipt["runtime_files"]["operator-manifest.json"] = hashlib.sha256(
+                    manifest_path.read_bytes()
+                ).hexdigest()
+            _write_atomic(receipt_file, json.dumps(receipt), 0o600, owner=(uid, gid))
         container_mutated = True
         subprocess.run(["systemctl", "restart", svc], check=True)
         health = _poll_health(port, target_ver=target_ver)
@@ -689,8 +832,72 @@ def cmd_rollback(payload: dict[str, Any]) -> dict[str, Any]:
     if insp.returncode != 0:
         subprocess.run(["docker", "pull", prev_img], env=d_env, check=True)
 
+    bak_raw = str(prev.get("nginx_backup_dir") or "").strip()
+    if bak_raw:
+        bak_p = Path(bak_raw)
+        if not api_domain or bak_p.is_symlink() or not bak_p.is_dir():
+            raise RuntimeError("NGINX_BACKUP_MISSING")
+        allowed_ingress = {
+            "aiops-user-ingress.conf",
+            "environment-user-ingress-proxy.inc",
+            "aiops-tool-ingress.conf",
+        }
+        if "nginx_backup_files" in prev:
+            req_files = prev.get("nginx_backup_files")
+            req_applied = prev.get("nginx_applied_files") or []
+            if (
+                not isinstance(req_files, list)
+                or not isinstance(req_applied, list)
+                or any(name not in allowed_ingress for name in req_files)
+                or any(name not in allowed_ingress for name in req_applied)
+            ):
+                raise RuntimeError("NGINX_BACKUP_MISSING")
+            for name in req_files:
+                candidate = bak_p / name
+                if candidate.is_symlink() or not candidate.is_file():
+                    raise RuntimeError("NGINX_BACKUP_MISSING")
+            for name in req_applied:
+                marker_p = bak_p / f"{name}.applied.sha256"
+                if marker_p.is_symlink() or not marker_p.is_file():
+                    raise RuntimeError("NGINX_BACKUP_MISSING")
+        else:
+            has_any = any(
+                (not (bak_p / name).is_symlink() and (bak_p / name).is_file())
+                or (
+                    not (bak_p / f"{name}.applied.sha256").is_symlink()
+                    and (bak_p / f"{name}.applied.sha256").is_file()
+                )
+                for name in allowed_ingress
+            )
+            tool_live = NGINX_VHOST_EXT_BASE / api_domain / "aiops-tool-ingress.conf"
+            tool_backed = (
+                not (bak_p / "aiops-tool-ingress.conf").is_symlink()
+                and (bak_p / "aiops-tool-ingress.conf").is_file()
+            )
+            tool_marked = (
+                not (bak_p / "aiops-tool-ingress.conf.applied.sha256").is_symlink()
+                and (bak_p / "aiops-tool-ingress.conf.applied.sha256").is_file()
+            )
+            if not has_any or ((tool_live.exists() or tool_marked) and not tool_backed):
+                raise RuntimeError("NGINX_BACKUP_MISSING")
+        tool_bak = bak_p / "aiops-tool-ingress.conf"
+        if tool_bak.is_symlink():
+            raise RuntimeError("NGINX_BACKUP_MISSING")
+        if tool_bak.is_file():
+            _rollback_tool_include(tool_bak.read_bytes())
+
     pre_hashes = _hash_files(protected)
     pw = pwd.getpwnam(f"aiops-access-{env}")
+    if prev.get("receipt_backup_path"):
+        backup = Path(prev["receipt_backup_path"])
+        if backup.is_symlink() or not backup.is_file():
+            raise RuntimeError("INSTALLATION_RECEIPT_BACKUP_MISSING")
+        _write_atomic(
+            _etc_root(env) / "runtime/installed-receipt.json",
+            backup.read_bytes(),
+            0o600,
+            owner=(pw.pw_uid, pw.pw_gid),
+        )
     manifest_restored = False
     if prev.get("manifest_backup_path"):
         backup = Path(prev["manifest_backup_path"])
@@ -721,7 +928,6 @@ def cmd_rollback(payload: dict[str, Any]) -> dict[str, Any]:
                 subprocess.run(["systemctl", "daemon-reload"], check=True)
                 unit_restored = True
 
-    bak_raw = str(prev.get("nginx_backup_dir") or "")
     ngx_restored = _restore_nginx_backup(Path(bak_raw) if bak_raw else None, env, api_domain)
     nginx_bin = _nginx_bin()
     if ngx_restored:
@@ -757,6 +963,55 @@ def cmd_rollback(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _bundle_receipt(archive, env, version, revision, tag, image_digest):
+    import tarfile
+
+    required = {
+        "runtime/" + name
+        for name in (
+            "registrations.json",
+            "operator-manifest.json",
+            "operator-profiles.json",
+            "consumer-targets.json",
+            "knowledge-delegation.json",
+            "gateway-seed.json",
+        )
+    } | {"registry/environment.json"}
+    if not 0 < archive.stat().st_size <= 8 * 1024**2:
+        raise ValueError("INVALID_RUNTIME_BUNDLE")
+    seen, members = set(), {}
+    with tarfile.open(archive, "r:") as bundle:
+        for item in bundle:
+            name = item.name
+            key_file = name.startswith("dify-keys/") and name.endswith(".key") and len(Path(name).parts) == 2
+            if (
+                name in seen
+                or (name not in required and not key_file)
+                or not item.isfile()
+                or item.mode & 0o777 != 0o600
+                or not 0 < item.size <= 2**20
+            ):
+                raise ValueError("INVALID_RUNTIME_BUNDLE")
+            seen.add(name)
+            if name.startswith("runtime/"):
+                members[name.removeprefix("runtime/")] = hashlib.file_digest(
+                    bundle.extractfile(item), "sha256"
+                ).hexdigest()
+    if not required <= seen:
+        raise ValueError("INVALID_RUNTIME_BUNDLE")
+    return {
+        "schema": 1,
+        "runtime_mode": "docker",
+        "environment": env,
+        "version": version,
+        "revision": revision,
+        "tag": tag,
+        "image_digest": image_digest,
+        "runtime_files": members,
+        "runtime_bundle_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+    }
+
+
 def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     """全新客户机容器原生冷装（拉取 @sha256、初始化只读权限目录、容器内种库并启动服务）。"""
     env = str(payload["env"])
@@ -771,11 +1026,11 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     if _existing_seed_state(env):
         raise RuntimeError("ENVIRONMENT_EXISTING_RUNTIME_REQUIRES_MANAGED_UPGRADE")
     version_check = "import aiops_diagnostics; print(aiops_diagnostics.__version__)"
-    if type(seed_contract) is not int or seed_contract != 2:
+    if type(seed_contract) is not int or seed_contract != 3:
         raise RuntimeError("ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED")
     version_check = (
         "from aiops_diagnostics.onboarding.wizard_target_seed import NATIVE_SEED_CONTRACT; "
-        "import sys; NATIVE_SEED_CONTRACT == 2 or "
+        "import sys; NATIVE_SEED_CONTRACT == 3 or "
         "sys.exit('ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED'); "
     ) + version_check
 
@@ -824,6 +1079,7 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     os.chmod(cfg_root, 0o755)
     os.chmod(opt_root, 0o755)
 
+    receipt = _bundle_receipt(stage / "runtime-bundle.tar", env, ver, rev, tag, image_digest)
     subprocess.run(["tar", "-xf", str(stage / "runtime-bundle.tar"), "-C", str(cfg_root)], check=True)
     dify_keys = cfg_root / "dify-keys"
     if dify_keys.is_dir():
@@ -890,6 +1146,11 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     for child in (var_root / "gateway").rglob("*"):
         os.chown(child, uid, gid)
 
+    receipt["config_sha256"] = hashlib.sha256((stage / "template.env").read_bytes()).hexdigest()
+    receipt["registry_sha256"] = hashlib.sha256(
+        (cfg_root / "registry/environment.json").read_bytes()
+    ).hexdigest()
+    _write_atomic(cfg_root / "runtime/installed-receipt.json", json.dumps(receipt), 0o600, owner=(uid, gid))
     svc = f"aiops-access-{env}.service"
     _write_atomic(opt_root / "container.env", _render_container_env(env, image_ref, port, uid, gid), 0o644)
     _write_atomic(_systemd_unit(env), (stage / svc).read_bytes(), 0o644)
@@ -922,77 +1183,7 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "version": ver, "health": health}
 
 
-def cmd_sync_node_toolpack(payload: dict[str, Any]) -> dict[str, Any]:
-    env, revision = payload["env"], payload["revision"]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", env) or not re.fullmatch("[0-9a-f]{40}", revision):
-        raise ValueError("NODE_TOOLPACK_TARGET_INVALID")
-    cfg = ETC_BASE / "aiops-node-runtime/environments" / env
-    runtime, callback = cfg / "runtime.env", cfg / "callback.conf"
-    if runtime.is_symlink() or callback.is_symlink():
-        raise ValueError("NODE_CONFIG_PATH_INVALID")
-    if not runtime.is_file():
-        return {"node_synced": False}
-    raw = Path(payload["stage_file"]).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != payload["artifact_sha256"]:
-        raise ValueError("NODE_TOOLPACK_TRANSFER_INVALID")
-    pack = json.loads(raw)
-    base = OPT_BASE / "aiops-node-runtime/environments" / env
-    current = base / "current"
-    previous = current.resolve(strict=True)
-    releases = base / "releases"
-    if previous.parent != releases.resolve():
-        raise ValueError("NODE_DIST_PATH_INVALID")
-    tool_path = Path("src/aiops_diagnostics/operator/operator_tools.json")
-    declaration = pack["tools"].encode()
-    # 工具包不替换 Java 引擎；构建标识保留实际运行的 jar 摘要。
-    jar = previous / "node/aiops-execution-node.jar"
-    jar_id = hashlib.sha256(jar.read_bytes()).hexdigest()[:12]
-    release = releases / f"{revision}-tools-{jar_id}"
-    if not release.exists():
-        with tempfile.TemporaryDirectory(dir=releases) as tmp:
-            candidate = Path(tmp) / "dist"
-            shutil.copytree(previous, candidate)
-            _write_atomic(candidate / tool_path, declaration, 0o644)
-            _write_atomic(candidate / "REVISION", revision + "\n", 0o644)
-            candidate.rename(release)
-    if (release / tool_path).read_bytes() != declaration:
-        raise ValueError("NODE_DIST_TOOLPACK_MISMATCH")
-
-    old_runtime, old_callback = runtime.read_bytes(), callback.read_bytes()
-    settings = old_runtime.decode()
-    for key, value in (("AIOPS_ENV_DIST", str(release)), ("AIOPS_NODE_BUILD", f"{revision[:12]}-{jar_id}")):
-        settings, count = re.subn(rf"^{key}=.*$", f"{key}={value}", settings, flags=re.M)
-        if count != 1:
-            raise ValueError("NODE_RUNTIME_ENV_INVALID")
-    new_callback = pack["callback"].encode()
-    if previous == release and settings.encode() == old_runtime and new_callback == old_callback:
-        return {"node_synced": True}
-
-    def install(dist: Path, env_bytes: bytes, callback_bytes: bytes) -> None:
-        for path, content in ((runtime, env_bytes), (callback, callback_bytes)):
-            st = path.stat()
-            _write_atomic(path, content, 0o600, owner=(st.st_uid, st.st_gid))
-        link = base / ".current.next"
-        link.unlink(missing_ok=True)
-        link.symlink_to(dist)
-        link.replace(current)
-        subprocess.run(
-            ["systemctl", "restart", f"aiops-environment-node@{env}.service"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-    try:
-        install(release, settings.encode(), new_callback)
-    except Exception:
-        install(previous, old_runtime, old_callback)
-        raise
-    return {"node_synced": True}
-
-
 _COMMANDS = {
-    "sync-node-toolpack": cmd_sync_node_toolpack,
     "probe": cmd_probe,
     "pull-verify": cmd_pull_verify,
     "sync-nginx": cmd_sync_nginx,

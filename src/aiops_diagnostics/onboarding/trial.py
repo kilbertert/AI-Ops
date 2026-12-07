@@ -74,7 +74,7 @@ def register(app, context):
             async with asyncio.timeout(15):
                 async for chunk in request.stream():
                     raw.extend(chunk)
-                    if len(raw) > 16384:
+                    if len(raw) > 65536:
                         return JSONResponse(
                             status_code=413, content={"error": {"code": "ENVIRONMENT_TRIAL_INVALID"}}
                         )
@@ -86,6 +86,23 @@ def register(app, context):
             action = payload.pop("action")
             if not isinstance(action, str):
                 raise TrialRefused("ENVIRONMENT_TRIAL_INVALID")
+            from aiops_diagnostics.common.local_trial_dispatch import consume_proof, requires_local_proof
+
+            if requires_local_proof(action, getattr(context.settings, "role", ""), payload.get("capability")):
+                consume_proof(context.settings, request.headers.get("X-AIOps-Local-Dispatch", ""), raw)
+            if action in {"operator-candidate-run", "operator-complete"}:
+                from aiops_diagnostics.onboarding import operator_trial_broker
+
+                handler = (
+                    operator_trial_broker.control_run
+                    if action == "operator-candidate-run"
+                    else operator_trial_broker.complete
+                )
+                return JSONResponse(
+                    await asyncio.to_thread(handler, context, payload), headers={"Cache-Control": "no-store"}
+                )
+            if len(raw) > 16384:
+                return JSONResponse(status_code=413, content={"error": {"code": "ENVIRONMENT_TRIAL_INVALID"}})
             if action in {
                 "publication-trial-start",
                 "publication-trial-read",

@@ -4,9 +4,7 @@
 跨 `36` / `41` / 动态已钉扎客户主机的生产真机编排，并逐子步通过受签内部端点向
 41 `wizard_jobs` 回写实时进度：
 1. ``infra_provision``：
-   - ``allowlist``：同步 36 `/etc/aiops-dify-api/allowed-sources.conf` 与 41 `aiops-execution-ingress.conf`；
-   - ``execution_node``：在 41 幂等登记 Snail 应用/节点/智能体/订阅、签发回调证书并拉起
-     ``aiops-environment-node@<env>.service``；
+   - ``allowlist``：同步 36 `/etc/aiops-dify-api/allowed-sources.conf`；
    - ``cold_install_and_onboard``：按不可变摘要解析客户机 Gateway OCI 镜像，
      驱动 41 `prepare_bundle` 准备隔离工作区/双 KB/双应用/runtime 包，并经钉扎指纹的纯密钥 SSH
      冷装 ``aiops-access-<env>.service`` 与注册双端运行态；
@@ -27,7 +25,6 @@ from typing import Any
 from aiops_diagnostics.onboarding import public_smoke, release_worker, wizard_host_steps
 from aiops_diagnostics.onboarding.wizard_host_steps import (
     WizardWorkerError,
-    _dev_host_cp,
     _dev_host_exec,
     _dev_host_read,
 )
@@ -50,27 +47,7 @@ def _step_allowlist(
     *,
     exec_fn: Callable[..., subprocess.CompletedProcess[str]] = _dev_host_exec,
 ) -> dict[str, Any]:
-    return wizard_host_steps._step_allowlist(
-        root, central_target, egress_ip, exec_fn=exec_fn, read_fn=_dev_host_read, cp_fn=_dev_host_cp
-    )
-
-
-def _step_execution_node(
-    root: Path,
-    central_target: str,
-    *,
-    environment: str,
-    api_domain: str,
-    exec_fn: Callable[..., subprocess.CompletedProcess[str]] = _dev_host_exec,
-) -> dict[str, Any]:
-    return wizard_host_steps._step_execution_node(
-        root,
-        central_target,
-        environment=environment,
-        api_domain=api_domain,
-        exec_fn=exec_fn,
-        cp_fn=_dev_host_cp,
-    )
+    return wizard_host_steps._step_allowlist(root, central_target, egress_ip, exec_fn=exec_fn)
 
 
 def _step_cold_install_and_onboard(
@@ -120,7 +97,7 @@ def execute_infra_provision_job(
     pinned_factory: Callable[..., PinnedCustomerHost] | None = None,
     live_probe_fn: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """顺序执行 5 项基建配套并逐子步回写进度，任一步失败即止。"""
+    """顺序执行 4 项基建配套并逐子步回写进度，任一步失败即止。"""
     job_id = str(job["job_id"])
     req = dict(job.get("request") or {})
     env = str(job["environment"])
@@ -128,7 +105,6 @@ def execute_infra_provision_job(
         {"step": name, "state": "pending", "reason": ""}
         for name in (
             "allowlist",
-            "execution_node",
             "cold_install_and_onboard",
             "customer_nginx",
             "live_probe",
@@ -193,18 +169,9 @@ def execute_infra_provision_job(
 
     _update(1, "running")
     try:
-        r1 = _step_execution_node(root, central_target, environment=env, api_domain=str(req["api_domain"]))
-    except Exception as exc:
-        return _fail_step(1, _err_code(exc, "EXECUTION_NODE_ERROR"))
-    if not r1.get("ok"):
-        return _fail_step(1, str(r1.get("reason") or "EXECUTION_NODE_FAILED"))
-    _update(1, "passed")
-
-    _update(2, "running")
-    try:
         r2 = _step_cold_install_and_onboard(root, central_target, request, req, pinned_host=pinned_host)
     except Exception as exc:
-        return _fail_step(2, str(exc) or "COLD_INSTALL_FAILED")
+        return _fail_step(1, str(exc) or "COLD_INSTALL_FAILED")
     for k in (
         "consumer_kb_id",
         "operator_kb_id",
@@ -216,15 +183,15 @@ def execute_infra_provision_job(
     ):
         if r2.get(k):
             result_summary[k] = r2[k]
-    _update(2, "passed", extra=result_summary)
+    _update(1, "passed", extra=result_summary)
 
-    _update(3, "running")
+    _update(2, "running")
     try:
         r3 = _step_customer_nginx(root, req, pinned_host=pinned_host)
     except Exception as exc:
-        return _fail_step(3, _err_code(exc, "CUSTOMER_NGINX_ERROR"))
+        return _fail_step(2, _err_code(exc, "CUSTOMER_NGINX_ERROR"))
     if not r3.get("ok"):
-        return _fail_step(3, str(r3.get("reason") or "CUSTOMER_NGINX_FAILED"))
+        return _fail_step(2, str(r3.get("reason") or "CUSTOMER_NGINX_FAILED"))
     if result_summary.get("workspace_id") and result_summary.get("consumer_kb_id"):
         try:
             conn_res = request(
@@ -238,28 +205,28 @@ def execute_infra_provision_job(
                 }
             )
         except Exception as exc:
-            return _fail_step(3, _err_code(exc, "CONSUMER_PLUGIN_CONNECT_FAILED"))
+            return _fail_step(2, _err_code(exc, "CONSUMER_PLUGIN_CONNECT_FAILED"))
         if not isinstance(conn_res, dict) or not conn_res.get("ok"):
-            return _fail_step(3, "CONSUMER_PLUGIN_CONNECT_FAILED")
-    _update(3, "passed")
+            return _fail_step(2, "CONSUMER_PLUGIN_CONNECT_FAILED")
+    _update(2, "passed")
 
-    _update(4, "running")
+    _update(3, "running")
     try:
         probe = (live_probe_fn or _step_live_probe)(str(req["gateway_url"]))
     except Exception as exc:
-        return _fail_step(4, _err_code(exc, "LIVE_PROBE_ERROR"))
+        return _fail_step(3, _err_code(exc, "LIVE_PROBE_ERROR"))
     probe_meta = {
         "anon_assistant_status": probe.get("anon_assistant_status"),
         "upms_tenant_list_status": probe.get("upms_tenant_list_status"),
     }
     if not probe.get("ok"):
         return _fail_step(
-            4,
+            3,
             str(probe.get("reason") or "LIVE_PROBE_FAILED"),
             result={**result_summary, **probe_meta},
             extra=probe_meta,
         )
-    _update(4, "passed", extra=probe_meta)
+    _update(3, "passed", extra=probe_meta)
     return request(
         {
             "wizard_job": "complete",
@@ -286,7 +253,6 @@ def execute_publish_environment_job(
     steps = [
         {"step": "enable_registry", "state": "pending", "reason": ""},
         {"step": "sync_target_runtime", "state": "pending", "reason": ""},
-        {"step": "activate_node_route", "state": "pending", "reason": ""},
     ]
 
     def _update(idx: int, state: str, reason: str = "") -> None:
@@ -357,19 +323,6 @@ def execute_publish_environment_job(
         return _fail_publish(1, "TARGET_SYNC_FAILED")
     _update(1, "passed")
 
-    _update(2, "running")
-    try:
-        node_chk = _dev_host_exec(
-            central_target,
-            f"systemctl is-active --quiet aiops-environment-node@{env}.service",
-            timeout_sec=30,
-            cwd=root,
-        )
-    except Exception as exc:
-        return _fail_publish(2, _pub_err(exc, "NODE_CHECK_ERROR"))
-    if node_chk.returncode != 0:
-        return _fail_publish(2, "NODE_NOT_ACTIVE")
-    _update(2, "passed")
     return request(
         {
             "wizard_job": "complete",
@@ -422,8 +375,6 @@ def execute_environment_upgrade_job(
     *,
     request: Callable[[dict[str, Any]], dict[str, Any]],
     pinned_factory: Callable[..., PinnedCustomerHost] | None = None,
-    exec_central_fn: Callable[..., Any] | None = None,
-    cp_central_fn: Callable[..., None] | None = None,
     public_smoke_fn: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return release_worker.execute_environment_upgrade_job(
@@ -433,8 +384,6 @@ def execute_environment_upgrade_job(
         request=request,
         pinned_factory=pinned_factory or PinnedCustomerHost.from_central,
         read_central_fn=_dev_host_read,
-        exec_central_fn=exec_central_fn or _dev_host_exec,
-        cp_central_fn=cp_central_fn or _dev_host_cp,
         public_smoke_fn=public_smoke_fn,
     )
 

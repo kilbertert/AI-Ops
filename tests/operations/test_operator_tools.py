@@ -12,7 +12,6 @@ from aiops_diagnostics.onboarding import data_preflight
 from aiops_diagnostics.operator import operator_tools, ops_provider
 
 ROOT = Path(__file__).parents[2]
-NODE_SOURCE = ROOT / "services/execution-node/src/main/java"
 
 
 def declaration(**overrides) -> dict:
@@ -253,20 +252,6 @@ def test_a_missing_input_cannot_be_substituted_with_an_empty_string():
 def test_undeclared_tool_is_still_refused():
     with pytest.raises(operator_tools.ToolDeclarationError, match="undeclared"):
         operator_tools.tool("cpms_nonexistent")
-
-
-def test_the_node_source_names_no_tool_at_all():
-    """AC2 的机械判据：声明里加了工具，节点源码不可能需要改——那里一个工具名都没有。
-
-    这比「记得去看一眼 Java」强：它把「新增工具要改 Java」这件事变成**做不到**，
-    而不是「不该做」。
-    """
-    declared = operator_tools.names()
-    offenders = []
-    for path in NODE_SOURCE.rglob("*.java"):
-        text = path.read_text(encoding="utf-8")
-        offenders.extend(f"{path.name}: {name}" for name in declared if name in text)
-    assert offenders == []
 
 
 def test_managed_provider_creation_must_be_confirmed_by_readback():

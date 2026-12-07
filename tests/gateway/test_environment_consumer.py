@@ -37,7 +37,9 @@ def consumer_app(connected, tmp_path, monkeypatch):  # noqa: F811
     source = {"app_id": "source-app", "name": "正式客服", "version_no": 7, "workflow": candidate()}
     selected = source["workflow"]["graph"]["nodes"][1]["data"]["agent_parameters"]["model"]["value"]
     secret = tmp_path / "model.json"
-    secret.write_text('{"api_key":"synthetic"}')
+    secret.write_text(
+        '{"api_key":"synthetic","function_calling_type":"tool_call","max_tokens_to_sample":8192}'
+    )
     secret.chmod(0o600)
     approved = {"provider": selected["provider"], "name": selected["model"], "credential_file": str(secret)}
     monkeypatch.setattr(consumer, "profile", lambda *_: {"model": approved})

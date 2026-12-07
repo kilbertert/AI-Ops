@@ -1,6 +1,6 @@
 # 环境工具HTTPS扩展入口
 
-本片承接[开通预检](../../../docs/agents/environment-onboarding-preflight.md)的共享执行侧→目标环境方向。
+本片承接[开通预检](../../../docs/agents/environment-onboarding-preflight.md)的控制面→目标环境的签名工具中继及 Dify 回调。
 使用公司既有HTTPS虚拟主机扩展目录；不改公司代码、不新建端口、不建立业务SSH隧道。
 该片段只开放现役工具回调，运行凭据及租户权限仍由Gateway验证；不是用户聊天或管理页入口。
 
@@ -19,9 +19,9 @@ bash ops/environments/gateway/build-ingress.sh <已合并SHA> /private/ingress.t
 ```
 
 在开发机运行，包内只有`REVISION`、`SHA256SUMS`和生成片段；来源地址是私有部署参数，
-制品及其摘要留私有运维账本。源代码/工具声明来自同一合并修订，不能用未合并工作树生成生产配置。
+制品及其摘要留私有运维账本。通常从目标修订读取渲染器与两份模板。目标早于模板拆分时，从旧模板中仅提取签名工具入口，沿用该目标的 Dify 回调；兼容渲染器取自本次解析的 `origin/main` 提交，构建时同时输出该修订以供登记。
 生成器拒绝远端上游、网段、重复来源和指令注入；可用`render_node_callback.py --ingress`
-在隔离本机测试，其他模式的既有节点渲染接口保持不变。
+在隔离本机测试，原生回合试点仍用独立的 `--native-turn-ingress` 模式与独立配置文件。
 
 ## 安装与恢复边界
 
@@ -34,7 +34,7 @@ bash ops/environments/gateway/build-ingress.sh <已合并SHA> /private/ingress.t
    语法失败恢复原文件，不reload；成功才reload并读取实际响应与进程状态。
 4. 核原公司API基线，分别从实际共享调用侧验证TLS、匿名拒绝、授权工具成功；
    非授权来源、明文HTTP、未知工具、错误方法应拒绝，伪造转发头不得放行。
-5. 任一步失败恢复本次片段，语法校验后reload并复验原入口；不停止公司业务服务、不删除共享配置。
+5. 回滚已有工具片段时保留原始备份供审计，只恢复精确的签名工具入口与 Dify 消费者回调；缺签名入口则停止恢复，不重新开放 Java 回调。恢复本次片段后，语法校验后reload并复验原入口；不停止公司业务服务、不删除共享配置。
 
 这不是通用安装器已交付；未通过目标验证不激活目录。配置保留固定路径白名单，
 请求头只传运行Bearer、Content-Type及现有执行/工具合同头；片段不记录带订单参数的URL或上游错误正文。
@@ -45,15 +45,15 @@ bash ops/environments/gateway/build-ingress.sh <已合并SHA> /private/ingress.t
 例如TRACE在选择location前被Nginx拒绝，仍可能进入宿主原access log；任何调用均不得把
 Bearer或其他秘密放在URL。需要连畸形请求URL也不记录的环境，应另行审批虚拟主机日志策略，
 不能宣称此扩展片段完成了宿主级日志脱敏。
-新增工具后从同一工具声明重新构建片段，禁止手工加宽到任意`/v1/*`。
+新增受控工具复用签名中继端点，不增加对外路径，禁止手工加宽到任意`/v1/*`。
 
 ## 验证
 
 ```bash
-uv run pytest tests/integrations/test_environment_tool_ingress.py tests/test_node_runtime_deploy.py
+uv run pytest tests/integrations/test_environment_tool_ingress.py
 ```
 
-真实Nginx与测试证书覆盖原公司路径、声明工具、身份头隔离、匿名拒绝、错误方法、未知路径、
+真实Nginx与测试证书覆盖原公司路径、原生签名中继、Dify 回调、身份头隔离、匿名拒绝、错误方法、未知路径、
 伪造Real-IP及HTTP拒绝。最初仅在父location写来源if，被子路径的rewrite指令遮蔽；
 检查现位于每个允许路径，保留原反例。测试上游是替身，不能证明真实公司数据或业务结论。
 

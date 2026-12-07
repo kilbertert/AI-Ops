@@ -5,6 +5,7 @@ import io
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 from dotenv.parser import parse_stream
 
@@ -132,12 +133,140 @@ def summary(files):
     }
 
 
+def oci_runtime(root, environment, expected_sha, *, tenant=None):
+    """按安装回执逐个核对只读挂载的文件；不以目录可读代替制品身份。"""
+
+    import aiops_diagnostics
+    from aiops_diagnostics.common.private_files import validate_private_file
+    from aiops_diagnostics.execution.operator_profiles import profiles
+
+    runtime = root / "runtime"
+    names = {
+        "registrations.json",
+        "operator-manifest.json",
+        "operator-profiles.json",
+        "consumer-targets.json",
+        "knowledge-delegation.json",
+        "gateway-seed.json",
+    }
+    receipt_file = runtime / "installed-receipt.json"
+    if runtime.is_symlink() or {p.name for p in runtime.iterdir()} != names | {receipt_file.name}:
+        raise ValueError("invalid OCI runtime inventory")
+    for file in (
+        receipt_file,
+        root / "production.env",
+        root / "registry/environment.json",
+        *(runtime / n for n in names),
+    ):
+        validate_private_file(file)
+        if file.stat().st_mode & 0o777 != 0o600 or file.stat().st_size > 2**20:
+            raise ValueError("invalid OCI runtime file")
+    receipt = json.loads(receipt_file.read_bytes())
+    files = {n: (runtime / n).read_bytes() for n in names}
+    if (
+        receipt.get("schema") != 1
+        or receipt.get("runtime_mode") != "docker"
+        or receipt.get("environment") != environment
+        or receipt.get("version") != aiops_diagnostics.__version__
+        or not re.fullmatch("[0-9a-f]{64}", expected_sha)
+        or receipt.get("runtime_bundle_sha256") != expected_sha
+        or not re.fullmatch("sha256:[0-9a-f]{64}", receipt.get("image_digest", ""))
+        or not re.fullmatch("[0-9a-f]{40}", receipt.get("revision", ""))
+        or receipt.get("config_sha256") != hashlib.sha256((root / "production.env").read_bytes()).hexdigest()
+        or receipt.get("registry_sha256")
+        != hashlib.sha256((root / "registry/environment.json").read_bytes()).hexdigest()
+        or receipt.get("runtime_files") != {n: hashlib.sha256(raw).hexdigest() for n, raw in files.items()}
+    ):
+        raise ValueError("OCI installation changed")
+    reg = json.loads(files["registrations.json"])
+    seed = json.loads(files["gateway-seed.json"])
+    directory = registry.load(root / "registry/environment.json")
+    (row,) = directory["environments"]
+    if (
+        seed.get("native_seed_contract") != 3
+        or seed.get("registrations") != reg
+        or not reg.get("tenant_id")
+        or row["id"] != environment
+        or row["enabled"] is not False
+        or reg.get("environment") != environment
+        or reg.get("enabled") is not False
+        or not any(t["id"] == reg["tenant_id"] and t["enabled"] is False for t in row["tenants"])
+        or tenant is not None
+        and tenant != reg["tenant_id"]
+        or reg["gateway_url"] != row["gateway_url"]
+        or any(
+            seed[k] != reg[k]
+            for k in ("operator_app_id", "consumer_app_id", "workspace_id", "environment", "tenant_id")
+        )
+    ):
+        raise ValueError("OCI candidate identity or admission changed")
+    from dotenv import dotenv_values
+
+    from aiops_diagnostics.consumer.consumer_publication import declared_rows
+    from aiops_diagnostics.execution.node_publication import check_operator_snapshot, operator_snapshot
+
+    config = dotenv_values(root / "production.env", interpolate=False)
+    if (
+        config.get("AIOPS_UPMS_BASE_URL") != row["gateway_url"] + "/upms"
+        or config.get("AIOPS_GATEWAY_CHARGING_STATUS_BASE_URL") != row["cpms_base_url"]
+        or row["config_ref"] != str(root / "production.env")
+    ):
+        raise ValueError("OCI candidate endpoints changed")
+    consumers = declared_rows(
+        SimpleNamespace(consumer_publication_targets_file=str(runtime / "consumer-targets.json"))
+    )
+    (selected,) = (c for c in consumers if c["tenant_id"] == reg["tenant_id"])
+    if (
+        selected["environment"] != environment
+        or selected["app_id"] != reg["consumer_app_id"]
+        or selected["knowledge_base_ids"] != [reg["consumer_kb_id"]]
+    ):
+        raise ValueError("OCI consumer target mismatch")
+    cfg = json.loads(files["operator-profiles.json"])
+    (profile,) = cfg["profiles"]
+    target = profile["target"]
+    if (
+        target.get("manifest_file") != str(runtime / "operator-manifest.json")
+        or "config_file" in target
+        or target.get("cpms_base_url") != row["cpms_base_url"]
+        or any("credential_file" in m for m in [profile["model"], *profile.get("consumer_models", [])])
+    ):
+        raise ValueError("OCI profile mismatch")
+    profiles(
+        SimpleNamespace(
+            role="customer-edge",
+            execution_environment=environment,
+            operator_profiles_file=runtime / "operator-profiles.json",
+        )
+    )
+    text = seed["operator_manifest_text"]
+    snapshot = operator_snapshot(text, (profile["model"]["name"],))
+    check_operator_snapshot(runtime / "operator-manifest.json", text, snapshot["agent_spec"])
+    # 种库清单是冻结的 agent 协议；profile 清单只是编辑器模板。
+    return files, seed, receipt
+
+
 def validate_candidate(
     config, directory, environment, *, runtime=None, candidate_tenant=None, previous_directory=None
 ):
     """候选venv按实际配置/目录核对固定路径及停用范围，不调用外部服务。"""
     from dotenv import dotenv_values
 
+    if runtime is not None and (Path(runtime) / "installed-receipt.json").exists():
+        if previous_directory is not None:
+            raise ValueError("OCI candidate cannot replace a legacy installation")
+        root = Path(config).parent
+        if Path(directory) != root / "registry/environment.json" or Path(runtime) != root / "runtime":
+            raise ValueError("invalid OCI candidate paths")
+        receipt_file = Path(runtime) / "installed-receipt.json"
+        validate_private_file(receipt_file)
+        oci_runtime(
+            root,
+            environment,
+            json.loads(receipt_file.read_bytes())["runtime_bundle_sha256"],
+            tenant=candidate_tenant,
+        )
+        return
     values = dotenv_values(config, interpolate=False)
     keys = set()
     for binding in parse_stream(io.StringIO(Path(config).read_text())):
@@ -238,7 +367,6 @@ def validate_candidate(
 
 def validate_runtime(path, row):
     """核暂存字节与固定逻辑路径；完整profile加载由隔离候选启动核对。"""
-    from types import SimpleNamespace
 
     from aiops_diagnostics.consumer.consumer_publication import declared_rows
     from aiops_diagnostics.execution.agent_runs import AgentRunConfig
@@ -273,11 +401,12 @@ def validate_runtime(path, row):
         or registration["operator_app_id"] == registration["consumer_app_id"]
     ):
         raise ValueError("runtime registration scope mismatch")
-    config = AgentRunConfig.load(path / "agent-runs.json")
-    if config.environment != row["id"] or any(
-        node.environment != row["id"] for node in config.node_token_hashes.values()
-    ):
-        raise ValueError("runtime node environment mismatch")
+    if "agent-runs.json" in files:
+        config = AgentRunConfig.load(path / "agent-runs.json")
+        if config.environment != row["id"] or any(
+            node.environment != row["id"] for node in config.node_token_hashes.values()
+        ):
+            raise ValueError("runtime node environment mismatch")
     manifest = from_text(files["operator-manifest.json"].decode())
     from aiops_diagnostics.operator import operator_agent, operator_tools
 
@@ -297,20 +426,32 @@ def validate_runtime(path, row):
     if profile.get("schema") != "operator-profiles/1" or len(profile.get("profiles", [])) != 1:
         raise ValueError("runtime profile shape mismatch")
     profile = profile["profiles"][0]
+    from aiops_diagnostics.execution.operator_profiles import model_capabilities, reject_inline_model_key
+
+    reject_inline_model_key(profile)
+    legacy_credentials = "operator-model.json" in files
+    models = [
+        (profile["model"], "operator-model.json"),
+        *((m, "consumer-model.json") for m in profile.get("consumer_models", [])),
+    ]
+    for model, filename in models:
+        if legacy_credentials:
+            if model.get("credential_file") != root + "/" + filename:
+                raise ValueError("runtime profile scope mismatch")
+            model_capabilities(model, json.loads(files[filename]), credential=True)
+        else:
+            if "credential_file" in model:
+                raise ValueError("runtime profile scope mismatch")
+            model_capabilities(model, model.get("capabilities"), credential=False)
     target = profile["target"]
     if (
         profile["id"] != "operator-" + row["id"]
         or target.get("environment") != row["id"]
         or target.get("entry") != "operator"
         or target.get("cpms_base_url") != row["cpms_base_url"]
-        or target.get("config_file") != root + "/agent-runs.json"
+        or target.get("config_file") != (root + "/agent-runs.json" if "agent-runs.json" in files else None)
         or target.get("manifest_file") != root + "/operator-manifest.json"
-        or profile["model"].get("credential_file") != root + "/operator-model.json"
         or manifest.model_key != profile["model"]["name"]
-        or any(
-            m.get("credential_file") != root + "/consumer-model.json"
-            for m in profile.get("consumer_models", [])
-        )
     ):
         raise ValueError("runtime profile scope mismatch")
     from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url

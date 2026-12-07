@@ -96,7 +96,6 @@ LAYOUT = {
                 "test_env_example.py",
                 "test_h5_assistant_routes.py",
                 "test_inner_api_forwarder.py",
-                "test_node_runtime_deploy.py",
                 "test_parallel_setup.py",
                 "test_readme_architecture.py",
                 "test_release_version.py",
@@ -134,7 +133,6 @@ LAYOUT = {
                 "aiops-console",
                 "dify-console-bridge",
                 "dify-login-proxy",
-                "execution-node",
                 "model-proxy",
             ]
         ),
@@ -150,6 +148,8 @@ LAYOUT = {
                 "classify-remote-result.sh",
                 "company-gitlab-api.sh",
                 "deploy-41.sh",
+                "gateway-tool-ingress.conf.template",
+                "device-offline-index.sql",
                 "manual-deploys.md",
                 "operator-h5.py",
                 "README.md",
@@ -158,7 +158,7 @@ LAYOUT = {
                 "test-rollback-classifier.sh",
             ]
         ),
-        frozenset(["dify-36", "dify-chat", "kb-service", "m2-live-03", "node-runtime"]),
+        frozenset(["dify-36", "dify-chat", "kb-service", "m2-live-03"]),
     ),
     "ops": (
         frozenset(
@@ -253,9 +253,9 @@ def test_existing_directories_allow_new_modules_tests_and_resources():
         "src/aiops_diagnostics/knowledge/templates/new.html",
         "tests/consumer/test_new_feature.py",
         "tools/verification/new_probe.py",
-        "deploy/node-runtime/new-check.sh",
+        "deploy/kb-service/new-check.sh",
         "ops/nginx/new-site.conf",
-        "services/execution-node/src/main/resources/new.json",
+        "services/model-proxy/new.json",
         "integrations/cpms-java/new-patch.java",
     ]
     assert misplaced(paths) == []

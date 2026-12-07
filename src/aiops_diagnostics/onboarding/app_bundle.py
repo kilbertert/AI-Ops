@@ -40,11 +40,9 @@ from aiops_diagnostics.dify import (
     SetupConflict,
 )
 from aiops_diagnostics.execution import (
-    execution_manifest,
-    node_capabilities,
     node_publication,
 )
-from aiops_diagnostics.execution.agent_runs import AgentRunConfig, AgentRunStore
+from aiops_diagnostics.execution.agent_runs import AgentRunStore
 from aiops_diagnostics.execution.chat_route_bindings import (
     ENGINE_NATIVE,
     ChatRouteBindingStore,
@@ -722,47 +720,6 @@ def _pilot_settings(env, tenant_id, db_path):
     except Exception as exc:  # noqa: BLE001 - 配置、私钥或运行身份无法核实，一律不切路由。
         raise _BundleRollback({"ok": False, "refused": "NATIVE_RELAY_NOT_IN_PILOT"}) from exc
     return settings
-
-
-def _rollback_node_file(settings, db_path: Path, env: str, app: dict, snap: dict) -> str:
-    try:
-        target = node_publication.managed_target(settings, app["profile_id"], app["app_id"], app["tenant_id"])
-        config_path = Path(target.config_file)
-
-        validate_private_file(config_path)
-        config = AgentRunConfig.load(config_path)
-        if config.environment != env or not any(
-            node.node_id == config.expected_node_id and node.active and node.environment == env
-            for node in config.node_token_hashes.values()
-        ):
-            raise ValueError("node not active in target environment")
-        text = snap["node_manifest"]
-        manifest = json.loads(text)
-        execution_manifest.from_text(text)
-        if manifest["schema"] not in {
-            execution_manifest.AGENT_SCHEMA,
-            execution_manifest.OPERATOR_SCHEMA,
-            "operator-conversation/1",
-        }:
-            raise ValueError("not an operator manifest")
-        template_path = Path(target.manifest_file)
-        validate_private_file(template_path)
-        template = _read_json_dict(template_path)
-        execution_manifest.from_text(json.dumps(template))
-        supported = {t["name"]: json.loads(t["input_schema"]) for t in template["tools"]}
-        if (
-            manifest["model"] != template["model"]
-            or manifest["model_options"] != template["model_options"]
-            or any(
-                t["name"] not in supported or json.loads(t["input_schema"]) != supported[t["name"]]
-                for t in manifest["tools"]
-            )
-        ):
-            raise ValueError("operator manifest no longer matches target")
-        node_capabilities.require_compatible(db_path, target, manifest)
-    except (OSError, ValueError, TypeError, KeyError, PrivatePathError) as exc:
-        raise _BundleRollback({"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"}) from exc
-    return str(config_path)
 
 
 def _handle_app_change_version(

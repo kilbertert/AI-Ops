@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import re
 import time
 from collections.abc import Iterable, Mapping
 from typing import Any, Protocol, runtime_checkable
@@ -252,6 +253,77 @@ def verify_remote_tool_payload_signature(
     return False
 
 
+CANDIDATE_HEADER = "X-AIOps-Candidate-Token"
+CANDIDATE_TOKEN_PATTERN = re.compile(r"oct_[A-Za-z0-9_-]{43}")
+
+
+def candidate_tool_key(secret: str, token: str) -> str:
+    if not secret or not token:
+        raise ValueError("missing candidate tool credentials")
+    return hmac.digest(secret.encode(), b"aiops-candidate-tool/v1:" + token.encode("ascii"), "sha256").hex()
+
+
+CANDIDATE_CLAIM = "cpms_candidate_claim"
+
+
+def signed_tool_call(
+    client,
+    secret,
+    *,
+    caller,
+    environment,
+    run_id,
+    entry,
+    tool_name,
+    arguments,
+    caller_location_envelope="",
+    expire_seconds=REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
+):
+    timestamp = int(time.time())
+    clean_args = dict(arguments)
+    scope_envelope = encode_scope_envelope(caller)
+    payload_signature = build_remote_tool_payload_signature(
+        secret,
+        timestamp=timestamp,
+        expire_seconds=expire_seconds,
+        environment=environment,
+        tenant_id=caller.effective_tenant_id,
+        scope_fingerprint=caller.scope_fingerprint,
+        run_id=run_id,
+        entry=entry,
+        tool_name=tool_name,
+        arguments=clean_args,
+        scope_envelope=scope_envelope,
+        caller_location_envelope=caller_location_envelope,
+    )
+    headers = {
+        **build_internal_token_headers(
+            secret,
+            expire_seconds=expire_seconds,
+            timestamp=timestamp,
+        ),
+        PAYLOAD_SIGNATURE_HEADER: payload_signature,
+        SCOPE_ENVELOPE_HEADER: scope_envelope,
+        "X-AI-Ops-Scope-Fingerprint": caller.scope_fingerprint,
+        "X-AI-Ops-Tenant-Id": caller.effective_tenant_id,
+        "X-AI-Ops-Environment": environment,
+        "X-AI-Ops-Run-Id": run_id,
+        "X-AI-Ops-Entry": entry,
+    }
+    if caller_location_envelope:
+        headers[CALLER_LOCATION_HEADER] = caller_location_envelope
+    return client.invoke_signed(
+        tool_name=tool_name,
+        arguments=clean_args,
+        scope_fingerprint=caller.scope_fingerprint,
+        tenant_id=caller.effective_tenant_id,
+        environment=environment,
+        run_id=run_id,
+        entry=entry,
+        headers=headers,
+    )
+
+
 class SignedRemoteToolExecutor:
     """将 ``RemoteToolClient`` 适配为 ``ScopedToolExecutor``，负责单跳 HMAC 签名与入口白名单隔离。"""
 
@@ -283,53 +355,22 @@ class SignedRemoteToolExecutor:
                 payload={"status": "refused", "code": "TOOL_NOT_ALLOWED", "message": "工具未在授权范围内"},
                 refusal_code="TOOL_NOT_ALLOWED",
             )
-        timestamp = int(time.time())
-        clean_args = dict(arguments)
-        scope_envelope = encode_scope_envelope(context.caller)
         caller_location_envelope = (
             encode_caller_location_envelope(context.caller_location)
             if tool_name in {"nearby_sites", "support"} and context.caller_location is not None
             else ""
         )
-        payload_signature = build_remote_tool_payload_signature(
+        response = signed_tool_call(
+            self._client,
             self._signing_secret,
-            timestamp=timestamp,
-            expire_seconds=self._expire_seconds,
+            caller=context.caller,
             environment=context.environment,
-            tenant_id=context.caller.effective_tenant_id,
-            scope_fingerprint=context.caller.scope_fingerprint,
             run_id=context.run_id,
             entry=context.spec.entry,
             tool_name=tool_name,
-            arguments=clean_args,
-            scope_envelope=scope_envelope,
+            arguments=arguments,
             caller_location_envelope=caller_location_envelope,
-        )
-        headers = {
-            **build_internal_token_headers(
-                self._signing_secret,
-                expire_seconds=self._expire_seconds,
-                timestamp=timestamp,
-            ),
-            PAYLOAD_SIGNATURE_HEADER: payload_signature,
-            SCOPE_ENVELOPE_HEADER: scope_envelope,
-            "X-AI-Ops-Scope-Fingerprint": context.caller.scope_fingerprint,
-            "X-AI-Ops-Tenant-Id": context.caller.effective_tenant_id,
-            "X-AI-Ops-Environment": context.environment,
-            "X-AI-Ops-Run-Id": context.run_id,
-            "X-AI-Ops-Entry": context.spec.entry,
-        }
-        if caller_location_envelope:
-            headers[CALLER_LOCATION_HEADER] = caller_location_envelope
-        response = self._client.invoke_signed(
-            tool_name=tool_name,
-            arguments=clean_args,
-            scope_fingerprint=context.caller.scope_fingerprint,
-            tenant_id=context.caller.effective_tenant_id,
-            environment=context.environment,
-            run_id=context.run_id,
-            entry=context.spec.entry,
-            headers=headers,
+            expire_seconds=self._expire_seconds,
         )
         if not isinstance(response, Mapping):
             raise ChatRunUnavailable("REMOTE_TOOL_INVALID_RESPONSE", "远端取证返回非对象", http_status=502)

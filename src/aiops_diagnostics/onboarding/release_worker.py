@@ -25,11 +25,9 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlunsplit
 
 from aiops_diagnostics.onboarding import (
     container_registry,
-    host_enrollment,
     public_smoke,
     release_governance,
 )
@@ -191,22 +189,7 @@ def _render_revision_tool_ingress(
     root: Path, revision: str, local_port: int, sources: list[str]
 ) -> dict[str, Any]:
     """纯内存从目标 git 修订树渲染逐工具精确白名单 `aiops-tool-ingress.conf` 并计算规范化摘要。"""
-    tools_proc = subprocess.run(
-        ["git", "show", f"{revision}:src/aiops_diagnostics/operator/operator_tools.json"],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=15,
-    )
-    locs_proc = subprocess.run(
-        ["git", "show", f"{revision}:deploy/node-runtime/gateway-callback-locations.conf.template"],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=15,
-    )
+    locations = release_governance.revision_tool_locations(root, revision)
     consumer_proc = subprocess.run(
         ["git", "show", f"{revision}:ops/nginx/dify-consumer-callback.conf"],
         cwd=str(root),
@@ -216,8 +199,7 @@ def _render_revision_tool_ingress(
         timeout=15,
     )
     tool_conf = release_governance.render_tool_ingress_conf(
-        tools_proc.stdout,
-        locs_proc.stdout,
+        locations,
         consumer_proc.stdout,
         local_port=local_port,
         sources=sources,
@@ -478,7 +460,7 @@ def execute_release_probe_job(
     )
 
 
-def _revision_toolpack(root: Path, revision: str, api_domain: str, required: bool):
+def _revision_tool_defs(root: Path, revision: str, required: bool):
     def read(path: str) -> str | None:
         proc = subprocess.run(
             ["git", "show", f"{revision}:{path}"], cwd=root, capture_output=True, timeout=15
@@ -496,61 +478,8 @@ def _revision_toolpack(root: Path, revision: str, api_domain: str, required: boo
 
     tools = read("src/aiops_diagnostics/operator/operator_tools.json")
     if tools is None:
-        return None, "", ""
-    defs = release_governance.render_operator_tool_defs_from_json(tools)
-    locations = read("deploy/node-runtime/gateway-callback-locations.conf.template") if api_domain else None
-    callback = (
-        release_governance.render_node_egress_callback_conf(
-            tools, locations, gateway_url=urlunsplit(("https", api_domain, "", "", ""))
-        )
-        if locations is not None
-        else ""
-    )
-    return defs, tools, callback
-
-
-def _sync_central_environment_node(root, target, env, revision, tools, callback, exec_fn, cp_fn) -> bool:
-    host_enrollment._validate_environment(env)
-    runtime = f"/etc/aiops-node-runtime/environments/{env}/runtime.env"
-    probe = exec_fn(
-        target, f"sudo -n sh -c 'if test -f {runtime}; then echo present; else echo absent; fi'", cwd=root
-    )
-    if probe.returncode == 0 and probe.stdout.strip() == "absent":
-        return False
-    if probe.returncode or probe.stdout.strip() != "present":
-        raise RuntimeError("CENTRAL_NODE_PROBE_FAILED")
-
-    with tempfile.TemporaryDirectory(prefix="aiops-toolpack-") as tmp:
-        pack = Path(tmp) / "toolpack.json"
-        pack.write_text(
-            json.dumps({"tools": tools, "callback": callback}, ensure_ascii=False), encoding="utf-8"
-        )
-        digest = hashlib.sha256(pack.read_bytes()).hexdigest()
-        stage = exec_fn(target, "mktemp /tmp/aiops-toolpack.XXXXXXXXXX", cwd=root)
-        remote = stage.stdout.strip()
-        prefix = "/tmp/aiops-toolpack."
-        suffix = remote.removeprefix(prefix)
-        if (
-            stage.returncode
-            or not remote.startswith(prefix)
-            or len(suffix) != 10
-            or not (suffix.isascii() and suffix.isalnum())
-        ):
-            raise RuntimeError("CENTRAL_NODE_STAGE_FAILED")
-        try:
-            cp_fn(target, pack, remote, sha256_hex=digest, cwd=root)
-            payload = {"env": env, "revision": revision, "stage_file": remote, "artifact_sha256": digest}
-            cmd = "sudo -n python3 - sync-node-toolpack " + shlex.quote(json.dumps(payload))
-            result = exec_fn(target, cmd, input_text=_host_agent_source(), cwd=root, timeout_sec=300)
-            if result.returncode:
-                raise RuntimeError("CENTRAL_NODE_SYNC_FAILED")
-            lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
-            if not lines:
-                raise RuntimeError("CENTRAL_NODE_SYNC_FAILED")
-            return bool(json.loads(lines[-1])["node_synced"])
-        finally:
-            with suppress(Exception):
-                exec_fn(target, f"unlink {remote}", cwd=root)
+        return None
+    return release_governance.render_operator_tool_defs_from_json(tools)
 
 
 def execute_environment_upgrade_job(
@@ -561,8 +490,6 @@ def execute_environment_upgrade_job(
     request: Callable[[dict[str, Any]], dict[str, Any]],
     pinned_factory: Callable[..., Any],
     read_central_fn: Callable[..., bytes],
-    exec_central_fn: Callable[..., Any] | None = None,
-    cp_central_fn: Callable[..., None] | None = None,
     public_smoke_fn: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """执行已上线客户环境无损 OCI 容器升级（国内秒拉 + 零触碰核验 + 自动回滚）。"""
@@ -615,12 +542,14 @@ def execute_environment_upgrade_job(
         local_port = int(before_probe["port"])
         registry_cfg = _read_registry_config_from_central(read_central_fn, root, central_target)
         nginx_bundle = _render_revision_user_ingress(root, target_rev, env, local_port)
-        operator_tool_defs, tools_json, node_callback_conf = _revision_toolpack(
-            root, target_rev, api_domain, bool(before_probe.get("tool_ingress_present"))
+        operator_tool_defs = _revision_tool_defs(
+            root, target_rev, bool(before_probe.get("tool_ingress_present"))
         )
         tool_ingress_bundle: dict[str, Any] | None = None
         tool_sources = list(before_probe.get("tool_ingress_sources") or [])
-        if before_probe.get("tool_ingress_present") and 1 <= len(tool_sources) <= 8:
+        if before_probe.get("tool_ingress_present"):
+            if not tool_sources:
+                raise ValueError("TOOL_INGRESS_SOURCES_INVALID")
             tool_ingress_bundle = _render_revision_tool_ingress(root, target_rev, local_port, tool_sources)
     except Exception as exc:
         return _fail(0, str(exc).strip()[:120] or "RELEASE_RESOLVE_ARTIFACT_FAILED", None)
@@ -732,30 +661,7 @@ def execute_environment_upgrade_job(
                 )
             },
         )
-    node_synced = False
     manifest_changed = bool(switched.get("operator_manifest_changed"))
-    if exec_central_fn and cp_central_fn and central_target and node_callback_conf:
-        try:
-            node_synced = _sync_central_environment_node(
-                root,
-                central_target,
-                env,
-                target_rev,
-                tools_json,
-                node_callback_conf,
-                exec_central_fn,
-                cp_central_fn,
-            )
-        except Exception as exc:
-            return _fail(
-                3,
-                str(exc)[:120] or "CENTRAL_NODE_SYNC_FAILED",
-                {
-                    "rolled_back_automatically": False,
-                    "operator_manifest_changed": manifest_changed,
-                    "node_synced": False,
-                },
-            )
     _update(3, "passed", "")
 
     # Step 4: 公网 HTTPS 冒烟 + 回写 41 版本账本
@@ -785,7 +691,6 @@ def execute_environment_upgrade_job(
                 "image_digest": target_digest,
                 "nginx_changed": nginx_changed,
                 "tool_nginx_changed": tool_nginx_changed,
-                "node_synced": node_synced,
                 "operator_manifest_changed": manifest_changed,
                 "untouched_config_verified": True,
                 "rolled_back_automatically": False,
@@ -897,7 +802,7 @@ def _release_supports_native_seed(root, revision):
         and any(isinstance(t, ast.Name) and t.id == "NATIVE_SEED_CONTRACT" for t in node.targets)
         and isinstance(node.value, ast.Constant)
         and type(node.value.value) is int
-        and node.value.value == 2
+        and node.value.value == 3
         for node in ast.parse(source.stdout).body
     )
 

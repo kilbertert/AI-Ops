@@ -5,8 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from aiops_diagnostics.operator import operator_cpms
-from operations.test_operator_cpms import HEADERS, ORDER, drive_native, environment, node
+from operations.test_operator_cpms import HEADERS, ORDER, drive_native, environment
 
 
 def _wait_completed(client, qa_id: str) -> dict[str, Any]:
@@ -23,11 +22,6 @@ def _wait_completed(client, qa_id: str) -> dict[str, Any]:
 
 def test_feedback_upsert_cancel_isolation_and_readback(tmp_path, monkeypatch):
     with environment(tmp_path, monkeypatch) as env:
-        monkeypatch.setattr(
-            operator_cpms.SnailDispatcher,
-            "dispatch",
-            lambda self, _cfg, run_id: node(env, run_id, tools=("cpms_order_detail",)),
-        )
         ask = env["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,

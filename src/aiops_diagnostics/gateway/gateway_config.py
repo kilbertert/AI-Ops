@@ -135,7 +135,6 @@ SETTING_SOURCES: dict[str, SettingSource] = {
     ),
     "operator_profiles_file": SettingSource("AIOPS_GATEWAY_OPERATOR_PROFILES_FILE"),
     "environment_manifest_file": SettingSource("AIOPS_GATEWAY_ENVIRONMENT_MANIFEST_FILE"),
-    "chat_node_targets_file": SettingSource("AIOPS_GATEWAY_CHAT_NODE_TARGETS_FILE"),
     "operator_trial_login_url": SettingSource("AIOPS_GATEWAY_OPERATOR_TRIAL_LOGIN_URL"),
     "operator_tsdata_url": SettingSource("AIOPS_GATEWAY_OPERATOR_TSDATA_URL"),
     "operator_trial_key": SettingSource("AIOPS_GATEWAY_OPERATOR_TRIAL_KEY"),
@@ -216,7 +215,7 @@ SETTING_SOURCES: dict[str, SettingSource] = {
 
 #: 派生路径和运行时登记对象不从配置字符串表取值。
 DERIVED_SETTING_FIELDS = frozenset(
-    {"data_home", "database_file", "server_config_file", "_environment_registry"}
+    {"data_home", "database_file", "server_config_file", "_environment_registry", "chat_node_targets_file"}
 )
 
 
@@ -281,6 +280,7 @@ class GatewayServerSettings:
     #: 发布不搬运凭据（那是运维预置的 0600 文件），管理行只按 app_id 推出这个路径。
     #: 这样"发布"不需要从任何地方读到密钥，也就不会把它写进表里。
     chat_dify_key_dir: str = ""
+    # 仅兼容显式传入的旧目标；不从进程环境或私有配置文件读取。
     chat_node_targets_file: str = ""
     operator_profiles_file: str = ""
     #: 环境清单（`ops/environments/<env>.toml`）路径。运行时只用它的 `[[channels]]` 段：

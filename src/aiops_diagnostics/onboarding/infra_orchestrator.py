@@ -1,12 +1,10 @@
 """客户环境外围基建幂等编排原语（ADR-0358 P1-3）。
 
-将原本游离在编排之外的 4 项手工基建正式收编为幂等、可回滚、fail-closed 步骤：
-1. ``allowlist``：同步 36 Dify API 与 41 执行入口的客户出口 IP 白名单；
-2. ``execution_node``：在 41 拉起专属共享执行节点
-   ``aiops-environment-node@<env>.service``（零宿主机暴露端口）；
-3. ``customer_nginx``：在客户机渲染并安装工具入口 + 正式用户入口两份 Nginx 扩展
+将原本游离在编排之外的 3 项手工基建正式收编为幂等、可回滚、fail-closed 步骤：
+1. ``allowlist``：同步 36 Dify API的客户出口 IP 白名单；
+2. ``customer_nginx``：在客户机渲染并安装工具入口 + 正式用户入口两份 Nginx 扩展
    （严格方法白名单 + ``0600`` 鉴权片段 + ``nginx -t`` 回滚门）；
-4. ``live_probe``：安装后即刻验证匿名 ``POST /v1/assistant/questions`` 返回 ``401``，
+3. ``live_probe``：安装后即刻验证匿名 ``POST /v1/assistant/questions`` 返回 ``401``，
    且客户既有 ``GET /upms/tenant/list`` 返回 ``200``。
 """
 
@@ -61,7 +59,7 @@ def _validate_domain(domain: str) -> str:
     return raw
 
 
-def _validate_https_url(url: str) -> str:
+def validate_gateway_url(url: str) -> str:
     if not isinstance(url, str):
         raise InfraProvisionRefused("ENVIRONMENT_INFRA_HTTPS_REQUIRED")
     raw = url.strip().rstrip("/")
@@ -86,30 +84,8 @@ def plan_egress_allowlist(environment: str, egress_ip: str) -> dict[str, Any]:
         "step": "allowlist",
         "environment": env,
         "egress_ip": ip_str,
-        "targets": ["36-dify-service-api", "41-execution-ingress"],
+        "targets": ["36-dify-service-api"],
         "idempotent": True,
-    }
-
-
-def plan_execution_node(
-    environment: str,
-    *,
-    gateway_url: str,
-    model_id: int = 3,
-) -> dict[str, Any]:
-    """生成 41 侧专属共享执行节点（零宿主机暴露端口）部署规格。"""
-    env = _validate_environment(environment)
-    gw = _validate_https_url(gateway_url)
-    if type(model_id) is not int or model_id < 1:
-        raise InfraProvisionRefused("ENVIRONMENT_INFRA_INVALID_MODEL_ID")
-    return {
-        "step": "execution_node",
-        "environment": env,
-        "node_id": f"node-{env}",
-        "unit_name": f"aiops-environment-node@{env}.service",
-        "gateway_url": gw,
-        "chat_model_id": model_id,
-        "host_ports_exposed": 0,
     }
 
 
@@ -191,13 +167,12 @@ def provision_environment_infra(
     local_port: int = 8788,
     allow_sources: tuple[str, ...] | list[str] = (),
     allowlist_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-    node_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     nginx_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     live_probe: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """顺序执行 allowlist -> execution_node -> customer_nginx -> live_probe，任一步失败即停并标回滚。"""
+    """顺序执行 allowlist -> customer_nginx -> live_probe，任一步失败即停并标回滚。"""
     allow_plan = plan_egress_allowlist(environment, egress_ip)
-    node_plan = plan_execution_node(environment, gateway_url=gateway_url)
+    gateway_url = validate_gateway_url(gateway_url)
     nginx_plan = render_customer_nginx_extensions(
         environment,
         api_domain=api_domain,
@@ -227,7 +202,6 @@ def provision_environment_infra(
 
     for name, plan, runner in (
         ("allowlist", allow_plan, allowlist_runner),
-        ("execution_node", node_plan, node_runner),
         ("customer_nginx", nginx_plan, nginx_runner),
     ):
         if not _run_step(name, plan, runner):
@@ -240,7 +214,7 @@ def provision_environment_infra(
             }
 
     if live_probe is not None:
-        probe_res = live_probe(node_plan["gateway_url"])
+        probe_res = live_probe(gateway_url)
         anon_st = int(probe_res.get("anon_assistant_status") or 0)
         upms_st = int(probe_res.get("upms_tenant_list_status") or 0)
         probe_ok = anon_st == 401 and upms_st == 200

@@ -113,19 +113,21 @@ def render(settings, payload, node_file, *, allow_renewal=False):
     )
     node, node_digest = _private_json(node_file)
     if (
-        set(node) != {"environment", "config_file", "manifest_file", "proxy_base_url"}
+        set(node) - {"config_file"} != {"environment", "manifest_file", "proxy_base_url"}
         or node["environment"] != draft["id"]
     ):
         raise ValueError("runtime node environment invalid")
-    config, config_digest = _private_json(node["config_file"])
+    config = config_digest = None
     template, template_digest = _private_json(node["manifest_file"])
-    parsed = AgentRunConfig.load(Path(node["config_file"]))
     execution_manifest.load(node["manifest_file"])
-    if parsed.environment != draft["id"] or not any(
-        n.active and n.environment == parsed.environment and n.node_id == parsed.expected_node_id
-        for n in parsed.node_token_hashes.values()
-    ):
-        raise ValueError("runtime node identity invalid")
+    if "config_file" in node:
+        config, config_digest = _private_json(node["config_file"])
+        parsed = AgentRunConfig.load(Path(node["config_file"]))
+        if parsed.environment != draft["id"] or not any(
+            n.active and n.environment == parsed.environment and n.node_id == parsed.expected_node_id
+            for n in parsed.node_token_hashes.values()
+        ):
+            raise ValueError("runtime node identity invalid")
     if canonical_gateway_url(node["proxy_base_url"]) != "https://gateway-egress:9443":
         raise ValueError("runtime callback must use the dedicated environment egress")
     from aiops_diagnostics.common.endpoint_policy import require_secure_endpoint
@@ -207,7 +209,7 @@ def render(settings, payload, node_file, *, allow_renewal=False):
     target = {
         "environment": draft["id"],
         "entry": "operator",
-        "config_file": root + "/agent-runs.json",
+        **({"config_file": root + "/agent-runs.json"} if config is not None else {}),
         "manifest_file": root + "/operator-manifest.json",
         "cpms_base_url": draft["cpms_base_url"],
         "proxy_base_url": node["proxy_base_url"],
@@ -224,7 +226,7 @@ def render(settings, payload, node_file, *, allow_renewal=False):
 
     consumer_target.update(flags_of(consumer["consumer_source"]["workflow"]))
     bodies = {
-        "agent-runs.json": config,
+        **({"agent-runs.json": config} if config is not None else {}),
         "operator-manifest.json": manifest,
         "operator-profiles.json": {
             "schema": "operator-profiles/1",

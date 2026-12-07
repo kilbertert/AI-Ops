@@ -15,8 +15,8 @@ from aiops_diagnostics.dify import ConsoleApiSettings, DifyConsoleAdmin
 
 
 def verify(root, base, env, setup, model, check):
+    import dify_acceptance_stack as stack
     import verify_consumer_chatflow as vf
-    import verify_dify_chat_entry as stack
     from verify_consumer_knowledge_picker import install_signed_plugin
 
     sys.path.insert(0, str(vf.ROOT / "tools/content"))

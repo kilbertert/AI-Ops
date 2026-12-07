@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/dify-cons
 
 
 def install_signed_plugin(root, base, headers, workspace, check):
-    import verify_dify_chat_entry as stack
+    import dify_acceptance_stack as stack
 
     admin = DifyConsoleAdmin(ConsoleApiSettings(base, stack.ADMIN_API_KEY, install_timeout=180))
     boundary = "picker-upload-boundary"
@@ -52,7 +52,7 @@ def install_signed_plugin(root, base, headers, workspace, check):
 
 
 def verify_picker(root, base, env, setup, app, gateway, database, content, knowledge, check):
-    import verify_dify_chat_entry as stack
+    import dify_acceptance_stack as stack
 
     headers = setup["console_headers"]
     workspace = stack._console_workspace(base, headers)

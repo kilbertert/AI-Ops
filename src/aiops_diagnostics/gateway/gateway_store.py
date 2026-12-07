@@ -1070,8 +1070,16 @@ class GatewayStore:
             rows = connection.execute(
                 """
                 SELECT qa_id, question, status, created_at, updated_at
-                FROM assistant_questions
+                FROM assistant_questions AS qa
                 WHERE scope_fingerprint = ?
+                  AND COALESCE(internal_run_id, '') NOT LIKE 'candidate%'
+                  AND COALESCE(internal_run_id, '') NOT LIKE 'operator-cpms-node:candidate:%'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_runs AS run
+                      WHERE (run.qa_id = qa.qa_id OR run.run_id = qa.internal_run_id)
+                        AND (run.chat_binding LIKE 'operator-cpms-node:candidate:%'
+                             OR run.chat_binding LIKE 'operator-cpms:candidate:%')
+                  )
                 ORDER BY created_at DESC LIMIT ?
                 """,
                 (scope_fingerprint, limit),

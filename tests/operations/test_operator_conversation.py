@@ -20,15 +20,6 @@ def selection():
     return {"kind": "site_search", "text": "", "name": "", "address_terms": ["广州", "天河"]}
 
 
-def drive_site_tool(f, run_id, arguments=None):
-    from operations.test_operator_agent import call_tool
-
-    evidence, headers, publication = call_tool(
-        f, run_id, "cpms_site_search", arguments or {"address_terms": []}
-    )
-    return evidence, headers
-
-
 def site_query(caller, value, *, auth=None):
     """站点查询的调用壳：可见范围、关键词、读取函数、逐页复核各一处。"""
     return operator_cpms.query_sites(

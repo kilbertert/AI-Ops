@@ -14,9 +14,11 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from aiops_diagnostics.common.caller_location import CallerLocation
@@ -77,9 +79,6 @@ def resolve_native_model_transport(
     spec: AgentSpec,
 ) -> tuple[ProviderConfig, str]:
     """从中心控制面配置解析模型 provider 与私有 API Key（凭据绝不离开中心控制面）。"""
-    override = getattr(runtime, "_native_model_transport", None)
-    if callable(override):
-        return override(spec)
     gw_settings = getattr(runtime, "gateway_settings", None)
     if getattr(gw_settings, "role", "") == "customer-edge":
         raise ChatRunUnavailable(
@@ -88,6 +87,9 @@ def resolve_native_model_transport(
             http_status=403,
             retryable=False,
         )
+    override = getattr(runtime, "_native_model_transport", None)
+    if callable(override):
+        return override(spec)
     agent_settings = runtime.diagnostic_settings.agent
     provider_name = str(spec.model_options.get("provider") or "").strip() or None
     try:
@@ -98,6 +100,36 @@ def resolve_native_model_transport(
             "MODEL_CONFIG_UNAVAILABLE", "模型服务或凭据未就绪", http_status=503, retryable=False
         ) from exc
     return provider, api_key
+
+
+def _installed_trial_transport(runtime, spec, service, run, binding, authorize):
+    from aiops_diagnostics.common.config import canonical_provider_base_url
+    from aiops_diagnostics.common.private_files import validate_private_file
+    from aiops_diagnostics.execution.operator_profiles import profiles
+
+    lease = cpms_task_store._candidate_lease(service, run)
+    if (
+        lease[0] is not authorize
+        or lease[3] != binding
+        or authorize().scope_fingerprint != run.scope_fingerprint
+    ):
+        raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
+    try:
+        return resolve_native_model_transport(runtime, spec)
+    except ChatRunUnavailable as exc:
+        if exc.code != "MODEL_CONFIG_UNAVAILABLE" or runtime.diagnostic_settings.agent.providers:
+            raise
+    settings = runtime.gateway_settings
+    model = profiles(settings)["operator-" + binding.environment]["model"]
+    if model["name"] != spec.model:
+        raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
+    path = Path(model["credential_file"])
+    validate_private_file(path)
+    credentials = json.loads(path.read_text())
+    endpoint = canonical_provider_base_url(credentials["endpoint_url"])
+    return ProviderConfig(
+        name=model["provider"], base_url=endpoint, wire_api="chat", model=spec.model
+    ), credentials["api_key"]
 
 
 def _default_consumer_read_snapshot(
@@ -394,6 +426,20 @@ class OperatorNativeTurnGuard:
         return None
 
 
+class InstalledOperatorTrialGuard(OperatorNativeTurnGuard):
+    """安装验收凭据只授权本次候选工件，不依赖或改变租户的正式准入。"""
+
+    def verify_active(self, runtime: Any) -> None:
+        lease = cpms_task_store._candidate_lease(self.service, self.run)
+        if lease[0] is not self.task.authorize or lease[3] != self.task.binding:
+            raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
+        if self.authorize().scope_fingerprint != self.caller.scope_fingerprint:
+            raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
+
+    def verify_current(self, settings: Any) -> None:
+        self.verify_active(None)
+
+
 class OperatorNativeToolExecutor:
     """管家 13 项受控只读工具进程内直调执行器（复用 ``operator_cpms.execute_operator_tool``）。"""
 
@@ -617,8 +663,17 @@ def run_operator_native_turn(
 ) -> RunnerResult:
     """装配并执行一轮管家端中心原生 ``ScopedAgentRunner``（零 5 跳回旋镖 + 零二次模型审查）。"""
     spec = trial_spec if trial_spec is not None else AgentSpec.from_dict(binding.agent_spec)
-    relay = getattr(runtime, "native_edge_relay", None)
-    if relay is None:
+    candidate = (run.chat_binding or "").startswith(cpms_task_store.CANDIDATE_PREFIX)
+    relay = None if candidate else getattr(runtime, "native_edge_relay", None)
+    injected_step = model_step or getattr(runtime, "_native_model_step", None)
+    if candidate and injected_step is not None and runtime.gateway_settings.role == "customer-edge":
+        provider, api_key = (
+            ProviderConfig(name="injected", base_url="", wire_api="chat", model=spec.model),
+            "",
+        )
+    elif candidate:
+        provider, api_key = _installed_trial_transport(runtime, spec, service, run, binding, authorize)
+    elif relay is None:
         provider, api_key = resolve_native_model_transport(runtime, spec)
     task = ActiveTask(
         caller,
@@ -634,6 +689,7 @@ def run_operator_native_turn(
         question=question,
         language=language,
         trial=is_trial,
+        candidate=candidate,
         qa_id=qa_id,
         agent_id=agent_id,
         attempt_no=max(1, int(attempt_no)),
@@ -645,7 +701,8 @@ def run_operator_native_turn(
     with service.lock:
         service.tasks[run.run_id] = task
     try:
-        guard = OperatorNativeTurnGuard(
+        guard_type = InstalledOperatorTrialGuard if candidate else OperatorNativeTurnGuard
+        guard = guard_type(
             caller=caller,
             binding=binding,
             authorize=authorize,
@@ -702,7 +759,7 @@ def run_operator_native_turn(
             or getattr(runtime, "_native_operator_tool_executor", None)
             or OperatorNativeToolExecutor(service=service, task=task)
         )
-        step_fn = model_step or getattr(runtime, "_native_model_step", None) or chat_tool_step
+        step_fn = injected_step or chat_tool_step
 
         runner = ScopedAgentRunner(
             spec=spec,

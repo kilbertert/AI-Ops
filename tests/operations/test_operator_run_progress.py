@@ -4,8 +4,7 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from aiops_diagnostics.operator import operator_cpms
-from operations.test_operator_cpms import HEADERS, node, operator, request, terminal  # noqa: F401
+from operations.test_operator_cpms import HEADERS, operator, request, terminal  # noqa: F401
 
 
 def test_progress_during_review_and_after_completion(operator, monkeypatch):  # noqa: F811
@@ -50,13 +49,11 @@ def test_trace_write_failure_does_not_leave_question_running(operator, monkeypat
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(operator["ctx"].agent_run_store, "record_trace", locked)
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, config, run: node(operator, run))
     qa = request(operator["client"]).json()["qa_id"]
     assert terminal(operator, qa).json()["status"] == "completed"
 
 
 def test_trace_is_bounded_and_survives_snapshot_updates(operator, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, config, run: node(operator, run))
     qa = request(operator["client"]).json()["qa_id"]
     assert terminal(operator, qa).json()["status"] == "completed"
     store = operator["ctx"].agent_run_store

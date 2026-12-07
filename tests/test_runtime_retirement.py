@@ -291,3 +291,43 @@ def test_offline_artifact_pool_and_orphan_gateway_scripts_are_retired() -> None:
     )
     for path in retired_scripts:
         assert not path.exists(), f"孤立旧脚本应已退役删除: {path.relative_to(root)}"
+
+
+def test_java_node_assets_and_routes_retired(tmp_path, monkeypatch):
+    from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
+
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "services/execution-node").exists()
+    assert not (root / "deploy/node-runtime").exists()
+    locations = [
+        line.strip()
+        for line in (root / "deploy/gateway-tool-ingress.conf.template").read_text().splitlines()
+        if line.strip().startswith("location ")
+    ]
+    assert locations == ["location = /v1/internal/remote-tools/execute {"]
+    monkeypatch.setenv("AIOPS_GATEWAY_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("AIOPS_GATEWAY_CHAT_NODE_TARGETS_FILE", str(tmp_path / "retired-targets.json"))
+    settings = GatewayServerSettings.from_env()
+    assert not settings.chat_node_targets_file
+
+    client, _ = _client(tmp_path, chat_node_targets_file=settings.chat_node_targets_file)
+    registered = {r.path for r in client.app.routes}
+    assert "/v1/internal/remote-tools/execute" in registered
+    old = [("POST", "execution-node/capabilities")]
+    for method, suffix, alias in (
+        ("POST", "claims", "charging-status/claims/{run_id}"),
+        ("POST", "execution-config", "charging-status/execution-config/{run_id}"),
+        ("POST", "loop-completions", "charging-status/completions/{run_id}"),
+        ("GET", "consumer-tools/{path:path}", "consumer-tools/{run_id}/{path:path}"),
+        ("GET", "cpms/{path:path}", "operator-runs/{run_id}/cpms/{path:path}"),
+        ("POST", "tools/{tool}/authorization", "operator-runs/{run_id}/tools/{tool}/authorization"),
+        ("POST", "tools/{tool}/evidence", "operator-runs/{run_id}/tools/{tool}/evidence"),
+        ("POST", "stream-chunks", "operator-runs/{run_id}/stream-chunks"),
+        ("POST", "completions", "operator-runs/{run_id}/completions"),
+    ):
+        old.extend(((method, "runs/{run_id}/" + suffix), (method, alias)))
+    for method, route in old:
+        path = "/v1/internal/" + route
+        assert path not in registered
+        url = path.replace("{run_id}", "run_test").replace("{path:path}", "test").replace("{tool}", "test")
+        assert client.request(method, url).status_code == 404

@@ -6,8 +6,7 @@ import time
 import pytest
 
 from aiops_diagnostics.conversation.conversation_store import ConversationError
-from aiops_diagnostics.operator import operator_cpms
-from operations.test_operator_cpms import APP, HEADERS, ORDER, drive_native, environment, node, terminal
+from operations.test_operator_cpms import APP, HEADERS, ORDER, drive_native, environment, terminal
 
 
 @pytest.mark.parametrize(
@@ -139,11 +138,6 @@ def test_failed_followup_releases_the_slot_before_terminal_status_is_visible(tmp
     正确顺序（先释放、后发布）下这个延迟只拖慢终态本身的可见时间，测试恒稳。
     """
     with environment(tmp_path, monkeypatch) as f:
-
-        def dispatch(self, config, run_id):
-            return node(f, run_id)
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
         first = (
             f["client"]
             .post("/v1/assistant/questions", headers=HEADERS, json={"question": "电费", "order_no": ORDER})
@@ -215,7 +209,6 @@ def test_native_trial_returns_and_reuses_conversation(tmp_path, monkeypatch, que
 
 def test_failed_turn_is_not_history_and_busy_turn_does_not_change_order(tmp_path, monkeypatch):
     with environment(tmp_path, monkeypatch) as f:
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda self, cfg, run: node(f, run))
         first = (
             f["client"]
             .post("/v1/assistant/questions", headers=HEADERS, json={"question": "电费", "order_no": ORDER})

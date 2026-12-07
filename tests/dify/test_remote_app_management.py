@@ -358,7 +358,6 @@ def test_host_release_agent_has_no_sqlite_writes_or_app_commands() -> None:
         "switch",
         "rollback",
         "cold-install",
-        "sync-node-toolpack",
     }
 
 

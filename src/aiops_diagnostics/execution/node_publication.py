@@ -35,8 +35,8 @@ class NodeTarget:
     app_id: str
     tenant_id: str
     environment: str
-    config_file: str
-    manifest_file: str
+    config_file: str = ""
+    manifest_file: str = ""
     entry: str = "consumer"
     cpms_base_url: str = ""
     proxy_base_url: str = ""
@@ -66,7 +66,7 @@ def targets(path: str) -> tuple[NodeTarget, ...]:
     if any(
         not all(
             isinstance(value, str) and value.strip()
-            for value in (row.app_id, row.tenant_id, row.environment, row.config_file, row.manifest_file)
+            for value in (row.app_id, row.tenant_id, row.environment, row.manifest_file)
         )
         for row in result
     ):
@@ -84,7 +84,9 @@ def validate_target(row):
 
         canonical_gateway_url(row.cpms_base_url)
         canonical_gateway_url(row.proxy_base_url)
-    if AgentRunConfig.load(Path(row.config_file)).environment != row.environment:
+    if not row.config_file and row.entry != "operator":
+        raise ValueError("node target config missing")
+    if row.config_file and AgentRunConfig.load(Path(row.config_file)).environment != row.environment:
         raise ValueError("node target environment mismatch")
     if execution_manifest.load(row.manifest_file) is None:
         raise ValueError("node target manifest missing")
@@ -538,60 +540,3 @@ def advance(
         #: 透出的是 ``code``（ROUTE_BINDING_*）而不是 ``str(exc)``：信封只有 code 一个
         #: 槽位，把给人看的 message 当 code 会让客户端只能按英文短句匹配。
         raise NodeRouteConflict(exc.code) from exc
-
-
-@dataclass(frozen=True)
-class NodeTrial:
-    manifest_text: str
-    route: Any
-    engine: str = "node"
-
-    def fingerprint(self) -> str:
-        return execution_manifest.from_text(self.manifest_text).identity
-
-    def execute(self, runtime: Any, trial_id: str, scope: Any, order: str, language: str):
-        from dataclasses import replace
-
-        from aiops_diagnostics.dify import TrialResult
-        from aiops_diagnostics.execution import chat_execution
-
-        binding = chat_execution.binding_for_key(runtime.gateway_settings, self.route.key)
-        if binding is None or binding.route_revision != self.route.revision:
-            raise ValueError("node trial route changed")
-        runtime._require_chat_order_visible(scope, order)
-        run, config = chat_execution.issue_for_store(
-            store=runtime.agent_run_store,
-            settings=runtime.gateway_settings,
-            binding=replace(binding, manifest_text=self.manifest_text),
-            caller=scope,
-            order_no=order,
-            gateway_version="node-trial",
-            language=language,
-        )
-        runtime.agent_run_store.bind_qa(run.run_id, trial_id)
-        try:
-            chat_execution.dispatch_run(store=runtime.agent_run_store, config=config, run=run)
-            chat_execution.settled_run(store=runtime.agent_run_store, run_id=run.run_id)
-            runtime._require_chat_order_visible(scope, order)
-            released = chat_execution.final_release(
-                store=runtime.agent_run_store,
-                settings=runtime.gateway_settings,
-                caller=scope,
-                run_id=run.run_id,
-            )
-            answer = chat_execution.answer_from_run(released, language=language)
-            return TrialResult(
-                "completed",
-                {
-                    "summary": answer["blocks"][0]["text"],
-                    "node_run_id": run.run_id,
-                    "manifest_sha256": self.fingerprint(),
-                },
-                (),
-                (),
-                (),
-                language,
-            )
-        except Exception:
-            runtime.agent_run_store.fail(run.run_id, "node_trial_failed")
-            raise

@@ -18,8 +18,10 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import re
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -49,6 +51,12 @@ from aiops_diagnostics.data.sources import SourceError, scoped_mysql_source
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.agent_runs import scope_from_json
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
+from aiops_diagnostics.execution.remote_tool_protocol import (
+    CANDIDATE_CLAIM,
+    CANDIDATE_HEADER,
+    CANDIDATE_TOKEN_PATTERN,
+    candidate_tool_key,
+)
 from aiops_diagnostics.execution.run_deliverability import expired
 from aiops_diagnostics.execution.scoped_agent_runner import (
     MAX_REMOTE_TOOL_RESPONSE_BYTES,
@@ -73,7 +81,13 @@ from aiops_diagnostics.gateway.schemas import RemoteToolExecuteRequest
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.identity.query_scope import resolve_query_scope
 from aiops_diagnostics.identity.scope_context import ScopeContext
-from aiops_diagnostics.operator import cpms_evidence, offline_tool, operator_cpms, order_pricing
+from aiops_diagnostics.operator import (
+    cpms_evidence,
+    cpms_task_store,
+    offline_tool,
+    operator_cpms,
+    order_pricing,
+)
 from aiops_diagnostics.operator.cpms_evidence import _declared, operator_scope, tool_inputs
 from aiops_diagnostics.operator.operator_conversation import OperatorRefused
 from aiops_diagnostics.publication.agent_spec import ENTRY_CONSUMER, ENTRY_OPERATOR, AgentSpec
@@ -619,6 +633,7 @@ def _execute_operator_remote_tool(
     payload: RemoteToolExecuteRequest,
     *,
     local_run: Any,
+    candidate_token: str = "",
 ) -> ToolExecutionResult:
     try:
         operator_scope(caller, allow_empty=True)
@@ -647,10 +662,11 @@ def _execute_operator_remote_tool(
                 raise StandardAPIError(
                     404 if code == "CPMS_SCOPE_MISMATCH" else 403, code, f"管家工具被拒绝: {code}"
                 ) from exc
-            try:
-                verify_registered_tenant(context.runtime, caller)
-            except ChatRunUnavailable as exc:
-                raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+            if not candidate_token:
+                try:
+                    verify_registered_tenant(context.runtime, caller)
+                except ChatRunUnavailable as exc:
+                    raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
             data = evidence_entry.get("data")
             data = data if isinstance(data, Mapping) else {}
             station_ids = [str(data[key]) for key in ("siteId", "site_id") if data.get(key)]
@@ -683,6 +699,8 @@ def _execute_operator_remote_tool(
                 bound_order_no=latest_run.order_no or "",
             )
 
+    if candidate_token:
+        raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "候选运行已结束")
     if payload.tool_name == offline_tool.NAME:
         return _execute_operator_offline_remote(context, caller, payload.arguments)
 
@@ -693,11 +711,63 @@ def _execute_operator_remote_tool(
     )
 
 
+def _check_candidate(context, run, token):
+    service = getattr(context, "operator_cpms", None)
+    if not service or not run or not (run.chat_binding or "").startswith(cpms_task_store.CANDIDATE_PREFIX):
+        raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "没有活动候选运行")
+    with service.lock:
+        task = service.tasks.get(run.run_id)
+        if (
+            not task
+            or not task.candidate
+            or not task.candidate_token
+            or not hmac.compare_digest(task.candidate_token, token)
+        ):
+            raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "候选运行身份不符")
+        if run.state not in {"issued", "running"} or expired(run):
+            raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "候选运行失效")
+        try:
+            lease = cpms_task_store._candidate_lease(service, run)
+        except OperatorRefused as exc:
+            raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "候选租约失效") from exc
+        if lease[3] != task.binding or lease[0] is not task.authorize:
+            raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_MISMATCH", "候选授权已变化")
+        return task
+
+
+def _candidate_active(context, run, token):
+    task = _check_candidate(context, run, token)
+    try:
+        current = task.authorize()
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_MISMATCH", "候选授权已变化") from exc
+    if current.scope_fingerprint != run.scope_fingerprint:
+        raise StandardAPIError(403, "REMOTE_TOOL_SCOPE_MISMATCH", "候选范围已变化")
+    _check_candidate(context, context.agent_run_store.get(run.run_id), token)
+    return task
+
+
 def _signing_secret(context, headers):
     secret = str(getattr(context.settings, "internal_token_secret", "") or "").strip()
     if not secret or _is_control_plane_instance(context.settings):
         raise StandardAPIError(404, "REMOTE_TOOL_DISABLED", "route not found")
     peer = headers.get("X-AIOps-Native-Peer", "")
+    candidate = headers.get(CANDIDATE_HEADER, "")
+    if candidate:
+        if (
+            peer
+            or not CANDIDATE_TOKEN_PATTERN.fullmatch(candidate)
+            or getattr(context.settings, "role", "") != "customer-edge"
+        ):
+            raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "候选认证无效")
+        service = getattr(context, "operator_cpms", None)
+        if service is None:
+            raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "没有活动候选运行")
+        with service.lock:
+            task = service.tasks.get(headers.get("X-AI-Ops-Run-Id", ""))
+            if not task or not task.candidate or not hmac.compare_digest(task.candidate_token, candidate):
+                raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "候选认证无效")
+        return candidate_tool_key(secret, candidate)
     if peer:
         relay = getattr(context.runtime, "native_edge_relay", None)
         if relay is None:
@@ -794,8 +864,24 @@ def execute_remote_tool_sync(
     pilot = getattr(context.runtime, "native_edge_relay", None)
     pilot_turn = None
     relay_peer = headers.get("X-AIOps-Native-Peer", "")
+    candidate = headers.get(CANDIDATE_HEADER, "")
+    candidate_run = local_run is not None and (getattr(local_run, "chat_binding", "") or "").startswith(
+        cpms_task_store.CANDIDATE_PREFIX
+    )
+    if bool(candidate) != candidate_run or (
+        candidate
+        and (
+            payload.entry != ENTRY_OPERATOR
+            or local_run.operation != "operator_agent"
+            or local_run.expected_node_id != "native-inproc"
+        )
+    ):
+        raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "候选运行不接受普通工具身份")
     if relay_peer or (
-        pilot is not None and local_run is not None and local_run.expected_node_id == "native-inproc"
+        not candidate
+        and pilot is not None
+        and local_run is not None
+        and local_run.expected_node_id == "native-inproc"
     ):
         if pilot is None or local_run is None or local_run.expected_node_id != "native-inproc":
             raise StandardAPIError(403, "NATIVE_RELAY_SCOPE_MISMATCH", "未登记的原生回合")
@@ -857,10 +943,36 @@ def execute_remote_tool_sync(
     ):
         raise StandardAPIError(403, "CONSUMER_SCOPE_REQUIRED", "仅允许本人查询")
 
-    try:
-        verify_registered_tenant(context.runtime, caller)
-    except ChatRunUnavailable as exc:
-        raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+    if not candidate:
+        try:
+            verify_registered_tenant(context.runtime, caller)
+        except ChatRunUnavailable as exc:
+            raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
+
+    if payload.tool_name == CANDIDATE_CLAIM:
+        if not candidate or caller_location_envelope or set(payload.arguments) != {"descriptor_sha256"}:
+            raise StandardAPIError(403, "OPERATOR_TRIAL_CLAIM_REFUSED", "候选认领被拒")
+        digest = payload.arguments["descriptor_sha256"]
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise StandardAPIError(403, "OPERATOR_TRIAL_CLAIM_REFUSED", "候选认领被拒")
+        service = context.operator_cpms
+        task = _candidate_active(context, local_run, candidate)
+        with service.lock:
+            current = run_store.get(payload.run_id)
+            if (
+                _check_candidate(context, current, candidate) is not task
+                or task.claimed
+                or not hmac.compare_digest(task.descriptor_sha256, digest)
+            ):
+                raise StandardAPIError(403, "OPERATOR_TRIAL_CLAIM_REFUSED", "候选认领被拒")
+            remaining = min(
+                service.candidate_authorizations[payload.run_id][2] - time.monotonic(),
+                (current.expires_at - now_utc()).total_seconds(),
+            )
+            if remaining <= 0:
+                raise StandardAPIError(403, "REMOTE_TOOL_RUN_NOT_ACTIVE", "候选运行失效")
+            task.claimed = True
+            return {"remaining_seconds": remaining}
 
     # 门禁 4：双端互斥白名单（越端或未声明工具一律 403）。
     if payload.entry not in {ENTRY_CONSUMER, ENTRY_OPERATOR}:
@@ -879,7 +991,18 @@ def execute_remote_tool_sync(
             pilot_callback=pilot_turn is not None,
         )
     else:
-        result = _execute_operator_remote_tool(context, caller, payload, local_run=local_run)
+        if candidate:
+            task = _check_candidate(context, local_run, candidate)
+            with task.completion_lock:
+                if not task.claimed:
+                    raise StandardAPIError(403, "OPERATOR_TRIAL_CLAIM_REQUIRED", "候选运行未认领")
+                _candidate_active(context, local_run, candidate)
+                result = _execute_operator_remote_tool(
+                    context, caller, payload, local_run=local_run, candidate_token=candidate
+                )
+                _candidate_active(context, local_run, candidate)
+        else:
+            result = _execute_operator_remote_tool(context, caller, payload, local_run=local_run)
 
     if pilot_turn is not None:
         try:
@@ -891,7 +1014,8 @@ def execute_remote_tool_sync(
     serialized = _serialize_tool_result(
         result,
         caller=caller,
-        secret_values=_configured_secret_values(context),
+        secret_values=_configured_secret_values(context)
+        + ((candidate, task.bearer, task.grant) if candidate else ()),
     )
     if pilot_turn is not None:
         try:
@@ -904,6 +1028,12 @@ def execute_remote_tool_sync(
 
 async def handle_remote_tool_execute(context: Any, request: Request) -> JSONResponse:
     """FastAPI 异步入口：先验未配/匿名鉴权，再按 64 KiB 上限流式读取请求体并交付线程池执行。"""
+    if CANDIDATE_HEADER in request.headers and (
+        "X-AIOps-Native-Peer" in request.headers
+        or not request.headers[CANDIDATE_HEADER]
+        or len(request.headers.getlist(CANDIDATE_HEADER)) != 1
+    ):
+        raise StandardAPIError(401, "REMOTE_TOOL_AUTH_REJECTED", "重复候选身份")
     secret = _signing_secret(context, request.headers)
     if not validate_internal_token(
         request.headers.get(INTERNAL_TOKEN_HEADER),
@@ -933,6 +1063,7 @@ async def handle_remote_tool_execute(context: Any, request: Request) -> JSONResp
         "X-AI-Ops-Scope-Fingerprint": request.headers.get("X-AI-Ops-Scope-Fingerprint", ""),
         "X-AI-Ops-Run-Id": request.headers.get("X-AI-Ops-Run-Id", ""),
         "X-AI-Ops-Entry": request.headers.get("X-AI-Ops-Entry", ""),
+        CANDIDATE_HEADER: request.headers.get(CANDIDATE_HEADER, ""),
         "X-AIOps-Native-Peer": request.headers.get("X-AIOps-Native-Peer", ""),
     }
     body = await run_in_threadpool(execute_remote_tool_sync, context, bytes(raw), headers)
