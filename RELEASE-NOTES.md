@@ -15,6 +15,16 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.57.2] - 2026-12-07
+
+### Fixed
+- **周期可用报告未恢复故障去重、历史大报告 PDF 防 OOM 与管家运行日志投影（ADR-0411，#1974）**：
+  - **消除重复未闭合故障导致的导出 OOM**：Stage-1 基线引擎按 `(device_id, child_device_id, error_code_or_reason)` 折叠未恢复硬件故障，保留首次/最近发生时间与重复条数 `open_record_count`（11 语种正文及导出表格附带本地化重复条数提示）；导出端兼容既有历史未折叠大报告并自动对齐派单计数，叠加进程内渲染串行锁与有界字节 LRU 缓存（最多 4 项、上限 8 MiB），并将客户边缘受管容器内存上限由 `384m` 提升至 `512m`；
+  - **管家运行日志可见周期报告与中断原因**：在零 Schema DDL 迁移前提下，从 `async_jobs`（`kind = 'periodic_availability'`）以物理只读事务白名单投影周期报告元数据至管家运行日志（严禁读取 `result_json`），同步扩展 Gateway、`app_bundle`、`dify-console-bridge` 与 `aiops-console` 支持 `par_` 详情查询与失败/中断原因展示。
+
+### Changed
+- **聊天派发锁定原生引擎（ADR-0410，#1972）**：双端聊天派发、发布与恢复仅允许原生引擎（`engine="native"`），退役 `POST /v1/orders/{order_no}/charging-status/delegated`，保留历史绑定只读与 Dify 管理/编排/知识面。
+
 ## [1.57.1] - 2026-12-04
 
 ### Added
