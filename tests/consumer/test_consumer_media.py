@@ -69,29 +69,47 @@ def test_approved_media_is_fetchable_and_ranges_work(tmp_path, monkeypatch):
         video = env["client"].get(media[1]["url"], headers={"Range": "bytes=0-3"})
         assert video.status_code == 206 and video.content == VIDEO[:4]
         assert "no-store" in video.headers["cache-control"]
+        from dataclasses import asdict
+
+        signer = env["app"].state.gateway.runtime.media_signer
+        grant = signer.verify_signed(media[0]["url"].rsplit("/", 1)[1])
+        other = {k: v for k, v in asdict(grant).items() if k not in {"expires_at", "resource_id"}}
+        other["tenant_id"] = "OTHER"
+        denied = env["client"].get(signer.issue(**other).url)
+        assert denied.status_code == 403 and not denied.content
         forged = env["client"].get(media[0]["url"] + "f")
         assert forged.status_code == 403 and len(kb.fetches) == 2
 
 
-@pytest.mark.parametrize("change", ["expiry", "content", "disabled", "during_fetch"])
+@pytest.mark.parametrize(
+    "change", ["expiry", "content", "disabled", "during_fetch", "invalidate_url_during_fetch"]
+)
 def test_media_is_refused_when_answer_is_no_longer_deliverable(tmp_path, monkeypatch, change):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        _, kb, path = prepare(env, monkeypatch, tmp_path)
+        _, kb, _ = prepare(env, monkeypatch, tmp_path)
         qa = ask(env).json()["qa_id"]
         blocks = done(env, qa).json()["result"]["blocks"]
         url = next(b["media"]["url"] for b in blocks if b["kind"] == "image")
+
+        def change_content():
+            cfg = json.loads(env["bindings"].read_text())
+            cfg["bindings"][0]["agent_spec"]["system_prompt"] += " revised"
+            env["bindings"].write_text(json.dumps(cfg))
+
         if change == "expiry":
             with sqlite3.connect(env["db"]) as con:
-                con.execute("UPDATE chat_dify_runs SET expires_at='2000-01-01T00:00:00+00:00'")
+                con.execute("UPDATE agent_runs SET expires_at='2000-01-01T00:00:00+00:00'")
         elif change == "content":
-            path.write_text(path.read_text() + "\n")
+            change_content()
         elif change == "disabled":
             env["settings"].consumer_chatflow_enabled = False
+        elif change == "invalidate_url_during_fetch":
+            kb.after_fetch = lambda: env["app"].state.gateway.runtime.media_signer.invalidate(url)
         else:
-            kb.after_fetch = lambda: path.write_text(path.read_text() + "\n")
+            kb.after_fetch = change_content
         response = env["client"].get(url)
         assert response.status_code == 403 and response.content == b""
-        assert len(kb.fetches) == (1 if change == "during_fetch" else 0)
+        assert len(kb.fetches) == int(change in {"during_fetch", "invalidate_url_during_fetch"})
 
 
 def test_draft_unknown_or_unsafe_media_is_not_accepted(tmp_path, monkeypatch):
@@ -160,6 +178,6 @@ def test_deleted_run_refuses_signed_media_fail_closed(tmp_path, monkeypatch):
         media = [b for b in result["blocks"] if b["kind"] in {"image", "video"}]
         assert media
         with sqlite3.connect(env["db"]) as con:
-            con.execute("DELETE FROM chat_dify_runs")
+            con.execute("DELETE FROM agent_runs")
         response = env["client"].get(media[0]["media"]["url"])
         assert response.status_code == 403 and not kb.fetches

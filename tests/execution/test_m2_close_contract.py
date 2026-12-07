@@ -271,6 +271,25 @@ def _delegate(fixture, order: str = "ORDER-A", headers=None):
     )
 
 
+def _historical_run(fixture, order="ORDER-A"):
+    """构造退役前已签发的运行；领取、授权与最终放行仍经过真实接口。"""
+    settings = fixture["app"].state.gateway.settings
+    from aiops_diagnostics.execution import execution_manifest
+
+    manifest = execution_manifest.load(settings.execution_manifest_file)
+    return (
+        fixture["store"]
+        .issue(
+            scope=fixture["resolver"].scope,
+            order_no=order,
+            config=AgentRunConfig.load(fixture["config"]),
+            gateway_version="test",
+            expected_agent_version=manifest.identity if manifest is not None else None,
+        )
+        .run_id
+    )
+
+
 def _claim(fixture, run_id: str, token: str = NODE_A_TOKEN, **headers):
     return fixture["client"].post(
         f"/v1/internal/charging-status/claims/{run_id}",
@@ -289,68 +308,22 @@ def _runs(tmp_path: Path) -> list[dict]:
 # --------------------------------------------------------------------------
 
 
-def test_ic02_unauthenticated_and_wrong_token_never_create_a_run(tmp_path, monkeypatch):
+def test_delegated_route_is_gone_but_direct_status_still_uses_order_authorization(tmp_path, monkeypatch):
     with cpms_stub() as upstream:
-        fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
-        assert _delegate(fixture, headers={}).status_code == 401
-        assert _delegate(fixture, headers={"Authorization": "Bearer wrong"}).status_code == 401
-    assert fixture["dispatcher"].calls == []
-    assert fixture["orders"].calls == []
-    assert _runs(tmp_path) == []
-
-
-@pytest.mark.parametrize("scope_kwargs", [{"scope_type": "all"}, {"delegated": True}])
-def test_ic02_non_consumer_scope_refused_before_any_record(tmp_path, monkeypatch, scope_kwargs):
-    fixture = _app(tmp_path, monkeypatch=monkeypatch)
-    fixture["resolver"].scope = _scope(**scope_kwargs)
-    assert _delegate(fixture).status_code == 403
-    assert fixture["dispatcher"].calls == [] and fixture["orders"].calls == []
-    assert _runs(tmp_path) == []
-
-
-def test_ic02_missing_entry_header_is_refused_not_defaulted(tmp_path, monkeypatch):
-    fixture = _app(tmp_path, monkeypatch=monkeypatch)
-    response = _delegate(fixture, headers={"Authorization": "Bearer verified-token"})
-    assert response.status_code == 403
-    assert fixture["dispatcher"].calls == []
-
-
-@pytest.mark.parametrize("order_no", ["ORDER-B", "ORDER-MISSING"])
-def test_ic02_other_or_missing_order_is_404_and_creates_nothing(tmp_path, monkeypatch, order_no):
-    fixture = _app(tmp_path, monkeypatch=monkeypatch)
-    response = _delegate(fixture, order=order_no)
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "ORDER_NOT_FOUND"
-    assert fixture["dispatcher"].calls == [] and _runs(tmp_path) == []
-
-
-# --------------------------------------------------------------------------
-# IC-03：篡改、凭据错配、只持 run_id
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"appId": "aiops-beta"},
-        {"agentId": 99},
-        {"environment": "env-b"},
-        {"sid": "run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-        {"order_no": "ORDER-C"},
-        {"tenant_id": "TENANT-B"},
-    ],
-)
-def test_ic03_tampered_fields_are_rejected_not_ignored(tmp_path, monkeypatch, payload):
-    fixture = _app(tmp_path, monkeypatch=monkeypatch)
-    response = fixture["client"].post(DELEGATED.format(order="ORDER-A"), headers=HEADERS, json=payload)
-    assert response.status_code == 422
-    assert fixture["dispatcher"].calls == []
+        f = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
+        for headers in ({}, HEADERS):
+            assert _delegate(f, headers=headers).status_code == 404
+        assert not _runs(tmp_path) and upstream["calls"] == 0
+        direct = "/v1/orders/ORDER-A/charging-status"
+        assert f["client"].get(direct).status_code == 401
+        assert f["client"].get(direct, headers=HEADERS).status_code == 200
+        assert upstream["calls"] == 1
 
 
 def test_ic03_only_holding_run_id_gets_nothing(tmp_path, monkeypatch):
     with cpms_stub() as upstream:
         fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
-        assert _delegate(fixture).status_code == 200
+        assert _claim(fixture, _historical_run(fixture)).status_code == 200
     run_id = _runs(tmp_path)[0]["run_id"]
     anonymous = fixture["client"].post(f"/v1/internal/charging-status/claims/{run_id}", json={})
     wrong = _claim(fixture, run_id, token="not-a-node-token")
@@ -361,7 +334,7 @@ def test_ic03_only_holding_run_id_gets_nothing(tmp_path, monkeypatch):
 def test_ic03_foreign_and_sibling_node_credentials_cannot_claim(tmp_path, monkeypatch):
     with cpms_stub() as upstream:
         fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
-        assert _delegate(fixture).status_code == 200
+        assert _claim(fixture, _historical_run(fixture)).status_code == 200
     run_id = _runs(tmp_path)[0]["run_id"]
     foreign = _claim(fixture, run_id, token=NODE_B_TOKEN)  # 不在本环境登记
     sibling = _claim(fixture, run_id, token=NODE_A2_TOKEN)  # 同环境、但不是记录里的节点
@@ -373,7 +346,7 @@ def test_ic03_foreign_and_sibling_node_credentials_cannot_claim(tmp_path, monkey
 def test_ic03_claim_body_cannot_override_anything(tmp_path, monkeypatch):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502  # 平台没让节点领，委托如实失败
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
     response = fixture["client"].post(
         f"/v1/internal/charging-status/claims/{run_id}",
@@ -391,9 +364,9 @@ def test_ic03_claim_body_cannot_override_anything(tmp_path, monkeypatch):
 def test_ic04_each_run_keeps_its_own_order_and_identity(tmp_path, monkeypatch):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture, order="ORDER-A").status_code == 502
+    _historical_run(fixture, order="ORDER-A")
     fixture["resolver"].scope = _scope("USER-B")
-    assert _delegate(fixture, order="ORDER-B").status_code == 502
+    _historical_run(fixture, order="ORDER-B")
     runs = [_run(fixture, row["run_id"]) for row in _runs(tmp_path)]
     assert [(run.order_no, scope_from_json(run.scope_json).subject.c_user_id) for run in runs] == [
         ("ORDER-A", "USER-A"),
@@ -419,7 +392,7 @@ def _run(fixture, run_id: str):
 def test_ic05_concurrent_claims_let_only_one_read_the_upstream(tmp_path, monkeypatch):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
     assert fixture["store"].claim(run_id) is True  # 另一个执行者已经在读
     second = _claim(fixture, run_id)
@@ -430,7 +403,7 @@ def test_ic05_concurrent_claims_let_only_one_read_the_upstream(tmp_path, monkeyp
 def test_ic05_retry_after_success_returns_the_same_snapshot(tmp_path, monkeypatch):
     with cpms_stub() as upstream:
         fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
-        first = _delegate(fixture)
+        first = _claim(fixture, _historical_run(fixture))
         assert first.status_code == 200
     run_id = _runs(tmp_path)[0]["run_id"]
     second = _claim(fixture, run_id)
@@ -486,7 +459,7 @@ def test_ic06_expired_run_cannot_be_claimed(tmp_path, monkeypatch):
 def test_ic06_revoked_run_releases_nothing(tmp_path, monkeypatch):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
     assert fixture["store"].revoke(run_id) is True
     response = _claim(fixture, run_id)
@@ -498,7 +471,7 @@ def test_ic06_revoked_run_releases_nothing(tmp_path, monkeypatch):
 def test_ic06_restart_never_requeues_a_running_run(tmp_path, monkeypatch):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
     assert fixture["store"].claim(run_id) is True
     reopened = AgentRunStore(tmp_path / "gateway.db")  # 新进程打开同一个库
@@ -515,18 +488,6 @@ def test_ic06_config_file_permissions_are_enforced(tmp_path):
     assert AgentRunConfig.load(path).environment == "env-a"
 
 
-def test_ic06_environment_mismatch_refuses_to_dispatch(tmp_path, monkeypatch):
-    fixture = _app(tmp_path, monkeypatch=monkeypatch)
-    fixture["app"].state.gateway.settings.execution_environment = "env-b"
-    try:
-        response = _delegate(fixture)
-    finally:
-        fixture["app"].state.gateway.settings.execution_environment = "env-a"
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "AGENT_RUN_ENVIRONMENT_MISMATCH"
-    assert fixture["dispatcher"].calls == []
-
-
 # --------------------------------------------------------------------------
 # IC-09：上游失败与授权变化
 # --------------------------------------------------------------------------
@@ -535,7 +496,7 @@ def test_ic06_environment_mismatch_refuses_to_dispatch(tmp_path, monkeypatch):
 def test_ic09_authorization_revoked_between_issue_and_claim_releases_nothing(tmp_path, monkeypatch):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
     fixture["orders"].ownership["ORDER-A"] = "USER-ELSEWHERE"
     response = _claim(fixture, run_id)
@@ -547,29 +508,11 @@ def test_ic09_authorization_revoked_between_issue_and_claim_releases_nothing(tmp
 def test_ic09_authorization_outage_is_retryable_not_not_found(tmp_path, monkeypatch):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     fixture["orders"].unavailable = True
     response = _claim(fixture, _runs(tmp_path)[0]["run_id"])
     assert response.status_code == 503
     assert response.json()["error"]["retryable"] is True
-
-
-def test_ic09_platform_failure_marks_the_run_failed(tmp_path, monkeypatch):
-    fixture = _app(tmp_path, monkeypatch=monkeypatch)
-    fixture["dispatcher"].fail = True
-    response = _delegate(fixture)
-    assert response.status_code == 502
-    run = _run(fixture, _runs(tmp_path)[0]["run_id"])
-    assert run.state == "failed" and run.reason == "platform_unavailable"
-    assert run.actual_node_id is None and run.snapshot is None
-
-
-def test_ic09_platform_without_result_is_not_reported_as_success(tmp_path, monkeypatch):
-    fixture = _app(tmp_path, monkeypatch=monkeypatch)
-    fixture["dispatcher"].claim = None  # 平台回话，但节点没有交回结果
-    response = _delegate(fixture)
-    assert response.status_code == 502
-    assert response.json()["error"]["code"] == "AGENT_RUN_NO_RESULT"
 
 
 # --------------------------------------------------------------------------
@@ -585,7 +528,7 @@ def _succeed_run(tmp_path, monkeypatch):
     fixture["_upstream_ctx"] = upstream_ctx
     fixture["_upstream"] = upstream
     fixture["dispatcher"].claim = None  # 由测试自己扮演节点，时序完全可控
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
     claimed = _claim(fixture, run_id)
     assert claimed.status_code == 200, claimed.text
@@ -635,7 +578,7 @@ def test_r1_1_node_deactivated_during_read_never_releases(tmp_path, monkeypatch)
     upstream = upstream_ctx.__enter__()
     fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
 
     original_read = gateway_api_module.read_charging_status
@@ -669,7 +612,7 @@ def test_r1_1_expiry_reached_during_read_never_releases(tmp_path, monkeypatch):
     upstream = upstream_ctx.__enter__()
     fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
 
     original_read = gateway_api_module.read_charging_status
@@ -698,7 +641,7 @@ def test_r1_1_order_authorization_change_during_read_never_releases(tmp_path, mo
     upstream = upstream_ctx.__enter__()
     fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
 
     original_read = gateway_api_module.read_charging_status
@@ -736,7 +679,7 @@ def test_r1_1_delegated_receipt_also_requires_an_active_run(tmp_path, monkeypatc
 def _make_succeeded(fixture, order_no: str = "ORDER-A") -> str:
     """在**同一个 fixture** 上再造一条 succeeded 记录（用于校准与真正的被测对象）。"""
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture, order=order_no).status_code == 502
+    _historical_run(fixture, order=order_no)
     rows = [
         (value["created_at"], key)
         for key, value in _all_runs_for(fixture).items()
@@ -844,7 +787,7 @@ def test_r2_1_revoke_after_a_real_complete_is_refused(tmp_path, monkeypatch):
     upstream = upstream_ctx.__enter__()
     fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
     store = _gw_store(fixture)
     completed: list[bool] = []
@@ -877,8 +820,6 @@ def test_r1_2_success_responses_are_no_store(tmp_path, monkeypatch):
     direct = fixture["client"].get("/v1/orders/ORDER-A/charging-status", headers=HEADERS)
     assert direct.status_code == 200
     assert direct.headers.get("cache-control") == "no-store"
-    delegated = _delegate(fixture)
-    assert delegated.headers.get("cache-control") == "no-store"
 
 
 def test_r1_2_error_responses_are_no_store_on_this_slice_only(tmp_path, monkeypatch):
@@ -890,11 +831,6 @@ def test_r1_2_error_responses_are_no_store_on_this_slice_only(tmp_path, monkeypa
     )
     assert denied.status_code == 401
     assert denied.headers.get("cache-control") == "no-store"
-    invalid = fixture["client"].post(
-        "/v1/orders/ORDER-A/charging-status/delegated", headers=HEADERS, json={"appId": "x"}
-    )
-    assert invalid.status_code == 422
-    assert invalid.headers.get("cache-control") == "no-store"
     # 与本切片无关的端点不跟着改缓存语义。
     health = fixture["client"].get("/health")
     assert health.status_code == 200
@@ -911,7 +847,7 @@ def test_ic10_forged_identity_headers_cannot_change_the_audited_node(tmp_path, m
         fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
         # 先只建记录、不领取：让测试自己扮演节点，带上各种「自称身份」的头来领。
         fixture["dispatcher"].claim = None
-        assert _delegate(fixture).status_code == 502
+        _historical_run(fixture)
         run_id = _runs(tmp_path)[0]["run_id"]
         claimed = _claim(
             fixture,
@@ -928,33 +864,12 @@ def test_ic10_forged_identity_headers_cannot_change_the_audited_node(tmp_path, m
 def test_ic10_no_claim_means_no_success_evidence(tmp_path, monkeypatch):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run = fixture["store"].get(_runs(tmp_path)[0]["run_id"])
     assert run.state != SUCCEEDED
     assert run.actual_node_id is None and run.snapshot is None
     receipt = run.receipt()
     assert receipt["actual_node_id"] is None and receipt["result_sha256"] is None
-
-
-def test_receipt_reports_the_version_gap_instead_of_pretending(tmp_path, monkeypatch):
-    with cpms_stub() as upstream:
-        fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
-        response = _delegate(fixture)
-        assert response.status_code == 200, response.text
-    receipt = response.json()
-    assert receipt["agent_version"] is None
-    assert receipt["agent_version_gap"] == "not_wired"
-    # Read the version instead of pinning it: what this test asserts is that the
-    # receipt *reports* a gateway version, not that the version is any particular
-    # number. Pinning it made every release turn this red for a reason that has
-    # nothing to do with the receipt — measured 2026-10-23, when bumping
-    # `0.1.0` → `0.2.0` failed here.
-    expected_version = (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").strip()
-    assert receipt["gateway_version"] == expected_version
-    assert receipt["expected_environment"] == "env-a"
-    assert receipt["expected_app_id"] == "aiops-alpha"
-    assert receipt["actual_node_id"] == "node-a1"
-    assert "order_no" not in receipt  # 回执不自带业务正文
 
 
 # --------------------------------------------------------------------------
@@ -976,7 +891,7 @@ def test_delegation_requires_charging_settings(tmp_path):
 def test_claim_response_carries_only_the_seven_fields_plus_location(tmp_path, monkeypatch):
     with cpms_stub() as upstream:
         fixture = _app(tmp_path, monkeypatch=monkeypatch, upstream_base=upstream["base"])
-        assert _delegate(fixture).status_code == 200
+        assert _claim(fixture, _historical_run(fixture)).status_code == 200
     claimed = _claim(fixture, _runs(tmp_path)[0]["run_id"]).json()
     assert set(claimed) == {
         "order_no",
@@ -1103,7 +1018,7 @@ def test_bc_r1_wrong_credential_cannot_terminate_someone_elses_run(tmp_path, mon
 def test_authorization_denial_is_terminal_when_another_claim_completes(tmp_path, monkeypatch, unavailable):
     fixture = _app(tmp_path, monkeypatch=monkeypatch)
     fixture["dispatcher"].claim = None
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _runs(tmp_path)[0]["run_id"]
     store = fixture["store"]
     assert store.claim(run_id)

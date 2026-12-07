@@ -15,7 +15,7 @@ from aiops_diagnostics.consumer.billing import (
     read_billing_record,
 )
 from aiops_diagnostics.data.charging_status import ChargingStatusError
-from consumer.test_consumer_chat_service import Client, done
+from consumer.test_consumer_chat_service import done
 from consumer.test_consumer_live_context import ask, wire
 
 
@@ -106,7 +106,11 @@ def test_guidance_is_not_treated_as_a_billing_query():
 def configure_billing(env, monkeypatch, tmp_path, backend):
     runtime, kb = wire(env, monkeypatch, tmp_path)
     doc = json.loads(env["bindings"].read_text())
-    doc["bindings"][0]["live_billing_record"] = True
+    from aiops_diagnostics.publication.agent_spec import default_consumer_tools
+
+    spec = doc["bindings"][0]["agent_spec"]
+    spec["live_billing_record"] = True
+    spec["allowed_tools"] = list(default_consumer_tools(live_order_status=True, live_billing_record=True))
     env["bindings"].write_text(json.dumps(doc))
     env["settings"].charging_status_base_url = backend["base"]
     return runtime, kb
@@ -122,13 +126,9 @@ def test_original_api_delivers_billing_and_reauthorizes_history(tmp_path, monkey
         # 措辞改成「支付金额」（ADR-0181）；这条断言要的是「账单事实确实讲到了支付那一项」。
         assert "支付金额" in final["result"]["blocks"][0]["text"]
         assert len(backend["calls"]) == 1 and not kb.calls
-        run = runtime.dify_run_store.by_qa(first.json()["qa_id"])
-        assert run.data_kind == "agent"
-        billing_calls = [
-            c
-            for c in (runtime.dify_run_store.context(run.run_id) or {}).get("calls", [])
-            if c["tool"] == "billing"
-        ]
+        run = runtime.agent_run_store.by_qa(first.json()["qa_id"])
+        assert run.expected_node_id == "native-inproc"
+        billing_calls = [c for c in (run.snapshot or {}).get("calls", []) if c["tool"] == "billing"]
         assert billing_calls and billing_calls[0]["result"]["order_ids"] == [ORDER_A]
         assert backend["calls"][0] == ("/chOrderInfo/getOrderInfoDetail/" + ORDER_A, "USER-A")
         from execution.test_app_runtime_node_entry import TOKENS
@@ -139,7 +139,7 @@ def test_original_api_delivers_billing_and_reauthorizes_history(tmp_path, monkey
         assert denied.status_code == 404, denied.text
         env["orders"].ownership.clear()
         assert done(env, first.json()["qa_id"]).status_code == 404
-        assert len(Client.calls) == 1 and len(backend["calls"]) == 1
+        assert len(env["native_contexts"]) == 1 and len(backend["calls"]) == 1
 
 
 def test_billing_revoked_during_read_is_not_disclosed(tmp_path, monkeypatch, backend):
@@ -148,14 +148,10 @@ def test_billing_revoked_during_read_is_not_disclosed(tmp_path, monkeypatch, bac
         backend["after"] = lambda: env["orders"].ownership.clear()
         first = ask(env, "查询我的最新订单退款记录").json()
         assert done(env, first["qa_id"]).json()["status"] == "failed"
-        run = runtime.dify_run_store.by_qa(first["qa_id"])
-        assert runtime.dify_run_store.snapshot(run.run_id) is None
-        billing_calls = [
-            c
-            for c in (runtime.dify_run_store.context(run.run_id) or {}).get("calls", [])
-            if c["tool"] == "billing"
-        ]
-        assert billing_calls and all(c.get("result") is None for c in billing_calls)
+        run = runtime.agent_run_store.by_qa(first["qa_id"])
+        assert run.state == "failed" and not run.snapshot
+        billing_calls = [c for c in (run.snapshot or {}).get("calls", []) if c["tool"] == "billing"]
+        assert not billing_calls
 
 
 def composition_source(backend):

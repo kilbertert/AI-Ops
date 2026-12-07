@@ -378,13 +378,9 @@ def test_target_startup_rejects_mixed_or_invalid_knowledge_configuration(central
 
 
 def test_original_http_agent_answer_and_media_recheck_local_admission(central, tmp_path, monkeypatch):
-    import uuid
-
-    from consumer.test_consumer_agent import ask, wire
-    from consumer.test_consumer_chat_service import Client, done
+    from consumer.test_consumer_chat_service import done
+    from consumer.test_consumer_knowledge_flow import ask, setup, wire
     from execution.test_app_runtime_dify_entry import dify_chat
-
-    from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
 
     c = central
     tenant, environment = "TENANT-A", "env-a"
@@ -407,10 +403,11 @@ def test_original_http_agent_answer_and_media_recheck_local_admission(central, t
     c.grants.grant(tenant, environment, "library", "test")
     capability = delegation.issue(c.settings, environment, tenant, app, "library")
     (tmp_path / "target").mkdir()
-    with dify_chat(tmp_path / "target", monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        runtime, _ = wire(env, monkeypatch, tmp_path / "target")
+    with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
+        runtime, _, _ = setup(env, monkeypatch, tmp_path)
+        wire(env, monkeypatch)
         doc = json.loads(env["bindings"].read_text())
-        doc["bindings"][0]["knowledge_base_ids"] = ["library"]
+        doc["bindings"][0]["agent_spec"]["knowledge_base_ids"] = ["library"]
         env["bindings"].write_text(json.dumps(doc))
         file = tmp_path / "target" / "private" / "knowledge.json"
         write_private_text(
@@ -422,25 +419,7 @@ def test_original_http_agent_answer_and_media_recheck_local_admission(central, t
         runtime.gateway_settings.knowledge_delegation_file = str(file)
         runtime.kb_search_client = None
 
-        class Agent(Client):
-            def run(self, **kwargs):
-                ids = [str(uuid.uuid4()) for _ in range(4)]
-                kwargs["on_started"](*ids)
-                response = env["client"].post(
-                    "/v1/internal/consumer-data/agent",
-                    headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
-                    json={
-                        "resource": "knowledge",
-                        "query": "help",
-                        "order_no": "",
-                        "knowledge_base_ids": ["library"],
-                    },
-                )
-                assert response.status_code == 200 and response.json()["status"] == "found", response.text
-                return ChatflowReply(*ids, "Follow the charger guide.", {})
-
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Agent)
-        response = ask(env, "how to charge?")
+        response = ask(env)
         assert response.status_code == 202, response.text
         observed = done(env, response.json()["qa_id"])
         assert observed.status_code == 200 and observed.json()["status"] == "completed", observed.text
@@ -465,6 +444,11 @@ def test_original_http_agent_answer_and_media_recheck_local_admission(central, t
         full_large = env["client"].get(media[1]["url"])
         assert full_large.status_code == 503 and full_large.content == b""
         c.hooks.pop("large")
+        c.hooks["media"] = lambda: runtime.agent_run_store.revoke(
+            runtime.agent_run_store.by_qa(response.json()["qa_id"]).run_id, "revoked_during_fetch"
+        )
+        denied = env["client"].get(media[0]["url"])
+        assert denied.status_code == 403 and denied.content == b""
         runtime.gateway_settings.consumer_chatflow_enabled = False
         before = len(c.calls)
         assert env["client"].get(media[0]["url"]).status_code == 403

@@ -9,7 +9,6 @@ from aiops_diagnostics.consumer.consumer_publication import bootstrap_config
 from aiops_diagnostics.dify import DifyAppBinding, SelfServiceStore
 from aiops_diagnostics.execution import execution_manifest, node_publication
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-from aiops_diagnostics.execution.node_capabilities import require_compatible
 from aiops_diagnostics.knowledge.delegated_knowledge_client import for_application
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
 from aiops_diagnostics.publication.agent_manifest import admin_context
@@ -187,7 +186,6 @@ def import_versions(context, document):
                 template.tool_names
             ):
                 raise ValueError("publication tools exceed target manifest")
-            require_compatible(settings.database_file, target, manifest)
             config = AgentConfig(
                 "operations", app["prompt"], (), manifest["model"]["model_key"], "diagnosis-v1"
             )
@@ -253,15 +251,13 @@ def import_versions(context, document):
                 "tenant_id": document["tenant_id"],
                 "entry": entry,
                 "scenario": "operator_order_diagnosis" if entry == "operator" else "consumer_service",
-                "engine": "node" if entry == "operator" else "dify",
+                "engine": "native",
                 "agent_id": outcome.agent_id,
                 "agent_version_no": outcome.version_no,
                 "app_id": outcome.app_id,
                 "workflow_id": outcome.workflow_id or "",
-                "workflow_key_ref": str(Path(settings.chat_dify_key_dir) / (outcome.app_id + ".key"))
-                if entry == "consumer"
-                else "",
-                "node_config_file": target.config_file if entry == "operator" else "",
+                "workflow_key_ref": "",
+                "node_config_file": "",
                 "state": "active",
             },
         }
@@ -308,18 +304,8 @@ def advance(context, document, versions, expected):
             target = node_publication.managed_target(
                 context.settings, row["profile_id"], row["app_id"], row["tenant_id"]
             )
-            if target.config_file != version["binding"]["node_config_file"]:
-                raise ValueError("publication node configuration changed")
-            require_compatible(
-                context.settings.database_file, target, json.loads(document["apps"]["operator"]["manifest"])
-            )
             node_publication.advance(context, outcome, binding, target, expected[entry], register_source=True)
         else:
-            if (
-                str(Path(context.settings.chat_dify_key_dir) / (row["app_id"] + ".key"))
-                != version["binding"]["workflow_key_ref"]
-            ):
-                raise ValueError("publication key reference changed")
             _advance_route_binding(
                 context,
                 outcome,
@@ -359,6 +345,10 @@ def restore(context, document, previous, expected):
     )
 
     routes = ChatRouteBindingStore(context.settings.chat_route_bindings_file)
+    if any(old and old["state"] == "active" and old["engine"] != "native" for old in previous.values()):
+        from aiops_diagnostics.execution.chat_route_bindings import RouteBindingError
+
+        raise RouteBindingError("ROUTE_ENGINE_RETIRED", "cannot restore a retired route")
     outcomes = {}
     for entry, old in previous.items():
         scenario = "operator_order_diagnosis" if entry == "operator" else "consumer_service"
@@ -394,7 +384,7 @@ def restore(context, document, previous, expected):
             entry,
             row["app_id"],
             row["agent_name"],
-            "synced",
+            "restored",
             old["agent_version_no"],
             workflow_id=old.get("workflow_id", ""),
             agent_id=old["agent_id"],
@@ -404,7 +394,6 @@ def restore(context, document, previous, expected):
             target = node_publication.managed_target(
                 context.settings, row["profile_id"], row["app_id"], row["tenant_id"]
             )
-            require_compatible(context.settings.database_file, target, json.loads(snapshot["node_manifest"]))
             node_publication.advance(
                 context, outcome, binding, target, current.revision, register_source=True
             )
@@ -478,6 +467,15 @@ def operation(context, document, action):
     if action == "publish":
         if state["phase"] not in {"prepared", "publishing", "published"}:
             raise ValueError("release not prepared")
+        from aiops_diagnostics.publication.agent_spec import extract_from_snapshot
+
+        for entry, version in state["versions"].items():
+            snapshot = context.agent_manager.store.version(
+                version["agent_id"], document["tenant_id"], version["version_no"]
+            ).snapshot
+            spec = extract_from_snapshot(snapshot)
+            if spec is None or spec.entry != entry:
+                raise ValueError("native publication requires agent_spec")
         state["phase"] = "publishing"
         save_record(context.settings, identifier, state)
         for entry in ("operator", "consumer"):

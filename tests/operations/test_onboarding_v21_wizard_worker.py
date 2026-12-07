@@ -240,6 +240,33 @@ def test_async_infra_and_publish_dispatch_without_hooks(tmp_path: Path, monkeypa
     assert pub_body["state"] == "queued"
 
 
+def _native_seed(seed):
+    from aiops_diagnostics.onboarding.wizard_target_seed import consumer_seed_settings
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
+
+    settings = consumer_seed_settings(seed)
+    flags = {k: settings[k] for k in ("live_order_status", "live_billing_record")}
+    manifest = json.loads(seed["operator_manifest_text"])
+    manifest.update(schema="operator-agent/1", history_policy="gateway-conversation/1", tools=[])
+    model = manifest["model"]["model_key"]
+    spec = AgentSpec(
+        entry="consumer",
+        model=model,
+        system_prompt="客服",
+        knowledge_base_ids=(seed["consumer_kb_id"],),
+        allowed_tools=default_consumer_tools(**flags),
+        content_snapshot=settings["content"],
+        **flags,
+    )
+    return {
+        **seed,
+        "operator_manifest_text": json.dumps(manifest),
+        "native_seed_contract": 2,
+        "native_operator_model": model,
+        "consumer_agent_spec": spec.to_dict(),
+    }
+
+
 def test_seed_target_gateway_db_and_env_directory_roundtrip(tmp_path: Path) -> None:
     env = "jiejia"
     tenant_id = "1990990768688599040"
@@ -298,34 +325,36 @@ def test_seed_target_gateway_db_and_env_directory_roundtrip(tmp_path: Path) -> N
 
     wizard_provision.seed_target_gateway_db(
         db_file,
-        {
-            "environment": env,
-            "tenant_id": tenant_id,
-            "workspace_id": "ws-jiejia-1",
-            "operator_app_id": op_app_id,
-            "consumer_app_id": con_app_id,
-            "consumer_workflow_id": "8d57d206-1f35-41fc-9c56-d76218eed413",
-            "consumer_kb_id": "kb-con-1",
-            "operator_kb_id": "kb-op-1",
-            "consumer_flags": {
-                "live_order_status": True,
-                "live_billing_record": True,
-                "photo_enabled": False,
-            },
-            "operator_manifest_text": manifest_text,
-            "agent_runs_path": str(agent_runs_file),
-            "key_dir": str(key_dir),
-            "registrations": {"gateway_url": "https://api.juxichongdian.cn"},
-            "consumer_target": {
+        _native_seed(
+            {
                 "environment": env,
                 "tenant_id": tenant_id,
-                "app_id": con_app_id,
-                "knowledge_base_ids": ["kb-con-1"],
-                "live_order_status": True,
-                "live_billing_record": True,
-                "photo_enabled": False,
-            },
-        },
+                "workspace_id": "ws-jiejia-1",
+                "operator_app_id": op_app_id,
+                "consumer_app_id": con_app_id,
+                "consumer_workflow_id": "8d57d206-1f35-41fc-9c56-d76218eed413",
+                "consumer_kb_id": "kb-con-1",
+                "operator_kb_id": "kb-op-1",
+                "consumer_flags": {
+                    "live_order_status": True,
+                    "live_billing_record": True,
+                    "photo_enabled": False,
+                },
+                "operator_manifest_text": manifest_text,
+                "agent_runs_path": str(agent_runs_file),
+                "key_dir": str(key_dir),
+                "registrations": {"gateway_url": "https://api.customer.example"},
+                "consumer_target": {
+                    "environment": env,
+                    "tenant_id": tenant_id,
+                    "app_id": con_app_id,
+                    "knowledge_base_ids": ["kb-con-1"],
+                    "live_order_status": True,
+                    "live_billing_record": True,
+                    "photo_enabled": False,
+                },
+            }
+        ),
     )
 
     caller = SimpleNamespace(effective_tenant_id=tenant_id)
@@ -351,8 +380,8 @@ def test_seed_target_gateway_db_and_env_directory_roundtrip(tmp_path: Path) -> N
         mock_settings, caller, scenario="operator_order_diagnosis", entry="operator"
     )
     assert op_binding is not None
-    assert op_binding.engine == "node"
-    assert op_binding.config_file == str(agent_runs_file)
+    assert op_binding.engine == "native"
+    assert not op_binding.config_file
 
     env_dir_doc = wizard_provision._build_environment_registry_doc(
         environment=env,
@@ -659,7 +688,7 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
         ctx,
         reg_path,
         {
-            "native_seed_contract": 1,
+            "native_seed_contract": 2,
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
             "tenant_id": "1990990768688599040",
@@ -1065,7 +1094,7 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         ),
         str(reg_path),
         {
-            "native_seed_contract": 1,
+            "native_seed_contract": 2,
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
             "tenant_id": "1990990768688599040",
@@ -1118,7 +1147,7 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     db = tmp_path / "seeded.db"
     wizard_provision.seed_target_gateway_db(db, seed_doc)
     routes = ChatRouteBindingStore(db).all()
-    assert {r.engine for r in routes} == {"node", "dify"}
+    assert {r.engine for r in routes} == {"native"}
     for route in routes:
         snap = AgentStore(db).version(route.agent_id, route.tenant_id, route.agent_version_no).snapshot
         spec = snap["agent_spec"]
@@ -1141,9 +1170,10 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         for key, value in seed_doc.items()
         if key not in ("native_seed_contract", "consumer_agent_spec", "native_operator_model")
     }
-    assert wizard_provision.seed_target_gateway_db(db, legacy_seed)["ok"]
+    with pytest.raises(wizard_provision.WizardProvisionError, match="ENVIRONMENT_INCOMPLETE_NATIVE_SEED"):
+        wizard_provision.seed_target_gateway_db(db, legacy_seed)
     assert ChatRouteBindingStore(db).all() == route_before
-    malformed = {**legacy_seed, "native_seed_contract": 1}
+    malformed = {**legacy_seed, "native_seed_contract": 2}
     with pytest.raises(wizard_provision.WizardProvisionError, match="ENVIRONMENT_INCOMPLETE_NATIVE_SEED"):
         wizard_provision.seed_target_gateway_db(db, malformed)
     assert ChatRouteBindingStore(db).all() == route_before
@@ -1183,7 +1213,7 @@ def test_seed_target_gateway_db_populates_workspace_and_apps(tmp_path: Path) -> 
         "agent_runs_path": "/etc/aiops-access-jiejia/runtime/agent-runs.json",
         "key_dir": "/var/lib/aiops-access-jiejia/dify-keys",
     }
-    res = wizard_provision.seed_target_gateway_db(db, seed)
+    res = wizard_provision.seed_target_gateway_db(db, _native_seed(seed))
     assert res["ok"] is True
     assert DifyWorkspaces(db).tenant_for_workspace("ws-jiejia", "jiejia") == "1990990768688599040"
     con_apps = SelfServiceStore(db).apps(entry="consumer")
@@ -1192,7 +1222,7 @@ def test_seed_target_gateway_db_populates_workspace_and_apps(tmp_path: Path) -> 
 
 def test_seed_target_gateway_db_upgrades_legacy_consumer_snapshot_without_schema(tmp_path: Path) -> None:
     from aiops_diagnostics.consumer import consumer_knowledge
-    from aiops_diagnostics.execution.chat_route_bindings import ENGINE_DIFY, ChatRouteBindingStore
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
     from aiops_diagnostics.onboarding import wizard_provision
     from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
 
@@ -1265,7 +1295,7 @@ def test_seed_target_gateway_db_upgrades_legacy_consumer_snapshot_without_schema
         tenant_id=tenant_id,
         entry="consumer",
         scenario="consumer_service",
-        engine=ENGINE_DIFY,
+        engine="native",
         agent_id=legacy_agt.agent_id,
         agent_version_no=legacy_ver.version_no,
         app_id="con-app-1",
@@ -1303,7 +1333,7 @@ def test_seed_target_gateway_db_upgrades_legacy_consumer_snapshot_without_schema
         "agent_runs_path": str(agent_runs_file),
         "key_dir": str(key_dir),
     }
-    res = wizard_provision.seed_target_gateway_db(db, seed)
+    res = wizard_provision.seed_target_gateway_db(db, _native_seed(seed))
     assert res["ok"] is True
 
     caller = SimpleNamespace(effective_tenant_id=tenant_id)
@@ -1422,7 +1452,13 @@ def _operator_seed(tmp_path: Path):
         "agent_runs_path": str(agent_runs_file),
         "key_dir": str(key_dir),
     }
-    return db, base_seed, _manifest
+
+    def native_manifest(opts):
+        return _native_seed({**base_seed, "operator_manifest_text": _manifest(opts)})[
+            "operator_manifest_text"
+        ]
+
+    return db, _native_seed(base_seed), native_manifest
 
 
 def test_seed_target_gateway_db_upgrades_operator_manifest_when_model_options_change(tmp_path: Path) -> None:
@@ -1749,7 +1785,7 @@ def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
         SimpleNamespace(settings=settings),
         str(reg_path),
         {
-            "native_seed_contract": 1,
+            "native_seed_contract": 2,
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
             "tenant_id": "1990990768688599040",

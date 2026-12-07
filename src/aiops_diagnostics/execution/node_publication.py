@@ -456,8 +456,6 @@ def advance(
 ) -> None:
     if type(revision) is not int or revision < 0:
         raise NodeRouteConflict("node route revision missing")
-    if AgentRunConfig.load(Path(target.config_file)).environment != target.environment:
-        raise NodeRouteConflict("node target environment changed")
     store = ChatRouteBindingStore(Path(context.settings.chat_route_bindings_file))
     previous = store.get(target.environment, binding.tenant_id, target.entry, target.scenario)
     if previous and previous.revision != revision:
@@ -475,29 +473,21 @@ def advance(
                 new_snap = loaded
         except AgentError:
             new_snap = None
-    effective_engine = "node"
-    if (
-        outcome.action != "restored"
-        and previous is not None
-        and previous.active
-        and previous.engine == "native"
-        and previous.agent_id == outcome.agent_id
-        and previous.app_id == binding.app_id
-        and isinstance(new_snap, dict)
-        and isinstance(new_snap.get("agent_spec"), dict)
-    ):
-        # 活动原生路由在普通发布时保留 native 引擎，不因未改稿重发或日常改稿悄悄切回 Java node。
-        effective_engine = "native"
+    from aiops_diagnostics.publication.agent_spec import AgentSpecError, extract_from_snapshot
+
+    try:
+        spec = extract_from_snapshot(new_snap)
+    except AgentSpecError as exc:
+        raise NodeRouteConflict("AGENT_SPEC_INVALID") from exc
+    if spec is None or spec.entry != target.entry:
+        raise NodeRouteConflict("AGENT_SPEC_INVALID")
     if (
         outcome.action == "unchanged"
         and previous
         and previous.agent_id == outcome.agent_id
         and previous.agent_version_no == outcome.version_no
         and previous.app_id == binding.app_id
-        and (
-            previous.engine == "native"
-            or (previous.engine == "node" and previous.node_config_file == target.config_file)
-        )
+        and previous.engine == "native"
     ):
         # **已撤回的版本不能被"再发一次"复活。**
         #
@@ -531,16 +521,16 @@ def advance(
         ):
             raise NodeRouteConflict("node route retracted")
     try:
-        store.publish(
+        write = store.restore if outcome.action == "restored" else store.publish
+        write(
             environment=target.environment,
             tenant_id=binding.tenant_id,
             entry=target.entry,
             scenario=target.scenario,
-            engine=effective_engine,
+            engine="native",
             agent_id=outcome.agent_id,
             agent_version_no=outcome.version_no,
             app_id=binding.app_id,
-            node_config_file=target.config_file if effective_engine == "node" else "",
             expected_revision=revision,
             source_agent_name=binding.agent_name if register_source else "",
         )

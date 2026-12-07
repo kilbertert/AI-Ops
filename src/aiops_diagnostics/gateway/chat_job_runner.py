@@ -1,4 +1,4 @@
-"""聊天订单状态异步作业执行器（Dify 路线与 Java 节点路线）。
+"""原生聊天作业执行器与历史运行撤回处理。
 
 从 `gateway_runtime.py` 拆出，使 `GatewayRuntime` 只保留线程池、取消登记与共享
 Store 容器，而聊天执行、取数凭据核对与撤回收敛集中于本模块。
@@ -9,162 +9,20 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import secrets
 import threading
 from typing import Any
 
 from aiops_diagnostics.common.caller_location import CallerLocation
 from aiops_diagnostics.common.turn_metadata import TurnCompletionMetadata
 from aiops_diagnostics.dify import (
-    DifyRunSpec,
     DifyRunStore,
     DifyWorkflowClient,
-    DifyWorkflowError,
     load_workflow_key,
 )
-from aiops_diagnostics.execution.agent_runs import scope_to_json
+from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.identity.scope_context import ScopeContext
 
 _LOGGER = logging.getLogger("aiops.gateway_runtime")
-
-
-def execute_chat_dify_qa(
-    runtime: Any,
-    qa_id: str,
-    order_no: str,
-    context: ScopeContext,
-    language: str,
-    registration: Any,
-    question: str,
-    binding: Any,
-) -> None:
-    """后台：签发取数凭据 → 建执行记录 → 调 Dify → 核结果 → 放行 → 写终态。
-
-    与节点 worker 并列：两条共用的部分是规则（写前再授权、失败落 failed、不回落），不是流程。
-    Dify 侧成功判据缺一不可：
-    1. 实际运行的 workflow 身份与绑定一致；
-    2. 存在同一轮的取数记录；
-    3. 输出能适配成 blocks，且订单号与本次冻结的订单一致。
-    """
-    # DifyWorkflowClient / DifyRunStore / load_workflow_key 已从 aiops_diagnostics.dify 门面导入
-    from aiops_diagnostics.execution import chat_data_grant, chat_execution
-
-    dify_store = DifyRunStore(runtime.store.path)
-    grant_store = chat_data_grant.DataGrantStore(runtime.store.path)
-    if registration.cancelled:
-        return
-    if not runtime.store.update_assistant_question(qa_id, status="running"):
-        return
-    run_id: str | None = None
-    try:
-        workflow_key = load_workflow_key(binding.workflow_key_file)
-        token, grant = grant_store.issue(
-            scope_fingerprint=context.scope_fingerprint,
-            order_no=order_no,
-            environment=str(runtime.gateway_settings.execution_environment or ""),
-            tenant_id=context.effective_tenant_id,
-            qa_id=qa_id,
-            workflow_id=binding.workflow_id,
-        )
-        run_id = "dify_" + secrets.token_urlsafe(16)
-        dify_store.issue_spec(
-            DifyRunSpec(
-                run_id=run_id,
-                qa_id=qa_id,
-                scope_fingerprint=context.scope_fingerprint,
-                scope_json=scope_to_json(context),
-                binding_key=binding.key,
-                order_no=order_no,
-                environment=str(runtime.gateway_settings.execution_environment or ""),
-                tenant_id=context.effective_tenant_id,
-                app_id=getattr(binding, "app_id", ""),
-                workflow_id=binding.workflow_id,
-                grant_id=grant.grant_id,
-                agent_version_no=int(getattr(binding, "agent_version_no", 0) or 0),
-                route_revision=int(getattr(binding, "route_revision", 0) or 0),
-            )
-        )
-        if registration.cancelled:
-            runtime._settle_dify_cancelled(dify_store, grant_store, run_id, qa_id)
-            return
-        client = DifyWorkflowClient(
-            str(runtime.gateway_settings.dify_chat_base_url),
-            timeout_seconds=chat_data_grant.GRANT_TTL_SECONDS - 30,
-        )
-        stop_lock = threading.Lock()
-        stop_sent = False
-
-        def started(workflow_run_id: str, task_id: str) -> None:
-            if not dify_store.bind_workflow(run_id, workflow_run_id=workflow_run_id, task_id=task_id):
-                raise chat_execution.ChatRunUnavailable("DIFY_WORKFLOW_INVALID", "dify identity changed")
-
-            def stop() -> None:
-                nonlocal stop_sent
-                with stop_lock:
-                    if stop_sent:
-                        return
-                    stop_sent = True
-                client.stop(workflow_key=workflow_key, task_id=task_id, user=f"aiops:{grant.grant_id}")
-
-            registration.interrupt = stop
-            current = dify_store.get(run_id)
-            if registration.cancelled or current is None or current.state != "running":
-                stop()
-
-        result = client.run(
-            workflow_key=workflow_key,
-            workflow_id=binding.workflow_id,
-            inputs={
-                "data_grant": token,
-                "order_no": order_no,
-                "question": question,
-                "language": language,
-            },
-            user=f"aiops:{grant.grant_id}",
-            on_started=started,
-        )
-        if result.workflow_id != binding.workflow_id:
-            raise chat_execution.ChatRunUnavailable("DIFY_WORKFLOW_MISMATCH", "dify ran a different workflow")
-        if registration.cancelled:
-            runtime._settle_dify_cancelled(dify_store, grant_store, run_id, qa_id)
-            return
-        runtime._require_chat_order_visible(context, order_no)
-        answer = runtime._release_dify_answer(
-            run_id=run_id,
-            grant_id=grant.grant_id,
-            binding=binding,
-            context=context,
-            order_no=order_no,
-            language=language,
-            outputs=result.outputs,
-        )
-        runtime._require_dify_binding_current(binding)
-        if not dify_store.succeed(run_id):
-            raise chat_execution.ChatRunUnavailable("DIFY_RUN_NOT_ACTIVE", "dify run is no longer active")
-    except chat_execution.ChatRunUnavailable as exc:
-        runtime._settle_dify_failed(dify_store, grant_store, run_id, qa_id, exc.code, detail=str(exc))
-        _LOGGER.warning("chat dify route rejected: %s: %s", exc.code, exc)
-        return
-    except DifyWorkflowError as exc:
-        runtime._settle_dify_failed(dify_store, grant_store, run_id, qa_id, exc.code)
-        _LOGGER.warning("chat dify route failed: %s: %s", exc.code, exc)
-        return
-    except Exception as exc:  # noqa: BLE001 — 未预期失败也是失败，不是"换个引擎再试"
-        runtime._settle_dify_failed(dify_store, grant_store, run_id, qa_id, "QA_FAILED")
-        _LOGGER.warning("chat dify route failed: %s: %s", type(exc).__name__, exc)
-        return
-    finally:
-        with contextlib.suppress(Exception):
-            grant_store.revoke_for_qa(qa_id)
-    if not runtime.store.update_assistant_question(qa_id, status="completed", result=answer):
-        return
-    with contextlib.suppress(Exception):
-        runtime._complete_conversation_turn(
-            registration.conversation_turn,
-            question,
-            answer,
-            metadata=TurnCompletionMetadata(status_qa_id=qa_id),
-        )
 
 
 def settle_dify_failed(
@@ -238,7 +96,7 @@ def settle_retracted_runs(runtime: Any, *, route: Any) -> dict[str, Any]:
                     user=f"aiops:{run.grant_id}",
                 )
         settled.append(run.run_id)
-    if getattr(route, "engine", "dify") in {"node", "native"} and runtime.agent_run_store is not None:
+    if runtime.agent_run_store is not None and getattr(route, "engine", None) == chat_execution.ENGINE_NATIVE:
         with runtime.agent_run_store._connection() as connection:
             rows = connection.execute(
                 "SELECT run_id, qa_id FROM agent_runs WHERE chat_binding=? "
@@ -372,80 +230,6 @@ def require_chat_order_visible(runtime: Any, context: ScopeContext, order_no: st
     if not allowed:
         raise chat_execution.ChatRunUnavailable(
             "ORDER_NOT_VISIBLE", "order not visible to this caller", http_status=404
-        )
-
-
-def execute_chat_order_qa(
-    runtime: Any,
-    qa_id: str,
-    order_no: str,
-    context: ScopeContext,
-    language: str,
-    registration: Any,
-    question: str,
-    binding: Any,
-    *,
-    gateway_version: str,
-) -> None:
-    """后台：签发 → 绑定 QA↔run → 派发 → 等结果 → 放行 → 写终态。"""
-    from aiops_diagnostics.execution import chat_execution
-
-    store = runtime.agent_run_store
-    if store is None:
-        runtime.store.update_assistant_question(qa_id, status="failed", error_code="AGENT_RUN_DISABLED")
-        return
-    if registration.cancelled:
-        return
-    if not runtime.store.update_assistant_question(qa_id, status="running"):
-        return
-    run_id: str | None = None
-    try:
-        run, config = chat_execution.issue_for_store(
-            store=store,
-            settings=runtime.gateway_settings,
-            binding=binding,
-            caller=context,
-            order_no=order_no,
-            gateway_version=gateway_version,
-            language=language,
-        )
-        run_id = run.run_id
-        store.bind_qa(run.run_id, qa_id)
-        if registration.cancelled:
-            store.revoke(run.run_id, "cancelled_before_dispatch")
-            return
-        chat_execution.dispatch_run(store=store, config=config, run=run)
-        chat_execution.settled_run(store=store, run_id=run.run_id)
-        runtime._require_chat_order_visible(context, order_no)
-        released = chat_execution.final_release(
-            store=store,
-            settings=runtime.gateway_settings,
-            caller=context,
-            run_id=run.run_id,
-        )
-        answer = chat_execution.answer_from_run(released, language=language)
-    except chat_execution.ChatRunUnavailable as exc:
-        if run_id is not None:
-            store.fail(run_id, exc.code.lower())
-        _LOGGER.warning("chat node route rejected: %s: %s", exc.code, exc)
-        runtime._release_conversation_turn(registration.conversation_turn)
-        runtime.store.update_assistant_question(qa_id, status="failed", error_code=exc.code)
-        return
-    except Exception as exc:  # noqa: BLE001 — 未预期失败也必须是失败，不是"再试直读"
-        if run_id is not None:
-            store.fail(run_id, "unexpected_error")
-        runtime._release_conversation_turn(registration.conversation_turn)
-        runtime.store.update_assistant_question(qa_id, status="failed", error_code="QA_FAILED")
-        _LOGGER.warning("chat node route failed: %s: %s", type(exc).__name__, exc)
-        return
-    if not runtime.store.update_assistant_question(qa_id, status="completed", result=answer):
-        return
-    with contextlib.suppress(Exception):
-        runtime._complete_conversation_turn(
-            registration.conversation_turn,
-            question,
-            answer,
-            metadata=TurnCompletionMetadata(status_qa_id=qa_id),
         )
 
 
@@ -665,6 +449,8 @@ def execute_native_agent_qa(
 
     if runner_result.status != "completed" or runner_result.answer is None:
         code = runner_result.error_code or "NATIVE_AGENT_FAILED"
+        if code == "MODEL_QUOTA_EXHAUSTED":
+            code = "OPERATOR_MODEL_QUOTA_EXHAUSTED" if is_operator else "CONSUMER_MODEL_QUOTA_EXHAUSTED"
         runtime._release_conversation_turn(
             registration.conversation_turn,
             preserve_completed=registration.preserve_completed,

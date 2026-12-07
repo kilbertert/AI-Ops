@@ -103,13 +103,22 @@ def _seed_legacy_gateway_db(tmp_path: Path) -> dict:
             },
         },
     }
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, compile_operator_manifest_to_spec
+
+    c_snapshot["agent_spec"] = AgentSpec(
+        entry="consumer",
+        model="gpt",
+        system_prompt="consumer prompt",
+        knowledge_base_ids=("kb-active-1",),
+        content_snapshot=c_snapshot["consumer_service"]["content"],
+    ).to_dict()
     c_ver = agents.publish(c_agent.agent_id, tenant_a, c_agent.revision, c_snapshot, "seed")
     routes.publish(
         environment="production-41",
         tenant_id=tenant_a,
         entry="consumer",
         scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
-        engine="dify",
+        engine="native",
         agent_id=c_agent.agent_id,
         agent_version_no=c_ver.version_no,
         app_id=consumer_app,
@@ -153,7 +162,11 @@ def _seed_legacy_gateway_db(tmp_path: Path) -> dict:
         o_agent.agent_id,
         tenant_a,
         o_agent.revision,
-        {"app_id": operator_app, "node_manifest": node_manifest},
+        {
+            "app_id": operator_app,
+            "node_manifest": node_manifest,
+            "agent_spec": compile_operator_manifest_to_spec(node_manifest).to_dict(),
+        },
         "seed",
     )
     routes.publish(
@@ -161,7 +174,7 @@ def _seed_legacy_gateway_db(tmp_path: Path) -> dict:
         tenant_id=tenant_a,
         entry="operator",
         scenario="operator_order_diagnosis",
-        engine="node",
+        engine="native",
         agent_id=o_agent.agent_id,
         agent_version_no=o_ver.version_no,
         app_id=operator_app,
@@ -242,6 +255,16 @@ def _seed_legacy_gateway_db(tmp_path: Path) -> dict:
         "preview_conv": preview_conv["conversation_id"],
         "retired_conv": retired_conv["conversation_id"],
     }
+
+
+@pytest.mark.parametrize("engine", ["node", "dify"])
+def test_adoption_rejects_retired_route_without_modifying_source(tmp_path, engine):
+    seed = _seed_legacy_gateway_db(tmp_path)
+    with sqlite3.connect(seed["db"]) as conn:
+        conn.execute("UPDATE chat_route_bindings SET engine=? WHERE entry='operator'", (engine,))
+    with pytest.raises(adoption.AdoptionError, match="ROUTE_ENGINE_RETIRED"):
+        adoption.adopt(seed["db"], "production-41", "41")
+    assert all(r.active and r.environment == "production-41" for r in ChatRouteBindingStore(seed["db"]).all())
 
 
 def test_adopt_dry_run_apply_runtime_load_followup_and_cas_restore(tmp_path):
@@ -379,7 +402,7 @@ def test_adopt_refuses_inflight_conflicts_and_existing_backup(tmp_path, hazard):
             tenant_id=seed["tenant_a"],
             entry="operator",
             scenario="operator_order_diagnosis",
-            engine="node",
+            engine="native",
             agent_id=seed["operator_agent_id"],
             agent_version_no=1,
             app_id=seed["operator_app"],
@@ -472,7 +495,14 @@ def test_verify_bindings_failure_is_atomic_before_backup_and_allows_retry(tmp_pa
     backup_dir.mkdir(mode=0o700)
     backup = backup_dir / "adopt-41.json"
 
-    # agent-runs.json 仍指向 production-41：预演与迁移的 --verify-bindings 均应提交前拒绝。
+    with sqlite3.connect(db) as conn:
+        before = conn.execute(
+            "SELECT snapshot_json FROM agent_versions WHERE agent_id=? AND version_no=1",
+            (seed["operator_agent_id"],),
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE agent_versions SET snapshot_json='{}' WHERE agent_id=?", (seed["operator_agent_id"],)
+        )
     with pytest.raises(adoption.AdoptionError, match="ADOPTION_BINDING_VERIFICATION_FAILED"):
         adoption.adopt(db, "production-41", "41", verify_bindings=True)
 
@@ -501,14 +531,17 @@ def test_verify_bindings_failure_is_atomic_before_backup_and_allows_retry(tmp_pa
     assert old_row is not None and old_row.active is True and old_row.revision == 1
     assert route_store.get("41", seed["tenant_a"], "operator", "operator_order_diagnosis") is None
 
-    # 失败后只读预演仍可用；修好 agent-runs.json 后用同一 backup 路径重试即可成功。
-    dry = adoption.adopt(db, "production-41", "41")
-    assert dry["mode"] == "dry_run" and len(dry["routes"]) == 2
-    seed["write_node_config"]("41")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE agent_versions SET snapshot_json=? WHERE agent_id=?", (before, seed["operator_agent_id"])
+        )
     ok = adoption.adopt(db, "production-41", "41", actor="ops-1", backup=backup, verify_bindings=True)
     assert ok["mode"] == "migrated" and backup.exists()
 
-    # 恢复时若未先切回 agent-runs.json，同样在提交前拒绝且不修改现役 41 状态。
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE agent_versions SET snapshot_json='{}' WHERE agent_id=?", (seed["operator_agent_id"],)
+        )
     with pytest.raises(adoption.AdoptionError, match="ADOPTION_BINDING_VERIFICATION_FAILED"):
         adoption.adopt(
             db, "production-41", "41", actor="ops-1", backup=backup, restore=True, verify_bindings=True
@@ -542,6 +575,7 @@ def test_underscore_environments_use_exact_prefix_not_like_wildcard(tmp_path):
         ).fetchone()
         snap = json.loads(row[0])
         snap["consumer_service"]["content"]["environment"] = "prod_41"
+        snap["agent_spec"]["content_snapshot"]["environment"] = "prod_41"
         con.execute(
             "UPDATE agent_versions SET snapshot_json = ? WHERE agent_id = ? AND version_no = 1",
             (json.dumps(snap), seed["consumer_agent_id"]),

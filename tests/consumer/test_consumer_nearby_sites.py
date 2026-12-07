@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +25,6 @@ from aiops_diagnostics.common.private_files import write_private_text
 from aiops_diagnostics.consumer import consumer_agent, consumer_sites
 from aiops_diagnostics.conversation.faq import PlatformIdentityResolver
 from aiops_diagnostics.data.sources import SourceError
-from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
 from aiops_diagnostics.execution.scoped_agent_runner import (
     REMOTE_TOOL_TOKEN_EXPIRE_SECONDS,
     SignedRemoteToolExecutor,
@@ -41,7 +39,6 @@ from aiops_diagnostics.gateway.gateway_runtime import GatewayRuntime
 from aiops_diagnostics.gateway.gateway_store import GatewayStore
 from aiops_diagnostics.publication.agent_spec import ENTRY_CONSUMER, AgentSpec
 from consumer.test_consumer_agent import wire as wire_dify_agent
-from consumer.test_consumer_chat_service import Client as DifyStubClient
 from consumer.test_consumer_chat_service import done as poll_dify_done
 from consumer.test_consumer_sites import HEADERS as SITES_HEADERS
 from consumer.test_consumer_sites import _Caller, _Directory
@@ -354,7 +351,7 @@ def test_native_consumer_chat_handles_empty_dirty_and_valid_location_headers(
 # ---------------------------------------------------------------------------
 
 
-def test_dify_v6_consumer_callback_supports_nearby_sites_and_support_enrichment(
+def test_native_consumer_tools_support_nearby_sites_and_support_enrichment(
     tmp_path: Path, monkeypatch
 ) -> None:
     mysql_calls: list[dict[str, Any]] = []
@@ -366,31 +363,15 @@ def test_dify_v6_consumer_callback_supports_nearby_sites_and_support_enrichment(
         wire_dify_agent(env, monkeypatch, tmp_path)
         observed: list[dict[str, Any]] = []
 
-        class _NearbyDifyAgent(DifyStubClient):
-            def run(self, **kwargs):
-                ids = [str(uuid.uuid4()) for _ in range(4)]
-                kwargs["on_started"](*ids)
-                # 保持 Dify inputs 集合不变（兼容既有已发布工作流）
-                assert set(kwargs["inputs"]) == {"language", "data_grant", "conversation_context"}
-                token = kwargs["inputs"]["data_grant"]
-                for resource in ("nearby_sites", "support"):
-                    r = env["client"].post(
-                        "/v1/internal/consumer-data/agent",
-                        headers={"Authorization": "Bearer " + token},
-                        json={"resource": resource, "knowledge_base_ids": ["kb-own"]},
-                    )
-                    assert r.status_code == 200, r.text
-                    observed.append({"resource": resource, "body": r.json()})
-                return ChatflowReply(
-                    *ids,
-                    "最近场站为天河中心充电站，客服电话 400-800-8888，"
-                    "值班电话 13800138111，私号 13999998888。",
-                    {},
-                )
+        from consumer.test_consumer_agent import scripted
 
-        monkeypatch.setattr(
-            "aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", _NearbyDifyAgent
-        )
+        def model(messages):
+            for resource in ("nearby_sites", "support"):
+                body = yield resource, {}
+                observed.append({"resource": resource, "body": body})
+            return "最近场站为天河中心充电站，客服电话 400-800-8888，值班电话 13800138111，私号 13999998888。"
+
+        scripted(env, model)
         # 3a) 未授权定位：nearby_sites fail-closed，support 标注 permission_not_granted
         resp_denied = env["client"].post(
             "/v1/assistant/questions",

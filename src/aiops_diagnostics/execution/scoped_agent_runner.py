@@ -611,6 +611,8 @@ class ScopedAgentRunner:
                 "evidence_index": [{"tool": name} for name in state.evidence],
                 "attachments": [dict(item) for item in state.attachments],
                 "calls": list(state.tool_records),
+                "referenced_orders": sorted(state.referenced_orders),
+                "used_knowledge": bool(state.used_knowledge),
                 "language": state.language,
                 "delivery_mode": delivery_mode,
                 "budget_exhausted": state.budget_exhausted,

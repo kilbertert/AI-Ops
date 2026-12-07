@@ -29,7 +29,7 @@ def test_revoke_survives_startup_backfill(tmp_path):
                 SimpleNamespace(
                     entry="consumer",
                     active=True,
-                    engine="dify",
+                    engine="native",
                     agent_id="a",
                     tenant_id="T",
                     agent_version_no=1,

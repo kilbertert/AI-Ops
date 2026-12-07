@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import pytest
+from execution.test_m2_close_contract import _historical_run
 
 NODE_TOKEN = "node-token-alpha-0123456789"
 
@@ -21,12 +22,6 @@ def _fixture(tmp_path, monkeypatch, *, manifest):
     from execution.test_m3_gateway_exec_config import _fixture as build
 
     return build(tmp_path, monkeypatch, manifest=manifest)
-
-
-def _delegate(fixture):
-    from execution.test_m3_gateway_exec_config import _delegate as delegate
-
-    return delegate(fixture)
 
 
 def _claim(fixture, run_id, **headers):
@@ -75,7 +70,7 @@ def _claimed_with_snapshot(tmp_path, monkeypatch, manifest):
     """签一条 run、领取（拿到快照），返回 (fixture, run_id, identity)。"""
     identity = _identity(manifest)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502  # 派发期不领取，由测试扮演节点
+    _historical_run(fixture)
     run_id = _run_id(fixture)
     claimed = _claim(fixture, run_id, **{"X-AI-Ops-Exec-Config": identity})
     assert claimed.status_code == 200, claimed.text
@@ -218,7 +213,7 @@ def test_completion_after_revoke_is_refused(tmp_path, monkeypatch):
 def test_completion_without_a_manifest_is_not_tracked(tmp_path, monkeypatch):
     """未启用清单：端点存在但不追踪，旧行为逐字不变（领取直接 succeeded）。"""
     fixture = _fixture(tmp_path, monkeypatch, manifest=None)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
     assert _claim(fixture, run_id).status_code == 200
     assert _rows(fixture)[0]["state"] == "succeeded"
@@ -235,7 +230,7 @@ def test_completion_before_any_snapshot_is_a_conflict(tmp_path, monkeypatch):
     manifest = _write_manifest(tmp_path)
     identity = _identity(manifest)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
 
     response = _complete(fixture, run_id, identity=identity)
@@ -280,7 +275,7 @@ def test_retry_claim_after_snapshot_returns_the_same_snapshot_once(tmp_path, mon
         fixture["dispatcher"].claim = None
         settings = fixture["app"].state.gateway.settings
         object.__setattr__(settings, "execution_manifest_file", str(manifest))
-        assert _delegate(fixture).status_code == 502
+        _historical_run(fixture)
         run_id = _run_id(fixture)
 
         first = _claim(fixture, run_id, **{"X-AI-Ops-Exec-Config": identity})
@@ -343,7 +338,7 @@ def test_untracked_run_failure_notice_does_not_change_legacy_record(tmp_path, mo
     反例：当时 `observed is None == expected is None`，于是把一条 M2 记录写成了 failed。
     """
     fixture = _fixture(tmp_path, monkeypatch, manifest=None)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
     before = dict(_rows(fixture)[0])
 
@@ -417,7 +412,7 @@ def test_untracked_expired_record_is_not_rewritten_by_a_completion_notice(tmp_pa
 
     fixture = _fixture(tmp_path, monkeypatch, manifest=None)
     try:
-        assert _delegate(fixture).status_code == 502
+        _historical_run(fixture)
         run_id = _run_id(fixture)
         connection = sqlite3.connect(fixture["store"].path)
         connection.execute(

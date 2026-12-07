@@ -6,7 +6,7 @@ import pytest
 from execution.test_m2_close_contract import NODE_A_TOKEN
 
 from aiops_diagnostics.operator import operator_agent, operator_cpms
-from operations.test_operator_cpms import HEADERS, ORDER, TIMELINE_ROW, environment, terminal
+from operations.test_operator_cpms import HEADERS, ORDER, TIMELINE_ROW, drive_native, environment, terminal
 
 
 def call_tool(f, run_id, tool, arguments=None):
@@ -51,22 +51,16 @@ def finish(f, run, headers, reply, tools):
 def test_model_can_select_order_and_receive_calculation_before_answer(tmp_path, monkeypatch):
     with environment(tmp_path, monkeypatch) as f:
 
-        def dispatch(self, config, run):
-            assert f["ctx"].agent_run_store.get(run).order_no == ""
+        def model(messages):
+            assert f["ctx"].agent_run_store.get(next(iter(f["ctx"].operator_cpms.tasks))).order_no == ""
             for name in ["cpms_order_detail", "cpms_order_tariff", "cpms_order_billing"]:
-                evidence, headers, publication = call_tool(f, run, name, {"order_no": ORDER})
-            evidence, headers, _ = call_tool(f, run, "cpms_order_amount_check", {})
+                evidence = yield (name, {"order_no": ORDER})
+            evidence = yield ("cpms_order_amount_check", {})
             assert evidence["data"]["checks"][2]["status"] == "待验证"
-            assert publication["messages"][-1]["role"] == "user"
-            finish(
-                f,
-                run,
-                headers,
-                "这项核验待验证，缺少独立记录。",
-                ["cpms_order_amount_check"],
-            )
+            assert messages[-1]["role"] == "user"
+            return "这项核验待验证，缺少独立记录。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         r = f["client"].post(
             "/v1/assistant/questions", headers=HEADERS, json={"question": "查一下" + ORDER + "为什么这么贵"}
         )
@@ -81,11 +75,11 @@ def test_start_records_the_request_language_on_the_run(tmp_path, monkeypatch):
     """Devin #1486：start 收到 language 却从不传给 issue，日志里恒显示未记录。"""
     with environment(tmp_path, monkeypatch) as f:
 
-        def dispatch(self, config, run):
-            evidence, headers, _ = call_tool(f, run, "cpms_order_detail", {"order_no": ORDER})
-            finish(f, run, headers, "正常。", ["cpms_order_detail"])
+        def model(messages):
+            yield ("cpms_order_detail", {"order_no": ORDER})
+            return "正常。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         r = f["client"].post(
             "/v1/assistant/questions",
             headers={**HEADERS, "Accept-Language": "en"},
@@ -103,12 +97,12 @@ def test_context_has_actual_reply_and_model_can_choose_current_order(tmp_path, m
     with environment(tmp_path, monkeypatch) as f:
         contexts = []
 
-        def dispatch(self, config, run):
-            evidence, headers, publication = call_tool(f, run, "cpms_order_detail")
-            contexts.append(publication["messages"])
-            finish(f, run, headers, "本次记录需要补充原始交易证据。", ["cpms_order_detail"])
+        def model(messages):
+            yield ("cpms_order_detail", {})
+            contexts.append(messages)
+            return "本次记录需要补充原始交易证据。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post(
@@ -127,8 +121,8 @@ def test_context_has_actual_reply_and_model_can_choose_current_order(tmp_path, m
             .json()
         )
         assert terminal(f, second["qa_id"]).json()["status"] == "completed"
-        assert contexts[1][1]["role"] == "assistant"
-        assert "需要补充原始交易证据" in contexts[1][1]["content"]
+        assert any(m["role"] == "assistant" for m in contexts[1])
+        assert any("需要补充原始交易证据" in m["content"] for m in contexts[1] if m["role"] == "assistant")
         assert f["ctx"].agent_run_store.by_qa(second["qa_id"]).order_no == ORDER
 
 
@@ -145,11 +139,11 @@ def test_site_readback_rechecks_authorization_after_the_final_cpms_request(tmp_p
 
     with environment(tmp_path, monkeypatch) as f:
 
-        def dispatch(_, config, run):
-            _, headers, _ = call_tool(f, run, "cpms_site_search", {"address_terms": []})
-            finish(f, run, headers, "已读取可见站点，详细情况还需核对。", ["cpms_site_search"])
+        def model(messages):
+            _ = yield ("cpms_site_search", {"address_terms": []})
+            return "已读取可见站点，详细情况还需核对。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         response = f["client"].post(
             "/v1/assistant/questions", headers=HEADERS, json={"question": "查天河站点"}
         )
@@ -164,23 +158,17 @@ def test_revoked_history_is_omitted_without_blocking_a_new_general_question(tmp_
     with environment(tmp_path, monkeypatch) as f:
         seen = []
 
-        def dispatch(self, config, run):
+        def model(messages):
             if not seen:
-                _, head, publication = call_tool(f, run, "cpms_order_detail")
-                finish(f, run, head, "历史秘密订单说明", ["cpms_order_detail"])
+                yield "cpms_order_detail", {"order_no": ORDER}
+                reply = "历史秘密订单说明"
             else:
-                headers = {"Authorization": "Bearer " + NODE_A_TOKEN}
-                publication = (
-                    f["client"]
-                    .post("/v1/internal/charging-status/execution-config/" + run, headers=headers)
-                    .json()
-                )
-                assert "历史秘密" not in str(publication["messages"])
-                headers["X-AI-Ops-Exec-Config"] = publication["sha256"]
-                finish(f, run, headers, "可以解释一般充电方法。", [])
-            seen.append(publication["messages"])
+                assert "历史秘密" not in str(messages)
+                reply = "可以解释一般充电方法。"
+            seen.append(messages)
+            return reply
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post(
@@ -209,17 +197,14 @@ def test_order_cannot_change_site_between_tool_authorizations(tmp_path, monkeypa
 
         f["resolver"].current = tenant_owner()
 
-        def dispatch(self, config, run):
-            _, headers, _ = call_tool(f, run, "cpms_order_detail")
+        def model(messages):
+            yield "cpms_order_detail", {"order_no": ORDER}
             f["state"]["site"] = "OTHER"
-            response = f["client"].post(
-                f"/v1/internal/operator-runs/{run}/tools/cpms_charging_samples/authorization",
-                headers=headers,
-                json={},
-            )
-            assert response.status_code == 403
+            result = yield "cpms_charging_samples", {"order_no": ORDER}
+            assert result["status"] == "refused"
+            return "无可交付结果。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post(
@@ -234,25 +219,16 @@ def test_history_only_followup_cannot_hide_revoked_ancestor(tmp_path, monkeypatc
     with environment(tmp_path, monkeypatch) as f:
         seen = []
 
-        def dispatch(_, config, run):
+        def model(messages):
             if not seen:
-                _, head, publication = call_tool(f, run, "cpms_order_detail")
+                yield "cpms_order_detail", {"order_no": ORDER}
                 reply = "敏感订单原始结论"
-                tools = ["cpms_order_detail"]
             else:
-                head = {"Authorization": "Bearer " + NODE_A_TOKEN}
-                publication = (
-                    f["client"]
-                    .post("/v1/internal/charging-status/execution-config/" + run, headers=head)
-                    .json()
-                )
-                head["X-AI-Ops-Exec-Config"] = publication["sha256"]
-                reply = "复述敏感订单原始结论" if len(seen) == 1 else "一般操作说明"
-                tools = []
-            seen.append(publication["messages"])
-            finish(f, run, head, reply, tools)
+                reply = "延续上一轮。"
+            seen.append(messages)
+            return reply
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post("/v1/assistant/questions", headers=HEADERS, json={"question": "查订单", "order_no": ORDER})
@@ -313,20 +289,16 @@ def test_process_statistics_tool_requires_only_current_detail_and_samples(tmp_pa
             },
         ]
 
-        def dispatch(_, config, run):
-            call_tool(f, run, "cpms_order_detail")
-            call_tool(f, run, "cpms_charging_samples")
-            evidence, head, _ = call_tool(f, run, "cpms_order_process_stats")
+        def model(messages):
+            yield ("cpms_order_detail", {})
+            yield ("cpms_charging_samples", {})
+            evidence = yield ("cpms_order_process_stats", {})
             assert evidence["data"]["sample_count"] == 2
             assert evidence["data"]["average_power_kw"] == "91.20"
-            assert {m["name"] for m in evidence["data"]["metrics"]} == {
-                "voltage",
-                "current",
-                "power",
-            }
-            finish(f, run, head, "平均功率91.20 kW。", [])
+            assert {m["name"] for m in evidence["data"]["metrics"]} == {"voltage", "current", "power"}
+            return "平均功率91.20 kW。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         result = (
             f["client"]
             .post(
@@ -353,11 +325,11 @@ def test_process_statistics_falls_back_to_authorized_timeline(tmp_path, monkeypa
             ),
         ]
 
-        def dispatch(_, config, run):
-            call_tool(f, run, "cpms_order_detail")
-            call_tool(f, run, "cpms_charging_samples")
-            call_tool(f, run, "cpms_charging_timeline", {"order_no": ORDER})
-            evidence, head, _ = call_tool(f, run, "cpms_order_process_stats")
+        def model(messages):
+            yield ("cpms_order_detail", {})
+            yield ("cpms_charging_samples", {})
+            yield ("cpms_charging_timeline", {"order_no": ORDER})
+            evidence = yield ("cpms_order_process_stats", {})
             assert evidence["data"]["sample_count"] == 2
             assert evidence["data"]["complete_timeline"] is True
             assert {m["name"] for m in evidence["data"]["metrics"]} == {
@@ -367,9 +339,9 @@ def test_process_statistics_falls_back_to_authorized_timeline(tmp_path, monkeypa
             }
             voltage = next(m for m in evidence["data"]["metrics"] if m["name"] == "outputVoltage")
             assert str(voltage["minimum"]) == "220" and str(voltage["maximum"]) == "221"
-            finish(f, run, head, "过程统计按枪时序给出。", [])
+            return "过程统计按枪时序给出。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         result = (
             f["client"]
             .post(
@@ -393,20 +365,16 @@ def test_process_statistics_prefers_monitor_when_it_has_rows(tmp_path, monkeypat
         ]
         f["state"]["tsdata_rows"] = [dict(TIMELINE_ROW, outputVoltage="380")]
 
-        def dispatch(_, config, run):
-            call_tool(f, run, "cpms_order_detail")
-            call_tool(f, run, "cpms_charging_samples")
-            call_tool(f, run, "cpms_charging_timeline", {"order_no": ORDER})
-            evidence, head, _ = call_tool(f, run, "cpms_order_process_stats")
+        def model(messages):
+            yield ("cpms_order_detail", {})
+            yield ("cpms_charging_samples", {})
+            yield ("cpms_charging_timeline", {"order_no": ORDER})
+            evidence = yield ("cpms_order_process_stats", {})
             assert evidence["data"]["sample_count"] == 1
-            assert {m["name"] for m in evidence["data"]["metrics"]} == {
-                "voltage",
-                "current",
-                "power",
-            }
-            finish(f, run, head, "监测样本统计。", [])
+            assert {m["name"] for m in evidence["data"]["metrics"]} == {"voltage", "current", "power"}
+            return "监测样本统计。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         result = (
             f["client"]
             .post(
@@ -431,16 +399,16 @@ def test_process_statistics_does_not_merge_mixed_transaction_serials(tmp_path, m
             ),
         ]
 
-        def dispatch(_, config, run):
-            call_tool(f, run, "cpms_order_detail")
-            call_tool(f, run, "cpms_charging_timeline", {"order_no": ORDER})
-            evidence, head, _ = call_tool(f, run, "cpms_order_process_stats")
+        def model(messages):
+            yield ("cpms_order_detail", {})
+            yield ("cpms_charging_timeline", {"order_no": ORDER})
+            evidence = yield ("cpms_order_process_stats", {})
             assert evidence["data"]["sample_count"] == 2
             assert evidence["data"]["metrics"] == []
             assert "流水" in evidence["data"]["limitations"]
-            finish(f, run, head, "窗口混入多笔流水，统计未合并。", [])
+            return "窗口混入多笔流水，统计未合并。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         result = (
             f["client"]
             .post(
@@ -456,30 +424,15 @@ def test_process_statistics_refuses_when_no_series_has_rows(tmp_path, monkeypatc
     with environment(tmp_path, monkeypatch) as f:
         observed = {}
 
-        def dispatch(_, config, run):
-            call_tool(f, run, "cpms_order_detail")
-            call_tool(f, run, "cpms_charging_samples")
-            client = f["client"]
-            headers = {"Authorization": "Bearer " + NODE_A_TOKEN}
-            publication = client.post("/v1/internal/charging-status/execution-config/" + run, headers=headers)
-            headers["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-            headers["X-AI-Ops-Tool-Contract"] = "request-target/2"
-            grant = client.post(
-                f"/v1/internal/operator-runs/{run}/tools/cpms_order_process_stats/authorization",
-                headers=headers,
-                json={"arguments": {}},
-            )
-            assert grant.status_code == 200, grant.text
-            body = grant.json()
-            refused = client.get(
-                body["base_url"] + body["request"]["path"],
-                headers={"Authorization": "Bearer " + body["bearer"]},
-            )
-            observed["status"] = refused.status_code
-            observed["code"] = refused.json()["error"]["code"]
-            finish(f, run, headers, "两源都没有过程样本。", [])
+        def model(messages):
+            yield "cpms_order_detail", {"order_no": ORDER}
+            yield "cpms_charging_samples", {"order_no": ORDER}
+            result = yield "cpms_order_process_stats", {}
+            observed.update(result)
+            assert result["status"] == "refused"
+            return "本轮没有足够过程数据。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         result = (
             f["client"]
             .post(
@@ -488,4 +441,4 @@ def test_process_statistics_refuses_when_no_series_has_rows(tmp_path, monkeypatc
             .json()
         )
         assert terminal(f, result["qa_id"]).json()["status"] == "completed"
-        assert observed == {"status": 403, "code": "OPERATOR_EVIDENCE_MISSING"}
+        assert observed["status"] == "refused" and observed["code"] == "OPERATOR_EVIDENCE_MISSING"

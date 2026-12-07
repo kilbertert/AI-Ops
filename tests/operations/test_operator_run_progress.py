@@ -4,20 +4,22 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from aiops_diagnostics.operator import operator_answer_review, operator_cpms
+from aiops_diagnostics.operator import operator_cpms
 from operations.test_operator_cpms import HEADERS, node, operator, request, terminal  # noqa: F401
 
 
 def test_progress_during_review_and_after_completion(operator, monkeypatch):  # noqa: F811
     entered, release = threading.Event(), threading.Event()
 
-    def review(*args, **kwargs):
-        entered.set()
-        assert release.wait(5)
-        return {"verdict": "allow"}
+    original = operator["ctx"].runtime._native_model_step
 
-    monkeypatch.setattr(operator_answer_review, "review", review)
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, config, run: node(operator, run))
+    def pause_after_tools(*, messages, **kwargs):
+        if messages[-1]["role"] == "tool":
+            entered.set()
+            assert release.wait(5)
+        return original(messages=messages, **kwargs)
+
+    operator["ctx"].runtime._native_model_step = pause_after_tools
     qa_id = request(operator["client"]).json()["qa_id"]
     try:
         assert entered.wait(5)
@@ -25,7 +27,7 @@ def test_progress_during_review_and_after_completion(operator, monkeypatch):  # 
         body = response.json()
         assert body["status"] == "running"
         assert body["result"] is None
-        assert body["progress"]["phase"] == "review"
+        assert body["progress"]["phase"] in {"generating", "tool"}
         assert body["progress"]["tool_count"] == 2
         assert body["progress"]["elapsed_ms"] >= 0
     finally:
@@ -35,18 +37,10 @@ def test_progress_during_review_and_after_completion(operator, monkeypatch):  # 
     assert [
         item["tool"] for item in run.trace if item["phase"] == "tool" and item["status"] == "succeeded"
     ] == ["cpms_order_detail", "cpms_charging_samples"]
-    assert any(item["phase"] == "review" and item["status"] == "succeeded" for item in run.trace)
+    assert not any(item["phase"] == "review" for item in run.trace)
     assert run.trace[-1]["phase"] == "completed"
     assert all(
         set(item) <= {"phase", "status", "at", "elapsed_ms", "duration_ms", "tool", "detail"}
-        for item in run.trace
-    )
-    # ADR-0251：派发携带工具数、复核通过也都落机器码（detail 只允许码，不是自由文本）。
-    assert any(
-        item["phase"] == "dispatch" and str(item.get("detail", "")).startswith("tools=") for item in run.trace
-    )
-    assert any(
-        item["phase"] == "review" and item["status"] == "succeeded" and item.get("detail") == "allowed"
         for item in run.trace
     )
 
@@ -83,12 +77,16 @@ def test_trace_is_bounded_and_survives_snapshot_updates(operator, monkeypatch): 
 def test_cancel_does_not_wait_for_tool_lock(operator, monkeypatch):  # noqa: F811
     entered, release = threading.Event(), threading.Event()
 
-    def dispatch(_, config, run):
-        with operator["ctx"].operator_cpms.tasks[run].lock:
+    original = operator["ctx"].runtime._native_model_step
+
+    def pause(**kwargs):
+        task = next(iter(operator["ctx"].operator_cpms.tasks.values()))
+        with task.lock:
             entered.set()
             assert release.wait(5)
+        return original(**kwargs)
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    operator["ctx"].runtime._native_model_step = pause
     qa = request(operator["client"]).json()["qa_id"]
     assert entered.wait(5)
     with ThreadPoolExecutor() as pool:
@@ -102,12 +100,13 @@ def test_cancel_does_not_wait_for_tool_lock(operator, monkeypatch):  # noqa: F81
 
 
 def test_failed_readback_is_not_recorded_as_completed(operator, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, config, run: node(operator, run))
+    from operations.test_operator_cpms import use_tools
 
-    def withdrawn(*args):
-        raise operator_cpms.OperatorRefused("OPERATOR_RESULT_RETRACTED")
+    def withdraw():
+        operator["candidate"]["enabled"] = []
+        operator["publish"](operator["route"].route_revision)
 
-    monkeypatch.setattr(operator["ctx"].operator_cpms, "authorize_readback", withdrawn)
+    use_tools(operator, "cpms_order_detail", after=withdraw)
     qa = request(operator["client"]).json()["qa_id"]
     assert terminal(operator, qa).json()["status"] == "failed"
     trace = operator["ctx"].agent_run_store.by_qa(qa).trace

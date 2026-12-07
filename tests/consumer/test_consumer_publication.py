@@ -3,11 +3,9 @@
 import copy
 import json
 
-import pytest
 import yaml
 from execution.test_app_runtime_dify_entry import dify_chat
 from execution.test_node_publication import publication as publication
-from execution.test_node_publication import publish as publish_node
 
 from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
 from aiops_diagnostics.execution.chat_execution import SCENARIO_CONSUMER_SERVICE
@@ -46,7 +44,7 @@ class Console:
 
     def export_dsl(self, app_id=None, *, workflow_id=None):
         workflow = self.versions[workflow_id] if workflow_id else self._current_workflow()
-        return yaml.safe_dump({"app": {"mode": "advanced-chat"}, "workflow": workflow})
+        return yaml.safe_dump({"version": "0.7.0", "app": {"mode": "advanced-chat"}, "workflow": workflow})
 
     def publish_workflow(self, app_id=None):
         Console.publishes += 1
@@ -59,6 +57,12 @@ class Console:
 
 def prepare(env, monkeypatch, tmp_path):
     runtime, kb, content = setup(env, monkeypatch, tmp_path)
+    from execution.test_scoped_agent_runner import _provider
+
+    from aiops_diagnostics.common.model_request import ModelTurnResult
+
+    runtime._native_model_transport = lambda _spec: (_provider(), "fixture")
+    runtime._native_model_step = lambda **_: ModelTurnResult(content="按设备提示启动。", finish_reason="stop")
     wire(env, monkeypatch)
     context = env["app"].state.gateway
     env["settings"].chat_execution_bindings_file = ""
@@ -314,147 +318,20 @@ def test_bad_draft_is_refused_without_replacing_published_content(tmp_path, monk
         assert done(env, ask(env).json()["qa_id"]).json()["status"] == "completed"
 
 
-@pytest.mark.parametrize(
-    "retract_during_trial,disabled",
-    [(False, False), (True, False), (False, "delete-library")],
-)
-def test_chatflow_trial_uses_temporary_app_and_leaves_formal_state_unchanged(
-    tmp_path, monkeypatch, retract_during_trial, disabled
-):
-    import time
-
-    from execution.test_app_runtime_node_entry import ORDER_A, _Resolver
-
-    from consumer.test_consumer_knowledge_flow import Workflow
-
-    with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        runtime, kb, content, routes = prepare(env, monkeypatch, tmp_path)
-        assert publish(env).status_code == 200
-        before = routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE)
-        Console.draft["graph"]["nodes"][1]["data"]["agent_parameters"]["instruction"]["value"] += "\nTRIAL"
-        Workflow.reply_text = "试用草稿指引。"
-        from dataclasses import replace as _replace
-
-        from aiops_diagnostics.identity.scope_context import ScopeContext
-
-        base_caller = _Resolver().resolve("token-a", required_scope="aiops:orders:read")
-        subject = _replace(base_caller.subject, b_user_id="manager")
-        caller = ScopeContext.build(
-            caller=subject,
-            subject=subject,
-            delegated=False,
-            effective_tenant_id=base_caller.effective_tenant_id,
-            data_scope=base_caller.data_scope,
-            roles=base_caller.roles,
-            permissions=base_caller.permissions,
-        )
-        from aiops_diagnostics.gateway import gateway_api as api
-        from aiops_diagnostics.onboarding import self_service_identity as auth
-
-        monkeypatch.setattr(
-            auth, "identity", lambda *a: auth.ManagerIdentity("manager", "TENANT-A", False, "tok")
-        )
-        monkeypatch.setattr(api, "authenticated_operator_console", lambda *a: (caller, "tok"))
-        env["app"].state.gateway.self_service.store.register(
-            app_id=APP,
-            tenant_id="TENANT-A",
-            workspace_id="workspace-a",
-            agent_name="WF01",
-            profile_id="",
-            actor="manager",
-            entry="consumer",
-            environment="env-a",
-            targets={
-                "knowledge_base_ids": ["kb-own"],
-                "live_order_status": True,
-                "live_billing_record": True,
-            },
-        )
-        env["settings"].dify_trial_api_key = "trial-key"
-        trial_headers = {"Authorization": "Bearer trial-key", "X-AIOps-Console-Session": "company-session"}
-        deleted = []
-
-        class Admin:
-            def __init__(self, *args):
-                pass
-
-            def import_app_dsl(self, *args, **kwargs):
-                return "99999999-9999-9999-9999-999999999999"
-
-            def app_service_key(self, *args):
-                return "temporary-key"
-
-            def delete_app(self, *args):
-                deleted.append(args[-1])
-
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyConsoleAdmin", Admin)
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyDslClient", Console)
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyChatflowClient", Workflow)
-        if disabled == "delete-library":
-            libraries = [{"knowledge_base_id": "kb-own", "name": "对客知识"}]
-            monkeypatch.setattr(kb, "list_knowledge_bases", lambda: libraries, raising=False)
-            Workflow.after = libraries.clear
-        if retract_during_trial:
-            Workflow.after = lambda: retract(env)
-        result = env["client"].post(
-            "/v1/dify/management/trial",
-            headers=trial_headers,
-            json={"app_id": APP, "order_no": ORDER_A, "question": "怎么开始充电？"},
-        )
-        assert result.status_code == 202, result.text
-        trial_id = result.json()["trial_id"]
-        future = runtime._futures.get(trial_id)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            record = runtime.get_trial(caller, trial_id)
-            if record["status"] not in {"queued", "running"}:
-                break
-            time.sleep(0.01)
-        if future is not None:
-            future.result(timeout=5)
-        if retract_during_trial:
-            assert record["status"] == "cancelled", record
-            assert record.get("result") is None
-            assert deleted == ["99999999-9999-9999-9999-999999999999"]
-            return
-        if disabled == "delete-library":
-            assert record["status"] == "failed", record
-            assert record.get("result") is None
-            assert len(kb.calls) == 1
-            return
-        assert record["status"] == "completed", record
-        assert record["result"]["report"]["summary"] == "试用草稿指引。"
-        read = env["client"].post(
-            "/v1/dify/management/trial/result",
-            headers=trial_headers,
-            json={"app_id": APP, "trial_id": trial_id},
-        )
-        assert read.status_code == 200 and read.json()["result"]["report"]["summary"] == "试用草稿指引。"
-        assert deleted == ["99999999-9999-9999-9999-999999999999"]
-        assert routes.get("env-a", "TENANT-A", "consumer", SCENARIO_CONSUMER_SERVICE) == before
-        Workflow.reply_text = "按设备提示启动。"
-        assert done(env, ask(env).json()["qa_id"]).json()["result"]["blocks"][0]["text"] == "按设备提示启动。"
-        retract(env)
-        assert (
-            env["client"]
-            .post(
-                "/v1/dify/management/trial/result",
-                headers=trial_headers,
-                json={"app_id": APP, "trial_id": trial_id},
-            )
-            .status_code
-            == 403
-        )
-
-
-def test_wf01_publishes_beside_an_existing_node_without_changing_it(publication, monkeypatch, tmp_path):
+def test_wf01_publishes_beside_an_existing_operator_without_changing_it(publication, monkeypatch, tmp_path):
     env = publication
-    old = publish_node(env, 0)
+    old = env["route"]
     _, _, _, routes = prepare(env, monkeypatch, tmp_path)
     row_before = routes.by_key(old.key)
     response = publish(env)
     assert response.status_code == 200, response.text
     assert routes.by_key(old.key) == row_before
+    from execution.test_app_runtime_node_entry import _Directory, _Resolver
+
+    from aiops_diagnostics.conversation.faq import PlatformIdentityResolver
+
+    env["context"].caller_resolver = _Resolver()
+    env["context"].platform_resolver = PlatformIdentityResolver(_Directory())
     answer = done(env, ask(env).json()["qa_id"])
     assert answer.status_code == 200, answer.text
     assert answer.json()["result"]["blocks"][0]["text"] == "按设备提示启动。"
@@ -464,7 +341,7 @@ def test_wf01_publishes_beside_an_existing_node_without_changing_it(publication,
 def test_legacy_publish_http_endpoints_do_not_mutate_routes(publication, monkeypatch):
     """ADR-0375：旧 /v1/dify/{publish,retract,restore} 路由已退役（404），不影响现有路由。"""
     env = publication
-    old = publish_node(env, 0)
+    old = env["route"]
     routes = ChatRouteBindingStore(env["db"])
     before = routes.by_key(old.key)
     env["settings"].dify_publish_api_key = "publication-key"

@@ -113,30 +113,34 @@ def _is_delegation_media_active(runtime: Any, grant: MediaGrant) -> bool:
         return False
 
 
-def _is_consumer_media_active(runtime: Any, grant: MediaGrant) -> bool:
-    run = runtime.dify_run_store.by_qa(grant.session_id or "")
-    if run is None or run.kind != "service":
-        return False
-    from aiops_diagnostics.consumer.consumer_chat_service import require_result
+def _consumer_media_app(runtime: Any, grant: MediaGrant) -> str | None:
+    """只有本轮已授权、可交付的客户端答复能为素材背书。"""
+    from aiops_diagnostics.common.scalar_rules import now_utc
+    from aiops_diagnostics.consumer.native_readback import native_run_readback_allowed
+    from aiops_diagnostics.execution.agent_runs import OPERATION_CONSUMER_NATIVE
 
     try:
+        if grant.expires_at <= now_utc() or runtime.agent_run_store is None:
+            return None
+        run = runtime.agent_run_store.by_qa(grant.session_id or "")
+        if run is None or run.operation != OPERATION_CONSUMER_NATIVE or run.order_no:
+            return None
         caller = scope_from_json(run.scope_json)
+        if not tenant_matches(caller.effective_tenant_id, grant.tenant_id):
+            return None
         qa = runtime.store.get_assistant_question(run.qa_id, run.scope_fingerprint)
-        if (
-            qa is None
-            or qa["status"] != "completed"
-            or run.order_no
-            or not tenant_matches(grant.tenant_id, run.tenant_id)
-        ):
-            return False
-        require_result(runtime, caller, qa)
-        snapshot = runtime.dify_run_store.snapshot(run.run_id) or {}
-        return any(
-            block.get("media", {}).get("resource_id") == grant.resource_id
-            for block in snapshot.get("blocks", [])
-        )
+        if not qa or qa["status"] != "completed":
+            return None
+        latest = native_run_readback_allowed(runtime, caller, qa)
+        if latest.run_id != run.run_id:
+            return None
+        blocks = latest.snapshot["rendered_result"]["blocks"]
+        if any(block.get("media", {}).get("resource_id") == grant.resource_id for block in blocks):
+            return latest.publication_app_id
     except Exception:
-        return False
+        # Missing or unreadable authorization evidence never releases media bytes.
+        return None
+    return None
 
 
 def _is_published_agent_media_active(runtime: Any, grant: MediaGrant) -> bool:
@@ -165,7 +169,7 @@ def is_media_grant_active(runtime: Any, grant: MediaGrant) -> bool:
     if grant.agent_version.startswith(knowledge_delegation.MEDIA_PREFIX):
         return _is_delegation_media_active(runtime, grant)
     if grant.agent_version.startswith("consumer:"):
-        return _is_consumer_media_active(runtime, grant)
+        return bool(_consumer_media_app(runtime, grant))
     handler = _find_media_grant_handler(runtime, grant.agent_version)
     if handler is not None:
         return handler.is_active(runtime, grant)
@@ -184,10 +188,10 @@ def fetch_media_for_tenant(
     if getattr(runtime.gateway_settings, "knowledge_delegation_file", ""):
         from aiops_diagnostics.knowledge.delegated_knowledge_client import for_application
 
-        run = runtime.dify_run_store.by_qa(grant.session_id or "")
-        if run is None or not grant.agent_version.startswith("consumer:"):
+        app_id = _consumer_media_app(runtime, grant) if grant.agent_version.startswith("consumer:") else None
+        if not app_id:
             raise MediaAccessDenied("delegated media requires current consumer run")
-        bound = for_application(runtime, grant.tenant_id, run.app_id)
+        bound = for_application(runtime, grant.tenant_id, app_id)
         body = bound.fetch_media(grant, range_header=range_header)
         if not is_media_grant_active(runtime, grant):
             raise MediaAccessDenied("consumer media is no longer active")
@@ -207,9 +211,10 @@ def fetch_media_for_tenant(
         except knowledge_delegation.DelegationRefused as exc:
             raise MediaAccessDenied("knowledge delegation revoked") from exc
 
-    handler = _find_media_grant_handler(runtime, grant.agent_version)
-    if handler is not None:
-        return handler.fetch(runtime, grant, range_header=range_header)
+    if not grant.agent_version.startswith("consumer:"):
+        handler = _find_media_grant_handler(runtime, grant.agent_version)
+        if handler is not None:
+            return handler.fetch(runtime, grant, range_header=range_header)
 
     client = runtime.kb_search_client
     bound: Any = client.for_tenant(grant.tenant_id) if hasattr(client, "for_tenant") else client

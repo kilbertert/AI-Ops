@@ -11,9 +11,9 @@ from typing import Any
 
 from docx import Document
 
-from aiops_diagnostics.operator import operator_agent, operator_cpms
+from aiops_diagnostics.operator import operator_agent
 from aiops_diagnostics.operator.operator_evidence import render_evidence
-from operations.test_operator_cpms import HEADERS, ORDER, environment, node
+from operations.test_operator_cpms import HEADERS, ORDER, environment
 
 
 def _parse_sse_frames(body: str) -> list[dict[str, Any]]:
@@ -189,11 +189,9 @@ def test_operator_citations_sse_readback_and_report_export(tmp_path, monkeypatch
             assert up.status_code == 201, up.text
             file_id = up.json()["file_id"]
 
-            monkeypatch.setattr(
-                operator_cpms.SnailDispatcher,
-                "dispatch",
-                lambda self, _cfg, run_id: node(env, run_id, tools=("cpms_order_detail",)),
-            )
+            from operations.test_operator_cpms import use_tools
+
+            use_tools(env, "cpms_order_detail")
             ask = env["client"].post(
                 "/v1/assistant/questions",
                 headers=HEADERS,
@@ -270,9 +268,9 @@ def test_operator_citations_sse_readback_and_report_export(tmp_path, monkeypatch
             docx_bytes = raw_multipart[pk_start:boundary_end]
             exported_doc = Document(io.BytesIO(docx_bytes))
             docx_text = "\n".join(p.text for p in exported_doc.paragraphs)
-            assert "核验账号权限与场站范围" in docx_text
+            assert all(step["title"] in docx_text for step in done["progress"]["steps"])
             assert "订单详情" in docx_text
-            assert "调度运维排查智能体" in docx_text
+            assert done["progress"]["tool_count"] == 1
             assert "[running]" not in docx_text
 
             # Export .md report and verify citations, step titles & disclaimer without URLs.
@@ -287,7 +285,7 @@ def test_operator_citations_sse_readback_and_report_export(tmp_path, monkeypatch
             uploaded_md_body = stub.uploads[0]["body"].decode("utf-8", errors="replace")
             assert "充电桩后台排查报告" in uploaded_md_body
             assert "现场工单.docx" in uploaded_md_body
-            assert "核验账号权限与场站范围" in uploaded_md_body
+            assert all(step["title"] in uploaded_md_body for step in done["progress"]["steps"])
             assert "订单详情" in uploaded_md_body
             assert "[running]" not in uploaded_md_body
             assert "未对订单、计费、设备或业务工单执行任何变更操作" in uploaded_md_body

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from aiops_diagnostics.common.bounded_http import (
@@ -18,13 +19,28 @@ from aiops_diagnostics.dify import (
     TrialInitiator,
     build_trial_scope,
 )
-from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.node_capabilities import require_compatible
-from aiops_diagnostics.execution.node_publication import all_targets
+from aiops_diagnostics.execution.node_publication import NodeTarget, all_targets
 from aiops_diagnostics.gateway.metrics_store import ROUTE_TRIAL
 from aiops_diagnostics.onboarding.artifacts import runtime_files
 from aiops_diagnostics.onboarding.projection import validate_candidate
+from aiops_diagnostics.operator.cpms_task_store import CANDIDATE_PREFIX
 from aiops_diagnostics.operator.operator_cpms import OperatorRefused
+
+
+@dataclass(frozen=True)
+class InstalledCandidate(NodeTarget):
+    """停用环境的验收工件；没有聊天引擎或可发布指针。"""
+
+    route_revision: int = 0
+
+    @property
+    def key(self):
+        return CANDIDATE_PREFIX + self.app_id
+
+    @classmethod
+    def from_target(cls, target, revision):
+        return cls(**asdict(target), route_revision=revision)
 
 
 class TrialRefused(OperatorRefused):
@@ -134,7 +150,7 @@ def target(context, app_id, expected_sha256):
     if expected is None:
         raise TrialRefused("ENVIRONMENT_TRIAL_APP_MISMATCH")
     require_compatible(settings.database_file, expected, json.loads(files["operator-manifest.json"]))
-    binding = chat_execution.trial_binding(settings, app_id)
+    binding = InstalledCandidate.from_target(expected, row["revision"])
     fingerprint = tuple(
         hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (

@@ -8,14 +8,19 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import pytest
-from execution.test_m2_close_contract import NODE_A_TOKEN
 
 from aiops_diagnostics.common.config import Settings
 from aiops_diagnostics.data.sources import MySQLSource
 from aiops_diagnostics.identity.query_scope import QueryScope
-from aiops_diagnostics.operator import operator_cpms, operator_evidence, order_settlement
-from operations.test_operator_agent import call_tool, finish
-from operations.test_operator_cpms import CONTRACT, HEADERS, ORDER, environment, request, terminal
+from aiops_diagnostics.operator import operator_evidence, order_settlement
+from operations.test_operator_cpms import (
+    HEADERS,
+    ORDER,
+    drive_native,
+    environment,
+    request,
+    terminal,
+)
 
 
 class _FakeSettlementConn:
@@ -792,67 +797,23 @@ def test_gateway_proxy_settlement_flow_and_prerequisite_guards(tmp_path, monkeyp
 
     with environment(tmp_path, monkeypatch) as f:
 
-        def dispatch(_, _config, run_id):
-            head = {"Authorization": "Bearer " + NODE_A_TOKEN, **CONTRACT}
-            pub = f["client"].post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-            head.update(
-                {
-                    "X-AI-Ops-Exec-Config": pub.json()["sha256"],
-                    "X-AI-Ops-Tool-Contract": operator_cpms.OBJECT_CONTRACT,
-                }
+        def model(messages):
+            early = yield "cpms_order_settlement", {"order_no": ORDER}
+            assert early["code"] == "OPERATOR_DETAIL_REQUIRED"
+            yield "cpms_order_detail", {"order_no": ORDER}
+            early = yield "cpms_order_settlement_check", {}
+            assert early["code"] == "OPERATOR_EVIDENCE_MISSING"
+            result = yield "cpms_order_settlement", {"order_no": ORDER}
+            assert (
+                result["data"]["settlement_state"] == "ready"
+                and result["data"]["settlement_mode"]["effective_mode"] == 0
             )
-            # 1) 未读 detail 直接调 cpms_order_settlement 应被 OPERATOR_DETAIL_REQUIRED 拒绝
-            grant_early = (
-                f["client"]
-                .post(
-                    f"/v1/internal/operator-runs/{run_id}/tools/cpms_order_settlement/authorization",
-                    headers=head,
-                    json={"arguments": {"order_no": ORDER}},
-                )
-                .json()
-            )
-            early_resp = f["client"].get(
-                grant_early["base_url"] + grant_early["request"]["path"],
-                headers={"Authorization": "Bearer " + grant_early["bearer"]},
-            )
-            assert early_resp.status_code == 403 and "OPERATOR_DETAIL_REQUIRED" in early_resp.text
+            check = yield "cpms_order_settlement_check", {}
+            assert check["data"]["settlement_mode"]["effective_mode"] == 0 and "limitations" in check["data"]
+            assert any(item["label"] == "规则1 订单结算金额" for item in check["data"]["checks"])
+            return "本单按电费单独结算，已完成商城结算单核验，不代表实际打款到账。"
 
-            # 2) 先交付 detail，未交付 settlement 时调 settlement_check 应报 OPERATOR_EVIDENCE_MISSING
-            call_tool(f, run_id, "cpms_order_detail", {"order_no": ORDER})
-            grant_check_early = (
-                f["client"]
-                .post(
-                    f"/v1/internal/operator-runs/{run_id}/tools/cpms_order_settlement_check/authorization",
-                    headers=head,
-                    json={"arguments": {}},
-                )
-                .json()
-            )
-            early_check = f["client"].get(
-                grant_check_early["base_url"] + grant_check_early["request"]["path"],
-                headers={"Authorization": "Bearer " + grant_check_early["bearer"]},
-            )
-            assert early_check.status_code == 403 and "OPERATOR_EVIDENCE_MISSING" in early_check.text
-
-            # 3) 正常链路：detail -> settlement -> settlement_check
-            settle_ev, _, _ = call_tool(f, run_id, "cpms_order_settlement", {"order_no": ORDER})
-            assert settle_ev["data"]["settlement_state"] == "ready"
-            assert settle_ev["data"]["settlement_mode"]["effective_mode"] == 0
-
-            check_ev, headers, _ = call_tool(f, run_id, "cpms_order_settlement_check", {})
-            assert check_ev["data"]["settlement_mode"]["effective_mode"] == 0
-            assert "limitations" in check_ev["data"]
-            assert any(item["label"] == "规则1 订单结算金额" for item in check_ev["data"]["checks"])
-
-            finish(
-                f,
-                run_id,
-                headers,
-                "本单按电费单独结算，已完成商城结算单核验，不代表实际打款到账。",
-                ["cpms_order_settlement_check"],
-            )
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         submitted = f["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,
@@ -888,29 +849,18 @@ def test_gateway_proxy_settlement_refuses_disabled_and_out_of_scope(
     with environment(tmp_path, monkeypatch) as f:
         seen: list[tuple[int, str]] = []
 
-        def dispatch(_, _config, run_id):
-            _, head, _ = call_tool(f, run_id, "cpms_order_detail", {"order_no": ORDER})
-            head["X-AI-Ops-Tool-Contract"] = operator_cpms.OBJECT_CONTRACT
-            grant = (
-                f["client"]
-                .post(
-                    f"/v1/internal/operator-runs/{run_id}/tools/cpms_order_settlement/authorization",
-                    headers=head,
-                    json={"arguments": {"order_no": ORDER}},
-                )
-                .json()
-            )
-            resp = f["client"].get(
-                grant["base_url"] + grant["request"]["path"],
-                headers={"Authorization": "Bearer " + grant["bearer"]},
-            )
-            seen.append((resp.status_code, resp.text))
-            finish(f, run_id, head, "暂时无法核验商城结算明细。", ["cpms_order_detail"])
+        def model(messages):
+            yield "cpms_order_detail", {"order_no": ORDER}
+            result = yield "cpms_order_settlement", {"order_no": ORDER}
+            seen.append(result)
+            return "暂时无法核验商城结算明细。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         qa_id = request(f["client"]).json()["qa_id"]
         terminal(f, qa_id)
-        assert seen and seen[0][0] == 403 and expected_code in seen[0][1]
+        run = f["ctx"].agent_run_store.by_qa(qa_id)
+        assert (seen and seen[0].get("code") == expected_code) or run.reason == expected_code
+        assert not (run.snapshot or {}).get("evidence", {}).get("cpms_order_settlement")
 
 
 def test_render_evidence_distinguishes_settlement_raw_and_computed():

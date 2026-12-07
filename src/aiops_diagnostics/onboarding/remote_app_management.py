@@ -29,7 +29,6 @@ from aiops_diagnostics.dify import (
     DifyDslClient,
     DifyDslSource,
     SetupConflict,
-    ensure_service_key,
     entry_readiness,
     workflow_content,
 )
@@ -41,7 +40,6 @@ from aiops_diagnostics.knowledge.knowledge_retrieval import KbServiceClient, Kno
 from aiops_diagnostics.onboarding import app_bundle, host_enrollment
 from aiops_diagnostics.onboarding import self_service_identity as auth
 from aiops_diagnostics.onboarding.release import consumer_spec_fields
-from aiops_diagnostics.operator import operator_tools
 from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
 from aiops_diagnostics.publication.shortcut_models import (
     ShortcutForbidden,
@@ -302,14 +300,22 @@ def _write_transition(context, env, command, payload):
 
 
 def _submit_publication(context, env, state, payload):
-    native = (state.get("route") or {}).get("engine") == "native"
-    if native and (not _maintenance_contract(state) or not (payload.get("snapshot") or {}).get("agent_spec")):
+    route = state.get("route") or {}
+    if route and route.get("engine") != "native":
+        raise SetupConflict("ROUTE_ENGINE_RETIRED")
+    if not route and state.get("native_only_publication") is not True:
+        raise auth.SetupRefused("ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE")
+    if not _maintenance_contract(state) or not (payload.get("snapshot") or {}).get("agent_spec"):
         raise SetupConflict("AGENT_SPEC_INVALID")
-    if not native:
-        return _check_remote_outcome(run_remote_app_command(context, env, "app-publish", payload))
-    result = _write_transition(context, env, "app-publish-native", payload)
+    result = _write_transition(context, env, "app-publish-native" if route else "app-publish", payload)
     _readback_transition(
-        context, env, payload, result, "native", result.get("version_no"), state["route"].get("agent_id")
+        context,
+        env,
+        payload,
+        result,
+        "native",
+        result.get("version_no"),
+        route.get("agent_id") if route else result.get("agent_id"),
     )
     return result
 
@@ -373,10 +379,8 @@ def remote_publish_operator_studio(
     supported = set(template_tool_names(template))
     if any(name not in supported for name in tools):
         raise auth.SetupRefused("OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT")
-    if route.get("engine") != "native" and executor_sync_required(
-        set(operator_tools.names()), supported, state.get("node_capabilities")
-    ):
-        raise auth.SetupRefused("SETUP_EXECUTOR_INCOMPATIBLE")
+    if route and route.get("engine") != "native":
+        raise SetupConflict("ROUTE_ENGINE_RETIRED")
 
     with tempfile.TemporaryDirectory(prefix="aiops-remote-manifest-") as tmp:
         tpl_file = write_private_text(
@@ -647,14 +651,7 @@ def remote_publish(
     if (
         current_rev != revision
         or route.get("state") == "retracted"
-        or (
-            from_published
-            and (
-                route.get("state") != "active"
-                or route.get("app_id") != app_id
-                or route.get("engine") not in ("native", "node" if entry == "operator" else "dify")
-            )
-        )
+        or (from_published and (route.get("state") != "active" or route.get("app_id") != app_id))
         or (
             route.get("engine") == "native"
             and (not _maintenance_contract(state) or route.get("app_id") != app_id)
@@ -662,14 +659,9 @@ def remote_publish(
     ):
         raise SetupConflict("SETUP_ROUTE_CHANGED")
 
-    if entry == "consumer" and (
-        state.get("native_consumer_publish_contract") != 2
-        or (
-            from_published
-            and route.get("engine") == "dify"
-            and state.get("preserves_dify_workflow_key_ref") is not True
-        )
-    ):
+    if route and route.get("engine") != "native":
+        raise SetupConflict("ROUTE_ENGINE_RETIRED")
+    if entry == "consumer" and state.get("native_consumer_publish_contract") != 2:
         raise auth.SetupRefused("ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE")
 
     def dify_source():
@@ -875,18 +867,6 @@ def remote_publish(
         if frozen != workflow:
             raise SetupConflict("SETUP_DRAFT_CHANGED")
 
-        if service.settings.chat_dify_key_dir:
-            key_ref = ensure_service_key(
-                service.console,
-                service.settings.chat_dify_key_dir,
-                workspace_id,
-                app_id,
-                database=service.settings.database_file,
-            )
-            key_path = Path(key_ref)
-            if key_path.is_file():
-                key_content = key_path.read_text(encoding="utf-8").strip()
-
         con_model_name = (
             str((app_detail.get("model_config") or {}).get("model", {}).get("name") or "")
             or "deepseek-v4-1-flash-261017"
@@ -1014,20 +994,11 @@ def remote_change_version(
         route = state.get("route") or {}
         if route.get("revision") != revision or route.get("app_id") != app_id:
             raise SetupConflict("SETUP_ROUTE_CHANGED")
-        legacy = "dify" if entry == "consumer" else "node"
-        current_engine = route.get("engine")
-        if current_engine == "native" and engine in (None, "native"):
-            command = "app-restore-native"
-        elif current_engine == legacy and engine == "native":
-            command = "app-promote-native"
-        elif current_engine == "native" and engine == legacy:
-            command = "app-rollback-engine"
-        elif engine is not None and current_engine != engine:
+        if route.get("engine") != "native" or engine not in (None, "native"):
+            raise SetupConflict("ROUTE_ENGINE_RETIRED")
+        if version is None or not _maintenance_contract(state):
             raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
-        if command and (
-            route.get("state") != "active" or version is None or not _maintenance_contract(state)
-        ):
-            raise SetupConflict("NATIVE_REMOTE_UNSUPPORTED")
+        command = "app-restore-native"
     payload = {
         "environment": env,
         "tenant_id": tenant_id,
@@ -1041,19 +1012,9 @@ def remote_change_version(
     }
     if command:
         effective = engine or "native"
-        if command == "app-promote-native":
-            contract = state.get("native_route_promotion_contract")
-            if type(contract) is not int or contract != 1:
-                raise auth.SetupRefused("ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE")
-            payload["approved_spec_fingerprint"] = _approved_promotion_fingerprint(
-                service.settings, env, tenant_id, entry
-            )
-        if effective == "native":
-            payload["allowed_models"] = sorted(_native_models(service.context))
-            if not payload["allowed_models"]:
-                raise SetupConflict("AGENT_SPEC_INVALID")
-        if command != "app-restore-native":
-            payload["engine"] = effective
+        payload["allowed_models"] = sorted(_native_models(service.context))
+        if not payload["allowed_models"]:
+            raise SetupConflict("AGENT_SPEC_INVALID")
         outcome = _write_transition(service.context, env, command, payload)
         _readback_transition(
             service.context, env, payload, outcome, effective, version, route.get("agent_id")

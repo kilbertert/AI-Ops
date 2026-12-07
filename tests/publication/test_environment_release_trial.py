@@ -14,6 +14,7 @@ from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
 from aiops_diagnostics.knowledge import delegated_knowledge_client
 from aiops_diagnostics.knowledge.knowledge_retrieval import (
     KnowledgeSearchResult,
+    MediaResourceSigner,
     RetrievalStatus,
     RetrievedChunk,
 )
@@ -139,6 +140,39 @@ def test_formal_application_trial_uses_actual_callback_without_opening_admission
         )
 
 
+def _wire_published_consumer(ctx, observed, monkeypatch):
+    from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
+    from aiops_diagnostics.gateway import native_agent_runtime
+
+    monkeypatch.setattr(
+        native_agent_runtime,
+        "_default_consumer_read_snapshot",
+        lambda settings, caller, order, kind: {
+            "order_no": order,
+            "source": "cpms.chargingInfo",
+            "state": "ended",
+        },
+    )
+    ctx.runtime.media_signer = MediaResourceSigner("s" * 32)
+
+    def step(*, messages, **kwargs):
+        last = messages[-1]
+        if last["role"] == "user":
+            history = json.loads(last["content"].splitlines()[-1].split("：", 1)[1])
+            observed.append(history)
+            return ModelTurnResult(
+                content="",
+                tool_calls=(
+                    ToolCall("s", "status", json.dumps({"order_no": "ORDER-B-2"})),
+                    ToolCall("k", "knowledge", json.dumps({"query": "充电帮助"})),
+                ),
+                finish_reason="tool_calls",
+            )
+        return ModelTurnResult(content="按设备提示启动。", finish_reason="stop")
+
+    ctx.runtime._native_model_step = step
+
+
 def test_published_consumer_original_http_path_and_restore_keep_old_operator(target, dual, monkeypatch):
     import httpx
     from operations.test_operator_cpms import node, request, terminal
@@ -175,15 +209,7 @@ def test_published_consumer_original_http_path_and_restore_keep_old_operator(tar
     ctx.settings.consumer_chatflow_enabled = True
     ctx.settings.knowledge_delegation_file = "configured-private-file"
     ctx.settings.charging_status_base_url = dual.f["target"].cpms_base_url
-    engine = __import__(
-        "aiops_diagnostics.consumer.consumer_trial", fromlist=["DifyChatflowClient"]
-    ).DifyChatflowClient
-    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", engine)
-    from aiops_diagnostics.gateway import gateway_api
-
-    monkeypatch.setattr(
-        gateway_api, "_authorized_charging_snapshot", lambda *a: {"order_no": "ORDER-B-2", "state": "ended"}
-    )
+    _wire_published_consumer(ctx, requests_seen, monkeypatch)
     # 准入未开时普通消费者仍被原网关拒绝。
     url = dual.f["gateway_base"] + "/v1/assistant/questions"
     headers = {"Authorization": "Bearer token-b", "X-Business-Entry": "consumer"}
@@ -210,10 +236,19 @@ def test_published_consumer_original_http_path_and_restore_keep_old_operator(tar
         time.sleep(0.01)
     assert read.status_code == 200 and read.json()["status"] == "completed", read.text
     assert "按设备提示启动" in str(read.json()["result"])
-    assert requests_seen[-1]["workflow_id"] == doc["apps"]["consumer"]["workflow_id"]
+    run = ctx.agent_run_store.by_qa(qa)
+    assert (
+        run.publication_app_id == doc["apps"]["consumer"]["app_id"]
+        and run.expected_node_id == "native-inproc"
+    )
+    assert "knowledge" in [c["tool"] for c in run.snapshot["calls"]]
+
     release.operation(ctx, doc, "restore")
     assert httpx.post(url, headers=headers, json={"question": "继续"}, timeout=5).status_code == 410
-    # 原TENANT-A的管家仍沿原HTTP和节点授权完成，不靠只比store声称旧租户可用。
+    # 原租户仍由自己的模型和路由交付。
+    from operations.test_operator_cpms import use_tools
+
+    use_tools(dual.f, "cpms_order_detail")
     monkeypatch.setattr(
         operator_cpms.SnailDispatcher, "dispatch", lambda _, config, run_id: node(dual.f, run_id)
     )
@@ -231,7 +266,7 @@ def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkey
 
     from aiops_diagnostics.common.private_files import write_private_text
     from aiops_diagnostics.dify.self_service_store import SelfServiceStore
-    from aiops_diagnostics.execution import chat_execution, node_publication
+    from aiops_diagnostics.execution import node_publication
     from aiops_diagnostics.onboarding import trial_runtime as environment_trial
     from aiops_diagnostics.operator import offline_tool, operator_cpms
 
@@ -267,7 +302,7 @@ def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkey
     app = doc["apps"]["operator"]["app_id"]
     row = SelfServiceStore(ctx.settings.database_file).app(app)
     expected = node_publication.managed_target(ctx.settings, row["profile_id"], app, doc["tenant_id"])
-    binding = chat_execution.trial_binding(ctx.settings, app)
+    binding = environment_trial.InstalledCandidate.from_target(expected, row["revision"])
     targets = []
     identities = []
 
@@ -556,7 +591,6 @@ def test_same_conversation_followup_after_publication_uses_original_scope(target
     import httpx
 
     from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-    from aiops_diagnostics.gateway import gateway_api
     from aiops_diagnostics.identity.caller_auth import RegisteredCallerResolver
     from aiops_diagnostics.onboarding.registry import EnvironmentRegistry
 
@@ -574,13 +608,7 @@ def test_same_conversation_followup_after_publication_uses_original_scope(target
     )
     ctx.settings.consumer_chatflow_enabled = True
     ctx.settings.knowledge_delegation_file = "configured-private-file"
-    engine = __import__(
-        "aiops_diagnostics.consumer.consumer_trial", fromlist=["DifyChatflowClient"]
-    ).DifyChatflowClient
-    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", engine)
-    monkeypatch.setattr(
-        gateway_api, "_authorized_charging_snapshot", lambda *a: {"order_no": "ORDER-B-2", "state": "ended"}
-    )
+    _wire_published_consumer(ctx, observed, monkeypatch)
     release.operation(ctx, doc, "publish")
     body = environment_registry.load(ctx.settings.environment_registry_file)
     body["environments"][0]["tenants"][1]["enabled"] = True
@@ -612,7 +640,7 @@ def test_same_conversation_followup_after_publication_uses_original_scope(target
             time.sleep(0.01)
         assert final.json()["status"] == "completed", final.text
     assert len(observed) == 2
-    history = json.loads(observed[-1]["inputs"]["conversation_context"])["history"]
+    history = observed[-1]["history"]
     assert history and history[0]["order_ids"] == ["ORDER-B-2"]
     assert (
         httpx.post(

@@ -321,7 +321,9 @@ def test_native_operator_trial_preissues_bound_run_for_queued_cancel_and_timeout
     rt.agent_run_store = AgentRunStore(rt.store.path)
     gate = Event()
     monkeypatch.setattr(chat_job_runner, "execute_native_agent_qa", lambda *a, **kw: gate.wait())
-    caller = _context()
+    from execution.test_scoped_agent_runner import _operator_scope
+
+    caller = _operator_scope("T1", "S1")
     op_spec = AgentSpec(
         entry=ENTRY_OPERATOR,
         system_prompt="诊断助手",
@@ -342,10 +344,15 @@ def test_native_operator_trial_preissues_bound_run_for_queued_cancel_and_timeout
     )
     try:
         # 1. Occupy the single worker slot
-        rt.start_native_agent_qa(caller, "busy", binding=op_binding)
+        rt.start_native_agent_qa(caller, "busy", authorize=lambda: caller, binding=op_binding)
         # 2. Enqueue a native operator preview: agent_runs row must exist immediately with trial=True
         queued = rt.start_native_agent_qa(
-            caller, "preview-cancel", binding=op_binding, is_trial=True, trial_spec=op_spec
+            caller,
+            "preview-cancel",
+            authorize=lambda: caller,
+            binding=op_binding,
+            is_trial=True,
+            trial_spec=op_spec,
         )
         run_c = rt.agent_run_store.by_qa(queued["qa_id"])
         assert run_c is not None
@@ -360,7 +367,12 @@ def test_native_operator_trial_preissues_bound_run_for_queued_cancel_and_timeout
 
         # 3. Enqueue a second native operator preview and let it hit queue timeout
         timed_out = rt.start_native_agent_qa(
-            caller, "preview-timeout", binding=op_binding, is_trial=True, trial_spec=op_spec
+            caller,
+            "preview-timeout",
+            authorize=lambda: caller,
+            binding=op_binding,
+            is_trial=True,
+            trial_spec=op_spec,
         )
         run_t = rt.agent_run_store.by_qa(timed_out["qa_id"])
         assert run_t is not None and (run_t.snapshot or {}).get("trial") is True
@@ -374,13 +386,18 @@ def test_native_operator_trial_preissues_bound_run_for_queued_cancel_and_timeout
         assert (run_t_after.snapshot or {}).get("trial") is True
 
         # 4. Fill queue to cap and verify 429 leaves zero orphan agent_runs rows
-        rt.start_native_agent_qa(caller, "q1", binding=op_binding)
-        rt.start_native_agent_qa(caller, "q2", binding=op_binding)
+        rt.start_native_agent_qa(caller, "q1", authorize=lambda: caller, binding=op_binding)
+        rt.start_native_agent_qa(caller, "q2", authorize=lambda: caller, binding=op_binding)
         with rt.agent_run_store._connection() as conn:
             before_runs = conn.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0]
         with pytest.raises(TenantQueueRejected):
             rt.start_native_agent_qa(
-                caller, "rejected", binding=op_binding, is_trial=True, trial_spec=op_spec
+                caller,
+                "rejected",
+                authorize=lambda: caller,
+                binding=op_binding,
+                is_trial=True,
+                trial_spec=op_spec,
             )
         assert isinstance(AgentSpec.from_dict(op_spec.to_dict()), AgentSpec)
         with rt.agent_run_store._connection() as conn:

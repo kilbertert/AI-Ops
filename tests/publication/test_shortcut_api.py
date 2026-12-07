@@ -1661,7 +1661,7 @@ def test_starters_prefer_active_chat_route_bindings_without_dify_app_registry(tm
         tenant_id="T-1",
         entry="consumer",
         scenario="consumer_service",
-        engine="dify",
+        engine="native",
         agent_id=route_agent.agent_id,
         agent_version_no=route_ver.version_no,
         app_id="11111111-2222-3333-4444-555555555555",

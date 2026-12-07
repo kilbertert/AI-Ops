@@ -4,85 +4,23 @@ from types import SimpleNamespace
 
 import pytest
 
-from aiops_diagnostics.operator import operator_answer_review, operator_cpms
-from operations.test_operator_agent import call_tool
-from operations.test_operator_cpms import HEADERS, ORDER, environment, terminal
+from aiops_diagnostics.operator import operator_answer_review
+from operations.test_operator_cpms import environment, terminal
 
 
-@pytest.mark.parametrize("verdict", ["reject", "uncertain", "unavailable"])
-def test_unverified_reply_is_delivered_with_verdict_recorded(tmp_path, monkeypatch, verdict):
-    """复核 verdict 降为观察（ADR-0252）：答复照常交付，判定落进快照与轨迹。"""
-    with environment(tmp_path, monkeypatch) as f:
-        monkeypatch.setattr(operator_answer_review, "review", lambda *args, **kwargs: {"verdict": verdict})
-        attempts = []
+def test_native_answer_does_not_call_legacy_model_reviewer(tmp_path, monkeypatch):
+    from operations.test_operator_cpms import request
 
-        def dispatch(_, config, run):
-            attempts.append(run)
-            _, head, _ = call_tool(f, run, "cpms_order_detail")
-            response = f["client"].post(
-                f"/v1/internal/operator-runs/{run}/completions",
-                headers=head,
-                json={
-                    "status": "completed",
-                    "answer": "整单收费都正确",
-                },
-            )
-            assert response.status_code == 200
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-        response = f["client"].post(
-            "/v1/assistant/questions", headers=HEADERS, json={"question": "查询费用", "order_no": ORDER}
-        )
-        result = terminal(f, response.json()["qa_id"]).json()
-        assert result["status"] == "completed"
-        text = result["result"]["blocks"][0]["text"]
-        assert "整单收费都正确" in text and "诊断结论未完成" not in text
-        assert len(attempts) == 1
-        run = f["ctx"].agent_run_store.by_qa(response.json()["qa_id"])
-        assert run.snapshot["answer"] == "整单收费都正确"
-        assert run.snapshot["answer_review"]["verdict"] == verdict
-        assert run.snapshot["delivery_mode"] == "diagnosis"
-        assert not any(event["phase"] == "resample" for event in run.trace)
-
-
-@pytest.mark.parametrize("change", ["cancel", "revoke"])
-@pytest.mark.parametrize("verdict", ["allow", "reject"])
-def test_review_cannot_resurrect_cancelled_or_revoked_run(tmp_path, monkeypatch, change, verdict):
     with environment(tmp_path, monkeypatch) as f:
 
-        def dispatch(_, config, run):
-            _, head, _ = call_tool(f, run, "cpms_order_detail")
+        def unexpected(*args, **kwargs):
+            pytest.fail("native execution must not invoke the legacy second model")
 
-            def review(*args, **kwargs):
-                if change == "cancel":
-                    qa = f["ctx"].agent_run_store.get(run).qa_id
-                    f["client"].post("/v1/assistant/questions/" + qa + "/cancel", headers=HEADERS)
-                else:
-                    from operations.test_operator_cpms import scope
-
-                    f["resolver"].current = scope("OTHER")
-                return {"verdict": verdict}
-
-            monkeypatch.setattr(operator_answer_review, "review", review)
-            response = f["client"].post(
-                f"/v1/internal/operator-runs/{run}/completions",
-                headers=head,
-                json={
-                    "status": "completed",
-                    "answer": "根据记录核对。",
-                },
-            )
-            assert response.status_code == 403
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-        response = f["client"].post(
-            "/v1/assistant/questions", headers=HEADERS, json={"question": "查询费用", "order_no": ORDER}
-        )
-        qa = response.json()["qa_id"]
-        future = f["ctx"].runtime._futures.get(qa)
-        if future:
-            future.result(timeout=5)
-        assert f["ctx"].agent_run_store.by_qa(qa).state != "succeeded"
+        monkeypatch.setattr(operator_answer_review, "review", unexpected)
+        submitted = request(f["client"])
+        assert submitted.status_code == 202
+        qa = terminal(f, submitted.json()["qa_id"]).json()
+        assert qa["status"] == "completed" and qa["result"]["citations"]
 
 
 @pytest.mark.parametrize(
@@ -179,136 +117,3 @@ def test_review_dependency_failure_keeps_only_a_fixed_reason(monkeypatch, reason
     result = operator_answer_review.review("回答", {}, [], "问", "zh", settings)
     assert result["verdict"] == "unavailable" and result["reason"] == expected
     assert "private-key" not in str(result)
-
-
-def test_post_review_gate_refusal_is_terminal_not_resampled(tmp_path, monkeypatch):
-    """复核后的授权/范围闸拒仍是终局（ADR-0252）：原码落 run.reason，不按「没交出答复」重派。"""
-    with environment(tmp_path, monkeypatch) as f:
-        attempts, saved = [], {}
-
-        def dispatch(_, config, run):
-            attempts.append(run)
-            _, head, _ = call_tool(f, run, "cpms_order_detail")
-
-            def review(*a, **kw):
-                saved["current"] = f["resolver"].current
-                from operations.test_operator_cpms import scope
-
-                f["resolver"].current = scope("OTHER")
-                return {"verdict": "allow"}
-
-            monkeypatch.setattr(operator_answer_review, "review", review)
-            response = f["client"].post(
-                f"/v1/internal/operator-runs/{run}/completions",
-                headers=head,
-                json={"status": "completed", "answer": "核对完毕"},
-            )
-            assert response.status_code == 200 and response.json()["delivered"] is False
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-        response = f["client"].post(
-            "/v1/assistant/questions", headers=HEADERS, json={"question": "查询费用", "order_no": ORDER}
-        )
-        qa = response.json()["qa_id"]
-        future = f["ctx"].runtime._futures.get(qa)
-        if future:
-            future.result(timeout=10)
-        f["resolver"].current = saved["current"]
-        result = terminal(f, qa).json()
-        assert result["status"] == "failed"
-        assert result["error"]["code"] == "OPERATOR_DEPENDENCY_UNAVAILABLE"
-        assert len(attempts) == 1
-        run = f["ctx"].agent_run_store.by_qa(qa)
-        assert run.state == "failed"
-        assert run.reason == "tool_refused:OPERATOR_SCOPE_CHANGED"
-        assert not any(event["phase"] == "resample" for event in run.trace)
-
-
-@pytest.mark.parametrize("dispatch_raises", [False, True])
-def test_post_review_refusal_survives_stamp_failure(tmp_path, monkeypatch, dispatch_raises):
-    """stamp 落账失败时也按 completion_refusal 原码终结（ADR-0252）：不重派。
-
-    dispatch_raises=True 覆盖派发运输层抛错分支：闸拒兜底在两条 worker 路径
-    （正常返回未推进 / AgentRunDispatchError）下都必须拦住重派。
-    """
-    with environment(tmp_path, monkeypatch) as f:
-        attempts, saved = [], []
-        monkeypatch.setattr(
-            operator_cpms.OperatorCpms, "_stamp_gate_refusal", lambda self, run_id, code: None
-        )
-
-        def dispatch(_, config, run):
-            attempts.append(run)
-            _, head, _ = call_tool(f, run, "cpms_order_detail")
-
-            def review(*a, **kw):
-                saved.append(f["resolver"].current)
-                from operations.test_operator_cpms import scope
-
-                f["resolver"].current = scope("OTHER")
-                return {"verdict": "allow"}
-
-            monkeypatch.setattr(operator_answer_review, "review", review)
-            f["client"].post(
-                f"/v1/internal/operator-runs/{run}/completions",
-                headers=head,
-                json={"status": "completed", "answer": "核对完毕"},
-            )
-            if dispatch_raises:
-                raise operator_cpms.AgentRunDispatchError("transport after refused completion")
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-        response = f["client"].post(
-            "/v1/assistant/questions", headers=HEADERS, json={"question": "查询费用", "order_no": ORDER}
-        )
-        qa = response.json()["qa_id"]
-        future = f["ctx"].runtime._futures.get(qa)
-        if future:
-            future.result(timeout=10)
-        if saved:
-            f["resolver"].current = saved[0]
-        result = terminal(f, qa).json()
-        assert result["status"] == "failed"
-        assert result["error"]["code"] == "OPERATOR_DEPENDENCY_UNAVAILABLE"
-        assert len(attempts) == 1
-        run = f["ctx"].agent_run_store.by_qa(qa)
-        assert run.state == "failed"
-        assert not any(event["phase"] == "resample" for event in run.trace)
-
-
-@pytest.mark.parametrize("dispatch_raises", [False, True])
-def test_rejected_reply_without_evidence_is_delivered(tmp_path, monkeypatch, dispatch_raises):
-    """复核拒绝不再拦截交付（ADR-0252）：回执收答复、判拒只记录，运输错误不撤销。"""
-    from execution.test_m2_close_contract import NODE_A_TOKEN
-
-    with environment(tmp_path, monkeypatch) as f:
-        monkeypatch.setattr(operator_answer_review, "review", lambda *a, **kw: {"verdict": "reject"})
-        calls = []
-
-        def dispatch(_, config, run):
-            calls.append(run)
-            headers = {"Authorization": "Bearer " + NODE_A_TOKEN}
-            published = (
-                f["client"]
-                .post("/v1/internal/charging-status/execution-config/" + run, headers=headers)
-                .json()
-            )
-            headers["X-AI-Ops-Exec-Config"] = published["sha256"]
-            response = f["client"].post(
-                f"/v1/internal/operator-runs/{run}/completions",
-                headers=headers,
-                json={"status": "completed", "answer": "已为你退款。"},
-            )
-            assert response.status_code == 200
-            if dispatch_raises:
-                raise operator_cpms.AgentRunDispatchError("transport after accepted completion")
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-        response = f["client"].post("/v1/assistant/questions", headers=HEADERS, json={"question": "帮我退款"})
-        result = terminal(f, response.json()["qa_id"]).json()
-        assert result["status"] == "completed"
-        assert "已为你退款" in result["result"]["blocks"][0]["text"]
-        assert len(calls) == 1
-        run = f["ctx"].agent_run_store.by_qa(response.json()["qa_id"])
-        assert run.snapshot["answer_review"]["verdict"] == "reject"
-        assert run.snapshot["delivery_mode"] == "diagnosis"

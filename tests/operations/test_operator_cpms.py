@@ -329,6 +329,26 @@ def environment(tmp_path, monkeypatch):
                     settings, resolver.current, scenario=operator_cpms.SCENARIO, entry="operator"
                 )
 
+            # 真正的原生循环、CPMS 和放行守卫；仅替换模型传输。
+            from execution.test_scoped_agent_runner import _provider
+
+            from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
+
+            ctx.runtime._native_model_transport = lambda _spec: (_provider(), "fixture")
+
+            def model_step(*, messages, tools, **kwargs):
+                if messages[-1]["role"] != "tool" and state["order"] in str(messages[-1]):
+                    allowed = {t["function"]["name"] for t in tools or []}
+                    calls = tuple(
+                        ToolCall(name, name, json.dumps({"order_no": state["order"]}))
+                        for name in ORDER_TOOLS
+                        if name in allowed
+                    )
+                    if calls:
+                        return ModelTurnResult(content="", tool_calls=calls, finish_reason="tool_calls")
+                return ModelTurnResult(content="请结合本轮充电记录核对。", finish_reason="stop")
+
+            ctx.runtime._native_model_step = model_step
             route = publish(0)
             yield {
                 **f,
@@ -338,6 +358,10 @@ def environment(tmp_path, monkeypatch):
                 "target": target,
                 "candidate": candidate,
                 "route": route,
+                "binding": binding,
+                "manager": manager,
+                "admin": admin,
+                "source": source,
                 "publish": publish,
                 "manifest": manifest,
             }
@@ -457,10 +481,54 @@ def node(f, run_id, *, tools=ORDER_TOOLS, before_complete=None, answer=None, con
     )
 
 
+def drive_native(f, script):
+    """用生成器扮演模型：yield (工具名, 参数)，收取真实工具返回，return 最终回答。"""
+    from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
+
+    local = threading.local()
+
+    def step(*, messages, **kwargs):
+        try:
+            if messages[-1]["role"] == "user":
+                local.script = script(messages.copy())
+                local.index = 0
+                call = next(local.script)
+            else:
+                call = local.script.send(json.loads(messages[-1]["content"]))
+            name, args = call
+            local.index += 1
+            return ModelTurnResult(
+                content="",
+                tool_calls=(ToolCall(str(local.index), name, json.dumps(args, ensure_ascii=False)),),
+                finish_reason="tool_calls",
+            )
+        except StopIteration as done:
+            return ModelTurnResult(content=done.value, finish_reason="stop")
+        except AssertionError as exc:
+            f["model_assertion"] = exc
+            raise
+
+    f["ctx"].runtime._native_model_step = step
+
+
+def use_tools(f, *names, answer="已核对本轮证据。", after=None):
+    def model(messages):
+        for name in names:
+            result = yield name, {"order_no": f["state"]["order"]}
+            assert result["status"] == "found", result
+        if after:
+            after()
+        return answer
+
+    drive_native(f, model)
+
+
 def terminal(f, qa):
     for _ in range(200):
         response = f["client"].get("/v1/assistant/questions/" + qa, headers=HEADERS)
         if response.status_code != 200 or response.json()["status"] not in {"queued", "running"}:
+            if error := f.pop("model_assertion", None):
+                raise error
             return response
         time.sleep(0.01)
     raise AssertionError("no terminal")
@@ -617,18 +685,18 @@ def test_operator_runs_two_cpms_tools_and_original_readback(operator, monkeypatc
     f["publish"](f["route"].route_revision)
     denied = request(f["client"])
     assert denied.status_code == 202
-    assert terminal(f, denied.json()["qa_id"]).json()["status"] == "failed"
+    assert not terminal(f, denied.json()["qa_id"]).json()["result"].get("citations")
     assert (
         f["client"].get("/v1/assistant/questions/" + response.json()["qa_id"], headers=HEADERS).status_code
         == 410
     )
     assert all(
-        q.get("result") is None
+        q.get("result") is None or q["qa_id"] == denied.json()["qa_id"]
         for q in f["client"].get("/v1/assistant/questions", headers=HEADERS).json()["questions"]
     )
 
 
-@pytest.mark.parametrize("fault", ["wrong-site", "revoked-during-read", "cancel", "missing-evidence"])
+@pytest.mark.parametrize("fault", ["wrong-site", "revoked-during-read", "cancel"])
 def test_refused_data_or_completion_cannot_succeed(operator, monkeypatch, fault):
     f = operator
     if fault == "wrong-site":
@@ -636,19 +704,15 @@ def test_refused_data_or_completion_cannot_succeed(operator, monkeypatch, fault)
     if fault == "revoked-during-read":
         f["state"]["hook"] = lambda: setattr(f["resolver"], "current", scope("SITE-OTHER"))
 
-    def dispatch(_, cfg, run):
-        if fault == "missing-evidence":
-            return node(f, run, tools=())
-        before = None
+    def model(messages):
+        yield "cpms_order_detail", {"order_no": ORDER}
         if fault == "cancel":
-            qa = f["ctx"].agent_run_store.get(run).qa_id
+            run_id = next(iter(f["ctx"].operator_cpms.tasks))
+            qa = f["ctx"].agent_run_store.get(run_id).qa_id
+            f["client"].post("/v1/assistant/questions/" + qa + "/cancel", headers=HEADERS)
+        return "未获授权，不得交付。"
 
-            def before():
-                return f["client"].post(f"/v1/assistant/questions/{qa}/cancel", headers=HEADERS)
-
-        return node(f, run, before_complete=before)
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    drive_native(f, model)
     response = request(f["client"])
     assert response.status_code == 202, response.text
     final = terminal(f, response.json()["qa_id"])
@@ -674,170 +738,10 @@ def _refusal(response):
     return response.json()["error"]["code"]
 
 
-def test_proxy_matches_the_whole_request_target(operator, monkeypatch):
-    """路径对、查询串不同也必须拒绝——白名单是完整请求目标，不是路径前缀。"""
-    f = operator
-    observed = {}
-
-    def dispatch(_, cfg, run_id):
-        head, grant = _authorized(f, run_id)
-        request = grant["request"]
-        auth = {"Authorization": "Bearer " + grant["bearer"]}
-        base = grant["base_url"] + request["path"]
-        observed["query"] = _refusal(f["client"].get(base + "?current=2", headers=auth))
-        observed["path"] = _refusal(f["client"].get(grant["base_url"] + "/chSite/page", headers=auth))
-        observed["ok"] = f["client"].get(base, headers=auth).status_code
-        return node(f, run_id)
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202
-    # 派发在 worker 线程里跑：必须等终态，否则断言会跟它赛跑。
-    terminal(f, submitted.json()["qa_id"])
-    assert observed == {"query": "OPERATOR_PATH_REJECTED", "path": "OPERATOR_PATH_REJECTED", "ok": 200}
-
-
-@pytest.mark.parametrize("fault", ["missing-inputs", "extra-order-no", "wrong-inputs", "wrong-source"])
-def test_evidence_field_set_is_exact(operator, monkeypatch, fault):
-    """证据字段集合精确相等：少一个、多一个、输入不一致，分别拒绝。"""
-    f = operator
-
-    def dispatch(_, cfg, run_id):
-        head, grant = _authorized(f, run_id)
-        tool = operator_cpms.TOOL_NAMES[0]
-        request = grant["request"]
-        url = grant["base_url"] + request["path"]
-        body = f["client"].get(url, headers={"Authorization": "Bearer " + grant["bearer"]}).json()
-        evidence = operator_cpms.project_evidence(body, ORDER, tool)
-        evidence.pop("order_no")
-        evidence["inputs"] = grant["inputs"]
-        if fault == "missing-inputs":
-            evidence.pop("inputs")
-        elif fault == "extra-order-no":
-            evidence["order_no"] = ORDER
-        elif fault == "wrong-inputs":
-            evidence["inputs"] = {"order_no": "ORDER-OTHER"}
-        elif fault == "wrong-source":
-            evidence["source"] = "cpms.other"
-        path = f"/v1/internal/operator-runs/{run_id}/tools/{tool}/evidence"
-        response = f["client"].post(
-            path, headers=head, json={"authorization_id": grant["authorization_id"], "evidence": evidence}
-        )
-        assert response.status_code == 403, response.text
-        return f["client"].post(
-            f"/v1/internal/operator-runs/{run_id}/completions",
-            headers=head,
-            json={"status": "completed", "answer": json.dumps({"direct_answer": "x"})},
-        )
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202
-    final = terminal(f, submitted.json()["qa_id"])
-    assert final.json()["status"] != "completed", final.text
-
-
-@pytest.mark.parametrize("drift", ["derived-shape", "upstream-total"])
-def test_evidence_compare_is_provenance_only(operator, monkeypatch, drift):
-    """data 比对只认出处：派生形状字段（truncated/samples_returned/…）漂移照收——
-    快照存的是网关自己的投影；上游原值（total/records）不符仍照拒。"""
-    f = operator
-    observed = {}
-
-    def dispatch(_, cfg, run_id):
-        client = f["client"]
-        head = {"Authorization": "Bearer " + NODE_A_TOKEN, **CONTRACT}
-        publication = client.post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-        head["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-
-        def fetch_report(tool):
-            grant = client.post(
-                f"/v1/internal/operator-runs/{run_id}/tools/{tool}/authorization",
-                headers=head,
-                json={"arguments": {"order_no": ORDER}},
-            ).json()
-            url = grant["base_url"] + grant["request"]["path"]
-            if grant["request"]["query"]:
-                url += "?" + grant["request"]["query"]
-            body = client.get(url, headers={"Authorization": "Bearer " + grant["bearer"]}).json()
-            evidence = operator_cpms.project_evidence(body, ORDER, tool)
-            evidence.pop("order_no")
-            evidence["inputs"] = grant["inputs"]
-            return grant, evidence
-
-        # 先正常交付 detail：samples 的授权要求 detail 已送达。
-        grant, evidence = fetch_report("cpms_order_detail")
-        assert (
-            client.post(
-                f"/v1/internal/operator-runs/{run_id}/tools/cpms_order_detail/evidence",
-                headers=head,
-                json={"authorization_id": grant["authorization_id"], "evidence": evidence},
-            ).status_code
-            == 200
-        )
-
-        grant, evidence = fetch_report("cpms_charging_samples")
-        if drift == "derived-shape":
-            # 节点重算口径漂移：每个派生字段都与网关投影不同——出处字段原样。
-            evidence["data"]["truncated"] = not evidence["data"]["truncated"]
-            evidence["data"]["samples_returned"] = 999
-            evidence["data"]["sample_limit"] = 1
-            evidence["data"]["ordering_guaranteed"] = not evidence["data"]["ordering_guaranteed"]
-            evidence["data"]["complete_timeline"] = not evidence["data"]["complete_timeline"]
-            evidence["data"].pop("absence", None)
-        else:
-            evidence["data"]["total"] = evidence["data"]["total"] + 1
-        response = client.post(
-            f"/v1/internal/operator-runs/{run_id}/tools/cpms_charging_samples/evidence",
-            headers=head,
-            json={"authorization_id": grant["authorization_id"], "evidence": evidence},
-        )
-        observed["record"] = (response.status_code, response.json())
-        return client.post(
-            f"/v1/internal/operator-runs/{run_id}/completions",
-            headers=head,
-            json={"status": "completed", "answer": json.dumps({"direct_answer": "x"})},
-        )
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202
-    terminal(f, submitted.json()["qa_id"])
-    if drift == "derived-shape":
-        assert observed["record"][0] == 200, observed["record"]
-        # 收下的证据以网关投影为准——漂移的派生字段没有进快照。
-        run = f["ctx"].agent_run_store.by_qa(submitted.json()["qa_id"])
-        stored = run.snapshot["evidence"]["cpms_charging_samples"]["data"]
-        assert stored["samples_returned"] == len(stored["records"])
-        assert stored["truncated"] == (stored["total"] > len(stored["records"]))
-    else:
-        assert observed["record"][0] == 403, observed["record"]
-        assert observed["record"][1]["error"]["code"] == "OPERATOR_EVIDENCE_MISMATCH"
-
-
-def test_a_node_that_does_not_declare_the_contract_is_refused_before_any_read(operator, monkeypatch):
-    """旧节点 + 新网关：拒绝必须发生在领授权，而不是完成回调里缺字段。"""
-    f = operator
-    dispatched = {}
-
-    def dispatch(_, cfg, run_id):
-        before = len(f["state"]["calls"])
-        response = node(f, run_id, contract=False)
-        dispatched["refused"] = response.status_code
-        dispatched["reads"] = len(f["state"]["calls"]) - before
-        return response
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202
-    terminal(f, submitted.json()["qa_id"])
-    assert dispatched == {"refused": 403, "reads": 0}
-
-
 def test_draft_toggle_does_not_publish_and_disabled_tool_cannot_be_called(operator, monkeypatch):
     f = operator
     f["candidate"]["enabled"] = [operator_cpms.TOOL_NAMES[0]]
-    assert {t["name"] for t in json.loads(f["route"].manifest_text)["tools"]} == {
+    assert set(f["route"].agent_spec["allowed_tools"]) == {
         "cpms_order_detail",
         "cpms_charging_samples",
         "cpms_order_tariff",
@@ -851,12 +755,18 @@ def test_draft_toggle_does_not_publish_and_disabled_tool_cannot_be_called(operat
         "cpms_order_settlement_check",
     }
     current = f["publish"](f["route"].route_revision)
-    assert [v["name"] for v in json.loads(current.manifest_text)["tools"]] == [operator_cpms.TOOL_NAMES[0]]
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
+    assert current.agent_spec["allowed_tools"] == [operator_cpms.TOOL_NAMES[0]]
+
+    def model(messages):
+        refused = yield "cpms_charging_samples", {"order_no": ORDER}
+        assert refused["code"] == "TOOL_NOT_ALLOWED"
+        return "本工具未启用。"
+
+    drive_native(f, model)
     response = request(f["client"])
     final = terminal(f, response.json()["qa_id"])
-    assert final.json()["status"] == "failed", final.text
-    assert len(f["state"]["calls"]) == 2
+    assert final.json()["status"] == "completed", final.text
+    assert not any("getChargingMonitor" in path for path, _ in f["state"]["calls"])
 
 
 @pytest.mark.parametrize(
@@ -868,12 +778,15 @@ def test_refusals_happen_before_business_reads(operator, monkeypatch, fault):
     entered, release = threading.Event(), threading.Event()
     runs = []
 
-    def dispatch(_, cfg, run):
-        runs.append(run)
+    def dispatch(**kwargs):
+        from aiops_diagnostics.common.model_request import ModelTurnResult
+
+        runs.append(next(iter(f["ctx"].operator_cpms.tasks)))
         entered.set()
         assert release.wait(5)
+        return ModelTurnResult(content="ok", finish_reason="stop")
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    monkeypatch.setattr(f["ctx"].runtime, "_native_model_step", dispatch)
     response = request(f["client"])
     assert response.status_code == 202, response.text
     assert entered.wait(5)
@@ -958,7 +871,7 @@ def test_runtime_tools_are_not_used_for_operator_trial(operator):
         )
     with pytest.raises(StandardAPIError) as failure:
         _workflow_trial_draft(f["ctx"], APP, scope())
-    assert failure.value.code == "OPERATOR_TRIAL_IDENTITY_REQUIRED"
+    assert failure.value.code == "TRIAL_TARGET_INVALID"
     assert f["state"]["calls"] == []
 
 
@@ -1053,7 +966,7 @@ def test_publish_retract_restore_use_operator_route_via_http(operator, monkeypat
     current = chat_execution.select_binding(
         f["settings"], scope(), entry="operator", scenario=operator_cpms.SCENARIO
     )
-    assert "SOP_TWO" in current.manifest_text
+    assert "SOP_TWO" in current.agent_spec["system_prompt"]
     retracted = f["client"].post(
         "/v1/dify/management/version",
         headers=head,
@@ -1074,7 +987,10 @@ def test_publish_retract_restore_use_operator_route_via_http(operator, monkeypat
     current = chat_execution.select_binding(
         f["settings"], scope(), entry="operator", scenario=operator_cpms.SCENARIO
     )
-    assert "SOP_ONE" in current.manifest_text and "SOP_TWO" not in current.manifest_text
+    assert (
+        "SOP_ONE" in current.agent_spec["system_prompt"]
+        and "SOP_TWO" not in current.agent_spec["system_prompt"]
+    )
     assert f["state"]["calls"] == []
 
 
@@ -1154,17 +1070,11 @@ def test_operator_trial_uses_draft_without_changing_publication(operator, monkey
         "DifyDslClient",
         lambda *_: (_ for _ in ()).throw(AssertionError("native operator preview must not call Dify")),
     )
-    seen = []
-
-    def dispatch(_, cfg, run):
-        seen.append(f["ctx"].agent_run_store.get(run).execution_manifest)
-        return node(f, run)
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    use_tools(f, *ORDER_TOOLS, answer="Communication interrupted。")
     payload = {
         "app_id": app_id,
         "prompt": "UNSAVED_NATIVE_DRAFT",
-        "tools": list(operator_cpms.TOOL_NAMES),
+        "tools": list(ORDER_TOOLS),
         "question": "请分析本次订单异常原因",
         "order_no": ORDER,
     }
@@ -1189,11 +1099,60 @@ def test_operator_trial_uses_draft_without_changing_publication(operator, monkey
     assert panel == snapshot["rendered_result"]["blocks"][0]["text"]
     assert "Communication interrupted" in panel
     assert "订单详情" in panel and "充电监测样本" in panel
-    assert "UNSAVED_NATIVE_DRAFT" in seen[0]
+    assert "UNSAVED_NATIVE_DRAFT" in f["ctx"].agent_run_store.by_qa(trial).execution_manifest
     current = chat_execution.select_binding(
         f["settings"], scope(), entry="operator", scenario=operator_cpms.SCENARIO
     )
-    assert current == f["route"] and "UNSAVED_NATIVE_DRAFT" not in current.manifest_text
+    assert current == f["route"] and "UNSAVED_NATIVE_DRAFT" not in current.agent_spec["system_prompt"]
+
+
+def test_operator_preview_allows_newly_enabled_environment_tool_and_rejects_unsupported_tool(
+    operator, tmp_path, monkeypatch
+):
+    import sqlite3
+
+    f = operator
+    head = enable_operator_studio(f, monkeypatch, tmp_path, app_id=APP)
+    # Narrow the published version's allowed_tools to only cpms_order_detail while the environment template
+    # still supports cpms_order_billing.
+    with sqlite3.connect(f["db"]) as conn:
+        row = conn.execute(
+            "SELECT snapshot_json FROM agent_versions WHERE agent_id=? AND version_no=?",
+            (f["route"].agent_id, f["route"].agent_version_no),
+        ).fetchone()
+        snap = json.loads(row[0])
+        snap["agent_spec"]["allowed_tools"] = ["cpms_order_detail"]
+        conn.execute(
+            "UPDATE agent_versions SET snapshot_json=? WHERE agent_id=? AND version_no=?",
+            (json.dumps(snap, ensure_ascii=False), f["route"].agent_id, f["route"].agent_version_no),
+        )
+    use_tools(f, "cpms_order_detail", "cpms_order_billing", answer="新增账单工具预览正常。")
+    # Preview enables cpms_order_billing before publishing -> MUST succeed (202).
+    ok = f["client"].post(
+        "/v1/dify/management/operator/preview",
+        headers=head,
+        json={
+            "app_id": APP,
+            "prompt": "DRAFT_WITH_NEW_TOOL",
+            "tools": ["cpms_order_detail", "cpms_order_billing"],
+            "question": "请检查账单",
+            "order_no": ORDER,
+        },
+    )
+    assert ok.status_code == 202, ok.text
+    # Preview with an unsupported/unknown tool -> MUST still reject (400).
+    bad = f["client"].post(
+        "/v1/dify/management/operator/preview",
+        headers=head,
+        json={
+            "app_id": APP,
+            "prompt": "DRAFT_WITH_BAD_TOOL",
+            "tools": ["cpms_order_detail", "cpms_nonexistent_tool"],
+            "question": "请检查账单",
+            "order_no": ORDER,
+        },
+    )
+    assert bad.status_code in (400, 422), bad.text
 
 
 def test_node_provider_has_real_paths_and_no_shared_credentials():
@@ -1251,11 +1210,14 @@ def test_native_cancel_only_owns_trial_and_revokes_grants(operator, monkeypatch,
     pending = threading.Event()
     entered = threading.Event()
 
-    def dispatch(*args):
+    step = f["ctx"].runtime._native_model_step
+
+    def pause(**kw):
         entered.set()
         pending.wait(4)
+        return step(**kw)
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    f["ctx"].runtime._native_model_step = pause
     monkeypatch.setattr(
         f["ctx"],
         "self_service_operator_identity",
@@ -1417,20 +1379,25 @@ def test_tenant_owner_does_not_relax_task_scope(operator, monkeypatch, fault):
     if fault == "other-tenant":
         f["state"]["tenant"] = "TENANT-B"
 
-    def dispatch(_, cfg, run):
+    def model(messages):
+        yield "cpms_order_detail", {"order_no": ORDER}
         if fault == "site-changed":
             f["state"]["site"] = "SITE-OTHER"
-        if fault == "owner-demoted":
+        elif fault == "owner-demoted":
             f["resolver"].current = scope("SITE-OTHER")
-        return node(f, run)
+        return "不应释放先前授权下的结果。"
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    drive_native(f, model)
     submitted = request(f["client"])
     assert submitted.status_code == 202, submitted.text
     qa = submitted.json()["qa_id"]
-    future = f["ctx"].runtime._futures.get(qa)
-    if future:
-        future.result(timeout=5)
+    from time import monotonic
+
+    end = monotonic() + 5
+    while monotonic() < end and f["ctx"].store.get_assistant_question(qa, tenant_owner().scope_fingerprint)[
+        "status"
+    ] in {"queued", "running"}:
+        time.sleep(0.01)
     row = f["ctx"].store.get_assistant_question(qa, tenant_owner().scope_fingerprint)
     assert row["status"] == "failed" and row["result"] is None
 
@@ -1459,15 +1426,7 @@ def test_different_questions_must_produce_different_answers(operator, monkeypatc
         ("帮我分析这笔订单的电费", "先看这次查询的电费记录。"),
         ("帮我分析这个订单的充电电压", "先核对电压监测，再判断现场供电。"),
     ):
-        monkeypatch.setattr(
-            operator_cpms.SnailDispatcher,
-            "dispatch",
-            lambda _, cfg, run, direct=direct: node(
-                f,
-                run,
-                answer={"reply": direct, "evidence_tools": list(ORDER_TOOLS)},
-            ),
-        )
+        use_tools(f, *ORDER_TOOLS, answer=direct)
         submitted = f["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,
@@ -1540,13 +1499,7 @@ def test_two_different_orders_are_asked_back_not_silently_reduced_to_one(operato
     而且没有任何地方说它挑过。这里断言的是**不问 CPMS**：多单必须在签发前澄清。
     """
     f = operator
-    monkeypatch.setattr(
-        operator_cpms.SnailDispatcher,
-        "dispatch",
-        lambda _, cfg, run: node(
-            f, run, tools=(), answer={"reply": "请先选择一笔订单。", "evidence_tools": []}
-        ),
-    )
+    use_tools(f, answer="请先选择一笔订单。")
     response = f["client"].post(
         "/v1/assistant/questions",
         headers=HEADERS,
@@ -1568,102 +1521,23 @@ def test_the_same_order_written_twice_is_still_one_order(operator, monkeypatch):
     assert any(path == "/chOrderInfo/getOrderInfoDetail/" + ORDER for path, _ in f["state"]["calls"])
 
 
-def test_business_refusals_are_marked_for_model_feedback_and_recorded(operator, monkeypatch):
-    """业务拒绝带 feedback 标记回喂节点并记入任务；授权完整性拒绝不标记。"""
+def test_business_refusals_are_marked_for_model_feedback_and_recorded(operator):
     f = operator
-    seen_reviews = []
-    from aiops_diagnostics.operator import operator_answer_review
 
-    def review(*args, **kwargs):
-        seen_reviews.append(kwargs.get("tool_refusals"))
-        return {"verdict": "allow", "version": "synthetic"}
+    def model(messages):
+        wrong = yield "cpms_order_detail", {"order_no": "FORGED-ORDER"}
+        assert wrong["code"] in {"OPERATOR_ORDER_NOT_REFERENCED", "OPERATOR_ORDER_CONFLICT"}
+        missing = yield "cpms_order_billing", {"order_no": ORDER}
+        assert missing["code"] == "OPERATOR_DETAIL_REQUIRED"
+        yield "cpms_order_detail", {"order_no": ORDER}
+        return "已取得详情，先前步骤无法核验。"
 
-    monkeypatch.setattr(operator_answer_review, "review", review)
-    observed = {}
-
-    def dispatch(_, cfg, run_id):
-        client = f["client"]
-        head = {"Authorization": "Bearer " + NODE_A_TOKEN}
-        publication = client.post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-        head["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-        tool = "cpms_order_detail"
-        path = f"/v1/internal/operator-runs/{run_id}/tools/{tool}"
-        # 1) 用户没提过的订单号：业务拒绝，回喂标记+提示必须在响应体里。
-        denied = client.post(
-            path + "/authorization",
-            headers={**head, **CONTRACT},
-            json={"arguments": {"order_no": "ORDER-9999"}},
-        )
-        assert denied.status_code == 403, denied.text
-        error = denied.json()["error"]
-        assert error["code"] == "OPERATOR_ORDER_NOT_REFERENCED"
-        assert error["feedback"] is True and error["hint"], denied.text
-        observed["hint"] = error["hint"]
-        # 2) 授权完整性拒绝：同一条链路不带回喂标记——模型无法自己修复它。
-        outdated = client.post(path + "/authorization", headers=head, json={})
-        assert outdated.status_code == 403, outdated.text
-        assert outdated.json()["error"]["code"] == "OPERATOR_TOOL_CONTRACT_OUTDATED"
-        assert "feedback" not in outdated.json()["error"]
-        # 3) 依赖顺序拒绝：先领账务授权再直接取数 → DETAIL_REQUIRED 也是业务拒绝。
-        grant = client.post(path + "/authorization", headers={**head, **CONTRACT}, json={"arguments": {}})
-        assert grant.status_code == 200, grant.text
-        grant = grant.json()
-        billing = client.post(
-            f"/v1/internal/operator-runs/{run_id}/tools/cpms_order_billing/authorization",
-            headers={**head, "X-AI-Ops-Tool-Contract": operator_cpms.OBJECT_CONTRACT},
-            json={"arguments": {}},
-        )
-        assert billing.status_code == 200, billing.text
-        billing = billing.json()
-        request = billing["request"]
-        denied = client.get(
-            billing["base_url"] + request["path"] + ("?" + request["query"] if request["query"] else ""),
-            headers={"Authorization": "Bearer " + billing["bearer"]},
-        )
-        assert denied.status_code == 403, denied.text
-        assert denied.json()["error"]["code"] == "OPERATOR_DETAIL_REQUIRED"
-        assert denied.json()["error"]["feedback"] is True
-        # 4) 正常读取订单详情并交付证据，然后给出「查无此单」式答复完成整轮。
-        request = grant["request"]
-        body = client.get(
-            grant["base_url"] + request["path"] + ("?" + request["query"] if request["query"] else ""),
-            headers={"Authorization": "Bearer " + grant["bearer"]},
-        )
-        assert body.status_code == 200, body.text
-        evidence = f["ctx"].operator_cpms.tasks[run_id].evidence[tool]
-        payload = {k: evidence[k] for k in ["tool", "source", "data", "observed_at"]}
-        payload["inputs"] = grant["inputs"]
-        recorded = client.post(
-            path + "/evidence",
-            headers={**head, **CONTRACT},
-            json={"authorization_id": grant["authorization_id"], "evidence": payload},
-        )
-        assert recorded.status_code == 200, recorded.text
-        return client.post(
-            f"/v1/internal/operator-runs/{run_id}/completions",
-            headers=head,
-            json={"status": "completed", "answer": "查无此单：该订单不在当前账号可见范围。"},
-        )
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202, submitted.text
-    final = terminal(f, submitted.json()["qa_id"])
-    assert final.json()["status"] == "completed", final.text
-    snapshot = f["ctx"].agent_run_store.by_qa(submitted.json()["qa_id"]).snapshot
-    assert snapshot["tool_refusals"] == [
-        {
-            "tool": "cpms_order_detail",
-            "code": "OPERATOR_ORDER_NOT_REFERENCED",
-            "message": observed["hint"],
-        },
-        {
-            "tool": "cpms_order_billing",
-            "code": "OPERATOR_DETAIL_REQUIRED",
-            "message": operator_cpms.FEEDBACK_REFUSALS["OPERATOR_DETAIL_REQUIRED"],
-        },
-    ]
-    assert seen_reviews and seen_reviews[-1] == snapshot["tool_refusals"]
+    drive_native(f, model)
+    qa = request(f["client"]).json()["qa_id"]
+    result = terminal(f, qa)
+    assert result.status_code == 200 and result.json()["status"] == "completed", result.text
+    calls = f["ctx"].agent_run_store.by_qa(qa).snapshot["calls"]
+    assert [c["result"]["status"] for c in calls] == ["refused", "refused", "found"]
 
 
 TIMELINE_ROW = {
@@ -1733,10 +1607,7 @@ def test_charging_timeline_reads_tsdata_rows_in_the_order_window(operator, monke
     f = operator
     f["state"]["tsdata_rows"] = [dict(TIMELINE_ROW)]
 
-    def dispatch(_, cfg, run_id):
-        return node(f, run_id, tools=("cpms_order_detail", "cpms_charging_timeline"))
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    use_tools(f, "cpms_order_detail", "cpms_charging_timeline")
     submitted = request(f["client"])
     assert submitted.status_code == 202
     final = terminal(f, submitted.json()["qa_id"])
@@ -1780,10 +1651,7 @@ def test_charging_timeline_running_order_uses_now_as_window_end(operator, monkey
     f = operator
     f["state"]["stop_time"] = ""
 
-    def dispatch(_, cfg, run_id):
-        return node(f, run_id, tools=("cpms_order_detail", "cpms_charging_timeline"))
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    use_tools(f, "cpms_order_detail", "cpms_charging_timeline")
     submitted = request(f["client"])
     assert submitted.status_code == 202
     final = terminal(f, submitted.json()["qa_id"])
@@ -1807,20 +1675,18 @@ def test_charging_timeline_running_order_uses_now_as_window_end(operator, monkey
 def test_charging_timeline_refuses_until_detail_is_delivered(operator, monkeypatch):
     """详情未交付前调用时序工具：DETAIL_REQUIRED，不能拿别的单子的设备去查。"""
     f = operator
-    observed = {}
 
-    def dispatch(_, cfg, run_id):
-        head, _ = _authorized(f, run_id)
-        _, grant = _timeline_grant(f, run_id, head)
-        observed["code"] = _refusal(_timeline_get(f, grant))
-        return node(f, run_id)
+    def model(messages):
+        result = yield "cpms_charging_timeline", {"order_no": ORDER}
+        assert result["status"] == "refused"
+        return "缺少可交付的时序证据。"
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202
-    final = terminal(f, submitted.json()["qa_id"])
-    assert final.json()["status"] == "completed", final.text
-    assert observed["code"] == "OPERATOR_DETAIL_REQUIRED"
+    drive_native(f, model)
+    qa = request(f["client"]).json()["qa_id"]
+    terminal(f, qa)
+    run = f["ctx"].agent_run_store.by_qa(qa)
+    assert not (run.snapshot or {}).get("evidence", {}).get("cpms_charging_timeline")
+    assert not f["state"]["tsdata_calls"]
 
 
 def test_charging_timeline_refuses_when_order_has_no_device(operator, monkeypatch):
@@ -1828,45 +1694,38 @@ def test_charging_timeline_refuses_when_order_has_no_device(operator, monkeypatc
     f = operator
     f["state"]["device_code"] = ""
     f["state"]["child_device_code"] = ""
-    observed = {}
 
-    def dispatch(_, cfg, run_id):
-        head = _deliver_detail(f, run_id)
-        _, grant = _timeline_grant(f, run_id, head)
-        observed["code"] = _refusal(_timeline_get(f, grant))
-        return node(f, run_id)
+    def model(messages):
+        yield "cpms_order_detail", {"order_no": ORDER}
+        result = yield "cpms_charging_timeline", {"order_no": ORDER}
+        assert result["status"] == "refused"
+        return "缺少可交付的时序证据。"
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202
-    final = terminal(f, submitted.json()["qa_id"])
-    assert final.json()["status"] == "completed", final.text
-    assert observed["code"] == "OPERATOR_EVIDENCE_MISSING"
-    assert f["state"]["tsdata_calls"] == []
+    drive_native(f, model)
+    qa = request(f["client"]).json()["qa_id"]
+    terminal(f, qa)
+    run = f["ctx"].agent_run_store.by_qa(qa)
+    assert not (run.snapshot or {}).get("evidence", {}).get("cpms_charging_timeline")
+    assert not f["state"]["tsdata_calls"]
 
 
 def test_charging_timeline_tsdata_failure_is_a_refusal_not_an_empty_page(operator, monkeypatch):
     """tsdata 5xx：以依赖不可用拒绝收场，绝不落成 records:[]。"""
     f = operator
     f["state"]["tsdata_error"] = True
-    observed = {}
 
-    def dispatch(_, cfg, run_id):
-        head = _deliver_detail(f, run_id)
-        _, grant = _timeline_grant(f, run_id, head)
-        observed["code"] = _refusal(_timeline_get(f, grant))
-        return node(f, run_id)
+    def model(messages):
+        yield "cpms_order_detail", {"order_no": ORDER}
+        result = yield "cpms_charging_timeline", {"order_no": ORDER}
+        assert result["status"] == "refused"
+        return "缺少可交付的时序证据。"
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202
-    final = terminal(f, submitted.json()["qa_id"])
-    assert final.json()["status"] == "completed", final.text
-    assert observed["code"] == "TSDATA_UNAVAILABLE"
-    assert (
-        operator_cpms._failure_code(operator_cpms.OperatorRefused("TSDATA_UNAVAILABLE"))
-        == "OPERATOR_DEPENDENCY_UNAVAILABLE"
-    )
+    drive_native(f, model)
+    qa = request(f["client"]).json()["qa_id"]
+    terminal(f, qa)
+    run = f["ctx"].agent_run_store.by_qa(qa)
+    assert not (run.snapshot or {}).get("evidence", {}).get("cpms_charging_timeline")
+    assert run.state == "failed" and run.reason == "TSDATA_UNAVAILABLE"
 
 
 def test_charging_timeline_retries_without_fields_on_invalid_column_name(operator, monkeypatch):
@@ -1876,10 +1735,7 @@ def test_charging_timeline_retries_without_fields_on_invalid_column_name(operato
     f["state"]["tsdata_missing_columns"] = ("errorCode", "errorReason", "meterNow")
     f["state"]["tsdata_rows"] = [partial_row]
 
-    def dispatch(_, cfg, run_id):
-        return node(f, run_id, tools=("cpms_order_detail", "cpms_charging_timeline"))
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    use_tools(f, "cpms_order_detail", "cpms_charging_timeline")
     submitted = request(f["client"])
     assert submitted.status_code == 202
     final = terminal(f, submitted.json()["qa_id"])
@@ -1905,18 +1761,16 @@ def test_charging_timeline_does_not_retry_non_column_tsdata_envelope_error(opera
     """非缺列 TDengine 业务错误不回退重试，直接拒绝为 TSDATA_UNAVAILABLE。"""
     f = operator
     f["state"]["tsdata_envelope_error"] = "TDengine error: syntax error"
-    observed = {}
 
-    def dispatch(_, cfg, run_id):
-        head = _deliver_detail(f, run_id)
-        _, grant = _timeline_grant(f, run_id, head)
-        observed["code"] = _refusal(_timeline_get(f, grant))
-        return node(f, run_id)
+    def model(messages):
+        yield "cpms_order_detail", {"order_no": ORDER}
+        result = yield "cpms_charging_timeline", {"order_no": ORDER}
+        assert result["status"] == "refused"
+        return "缺少可交付的时序证据。"
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-    submitted = request(f["client"])
-    assert submitted.status_code == 202
-    final = terminal(f, submitted.json()["qa_id"])
-    assert final.json()["status"] == "completed", final.text
-    assert observed["code"] == "TSDATA_UNAVAILABLE"
+    drive_native(f, model)
+    qa = request(f["client"]).json()["qa_id"]
+    terminal(f, qa)
+    run = f["ctx"].agent_run_store.by_qa(qa)
+    assert not (run.snapshot or {}).get("evidence", {}).get("cpms_charging_timeline")
     assert len(f["state"]["tsdata_calls"]) == 1

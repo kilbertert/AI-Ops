@@ -897,7 +897,7 @@ def _release_supports_native_seed(root, revision):
         and any(isinstance(t, ast.Name) and t.id == "NATIVE_SEED_CONTRACT" for t in node.targets)
         and isinstance(node.value, ast.Constant)
         and type(node.value.value) is int
-        and node.value.value == 1
+        and node.value.value == 2
         for node in ast.parse(source.stdout).body
     )
 
@@ -909,8 +909,11 @@ def _check_seed_archive(path, env, tenant, contract):
         if len(entries) != 1 or not entries[0].isfile() or not 0 < entries[0].size <= 1024 * 1024:
             raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH")
         seed = json.loads(archive.extractfile(entries[0]).read())
+    from aiops_diagnostics.onboarding.wizard_target_seed import NATIVE_SEED_CONTRACT
+
     if (
-        not isinstance(seed, dict)
+        contract != NATIVE_SEED_CONTRACT
+        or not isinstance(seed, dict)
         or (seed.get("environment"), seed.get("tenant_id"), seed.get("native_seed_contract"))
         != (env, tenant, contract)
         or type(seed.get("native_seed_contract")) is not int
@@ -922,12 +925,6 @@ def _check_seed_archive(path, env, tenant, contract):
         checked_consumer_seed(seed)
     except (KeyError, TypeError, ValueError, WizardProvisionError) as exc:
         raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH") from exc
-    if contract == 1:
-        for field, kind in (("native_operator_model", str), ("consumer_agent_spec", dict)):
-            if field not in seed or (seed[field] is not None and not isinstance(seed[field], kind)):
-                raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH")
-    elif "consumer_agent_spec" in seed or "native_operator_model" in seed:
-        raise ValueError("ENVIRONMENT_SEED_BUNDLE_MISMATCH")
 
 
 def run_oci_cold_install_and_onboard(
@@ -969,13 +966,16 @@ def run_oci_cold_install_and_onboard(
     image_ref = str(image_desc["image_ref"])
     image_digest = str(image_desc["image_digest"])
     container_registry.validate_image_ref(image_ref)
-    native_seed = _release_supports_native_seed(root, target_rel["revision"])
+    if not _release_supports_native_seed(root, target_rel["revision"]):
+        raise ValueError("ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED")
+    from aiops_diagnostics.onboarding.wizard_target_seed import NATIVE_SEED_CONTRACT
+
     registry_cfg = _read_registry_config_from_central(read_central_fn, root, central_target)
 
     bundle = request(
         {
             "wizard_job": "prepare_checked_bundle",
-            "native_seed_contract": int(native_seed),
+            "native_seed_contract": NATIVE_SEED_CONTRACT,
             "environment": env,
             "api_domain": job_req["api_domain"],
             "tenant_id": job_req.get("tenant_id", ""),
@@ -1022,7 +1022,7 @@ def run_oci_cold_install_and_onboard(
             out.write_bytes(raw_bytes)
             out.chmod(0o600)
 
-        _check_seed_archive(tmp / "runtime-bundle.tar", env, resolved_tenant, int(native_seed))
+        _check_seed_archive(tmp / "runtime-bundle.tar", env, resolved_tenant, NATIVE_SEED_CONTRACT)
         q_stage = shlex.quote(stage_remote)
         pinned_host.run_cmd(f"rm -rf {q_stage} && mkdir -p {q_stage} && chmod 700 {q_stage}")
         for fname in ("template.env", "runtime-bundle.tar", "nginx-user-ingress-auth.conf"):
@@ -1045,7 +1045,7 @@ def run_oci_cold_install_and_onboard(
             "revision": str(target_rel.get("revision") or revision),
             "tag": str(target_rel.get("tag") or ""),
             "stage_dir": stage_remote,
-            "native_seed_contract": int(native_seed),
+            "native_seed_contract": NATIVE_SEED_CONTRACT,
         },
         timeout_sec=300,
     )

@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from aiops_diagnostics.operator import operator_cpms
-from operations.test_operator_cpms import HEADERS, ORDER, environment, node
+from operations.test_operator_cpms import HEADERS, ORDER, drive_native, environment, node
 
 
 def _wait_completed(client, qa_id: str) -> dict[str, Any]:
@@ -115,12 +115,12 @@ def test_regenerate_latest_turn_in_place_excludes_old_answer_and_rejects_non_lat
             ]
         )
 
-        def _fake_dispatch(self, _cfg, run_id):
-            task = env["ctx"].operator_cpms.tasks[run_id]
-            captured_messages.append(list(task.messages))
-            node(env, run_id, tools=("cpms_order_detail",), answer=next(answers))
+        def model(messages):
+            captured_messages.append(messages)
+            yield "cpms_order_detail", {"order_no": ORDER}
+            return next(answers)
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", _fake_dispatch)
+        drive_native(env, model)
 
         # Turn 1
         t1 = env["client"].post(
@@ -195,14 +195,14 @@ def test_regenerate_failure_preserves_existing_turn_and_releases_busy_lock(tmp_p
     with environment(tmp_path, monkeypatch) as env:
         calls = {"n": 0}
 
-        def _dispatch(self, _cfg, run_id):
+        def model(messages):
             calls["n"] += 1
-            if calls["n"] == 1:
-                node(env, run_id, tools=("cpms_order_detail",), answer="首版稳定结论。")
-                return
-            raise RuntimeError("simulated dispatch failure")
+            if calls["n"] != 1:
+                raise RuntimeError("model failed")
+            yield "cpms_order_detail", {"order_no": ORDER}
+            return "首版稳定结论。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", _dispatch)
+        drive_native(env, model)
         ask = env["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,
@@ -237,21 +237,20 @@ def test_stale_cancelled_regenerate_cannot_unlock_or_overwrite_newer_regenerate(
         b_entered = threading.Event()
         call_no = {"n": 0}
 
-        def _dispatch(self, _cfg, run_id):
+        def model(messages):
             call_no["n"] += 1
             n = call_no["n"]
-            if n == 1:
-                node(env, run_id, tools=("cpms_order_detail",), answer="首版结论。")
-                return
             if n == 2:
                 a_entered.set()
-                release_a.wait(timeout=5)
-                raise RuntimeError("stale regen A delayed failure")
-            b_entered.set()
-            release_b.wait(timeout=5)
-            node(env, run_id, tools=("cpms_order_detail",), answer="新重生成 B 结论。")
+                release_a.wait(5)
+                raise ValueError("late model failure")
+            if n > 2:
+                b_entered.set()
+                release_b.wait(5)
+            yield "cpms_order_detail", {"order_no": ORDER}
+            return "首版结论。" if n == 1 else "新重生成 B 结论。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", _dispatch)
+        drive_native(env, model)
 
         # Turn 1 initial completion
         t1 = env["client"].post(

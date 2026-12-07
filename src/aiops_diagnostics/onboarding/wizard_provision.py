@@ -286,8 +286,10 @@ def prepare_control_plane_bundle(
 ) -> dict[str, Any]:
     """在 41 进程内幂等装配 Dify 工作区、双知识库、双应用、keys 与客户机运行制品包。"""
     settings = context.settings
+    from aiops_diagnostics.onboarding.wizard_target_seed import NATIVE_SEED_CONTRACT
+
     seed_contract = payload.get("native_seed_contract")
-    if type(seed_contract) is not int or seed_contract not in (0, 1):
+    if type(seed_contract) is not int or seed_contract != NATIVE_SEED_CONTRACT:
         raise WizardProvisionError("ENVIRONMENT_WIZARD_WORKER_UPGRADE_REQUIRED")
     env = infra_orchestrator._validate_environment(str(payload.get("environment") or ""))
     api_domain = infra_orchestrator._validate_domain(str(payload.get("api_domain") or ""))
@@ -731,7 +733,7 @@ def prepare_control_plane_bundle(
         "consumer_target": consumer_target_entry,
     }
 
-    if seed_contract == 1:
+    if seed_contract == NATIVE_SEED_CONTRACT:
         source = DifyDslSource(
             settings.dify_console_base_url, con_app_id, settings.dify_console_api_key, workspace_id
         )

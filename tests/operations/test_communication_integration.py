@@ -4,12 +4,12 @@ import pytest
 
 from aiops_diagnostics.operator import communication, operator_cpms
 from operations.test_operator_cpms import (
-    _authorized,
-    _refusal,
+    ORDER,
+    drive_native,
     environment,
-    node,
     request,
     terminal,
+    use_tools,
 )
 
 
@@ -30,11 +30,7 @@ def grant(f, run_id, head, **extra):
 
 def test_empty_sources_are_delivered_as_independent_results(operator, monkeypatch):
     f = operator
-    monkeypatch.setattr(
-        operator_cpms.SnailDispatcher,
-        "dispatch",
-        lambda _, cfg, run_id: node(f, run_id, tools=("cpms_order_detail", communication.NAME)),
-    )
+    use_tools(f, "cpms_order_detail", communication.NAME)
     response = request(f["client"])
     final = terminal(f, response.json()["qa_id"])
     assert final.json()["status"] == "completed", final.text
@@ -57,11 +53,7 @@ def test_empty_sources_are_delivered_as_independent_results(operator, monkeypatc
 def test_http_500_is_not_delivered_as_zero_records(operator, monkeypatch):
     f = operator
     f["state"]["tsdata_error"] = True
-    monkeypatch.setattr(
-        operator_cpms.SnailDispatcher,
-        "dispatch",
-        lambda _, cfg, run_id: node(f, run_id, tools=("cpms_order_detail", communication.NAME)),
-    )
+    use_tools(f, "cpms_order_detail", communication.NAME)
     response = request(f["client"])
     final = terminal(f, response.json()["qa_id"])
     assert final.json()["status"] == "completed", final.text
@@ -77,21 +69,14 @@ def test_undelivered_detail_and_model_device_are_refused(operator, monkeypatch):
     f = operator
     seen = []
 
-    def dispatch(_, cfg, run_id):
-        head, _ = _authorized(f, run_id)
-        response = grant(f, run_id, head, device="OTHER")
-        seen.append(_refusal(response))
-        response = grant(f, run_id, head)
-        assert response.status_code == 200, response.text
-        g = response.json()
-        response = f["client"].get(
-            g["base_url"] + g["request"]["path"], headers={"Authorization": "Bearer " + g["bearer"]}
-        )
-        seen.append(_refusal(response))
-        assert not f["state"]["tsdata_calls"]
-        return node(f, run_id)
+    def model(messages):
+        for args in ({"device": "OTHER", "order_no": ORDER}, {"order_no": ORDER}):
+            result = yield communication.NAME, args
+            seen.append(result.get("code"))
+        yield "cpms_order_detail", {"order_no": ORDER}
+        return "无可交付的通信数据。"
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    drive_native(f, model)
     response = request(f["client"])
     final = terminal(f, response.json()["qa_id"])
     assert final.json()["status"] == "completed", final.text
@@ -100,26 +85,11 @@ def test_undelivered_detail_and_model_device_are_refused(operator, monkeypatch):
 
 def test_cached_communications_recheck_order_scope(operator, monkeypatch):
     f = operator
-    seen = []
 
     def changed():
-        run_id = next(iter(f["ctx"].operator_cpms.tasks))
         f["state"]["site"] = "OTHER-SITE"
-        task = f["ctx"].operator_cpms.tasks[run_id]
-        target = operator_cpms.tool_request(communication.NAME, {"order_no": f["state"]["order"]})
-        response = f["client"].get(
-            "/v1/internal/operator-runs/" + run_id + "/cpms" + target["path"],
-            headers={"Authorization": "Bearer " + task.grant},
-        )
-        seen.append(_refusal(response))
 
-    monkeypatch.setattr(
-        operator_cpms.SnailDispatcher,
-        "dispatch",
-        lambda _, cfg, run_id: node(
-            f, run_id, tools=("cpms_order_detail", communication.NAME), before_complete=changed
-        ),
-    )
+    use_tools(f, "cpms_order_detail", communication.NAME, after=changed)
     response = request(f["client"])
-    terminal(f, response.json()["qa_id"])
-    assert seen and seen[0] in {"CPMS_SCOPE_MISMATCH", "OPERATOR_SCOPE_CHANGED"}
+    final = terminal(f, response.json()["qa_id"])
+    assert final.status_code != 200 or final.json()["status"] == "failed"

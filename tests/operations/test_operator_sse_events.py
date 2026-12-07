@@ -309,42 +309,23 @@ def test_sse_live_order_reauthorization_and_nonblocking_event_loop(tmp_path: Pat
     import httpx
 
     from aiops_diagnostics.operator import operator_cpms
-    from operations.test_operator_cpms import HEADERS, NODE_A_TOKEN, ORDER, environment
+    from operations.test_operator_cpms import HEADERS, ORDER, environment
 
     with environment(tmp_path, monkeypatch) as env:
         order_bound = threading.Event()
         release_worker = threading.Event()
 
-        def _dispatch(self, _cfg, run_id):
-            # Grant order tool so run.order_no & task.order_site_id are bound, then push a draft delta
-            from aiops_diagnostics.operator import operator_tools
+        original_step = env["ctx"].runtime._native_model_step
 
-            run = env["ctx"].agent_run_store.get(run_id)
-            contract = (
-                operator_cpms.OBJECT_CONTRACT
-                if operator_tools.tool("cpms_order_detail").kind == "object"
-                else operator_cpms.TOOL_CONTRACT
-            )
-            env["ctx"].operator_cpms.grant(
-                run_id,
-                NODE_A_TOKEN,
-                run.expected_agent_version,
-                "cpms_order_detail",
-                contract,
-                {"order_no": ORDER},
-            )
-            env["ctx"].operator_cpms.stream_chunk(
-                run_id,
-                NODE_A_TOKEN,
-                run.expected_agent_version,
-                "绝密订单草稿片段",
-                chunk_index=0,
-            )
-            order_bound.set()
-            release_worker.wait(timeout=5)
-            raise RuntimeError("stop test worker")
+        def model_step(*, messages, on_delta, **kwargs):
+            if messages[-1]["role"] == "tool":
+                on_delta("绝密订单草稿片段")
+                order_bound.set()
+                release_worker.wait(timeout=5)
+                raise RuntimeError("stop test worker")
+            return original_step(messages=messages, on_delta=on_delta, **kwargs)
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", _dispatch)
+        env["ctx"].runtime._native_model_step = model_step
 
         ask = env["client"].post(
             "/v1/assistant/questions",

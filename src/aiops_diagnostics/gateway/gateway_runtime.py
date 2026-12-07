@@ -22,7 +22,6 @@ from aiops_diagnostics.common.scalar_rules import (
     now_utc,
     resolve_display_timezone,
 )
-from aiops_diagnostics.consumer import consumer_chat_service
 from aiops_diagnostics.consumer.consumer_photo import PhotoStore
 from aiops_diagnostics.conversation.conversation_store import (
     BUSY_LOCK_SECONDS,
@@ -817,88 +816,6 @@ class GatewayRuntime:
     # 聊天 / 问答派发、取消与会话轮次收敛
     # ------------------------------------------------------------------
 
-    def start_consumer_chatflow(
-        self,
-        context,
-        question,
-        *,
-        binding,
-        conversation,
-        conversation_turn_no,
-        language,
-        order_no="",
-        data_kind="status",
-        photo_id="",
-        caller_location: CallerLocation | None = None,
-        uses_context=True,
-        expected_previous_qa_id=None,
-    ):
-        return consumer_chat_service.start(
-            self,
-            context,
-            question,
-            binding=binding,
-            conversation=conversation,
-            order_no=order_no,
-            data_kind=data_kind,
-            photo_id=photo_id,
-            caller_location=caller_location,
-            uses_context=uses_context,
-            expected_previous_qa_id=expected_previous_qa_id,
-            registration=JobRegistration(
-                conversation_turn=(
-                    conversation["conversation_id"],
-                    context.scope_fingerprint,
-                    conversation_turn_no,
-                )
-            ),
-            language=language,
-        )
-
-    def start_operator_cpms(
-        self,
-        service,
-        caller,
-        binding,
-        order,
-        question,
-        *,
-        bearer,
-        authorize,
-        base,
-        proxy,
-        conversation_turn,
-        language="zh",
-        trial_manifest=None,
-        agent_id="operator_main",
-        attachments=None,
-        attempt_no=1,
-        parent_qa_id=None,
-        claim_id=None,
-    ):
-        return service.start(
-            caller,
-            binding,
-            order,
-            question,
-            bearer=bearer,
-            authorize=authorize,
-            base=base,
-            proxy=proxy,
-            registration=JobRegistration(
-                conversation_turn=conversation_turn,
-                route_type="qa",
-                preserve_completed=int(attempt_no) > 1,
-                claim_id=claim_id,
-            ),
-            language=language,
-            trial_manifest=trial_manifest,
-            agent_id=agent_id,
-            attachments=attachments,
-            attempt_no=attempt_no,
-            parent_qa_id=parent_qa_id,
-        )
-
     def start_native_agent_qa(
         self,
         context: ScopeContext,
@@ -924,6 +841,19 @@ class GatewayRuntime:
         qa_events: Any = None,
     ) -> dict[str, Any]:
         """派发双端统一的中心原生 ``ScopedAgentRunner`` 异步问答任务（ADR-0385）。"""
+        if binding.engine != chat_execution.ENGINE_NATIVE:
+            raise chat_execution.ChatRunUnavailable(
+                "ROUTE_ENGINE_RETIRED", "only native routes are executable", http_status=409
+            )
+        if binding.entry == "operator":
+            from aiops_diagnostics.identity.order_identity import is_order_identifier
+            from aiops_diagnostics.operator.cpms_evidence import OperatorRefused, operator_scope
+
+            if order_no and not is_order_identifier(order_no):
+                raise OperatorRefused("ORDER_INVALID")
+            operator_scope(context, allow_empty=not order_no)
+            if authorize is None or authorize().scope_fingerprint != context.scope_fingerprint:
+                raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
         attachment_ids = [
             str(item["file_id"])
             for item in (attachments or [])
@@ -1061,72 +991,6 @@ class GatewayRuntime:
                 raise
         return qa
 
-    def start_chat_order_qa(
-        self,
-        context: ScopeContext,
-        question: str,
-        *,
-        order_no: str,
-        binding: Any,
-        language: str = DEFAULT_LANGUAGE,
-        conversation: dict[str, Any] | None = None,
-        conversation_turn_no: int | None = None,
-    ) -> dict[str, Any]:
-        engine = getattr(binding, "engine", "node")
-        if engine == chat_execution.ENGINE_NATIVE:
-            raise chat_execution.ChatRunUnavailable(
-                "NATIVE_SCENARIO_UNSUPPORTED",
-                "native consumer execution only supports consumer_service scenario",
-                http_status=409,
-            )
-        qa = self.store.create_assistant_question(
-            context.scope_fingerprint,
-            question,
-            internal_run_id=(
-                chat_execution.DIFY_RUN_PREFIX if engine == "dify" else chat_execution.CHAT_RUN_PREFIX
-            )
-            + order_no,
-            tenant_id=context.effective_tenant_id,
-        )
-        registration = JobRegistration(
-            conversation_turn=(
-                (conversation["conversation_id"], conversation["scope_fingerprint"], conversation_turn_no)
-                if conversation is not None and conversation_turn_no is not None
-                else None
-            ),
-            route_type="qa",
-        )
-        self._qa_registrations[qa["qa_id"]] = registration
-        worker = self._execute_chat_dify_qa if engine == "dify" else self._execute_chat_order_qa
-        future = self._executor.submit(
-            worker,
-            qa["qa_id"],
-            order_no,
-            context,
-            language,
-            registration,
-            question,
-            binding,
-        )
-        self._futures[qa["qa_id"]] = future
-        future.add_done_callback(lambda _: self._futures.pop(qa["qa_id"], None))
-        future.add_done_callback(lambda _: self._qa_registrations.pop(qa["qa_id"], None))
-        return qa
-
-    def _execute_chat_dify_qa(
-        self,
-        qa_id: str,
-        order_no: str,
-        context: ScopeContext,
-        language: str,
-        registration: JobRegistration,
-        question: str,
-        binding: Any,
-    ) -> None:
-        chat_job_runner.execute_chat_dify_qa(
-            self, qa_id, order_no, context, language, registration, question, binding
-        )
-
     def _settle_dify_failed(
         self, dify_store, grant_store, run_id, qa_id: str, code: str, detail: str | None = None
     ) -> None:
@@ -1169,28 +1033,6 @@ class GatewayRuntime:
 
     def _require_chat_order_visible(self, context: ScopeContext, order_no: str) -> None:
         chat_job_runner.require_chat_order_visible(self, context, order_no)
-
-    def _execute_chat_order_qa(
-        self,
-        qa_id: str,
-        order_no: str,
-        context: ScopeContext,
-        language: str,
-        registration: JobRegistration,
-        question: str,
-        binding: Any,
-    ) -> None:
-        chat_job_runner.execute_chat_order_qa(
-            self,
-            qa_id,
-            order_no,
-            context,
-            language,
-            registration,
-            question,
-            binding,
-            gateway_version=package_version(),
-        )
 
     def get_assistant_qa(
         self,

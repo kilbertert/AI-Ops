@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -32,12 +31,14 @@ from aiops_diagnostics.common.redaction import contains_secret
 from aiops_diagnostics.consumer import billing as consumer_billing
 from aiops_diagnostics.consumer import consumer_agent, consumer_knowledge
 from aiops_diagnostics.consumer.knowledge_access import consumer_endpoint
+from aiops_diagnostics.consumer.native_readback import (
+    native_run_readback_allowed as native_run_readback_allowed,
+)
 from aiops_diagnostics.data.charging_status import ChargingStatusError, read_charging_status
 from aiops_diagnostics.data.sources import SourceError, scoped_mysql_source
 from aiops_diagnostics.dify import TrialResult
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.agent_runs import (
-    NATIVE_NODE_ID,
     OPERATION_CONSUMER_NATIVE,
     AgentRun,
 )
@@ -225,6 +226,11 @@ class ConsumerNativeToolExecutor:
         )
         order_ids = tuple(str(item) for item in (payload.get("order_ids") or ()) if item)
         sources = tuple(dict(item) for item in (payload.get("sources") or ()) if isinstance(item, Mapping))
+        # 数据源返回时权限可能已变化；不把失去授权的正文交给模型。
+        for observed_order in order_ids:
+            context.guard.authorize_order(runtime, observed_order)
+        if sources:
+            context.guard.authorize_knowledge(runtime)
         summary: dict[str, Any] = {"状态": status}
         if order_no:
             summary["订单"] = order_no
@@ -842,7 +848,13 @@ class NativeAgentTrial:
             )
             if result.status != "completed" or result.answer is None:
                 raise ChatRunUnavailable(
-                    result.error_code or "TRIAL_FAILED", "原生草稿试运行未完成", http_status=503
+                    (
+                        "CONSUMER_MODEL_QUOTA_EXHAUSTED"
+                        if result.error_code == "MODEL_QUOTA_EXHAUSTED"
+                        else result.error_code or "TRIAL_FAILED"
+                    ),
+                    "原生草稿试运行未完成",
+                    http_status=503,
                 )
             summary = "\n\n".join(
                 str(b.get("text") or "")
@@ -869,117 +881,6 @@ class NativeAgentTrial:
         finally:
             runtime._qa_registrations.pop(trial_id, None)
             guard.close()
-
-
-def native_run_readback_allowed(
-    runtime: Any,
-    caller: ScopeContext,
-    qa: Mapping[str, Any],
-) -> AgentRun:
-    """原生 C 端问答回读守卫：核验 ``agent_runs`` 归属、路由活性、TTL 与 ``TurnGuard``。"""
-    from aiops_diagnostics.execution.run_deliverability import deliverable
-
-    store = runtime.agent_run_store
-    run = store.by_qa(qa["qa_id"]) if store is not None else None
-    if run is None or run.scope_fingerprint != caller.scope_fingerprint:
-        raise ChatRunUnavailable("QA_NOT_FOUND", "assistant question not found", http_status=404)
-    if run.expected_node_id != NATIVE_NODE_ID:
-        raise ChatRunUnavailable("AGENT_RUN_NOT_ACTIVE", "invalid native run record", http_status=403)
-
-    binding = chat_execution.binding_for_key(runtime.gateway_settings, run.chat_binding)
-    if binding is None:
-        from pathlib import Path
-
-        from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-
-        db = str(getattr(runtime.gateway_settings, "chat_route_bindings_file", "") or "")
-        if db and run.chat_binding:
-            row = ChatRouteBindingStore(Path(db).expanduser().absolute()).by_key(run.chat_binding)
-            if row is not None and not row.active:
-                raise ChatRunUnavailable(
-                    "CHAT_ROUTE_RETRACTED", "this version was retracted", http_status=410
-                )
-        raise ChatRunUnavailable(
-            "CHARGING_STATUS_DISABLED", "native binding is no longer active", http_status=404
-        )
-    if binding.engine != chat_execution.ENGINE_NATIVE or binding.app_id != run.publication_app_id:
-        raise ChatRunUnavailable("CHATFLOW_BINDING_CHANGED", "native binding changed", http_status=410)
-
-    latest = store.get(run.run_id)
-    if latest is None or not deliverable(latest) or not latest.exec_config_confirmed:
-        raise ChatRunUnavailable("CHATFLOW_RESULT_EXPIRED", "native run result expired", http_status=410)
-    snapshot = latest.snapshot if isinstance(latest.snapshot, dict) else None
-    if snapshot is None or snapshot.get("rendered_result") != qa.get("result"):
-        raise ChatRunUnavailable(
-            "CHATFLOW_EVIDENCE_UNAVAILABLE", "native run evidence differs", http_status=503
-        )
-
-    from dataclasses import replace as _replace
-
-    from aiops_diagnostics.publication.agent_spec import AgentSpecError
-
-    try:
-        frozen_raw = json.loads(latest.execution_manifest or "")
-        frozen_spec = AgentSpec.from_dict(frozen_raw)
-    except (ValueError, TypeError, AgentSpecError) as exc:
-        raise ChatRunUnavailable(
-            "CHATFLOW_BINDING_CHANGED", "native run frozen spec unavailable", http_status=410
-        ) from exc
-    if frozen_spec.fingerprint() != latest.expected_agent_version:
-        raise ChatRunUnavailable("CHATFLOW_BINDING_CHANGED", "native run spec mismatch", http_status=410)
-    try:
-        current_spec = AgentSpec.from_dict(binding.agent_spec)
-    except AgentSpecError as exc:
-        raise ChatRunUnavailable(
-            "CHATFLOW_BINDING_CHANGED", "current native spec invalid", http_status=410
-        ) from exc
-
-    pinned = _replace(
-        binding,
-        agent_spec=frozen_spec.to_dict(),
-        knowledge_base_ids=frozen_spec.knowledge_base_ids,
-        live_order_status=frozen_spec.live_order_status,
-        live_billing_record=frozen_spec.live_billing_record,
-        content_snapshot=frozen_spec.content_snapshot,
-        route_revision=latest.route_revision,
-    )
-    if (
-        not set(pinned.knowledge_base_ids) <= set(binding.knowledge_base_ids)
-        or (pinned.live_order_status and not binding.live_order_status)
-        or (pinned.live_billing_record and not binding.live_billing_record)
-        or binding.route_revision < latest.route_revision
-        or (
-            binding.route_revision == latest.route_revision
-            and current_spec.fingerprint() != frozen_spec.fingerprint()
-        )
-    ):
-        raise ChatRunUnavailable(
-            "CHATFLOW_BINDING_CHANGED", "publication authorization changed", http_status=410
-        )
-
-    guard = consumer_agent.live_turn_guard(caller, pinned)
-    guard.verify_active(runtime)
-    calls = snapshot.get("calls") or []
-    referenced_orders: set[str] = set()
-    if latest.order_no:
-        referenced_orders.add(latest.order_no)
-    for call in calls:
-        res = (call or {}).get("result") or {}
-        for oid in res.get("order_ids") or ():
-            if oid:
-                referenced_orders.add(str(oid))
-    used_kb = any(
-        (call or {}).get("tool") == "knowledge"
-        and ((call or {}).get("result") or {}).get("status") != "refused"
-        for call in calls
-    )
-    guard.authorize_evidence(
-        runtime,
-        snapshot,
-        referenced_orders=sorted(referenced_orders),
-        used_knowledge=used_kb,
-    )
-    return latest
 
 
 def native_consumer_conversation_context(
@@ -1014,11 +915,26 @@ def native_consumer_conversation_context(
                     for b in (rendered.get("blocks") or ())
                     if isinstance(b, Mapping) and b.get("kind") == "text"
                 )
+            calls = snapshot.get("calls") or ()
+            prior_used_knowledge = bool(snapshot.get("used_knowledge")) or any(
+                (call or {}).get("tool") == "knowledge"
+                and ((call or {}).get("result") or {}).get("status") != "refused"
+                for call in calls
+            )
+            inherited_orders = {
+                str(oid) for oid in (snapshot.get("referenced_orders") or ()) if isinstance(oid, str) and oid
+            }
             history.append(
                 {
                     "question": str(turn.get("question") or "")[:400],
                     "answer": answer_text[:800],
                     "order_no": latest.order_no or "",
+                    "order_ids": sorted(
+                        consumer_agent.order_ids(snapshot)
+                        | inherited_orders
+                        | ({latest.order_no} if latest.order_no else set())
+                    ),
+                    "used_knowledge": prior_used_knowledge,
                 }
             )
     return {

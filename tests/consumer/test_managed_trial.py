@@ -10,8 +10,7 @@ from execution.test_app_runtime_node_entry import _Resolver
 
 from aiops_diagnostics.gateway import gateway_api as api
 from aiops_diagnostics.onboarding import self_service_identity as auth
-from consumer.test_consumer_knowledge_flow import Workflow
-from consumer.test_consumer_publication import APP, Console, prepare
+from consumer.test_consumer_publication import APP, prepare
 
 HEADERS = {"Authorization": "Bearer trial-key", "X-AIOps-Console-Session": "company-session"}
 PATH = "/v1/dify/management/trial"
@@ -61,27 +60,15 @@ def managed_trial(tmp_path, monkeypatch):
                 "live_billing_record": True,
             },
         )
-        deleted = []
+        from execution.test_scoped_agent_runner import _provider
 
-        class Admin:
-            def __init__(self, *a):
-                pass
+        from aiops_diagnostics.common.model_request import ModelTurnResult
 
-            def import_app_dsl(self, *a, **k):
-                return "99999999-9999-9999-9999-999999999999"
-
-            def app_service_key(self, *a):
-                return "temporary-key"
-
-            def delete_app(self, *a):
-                deleted.append(a[-1])
-
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyConsoleAdmin", Admin)
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyDslClient", Console)
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyChatflowClient", Workflow)
-        yield SimpleNamespace(
-            env=env, runtime=runtime, caller=caller, current=current, routes=routes, deleted=deleted, kb=kb
+        runtime._native_model_transport = lambda _spec: (_provider(), "fixture")
+        runtime._native_model_step = lambda **kwargs: ModelTurnResult(
+            content="客服草稿答复。", finish_reason="stop"
         )
+        yield SimpleNamespace(env=env, runtime=runtime, caller=caller, current=current, routes=routes, kb=kb)
 
 
 def submit(f):
@@ -112,40 +99,35 @@ def test_unpublished_managed_trial_executes_and_reads_without_formal_route(manag
     response = f.env["client"].post(PATH + "/result", headers=HEADERS, json={"app_id": APP, "trial_id": tid})
     assert response.status_code == 200, response.text
     assert response.json()["result"]["report"]["summary"]
-    assert f.deleted == ["99999999-9999-9999-9999-999999999999"]
+    assert f.runtime.dify_run_store.by_qa(tid) is None
     assert f.routes.all() == before == ()
     assert row["trial_source_app_id"] == APP
 
 
 def test_cancel_revokes_grant_and_late_reply_cannot_win(managed_trial):
-    from aiops_diagnostics.execution.chat_data_grant import DataGrantError, DataGrantStore, usable
-
     f = managed_trial
-    outcome = []
-    grant_states = []
+    from threading import Event
 
-    def cancel():
+    completed_cancel = Event()
+    original = f.runtime._native_model_step
+    outcomes = []
+
+    def cancel(**kwargs):
         tid = next(iter(f.runtime._trial_contexts))
-        response = f.env["client"].post(
-            PATH + "/cancel", headers=HEADERS, json={"app_id": APP, "trial_id": tid}
+        outcomes.append(
+            f.env["client"]
+            .post(PATH + "/cancel", headers=HEADERS, json={"app_id": APP, "trial_id": tid})
+            .status_code
         )
-        outcome.append(response)
-        run = f.runtime.dify_run_store.by_qa(tid)
-        grant_states.append(DataGrantStore(f.runtime.store.path).by_id(run.grant_id).state)
-        with pytest.raises(DataGrantError):
-            usable(DataGrantStore(f.runtime.store.path).by_id(run.grant_id))
+        completed_cancel.set()
+        return original(**kwargs)
 
-    Workflow.after = cancel
+    f.runtime._native_model_step = cancel
     tid = submit(f)
     row = finish(f, tid)
-    assert outcome[0].status_code == 200, outcome[0].text
-    assert grant_states == ["revoked"]
+    assert completed_cancel.wait(5) and outcomes == [200]
     assert row["status"] == "cancelled" and row["result"] is None
-    run = f.runtime.dify_run_store.by_qa(tid)
-    assert run.state == "cancelled"
-    with pytest.raises(DataGrantError):
-        usable(DataGrantStore(f.runtime.store.path).by_id(run.grant_id))
-    assert f.deleted
+    assert f.runtime.agent_run_store.by_qa(tid).state == "revoked"
 
 
 def test_other_account_and_application_cannot_read_or_cancel(managed_trial):
@@ -189,13 +171,17 @@ def test_other_account_and_application_cannot_read_or_cancel(managed_trial):
 
 def test_trial_rechecks_company_scope_before_delivering_reply(managed_trial):
     f = managed_trial
-    Workflow.after = lambda: f.current.__setitem__(
-        0, _Resolver().resolve("token-b", required_scope="aiops:orders:read")
-    )
+    original = f.runtime._native_model_step
+
+    def changed(**kwargs):
+        f.current[0] = _Resolver().resolve("token-b", required_scope="aiops:orders:read")
+        return original(**kwargs)
+
+    f.runtime._native_model_step = changed
     tid = submit(f)
     row = finish(f, tid)
     assert row["status"] == "failed" and row["result"] is None
-    assert f.deleted
+    assert f.runtime.dify_run_store.by_qa(tid) is None
 
 
 def test_management_publish_key_cannot_run_trial(managed_trial):
@@ -285,21 +271,13 @@ def test_preview_readback_refuses_revoked_knowledge(managed_trial, monkeypatch):
     assert response.status_code == 410, response.text
 
 
-def test_knowledge_trial_records_v6_agent_kind_and_inputs(managed_trial, monkeypatch):
-    """现役 v6 试运行的运行记录 `data_kind` 必须为 `agent` 且传参对齐 v6 协议。"""
+def test_trial_uses_native_evidence_not_dify_grants(managed_trial):
     f = managed_trial
-    observed = {}
-
-    def capture(self, **kwargs):
-        observed.update(kwargs.get("inputs") or {})
-        raise RuntimeError("stop at the Dify request boundary")
-
-    monkeypatch.setattr(Workflow, "run", capture)
     tid = submit(f)
-    finish(f, tid)
-    run = f.runtime.dify_run_store.by_qa(tid)
-    assert run.data_kind == "agent"
-    assert set(observed) == {"language", "data_grant", "conversation_context"}
+    row = finish(f, tid)
+    run = f.runtime.agent_run_store.by_qa(tid)
+    assert row["result"]["report"]["native_run_id"] == run.run_id
+    assert run.state == "succeeded" and f.runtime.dify_run_store.by_qa(tid) is None
 
 
 def test_trial_failure_exposes_a_readable_reason(managed_trial, monkeypatch):
@@ -308,10 +286,10 @@ def test_trial_failure_exposes_a_readable_reason(managed_trial, monkeypatch):
 
     f = managed_trial
 
-    def fail_order_required(self, **kwargs):
+    def fail_order_required(*args, **kwargs):
         raise ChatRunUnavailable("TRIAL_ORDER_REQUIRED", "请先在预览页面选定订单")
 
-    monkeypatch.setattr(Workflow, "run", fail_order_required)
+    monkeypatch.setattr(f.runtime, "_native_model_transport", fail_order_required)
     result = f.env["client"].post(
         PATH,
         headers=HEADERS,
@@ -336,10 +314,10 @@ def test_trial_preserves_model_quota_error_without_echoing_provider(managed_tria
 
     f = managed_trial
 
-    def fail_quota(self, **kwargs):
+    def fail_quota(*args, **kwargs):
         raise ModelRequestError("quota_exhausted", 429)
 
-    monkeypatch.setattr(Workflow, "run", fail_quota)
+    monkeypatch.setattr(f.runtime, "_native_model_transport", fail_quota)
     tid = submit(f)
     row = finish(f, tid)
     assert row["status"] == "failed"
@@ -347,4 +325,4 @@ def test_trial_preserves_model_quota_error_without_echoing_provider(managed_tria
     assert result.json()["error_code"] == "CONSUMER_MODEL_QUOTA_EXHAUSTED"
     assert "额度不足" in result.json()["error_message"]
     assert "private-provider-body" not in result.text
-    assert not f.kb.calls and f.deleted
+    assert f.runtime.dify_run_store.by_qa(tid) is None

@@ -519,6 +519,8 @@ class MediaProxy:
                 if _accepts_range(self.fetch)
                 else self.fetch(grant)
             )
+            # Fetch may outlive the signed URL or race an explicit invalidation.
+            self.signer.verify_signed(signed_id, now=now)
             if isinstance(fetched, MediaResponse):
                 return media_response(grant, fetched, range_header)
             if not isinstance(fetched, bytes):

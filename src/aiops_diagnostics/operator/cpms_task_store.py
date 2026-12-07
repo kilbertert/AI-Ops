@@ -24,13 +24,14 @@ from aiops_diagnostics.common.bounded_http import ErrorMapping, RequestSpec, req
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
 from aiops_diagnostics.data.sources import SourceError
-from aiops_diagnostics.execution import chat_execution, execution_manifest
+from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.agent_runs import NATIVE_NODE_ID, AgentRunConfig
 from aiops_diagnostics.execution.run_deliverability import expired
 from aiops_diagnostics.identity.caller_auth import _is_safe_bearer_token
 from aiops_diagnostics.operator import operator_agent, operator_conversation
 from aiops_diagnostics.operator.cpms_evidence import (
     FEEDBACK_REFUSALS,
+    PREFIX,
     SCENARIO,
     SITE_TOOL,
     TOOL_NAMES,
@@ -362,7 +363,7 @@ def refresh_scope(service: Any, caller: Any, *, allow_empty: bool = False, beare
 
 
 def prune_tasks(service: Any) -> None:
-    for key, (_, _, end) in list(service.candidate_authorizations.items()):
+    for key, (_, _, end, _) in list(service.candidate_authorizations.items()):
         if time.monotonic() >= end:
             del service.candidate_authorizations[key]
     for key in list(service.tasks):
@@ -422,6 +423,49 @@ def _native_operator_cpms_base(settings: Any, binding: Any, tenant_id: str) -> s
     raise OperatorRefused("OPERATOR_TARGET_MISSING")
 
 
+CANDIDATE_PREFIX = PREFIX + "candidate:"
+
+
+def _candidate_lease(service, run):
+    with service.lock:
+        lease = service.candidate_authorizations.get(run.run_id)
+    if lease is None or lease[2] <= time.monotonic() or lease[3].key != run.chat_binding:
+        raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
+    return lease
+
+
+def binding_for_run(service, run):
+    if (run.chat_binding or "").startswith(CANDIDATE_PREFIX):
+        return _candidate_lease(service, run)[3]
+    return chat_execution.binding_for_key(service.context.settings, run.chat_binding)
+
+
+def _candidate_config(binding, run, node_token, manifest):
+    from aiops_diagnostics.execution import execution_manifest
+
+    config = AgentRunConfig.load(Path(binding.config_file))
+    if (config.environment, config.snail_app_id, str(config.snail_agent_id), config.expected_node_id) != (
+        run.environment,
+        run.app_id,
+        run.agent_id,
+        run.expected_node_id,
+    ):
+        raise OperatorRefused("OPERATOR_NODE_CHANGED")
+    if not any(
+        n.active and n.node_id == run.expected_node_id and n.environment == run.environment
+        for n in config.node_token_hashes.values()
+    ):
+        raise OperatorRefused("OPERATOR_NODE_REJECTED")
+    if node_token is not None:
+        node = config.authenticate_node(node_token)
+        if node is None or node.node_id != run.expected_node_id or node.environment != run.environment:
+            raise OperatorRefused("OPERATOR_NODE_REJECTED")
+    identity = execution_manifest.from_text(run.execution_manifest).identity
+    if identity != run.expected_agent_version or (manifest is not None and manifest != identity):
+        raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
+    return config
+
+
 def authenticate_inner(
     service: Any,
     run_id: str,
@@ -437,32 +481,26 @@ def authenticate_inner(
         "operator_agent",
     }:
         raise OperatorRefused("OPERATOR_RUN_INACTIVE")
-    binding = chat_execution.binding_for_key(service.context.settings, run.chat_binding)
+    binding = binding_for_run(service, run)
+    if (run.chat_binding or "").startswith(CANDIDATE_PREFIX):
+        return run, _candidate_config(binding, run, node_token, manifest)
+    if node_token is not None:
+        raise OperatorRefused("OPERATOR_NODE_REJECTED")
     if binding is None:
         raise OperatorRefused("OPERATOR_NODE_REJECTED")
-    if _is_native_operator_run(binding, run):
-        from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
+    if not _is_native_operator_run(binding, run):
+        raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
 
-        try:
-            spec = AgentSpec.from_dict(json.loads(run.execution_manifest or "{}"))
-        except (ValueError, TypeError, AgentSpecError) as exc:
-            raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH") from exc
-        if spec.fingerprint() != run.expected_agent_version:
-            raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
-        if manifest is not None and manifest != spec.fingerprint():
-            raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
-        return run, None
-    config = AgentRunConfig.load(Path(binding.config_file))
-    if node_token is not None:
-        node = config.authenticate_node(node_token)
-        if node is None or node.node_id != run.expected_node_id or node.environment != run.environment:
-            raise OperatorRefused("OPERATOR_NODE_REJECTED")
-    expected = execution_manifest.from_text(run.execution_manifest)
-    if expected.identity != run.expected_agent_version:
+    try:
+        spec = AgentSpec.from_dict(json.loads(run.execution_manifest or "{}"))
+    except (ValueError, TypeError, AgentSpecError) as exc:
+        raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH") from exc
+    if spec.fingerprint() != run.expected_agent_version:
         raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
-    if manifest is not None and manifest != expected.identity:
+    if manifest is not None and manifest != spec.fingerprint():
         raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
-    return run, config
+    return run, None
 
 
 def authorize_execution_inner(
@@ -481,85 +519,50 @@ def authorize_execution_inner(
     qa = service.context.store.get_assistant_question(run.qa_id, run.scope_fingerprint)
     if not qa or qa["status"] not in QUESTION.active:
         raise OperatorRefused("OPERATOR_RUN_INACTIVE")
-    binding = chat_execution.binding_for_key(service.context.settings, run.chat_binding)
+    binding = binding_for_run(service, run)
     if not still_authorized(binding, run, trial=task.trial) or binding.entry != "operator":
         raise OperatorRefused("OPERATOR_PUBLICATION_CHANGED")
-    if _is_native_operator_run(binding, run):
-        from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
+    if task.candidate:
+        from aiops_diagnostics.execution import execution_manifest
 
-        caller = task.authorize()
-        if caller.scope_fingerprint != run.scope_fingerprint:
+        lease = _candidate_lease(service, run)
+        if lease[0] is not task.authorize or lease[3] != task.binding:
+            raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
+        if task.authorize().scope_fingerprint != run.scope_fingerprint:
             raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
-        binding = chat_execution.binding_for_key(service.context.settings, run.chat_binding)
-        if not still_authorized(binding, run, trial=task.trial):
-            raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
-        run, _ = service._authenticate(run_id, node_token=node_token, manifest=manifest)
-        try:
-            spec = AgentSpec.from_dict(json.loads(run.execution_manifest or "{}"))
-        except (ValueError, TypeError, AgentSpecError) as exc:
-            raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH") from exc
+        run, config = service._authenticate(run_id, node_token=node_token, manifest=manifest)
         if tool is not None and (
-            tool not in TOOL_NAMES or tool not in spec.allowed_tools or not allowed_in(tool, run)
+            tool not in TOOL_NAMES
+            or tool not in execution_manifest.from_text(run.execution_manifest).tool_names
+            or not allowed_in(tool, run)
         ):
             raise OperatorRefused("OPERATOR_TOOL_DISABLED")
-        latest = service.context.agent_run_store.get(run_id)
-        if latest is None or latest.state not in {"issued", "running"} or expired(latest):
+        if run.state not in {"issued", "running"} or expired(run):
             raise OperatorRefused("OPERATOR_RUN_INACTIVE")
-        return task, latest, None
-    from aiops_diagnostics.execution.node_publication import all_targets
+        return task, run, config
+    if not _is_native_operator_run(binding, run):
+        raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
+    from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
 
-    assert config is not None
-    if not any(
-        t.entry == "operator"
-        and t.app_id == binding.app_id
-        and t.tenant_id == task.caller.effective_tenant_id
-        and t.environment == run.environment
-        and t.cpms_base_url.rstrip("/") == task.base_url
-        and t.proxy_base_url.rstrip("/") == task.proxy_url
-        for t in all_targets(service.context.settings)
-    ):
-        raise OperatorRefused("OPERATOR_TARGET_CHANGED")
-    if (config.environment, config.snail_app_id, str(config.snail_agent_id), config.expected_node_id) != (
-        run.environment,
-        run.app_id,
-        run.agent_id,
-        run.expected_node_id,
-    ):
-        raise OperatorRefused("OPERATOR_NODE_CHANGED")
-    if not any(
-        n.active and n.node_id == run.expected_node_id and n.environment == run.environment
-        for n in config.node_token_hashes.values()
-    ):
-        raise OperatorRefused("OPERATOR_NODE_REJECTED")
     caller = task.authorize()
     if caller.scope_fingerprint != run.scope_fingerprint:
         raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
-    binding = chat_execution.binding_for_key(service.context.settings, run.chat_binding)
+    binding = binding_for_run(service, run)
     if not still_authorized(binding, run, trial=task.trial):
         raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
-    run, config = service._authenticate(run_id, node_token=node_token, manifest=manifest)
-    assert config is not None
-    if (config.environment, config.snail_app_id, str(config.snail_agent_id), config.expected_node_id) != (
-        run.environment,
-        run.app_id,
-        run.agent_id,
-        run.expected_node_id,
-    ):
-        raise OperatorRefused("OPERATOR_NODE_CHANGED")
-    if not any(
-        n.active and n.node_id == run.expected_node_id and n.environment == run.environment
-        for n in config.node_token_hashes.values()
-    ):
-        raise OperatorRefused("OPERATOR_NODE_REJECTED")
-    expected = execution_manifest.from_text(run.execution_manifest)
+    run, _ = service._authenticate(run_id, node_token=node_token, manifest=manifest)
+    try:
+        spec = AgentSpec.from_dict(json.loads(run.execution_manifest or "{}"))
+    except (ValueError, TypeError, AgentSpecError) as exc:
+        raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH") from exc
     if tool is not None and (
-        tool not in TOOL_NAMES or tool not in expected.tool_names or not allowed_in(tool, run)
+        tool not in TOOL_NAMES or tool not in spec.allowed_tools or not allowed_in(tool, run)
     ):
         raise OperatorRefused("OPERATOR_TOOL_DISABLED")
     latest = service.context.agent_run_store.get(run_id)
     if latest is None or latest.state not in {"issued", "running"} or expired(latest):
         raise OperatorRefused("OPERATOR_RUN_INACTIVE")
-    return task, latest, config
+    return task, latest, None
 
 
 def absorb_superseded(service: Any, run_id: str, patch: dict[str, Any]) -> dict[str, Any]:
@@ -755,6 +758,8 @@ def authorize_readback(
     candidate_authorize: Any = None,
 ) -> dict[str, Any]:
     run = service.context.agent_run_store.by_qa(qa_id)
+    if run and (run.chat_binding or "").startswith(CANDIDATE_PREFIX) and candidate_authorize is None:
+        raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
     if candidate_authorize is not None:
         with service.lock:
             service._prune()
@@ -770,30 +775,16 @@ def authorize_readback(
         raise OperatorRefused("QA_NOT_FOUND")
     if run.state != "succeeded" or not run.snapshot:
         raise OperatorRefused("OPERATOR_RESULT_UNAVAILABLE")
-    binding = chat_execution.binding_for_key(service.context.settings, run.chat_binding)
+    binding = binding_for_run(service, run)
     if not still_authorized(binding, run, trial=bool((run.snapshot or {}).get("trial"))) or expired(run):
         raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
-    if _is_native_operator_run(binding, run):
+    if candidate_authorize is not None:
+        cpms_base, proxy_base = binding.cpms_base_url, binding.proxy_base_url
+    elif _is_native_operator_run(binding, run):
         cpms_base = _native_operator_cpms_base(service.context.settings, binding, caller.effective_tenant_id)
         proxy_base = ""
     else:
-        from aiops_diagnostics.execution.node_publication import all_targets
-
-        target = next(
-            (
-                t
-                for t in all_targets(service.context.settings)
-                if t.entry == "operator"
-                and t.app_id == binding.app_id
-                and t.tenant_id == caller.effective_tenant_id
-                and t.environment == run.environment
-            ),
-            None,
-        )
-        if target is None:
-            raise OperatorRefused("OPERATOR_TARGET_MISSING")
-        cpms_base = target.cpms_base_url
-        proxy_base = target.proxy_base_url
+        raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
     if operator_agent.is_agent(run):
         task = ActiveTask(
             caller,
@@ -815,6 +806,11 @@ def authorize_readback(
             ):
                 raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
             service._authorize_snapshot(task, previous)
+        if (
+            candidate_authorize is not None
+            and candidate_authorize().scope_fingerprint != run.scope_fingerprint
+        ):
+            raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
         return service.result(caller, qa_id)
     if not diagnoses_an_order(run):
         plan = (run.snapshot or {}).get("evidence", {}).get("cpms_station_plan", {}).get("data", {})
@@ -863,31 +859,14 @@ def verify_live_stream_access(
     trial = bool((run.snapshot or {}).get("trial")) or bool(task and task.trial)
     if not still_authorized(binding, run, trial=trial):
         raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
-    if _is_native_operator_run(binding, run):
-        cpms_base = (
-            task.base_url
-            if task is not None and task.base_url
-            else _native_operator_cpms_base(service.context.settings, binding, current.effective_tenant_id)
-        )
-        proxy_base = task.proxy_url if task is not None else ""
-    else:
-        from aiops_diagnostics.execution.node_publication import all_targets
-
-        target = next(
-            (
-                t
-                for t in all_targets(service.context.settings)
-                if t.entry == "operator"
-                and t.app_id == binding.app_id
-                and t.tenant_id == current.effective_tenant_id
-                and t.environment == run.environment
-            ),
-            None,
-        )
-        if target is None:
-            raise OperatorRefused("OPERATOR_TARGET_MISSING")
-        cpms_base = target.cpms_base_url
-        proxy_base = target.proxy_base_url
+    if not _is_native_operator_run(binding, run):
+        raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
+    cpms_base = (
+        task.base_url
+        if task is not None and task.base_url
+        else _native_operator_cpms_base(service.context.settings, binding, current.effective_tenant_id)
+    )
+    proxy_base = task.proxy_url if task is not None else ""
 
     check_task = ActiveTask(
         current,
@@ -952,6 +931,9 @@ def previous_plan(service: Any, task: ActiveTask) -> dict[str, Any]:
     run = service.context.agent_run_store.by_qa(previous) if previous else None
     if not run or run.scope_fingerprint != task.caller.scope_fingerprint or not run.snapshot:
         return {}
+    if run.expected_node_id == NATIVE_NODE_ID:
+        inputs = (run.snapshot.get("evidence", {}).get("cpms_station_plan") or {}).get("inputs", {})
+        return {key: value for key, value in inputs.items() if value != ""}
     return run.snapshot.get("plan_arguments", {})
 
 

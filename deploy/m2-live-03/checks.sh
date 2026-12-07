@@ -374,7 +374,7 @@ verify() {
   code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 -X POST \
     -H 'X-Business-Entry: consumer' -H 'Content-Type: application/json' -d '{}' \
     "$base/v1/orders/X/charging-status/delegated")
-  [ "$code" = "401" ] && grn "  委派无会话 401" || { red "  委派无会话应为 401，实际 $code"; return 1; }
+  [ "$code" = "404" ] && grn "  委派入口已退役 404" || { red "  委派入口应为 404，实际 $code"; return 1; }
 
   # 运行身份：不是 root，且各服务一致。store 单独判定 —— 官方 mysql 镜像的入口点
   # 以 root 启动、随后把 mysqld 降到 mysql(999)，那是该镜像的既定模型。

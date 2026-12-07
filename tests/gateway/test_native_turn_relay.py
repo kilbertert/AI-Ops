@@ -1291,3 +1291,75 @@ def test_redact_relay_text_preserves_authorized_ids_adjacent_to_colon_and_period
     assert result == (
         f"订单:{_ORDER}，另一处 {_ORDER}.，含标点单号:ORD-2026.10:01.，卡号=REDACTED，近似:REDACTED."
     )
+
+
+def test_relay_settle_persists_inherited_conversation_dependencies():
+    from aiops_diagnostics.execution.scoped_agent_runner import RunnerResult
+    from aiops_diagnostics.gateway.native_turn_relay import EdgeTurn
+
+    captured = {}
+
+    class Store:
+        def complete(self, run_id, *, snapshot, actual_node_id, node_build):
+            captured["snapshot"] = snapshot
+            return True
+
+        def complete_loop(self, run_id, *, observed_agent_version, actual_node_id):
+            return ("completed", None)
+
+        def record_trace(self, run_id, entry):
+            return None
+
+    def authorize_evidence(runtime, ctx, *, referenced_orders, used_knowledge):
+        captured["authorized"] = (list(referenced_orders), bool(used_knowledge))
+
+    run_id = "run_" + "a" * 43
+    spec_fp = "c" * 64
+    turn = EdgeTurn(
+        SimpleNamespace(agent_run_store=Store()),
+        SimpleNamespace(run_id=run_id, environment="env-a"),
+        SimpleNamespace(entry="consumer", allowed_tools=(), fingerprint=lambda: spec_fp),
+        SimpleNamespace(effective_tenant_id="TENANT-A", scope_fingerprint="b" * 64),
+        SimpleNamespace(authorize_evidence=authorize_evidence),
+        {
+            "qa_id": "qa_relay_1",
+            "language": "zh",
+            "conversation_context": {
+                "selected_order": "ORDER-INHERITED-1",
+                "history": [{"order_ids": ["ORDER-INHERITED-2"], "used_knowledge": True}],
+            },
+        },
+        events=None,
+        cancelled=None,
+        verifier=None,
+        secrets=(),
+    )
+    turn.check = lambda: None
+    turn.claimed = True
+    turn.evidence_check = {
+        "context": {"evidence": {}, "calls": []},
+        "orders": [],
+        "knowledge": False,
+    }
+    answer_payload = {"blocks": [{"kind": "text", "text": "根据上一轮信息整理。"}]}
+    result = RunnerResult(
+        status="completed",
+        answer=answer_payload,
+        raw_answer="根据上一轮信息整理。",
+        tool_calls_made=0,
+        iterations=1,
+        evidence={},
+        tool_records=(),
+    )
+    from dataclasses import asdict
+
+    turn.settle(
+        {
+            "ref": turn.ref.model_dump(),
+            "result": asdict(result),
+            "closing": [("message_done", {"result": answer_payload})],
+        }
+    )
+    assert captured["authorized"] == (["ORDER-INHERITED-1", "ORDER-INHERITED-2"], True)
+    assert captured["snapshot"]["referenced_orders"] == ["ORDER-INHERITED-1", "ORDER-INHERITED-2"]
+    assert captured["snapshot"]["used_knowledge"] is True

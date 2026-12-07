@@ -4,7 +4,7 @@ import pytest
 from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
 
 from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
-from consumer.test_consumer_chat_service import Client, done
+from consumer.test_consumer_chat_service import done
 from consumer.test_consumer_live_context import ask, wire
 
 
@@ -18,7 +18,7 @@ def test_wf01_accepts_every_declared_language(tmp_path, monkeypatch, language):
         final = done(env, response.json()["qa_id"]).json()
         assert final["status"] == "completed", final
         assert final["language"] == language
-        assert Client.calls[-1]["inputs"]["language"] == language
+        assert env["app"].state.gateway.agent_run_store.by_qa(response.json()["qa_id"]).language == language
         assert env["upstream"].calls == 1 and not kb.calls
 
 
@@ -156,5 +156,5 @@ def test_order_shortcut_uses_business_workflow_language(tmp_path, monkeypatch, l
         final = done(env, response.json()["qa_id"]).json()
         assert final["status"] == "completed", final
         assert final["language"] == language
-        assert Client.calls[-1]["inputs"]["language"] == language
+        assert env["app"].state.gateway.agent_run_store.by_qa(response.json()["qa_id"]).language == language
         assert env["upstream"].calls == 1

@@ -20,7 +20,7 @@ from pathlib import Path
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.turn_metadata import TurnCompletionMetadata
 from aiops_diagnostics.data.sources import SourceError
-from aiops_diagnostics.execution import chat_execution, execution_manifest
+from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.execution.agent_runs import (
     AgentRunConfig,
     AgentRunDispatchError,
@@ -42,7 +42,6 @@ from aiops_diagnostics.operator.cpms_evidence import (
     FEEDBACK_REFUSALS,  # noqa: F401
     NODE_FAILURE_CODES,
     OBJECT_CONTRACT,
-    PREFIX,
     SAMPLE_FIELDS,  # noqa: F401
     SCENARIO,
     SITE_TOOL,
@@ -70,6 +69,9 @@ from aiops_diagnostics.operator.cpms_evidence import (
     tsdata_query,
     validate_body,  # noqa: F401
     validate_tool_arguments,
+)
+from aiops_diagnostics.operator.cpms_evidence import (
+    PREFIX as PREFIX,
 )
 from aiops_diagnostics.operator.cpms_sites import (
     SITE_MAX_PAGES,  # noqa: F401
@@ -279,7 +281,11 @@ class OperatorCpms:
         attempt_no=1,
         parent_qa_id=None,
     ):
-        if candidate and trial_manifest is None:
+        if (
+            not candidate
+            or trial_manifest is None
+            or not binding.key.startswith(cpms_task_store.CANDIDATE_PREFIX)
+        ):
             raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
         conversation_turn = registration.conversation_turn
         if order and not is_order_identifier(order):
@@ -297,9 +303,6 @@ class OperatorCpms:
         current = authorize()
         if current.scope_fingerprint != caller.scope_fingerprint:
             raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
-        live = chat_execution.binding_for_key(self.context.settings, binding.key)
-        if live is None or live != binding:
-            raise OperatorRefused("OPERATOR_PUBLICATION_CHANGED")
         with self.lock:
             self._prune()
             if len(self.tasks) >= 20:
@@ -325,7 +328,7 @@ class OperatorCpms:
             qa = self.context.store.create_assistant_question(
                 caller.scope_fingerprint,
                 question,
-                internal_run_id=PREFIX + order,
+                internal_run_id=binding.key,
                 tenant_id=caller.effective_tenant_id,
                 agent_id=agent_id,
                 attachment_ids=[str(item["file_id"]) for item in attachment_rows],
@@ -383,7 +386,12 @@ class OperatorCpms:
                         summary=f"已加载 {len(attachment_rows)} 份附件上下文",
                     )
             if candidate:
-                self.candidate_authorizations[run.run_id] = (authorize, bearer, time.monotonic() + 300)
+                self.candidate_authorizations[run.run_id] = (
+                    authorize,
+                    bearer,
+                    time.monotonic() + 300,
+                    binding,
+                )
                 expiry = threading.Timer(300, self._expire_candidate, args=(run.run_id,))
                 expiry.daemon = True
                 expiry.start()
@@ -1014,7 +1022,7 @@ class OperatorCpms:
             or run.operation not in {SCENARIO, operator_conversation.SCENARIO, "operator_agent"}
         ):
             raise OperatorRefused("QA_NOT_FOUND")
-        binding = chat_execution.binding_for_key(self.context.settings, run.chat_binding)
+        binding = cpms_task_store.binding_for_run(self, run)
         if not still_authorized(binding, run, trial=bool((run.snapshot or {}).get("trial"))) or expired(run):
             raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
         if cpms_task_store._is_native_operator_run(binding, run):

@@ -1,45 +1,8 @@
-"""聊天路由的**正式绑定**：这个（环境，租户，入口，场景）此刻由哪一版执行。
+"""聊天路由的正式指针（ADR-0410）。
 
-## 它补的是哪道缝
-
-ADR-0124 定的是「一条登记只指向一个引擎」，登记写在运维手填的 0600 JSON 里。
-ADR-0104 的「仍未做」一节点名了缺口：**SOP 发布绑定**。现状是
-
-* 发布桥把 Dify 里的 DSL 冻结成 `agent_versions` 一行（`sync_binding_from_dify`）；
-* 聊天路线读的是**运维手填**的 `workflow_id`；
-* 两者之间没有任何代码路径相连 —— 也就是说，运营点了「发布」，App 跑的还是上一版。
-
-本模块就是那条缺失的路径，且**只有一条**。
-
-## 三个刻意的决定
-
-### 1. 正式指针就是这张表里的 `active` 行
-
-不新造"当前版本"概念，也不复用 `agents.published_version`：后者是**agent 内容**的
-权威（可以被试用、被多个入口共用），而这里是**路由**的权威（哪个入口此刻走哪一版）。
-一个租户可能同时有运营入口和 consumer 入口指向不同版本，把它们塞进一个标量列里，
-第一次出现第二个入口时就要改表。
-
-行上冻结的 `agent_version_no` 指向 `agent_versions` 的那一行；内容本身不进这张表：
-版本快照是不可变证据，路由只是指针。
-
-### 2. 撤回是**改状态**，不是删行
-
-删行会让 `select_binding` 找不到绑定，于是请求回到直读 —— 那正是任务书点名禁止的
-「用直读冒充停用」。所以 `state` 只有 `active` / `retracted` 两值，撤回后这一行仍在，
-查得到、能回答"这一版被撤回了"，并且**不会**交付。
-
-### 3. 管理行与文件行同时存在 = 启动失败
-
-`chat_execution` 仍支持运维手填的 JSON（节点路线与既有 Dify 部署靠它）。同一个 key
-两边都有 ⇒ **拒绝启动**，不按"谁优先"裁决。隐式优先级会让"这次到底谁在跑"变成
-一个问题，而不是一个事实。
-
-## 与执行记录的关系
-
-执行记录（`chat_dify_runs` / `agent_runs`）在签发时就冻结 `binding_key`，并按它找回
-**签发时那一条**。本表被改写不会改变已签发 run 的解释；回读守卫另外要求「当前这条
-绑定仍指向同一个 `agent_version_no`」，所以撤回之后，在飞与历史结果都不再交付。
+每个（环境、租户、入口、场景）可以激活一个冻结的原生版本。撤回改变状态而不删行，
+既保留旧引擎历史，也防止入口把已撤回的绑定当成未配置而回落到直读。
+管理行与运维配置文件的活动键不得冲突。
 """
 
 from __future__ import annotations
@@ -59,8 +22,7 @@ STATE_ACTIVE = "active"
 STATE_RETRACTED = "retracted"
 STATES = (STATE_ACTIVE, STATE_RETRACTED)
 
-#: 与 `chat_execution` 的引擎词表同一份取值。这里复制的是**取值**，不是判别逻辑：
-#: 判别仍然只在 `chat_execution.ENGINES` 那处定义，本模块只负责存。
+#: 读取时保留原始引擎名，写入与恢复时只允许原生引擎。
 ENGINE_NODE = "node"
 ENGINE_DIFY = "dify"
 ENGINE_NATIVE = "native"
@@ -182,8 +144,8 @@ class ChatRouteBindingStore:
         新行（此前没有绑定）用 `expected_revision=0` 表达"我认为这里还是空的"。
         并发改写会以 `ROUTE_BINDING_CONFLICT` 失败，而不是后写覆盖先写。
         """
-        if engine not in (ENGINE_NODE, ENGINE_DIFY, ENGINE_NATIVE):
-            raise RouteBindingError("ROUTE_ENGINE_UNKNOWN", "unknown engine")
+        if engine != ENGINE_NATIVE:
+            raise RouteBindingError("ROUTE_ENGINE_RETIRED", "only native routes may be published")
         now = format_stored_time(now_utc())
         with self._scope(connection, write=True) as conn:
             current = conn.execute(
@@ -269,6 +231,25 @@ class ChatRouteBindingStore:
         if record is None:  # pragma: no cover - 刚写完就读不到只可能是文件被换掉
             raise RouteBindingError("ROUTE_BINDING_MISSING", "route binding vanished")
         return record
+
+    def restore(
+        self, *, environment: str, tenant_id: str, entry: str, scenario: str, **version
+    ) -> RouteBinding:
+        """恢复前核对原行；不把历史引擎的撤回记录改写成可执行绑定。"""
+        with self._scope(version.pop("connection", None), write=True) as conn:
+            current = self.get(environment, tenant_id, entry, scenario, connection=conn)
+            if current is None:
+                raise RouteBindingError("ROUTE_BINDING_MISSING", "no route binding to restore")
+            if current.engine != ENGINE_NATIVE:
+                raise RouteBindingError("ROUTE_ENGINE_RETIRED", "historical engine cannot be restored")
+            return self.publish(
+                environment=environment,
+                tenant_id=tenant_id,
+                entry=entry,
+                scenario=scenario,
+                connection=conn,
+                **version,
+            )
 
     def retract(
         self,

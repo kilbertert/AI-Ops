@@ -31,7 +31,7 @@ from aiops_diagnostics.execution.chat_route_bindings import (
 ENVIRONMENT = "env-a"
 TENANT = "TENANT-A"
 ENTRY = "consumer"
-SCENARIO = chat_execution.SCENARIO_OWN_ORDER_STATUS
+SCENARIO = chat_execution.SCENARIO_CONSUMER_SERVICE
 OTHER_TENANT = "TENANT-B"
 APP = "app-11111111-2222-3333-4444-555555555555"
 WORKFLOW_V1 = "11111111-1111-1111-1111-111111111111"
@@ -55,7 +55,7 @@ def _publish(store: ChatRouteBindingStore, **overrides) -> object:
         "tenant_id": TENANT,
         "entry": ENTRY,
         "scenario": SCENARIO,
-        "engine": "dify",
+        "engine": "native",
         "agent_id": "agt_1",
         "agent_version_no": 1,
         "app_id": APP,
@@ -179,8 +179,22 @@ def test_retracting_does_not_restore_another_version(tmp_path):
     assert chat_execution._bindings_from_store(str(tmp_path / "gateway.db")) == ()
 
 
+def _version(store, tenant_id=TENANT, agent_id="agt_1"):
+    from execution.test_scoped_agent_runner import _consumer_spec
+
+    spec = _consumer_spec(tenant_id=tenant_id, environment=ENVIRONMENT).to_dict()
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "INSERT INTO agent_versions (agent_id,tenant_id,version_no,snapshot_json,"
+            "published_by,published_at) VALUES (?,?,1,?,?,?)",
+            (agent_id, tenant_id, json.dumps({"agent_spec": spec}), "test", "2026-01-01"),
+        )
+    return spec
+
+
 def test_restoring_is_an_explicit_publish_of_a_verified_version(tmp_path):
     store = _store(tmp_path)
+    _version(store)
     _publish(store, agent_version_no=1, workflow_id=WORKFLOW_V1)
     store.retract(environment=ENVIRONMENT, tenant_id=TENANT, entry=ENTRY, scenario=SCENARIO)
     restored = _publish(store, agent_version_no=1, workflow_id=WORKFLOW_V1)
@@ -195,36 +209,99 @@ def test_restoring_is_an_explicit_publish_of_a_verified_version(tmp_path):
 
 def test_the_managed_row_becomes_a_chat_binding(tmp_path):
     store = _store(tmp_path)
+    _version(store)
     _publish(store)
     (binding,) = chat_execution._bindings_from_store(str(tmp_path / "gateway.db"))
-    assert binding.engine == chat_execution.ENGINE_DIFY
+    assert binding.engine == chat_execution.ENGINE_NATIVE
     assert binding.workflow_id == WORKFLOW_V1
     assert binding.agent_version_no == 1
 
 
-def test_a_managed_node_row_is_refused(tmp_path):
-    """管理表这一版只承载 Dify：写一条 node 行 = 声明了一个配不齐的绑定。"""
+@pytest.mark.parametrize("engine", ["dify", "node"])
+def test_historical_engine_can_be_read_but_not_published_or_restored(tmp_path, engine):
     store = _store(tmp_path)
-    _publish(store, engine="node")
-    with pytest.raises(chat_execution.ChatBindingError):
-        chat_execution._bindings_from_store(str(tmp_path / "gateway.db"))
+    row = _publish(store)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE chat_route_bindings SET engine=?, state='retracted'", (engine,))
+    old = store.by_key(row.key)
+    assert old.engine == engine and old.state == "retracted"
+    assert store.all() == (old,) and chat_execution._bindings_from_store(store.path) == ()
+    with pytest.raises(RouteBindingError) as failure:
+        _publish(store, engine=engine)
+    assert failure.value.code == "ROUTE_ENGINE_RETIRED"
+    with pytest.raises(RouteBindingError) as failure:
+        store.restore(
+            environment=ENVIRONMENT,
+            tenant_id=TENANT,
+            entry=ENTRY,
+            scenario=SCENARIO,
+            engine="native",
+            agent_id=old.agent_id,
+            agent_version_no=old.agent_version_no,
+        )
+    assert failure.value.code == "ROUTE_ENGINE_RETIRED"
+    assert store.by_key(row.key) == old
+    # Mixed route table (active native tenant + active legacy tenant):
+    # loading/startup MUST succeed so unrelated native tenants stay online,
+    # while selecting the retired route key itself fails closed with 409 ROUTE_ENGINE_RETIRED.
+    from types import SimpleNamespace
+
+    _version(store, tenant_id="TENANT-NATIVE", agent_id="agt_native")
+    store.publish(
+        environment=ENVIRONMENT,
+        tenant_id="TENANT-NATIVE",
+        entry=ENTRY,
+        scenario=SCENARIO,
+        engine="native",
+        agent_id="agt_native",
+        agent_version_no=1,
+        app_id="22222222-2222-2222-2222-222222222222",
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE chat_route_bindings SET state='active' WHERE tenant_id = ?",
+            (TENANT,),
+        )
+    loaded = chat_execution._bindings_from_store(store.path)
+    assert len(loaded) == 2
+    settings = SimpleNamespace(
+        execution_environment=ENVIRONMENT,
+        chat_route_bindings_file=str(store.path),
+        chat_execution_bindings_file="",
+        chat_dify_key_dir="",
+    )
+    selected_native = chat_execution.select_binding(
+        settings, SimpleNamespace(effective_tenant_id="TENANT-NATIVE"), scenario=SCENARIO, entry=ENTRY
+    )
+    assert selected_native is not None and selected_native.engine == "native"
+    with pytest.raises(chat_execution.ChatRunUnavailable) as retired:
+        chat_execution.select_binding(
+            settings, SimpleNamespace(effective_tenant_id=TENANT), scenario=SCENARIO, entry=ENTRY
+        )
+    assert (retired.value.http_status, retired.value.code) == (409, "ROUTE_ENGINE_RETIRED")
 
 
 def test_the_same_key_declared_in_both_places_refuses_startup(tmp_path):
     """文件与管理表同时声明同一个 key ⇒ 启动失败，不裁决优先级。"""
-    key_file = tmp_path / "app.key"
-    key_file.write_text("k\n")
-    key_file.chmod(0o600)
+    store = _store(tmp_path)
+    spec = _version(store)
     bindings_file = tmp_path / "bindings.json"
     bindings_file.write_text(
-        f"""
-        {{"schema": "aiops-chat-execution/1",
-         "bindings": [{{"environment": "env-a", "tenant_id": "TENANT-A",
-                       "entry": "consumer", "scenario": "consumer_own_order_status",
-                       "engine": "dify",
-                       "workflow_id": "11111111-1111-1111-1111-111111111111",
-                       "workflow_key_file": "{key_file}"}}]}}
-        """
+        json.dumps(
+            {
+                "schema": chat_execution.BINDINGS_SCHEMA,
+                "bindings": [
+                    {
+                        "environment": ENVIRONMENT,
+                        "tenant_id": TENANT,
+                        "entry": ENTRY,
+                        "scenario": SCENARIO,
+                        "engine": "native",
+                        "agent_spec": spec,
+                    }
+                ],
+            }
+        )
     )
     bindings_file.chmod(0o600)
     _publish(_store(tmp_path))
@@ -241,19 +318,25 @@ def test_the_same_key_declared_in_both_places_refuses_startup(tmp_path):
 
 def test_a_retracted_managed_row_does_not_collide_with_a_file_row(tmp_path):
     """已撤回的管理行不参与路由，与文件行并存不冲突 —— 那是迁移路径。"""
-    key_file = tmp_path / "app.key"
-    key_file.write_text("k\n")
-    key_file.chmod(0o600)
+    store = _store(tmp_path)
+    spec = _version(store)
     bindings_file = tmp_path / "bindings.json"
     bindings_file.write_text(
-        f"""
-        {{"schema": "aiops-chat-execution/1",
-         "bindings": [{{"environment": "env-a", "tenant_id": "TENANT-A",
-                       "entry": "consumer", "scenario": "consumer_own_order_status",
-                       "engine": "dify",
-                       "workflow_id": "11111111-1111-1111-1111-111111111111",
-                       "workflow_key_file": "{key_file}"}}]}}
-        """
+        json.dumps(
+            {
+                "schema": chat_execution.BINDINGS_SCHEMA,
+                "bindings": [
+                    {
+                        "environment": ENVIRONMENT,
+                        "tenant_id": TENANT,
+                        "entry": ENTRY,
+                        "scenario": SCENARIO,
+                        "engine": "native",
+                        "agent_spec": spec,
+                    }
+                ],
+            }
+        )
     )
     bindings_file.chmod(0o600)
     store = _store(tmp_path)
@@ -272,7 +355,7 @@ def test_a_retracted_managed_row_does_not_collide_with_a_file_row(tmp_path):
 def test_an_unknown_engine_is_refused_at_write(tmp_path):
     with pytest.raises(RouteBindingError) as raised:
         _publish(_store(tmp_path), engine="difyx")
-    assert raised.value.code == "ROUTE_ENGINE_UNKNOWN"
+    assert raised.value.code == "ROUTE_ENGINE_RETIRED"
 
 
 # --------------------------------------------------------------------------
@@ -307,12 +390,7 @@ def test_reverse_saving_a_draft_never_moves_the_pointer(tmp_path):
     )
 
 
-def test_reverse_publishing_without_a_workflow_identity_is_refused(tmp_path):
-    """反向验证 2：没有 workflow 身份就**不许**推进指针。
-
-    "发布只写本地版本、没切实际 workflow"是这一片最容易出现的失败形态：
-    版本号变了、审计也写了，而 App 还在跑旧图。写入口因此拒绝空 `workflow_id`。
-    """
+def test_version_without_agent_spec_is_not_executable(tmp_path):
     store = _store(tmp_path)
     _publish(store)
     before = store.get(ENVIRONMENT, TENANT, ENTRY, SCENARIO)
@@ -393,7 +471,7 @@ def test_a_retracted_route_is_refused_instead_of_falling_back_to_direct_read(tmp
         effective_tenant_id = TENANT
 
     with pytest.raises(chat_execution.ChatRunUnavailable) as raised:
-        chat_execution.select_binding(_Settings(), _Caller())
+        chat_execution.select_binding(_Settings(), _Caller(), scenario=SCENARIO)
     assert raised.value.code == "CHAT_ROUTE_RETRACTED"
     assert raised.value.http_status == 410
 
@@ -411,7 +489,7 @@ def test_a_tenant_that_never_published_still_takes_the_direct_read(tmp_path):
     class _Caller:
         effective_tenant_id = TENANT
 
-    assert chat_execution.select_binding(_Settings(), _Caller()) is None
+    assert chat_execution.select_binding(_Settings(), _Caller(), scenario=SCENARIO) is None
 
 
 def test_two_publishers_with_the_same_expected_revision_cannot_both_win(tmp_path):

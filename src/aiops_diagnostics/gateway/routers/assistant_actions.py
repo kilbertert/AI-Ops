@@ -15,7 +15,7 @@ from aiops_diagnostics.conversation.conversation_store import (
     ConversationNotFound,
     RegenerateNotAllowed,
 )
-from aiops_diagnostics.execution import chat_execution, node_publication
+from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.gateway.caller_auth_wiring import extract_bearer_token
 from aiops_diagnostics.gateway.dependencies import STANDARD_DIAGNOSIS_SCOPE, GatewayDeps, request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
@@ -361,27 +361,11 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 409, "CHAT_ROUTE_UNAVAILABLE", "business execution route is not configured"
             )
         api._require_operator_company_token(request)
-        is_native = binding.engine == chat_execution.ENGINE_NATIVE
-        target = None
-        cpms_base_url = ""
-        if is_native:
-            from aiops_diagnostics.operator.cpms_task_store import _native_operator_cpms_base
+        if binding.engine != chat_execution.ENGINE_NATIVE:
+            raise StandardAPIError(409, "ROUTE_ENGINE_RETIRED", "only native routes are executable")
+        from aiops_diagnostics.operator.cpms_task_store import _native_operator_cpms_base
 
-            cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
-        else:
-            target = next(
-                (
-                    r
-                    for r in node_publication.all_targets(context.settings)
-                    if r.entry == "operator"
-                    and r.app_id == binding.app_id
-                    and api._tenant_in_scope(r.tenant_id, caller.effective_tenant_id)
-                    and r.environment == binding.environment
-                ),
-                None,
-            )
-            if target is None:
-                raise operator_cpms.OperatorRefused("OPERATOR_TARGET_MISSING")
+        cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
 
         conversation_id = str(turn["conversation_id"])
         try:
@@ -446,44 +430,24 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             return context.operator_cpms.refresh_scope(authenticated, allow_empty=not order, bearer=bearer)
 
         try:
-            if is_native:
-                new_qa = context.runtime.start_native_agent_qa(
-                    caller,
-                    str(regen["question"]),
-                    binding=binding,
-                    language=language,
-                    order_no=order,
-                    conversation_turn=(conversation_id, caller.scope_fingerprint, turn_no),
-                    operator_service=context.operator_cpms,
-                    bearer=bearer,
-                    authorize=authenticated_operator_task,
-                    cpms_base_url=cpms_base_url,
-                    attachments=resolved_attachments,
-                    agent_id=str(regen["agent_id"]),
-                    attempt_no=int(regen["next_attempt_no"]),
-                    parent_qa_id=qa_id,
-                    claim_id=claim_id,
-                    qa_events=context.qa_events,
-                )
-            else:
-                new_qa = context.runtime.start_operator_cpms(
-                    context.operator_cpms,
-                    caller,
-                    binding,
-                    order,
-                    str(regen["question"]),
-                    bearer=bearer,
-                    authorize=authenticated_operator_task,
-                    base=target.cpms_base_url,
-                    proxy=target.proxy_base_url,
-                    language=language,
-                    agent_id=str(regen["agent_id"]),
-                    attachments=resolved_attachments,
-                    conversation_turn=(conversation_id, caller.scope_fingerprint, turn_no),
-                    attempt_no=int(regen["next_attempt_no"]),
-                    parent_qa_id=qa_id,
-                    claim_id=claim_id,
-                )
+            new_qa = context.runtime.start_native_agent_qa(
+                caller,
+                str(regen["question"]),
+                binding=binding,
+                language=language,
+                order_no=order,
+                conversation_turn=(conversation_id, caller.scope_fingerprint, turn_no),
+                operator_service=context.operator_cpms,
+                bearer=bearer,
+                authorize=authenticated_operator_task,
+                cpms_base_url=cpms_base_url,
+                attachments=resolved_attachments,
+                agent_id=str(regen["agent_id"]),
+                attempt_no=int(regen["next_attempt_no"]),
+                parent_qa_id=qa_id,
+                claim_id=claim_id,
+                qa_events=context.qa_events,
+            )
         except Exception:
             api._release_conversation_turn(
                 context, conv_ref, turn_no, preserve_completed=True, claim_id=claim_id

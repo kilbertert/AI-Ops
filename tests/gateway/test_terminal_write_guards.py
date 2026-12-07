@@ -302,7 +302,7 @@ def test_every_async_worker_converges_on_any_exception() -> None:
     # Every discovered worker must be a real function in this module: discovery
     # that matches a name with no definition would silently cover nothing.
     assert set(seen) == workers, f"submitted but not defined here: {sorted(workers - set(seen))}"
-    assert {"_execute_chat_dify_qa", "_execute_chat_order_qa", "_execute_trial"} <= set(seen)
+    assert {"_execute_health_report", "_execute_trial"} <= set(seen)
     offenders = {
         name: caught
         for name, caught in seen.items()
@@ -318,12 +318,9 @@ def test_chat_workers_answer_every_assistant_question_write() -> None:
     """聊天异步执行体对 `assistant_questions` 的认领与成功终态写必须检查返回值。"""
     tree = ast.parse((SOURCE_ROOT / CHAT_RUNNER).read_text(encoding="utf-8"))
     offenders: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef) or node.name not in {
-            "execute_chat_dify_qa",
-            "execute_chat_order_qa",
-        }:
-            continue
+    workers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "execute_native_agent_qa"]
+    assert workers
+    for node in workers:
         calls = [
             call
             for call in ast.walk(node)
