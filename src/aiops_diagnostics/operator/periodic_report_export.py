@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
+import threading
 import unicodedata
+from collections import OrderedDict
 from contextlib import suppress
 from functools import lru_cache, partial
 from io import BytesIO
@@ -36,6 +40,7 @@ from aiops_diagnostics.operator.periodic_availability import (
     PERIODIC_ID_FIELDS,
     clean_periodic_data,
     clean_periodic_text,
+    merge_open_fault,
 )
 from aiops_diagnostics.operator.periodic_availability_attribution import _collect_preserved_ids
 from aiops_diagnostics.operator.periodic_availability_report import (
@@ -70,6 +75,7 @@ from aiops_diagnostics.operator.periodic_fault_dictionary import (
 )
 from aiops_diagnostics.operator.periodic_report_copy import (
     ledger_label,
+    open_fault_suffix,
     report_copy,
     report_language,
     report_timezone,
@@ -84,6 +90,23 @@ XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml
 _RATES = ("device_time_availability", "true_fault_free_order_rate")
 
 
+_EXPORT_RENDER_LOCK = threading.Lock()
+_EXPORT_CACHE = OrderedDict()
+_EXPORT_CACHE_BYTES = 8 * 1024 * 1024
+
+
+def _clear_export_cache():
+    with _EXPORT_RENDER_LOCK:
+        _EXPORT_CACHE.clear()
+
+
+def _dedupe_open_faults(faults):
+    inventory = {}
+    for row in faults or ():
+        merge_open_fault(inventory, row)
+    return list(inventory.values())
+
+
 def _sections(result):
     sections = result.get("sections") or {}
     overview = sections.get("overview") or {}
@@ -96,7 +119,40 @@ def _sections(result):
     sites = sections.get("site_operations")
     if sites is None:
         sites = result.get("sites")
-    return overview, kpi, funnel, list(sites or ())
+    folded_sites = []
+    shrunk: dict[str, tuple[int, int]] = {}
+    for site in sites or ():
+        if site and site.get("unrecovered_hardware_faults"):
+            raw_faults = site["unrecovered_hardware_faults"]
+            deduped = _dedupe_open_faults(raw_faults)
+            if len(deduped) < len(raw_faults) and site.get("site_id") is not None:
+                shrunk[str(site["site_id"])] = (len(raw_faults), len(deduped))
+            folded_sites.append(dict(site, unrecovered_hardware_faults=deduped))
+        else:
+            folded_sites.append(site)
+    if shrunk and isinstance(overview.get("dispatch_priorities"), dict):
+        reconciled = {}
+        changed = False
+        for level, rows in overview["dispatch_priorities"].items():
+            updated_rows = []
+            for row in rows or ():
+                sid = (
+                    str(row.get("site_id"))
+                    if isinstance(row, dict) and row.get("site_id") is not None
+                    else ""
+                )
+                if sid in shrunk and isinstance(row.get("reason"), str):
+                    raw_n, folded_n = shrunk[sid]
+                    old_prefix = f"{raw_n} 项故障尚未恢复："
+                    if old_prefix in row["reason"]:
+                        new_prefix = f"{folded_n} 项故障尚未恢复（含重复未闭合记录 {raw_n:,} 条）："
+                        row = dict(row, reason=row["reason"].replace(old_prefix, new_prefix, 1))
+                        changed = True
+                updated_rows.append(row)
+            reconciled[level] = updated_rows
+        if changed:
+            overview = dict(overview, dispatch_priorities=reconciled)
+    return overview, kpi, funnel, folded_sites
 
 
 def periodic_file_url(report_id: str, fmt: str) -> str:
@@ -478,10 +534,15 @@ def _ledger_tables(result, card, language, timezone=DEFAULT_DISPLAY_TIMEZONE):
         site = site or {}
         loc = {"site_id": site.get("site_id"), "site_name": site.get("site_name")}
         for row in site.get("unrecovered_hardware_faults") or ():
+            base_reason = row.get("error_reason") or ""
+            suffix = open_fault_suffix(row, language)
             faults.append(
                 {
                     **row,
                     **loc,
+                    "error_reason": (base_reason + suffix if base_reason else suffix.lstrip())
+                    if suffix
+                    else row.get("error_reason"),
                     "diagnosis_note": ("；" if original else "; ").join(
                         dict.fromkeys(
                             part for part in (row.get("diagnosis_note"), row.get("ops_action")) if part
@@ -1294,6 +1355,32 @@ def render_periodic_availability_report(
         raise ValueError("unsupported export format")
     language = report_language(result, language)
     display_tz = report_timezone(result, timezone)
+    with _EXPORT_RENDER_LOCK:
+        # 摘要覆盖冻结正文与影响标题的请求元数据，缓存不持有原始报告。
+        digest = hashlib.sha256()
+        for part in json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":")).iterencode(
+            result
+        ):
+            digest.update(part.encode("utf-8"))
+        key = (report_id, fmt, language, display_tz, digest.digest(), period_type, window_start, window_end)
+        if key in _EXPORT_CACHE:
+            _EXPORT_CACHE.move_to_end(key)
+            return _EXPORT_CACHE[key]
+        entry = _render_file(
+            report_id, period_type, window_start, window_end, result, fmt, language, display_tz
+        )
+        size = len(entry[2])
+        if size <= _EXPORT_CACHE_BYTES:
+            while (
+                len(_EXPORT_CACHE) >= 4
+                or size + sum(len(e[2]) for e in _EXPORT_CACHE.values()) > _EXPORT_CACHE_BYTES
+            ):
+                _EXPORT_CACHE.popitem(last=False)
+            _EXPORT_CACHE[key] = entry
+        return entry
+
+
+def _render_file(report_id, period_type, window_start, window_end, result, fmt, language, display_tz):
     c = report_copy(language)
     card = build_periodic_summary_card(
         report_id=report_id,

@@ -1161,21 +1161,22 @@ describe('AI-Ops Standalone Console', () => {
     const environmentName = platform ? '捷佳四轮国内充电' : '41 测试环境'
     const tenantId = platform ? '1990990768688599040' : '59'
     const tenantName = platform ? '捷佳' : '优链充'
-    const sampleRunId = `run_${'A'.repeat(43)}`
+    const sampleRunId = platform ? `par_${'a'.repeat(32)}` : `run_${'A'.repeat(43)}`
     const run = {
       run_id: sampleRunId,
       qa_id: 'qa_1',
       created_at: platform ? '2026-11-27T03:13:34.034832+00:00' : '2026-11-27T03:13:34Z',
-      state: 'succeeded',
+      state: platform ? 'failed' : 'succeeded',
+      reason: platform ? 'DIAGNOSIS_INTERRUPTED_BY_RESTART' : null,
       elapsed_ms: 1200,
       elapsed_source: 'trace',
       result_expired: false,
       trace: [],
-      source: 'native',
+      source: platform ? 'periodic_report' : 'native',
       agent_version: 'v2',
       gateway_version: '1.47.0',
       node_build: 'native',
-      question: '捷佳订单为什么扣费异常',
+      question: platform ? '运维周期可用报告（周报）' : '捷佳订单为什么扣费异常',
       order_no: 'ORD-JJ-99',
     }
     let failWithUpgrade = false
@@ -1261,7 +1262,7 @@ describe('AI-Ops Standalone Console', () => {
     const viewRun = await logs.findByRole('button', { name: '查看运行' })
     const attribution = '捷佳四轮国内充电 · 捷佳（1990990768688599040）'
     const badge = `归属租户：${attribution}`
-    const cells = within(logs.getByRole('row', { name: /捷佳订单为什么扣费异常/ }))
+    const cells = within(logs.getByRole('row', { name: new RegExp(run.question) }))
     expect(cells.getByRole('cell', { name: '2026-11-27 03:13:34' }).title).toBe(run.created_at)
     if (platform) {
       expect(logs.getByText(badge)).toBeTruthy()
@@ -1284,6 +1285,8 @@ describe('AI-Ops Standalone Console', () => {
       expect(logs.queryByText(/^所属租户：/)).toBeNull()
       return
     }
+    expect(logs.getByText('来源：周期报告')).toBeTruthy()
+    expect(logs.getByText(/终态原因：服务重启中断运行/)).toBeTruthy()
     expect(logs.getAllByText(badge)).toHaveLength(2)
     expect(logs.getByText(`所属租户：${attribution}`)).toBeTruthy()
     fireEvent.click(logs.getByRole('button', { name: '返回列表' }))

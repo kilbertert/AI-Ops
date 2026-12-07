@@ -157,6 +157,32 @@ def test_list_is_bounded_scoped_and_metadata_only(logged):
     }
 
 
+def test_periodic_detail_requires_same_scope_and_tenant(logged):
+    store = logged["ctx"].runtime.store
+    args = dict(
+        kind="periodic_availability",
+        card="weekly",
+        site_ids=("PRIVATE",),
+        rule_version="v1",
+        window_start="2026-11-30",
+        window_end="2026-12-07",
+    )
+    own, *hidden = [
+        store.create_analysis_job(fp, tenant_id=tenant, **args)["diagnosis_id"]
+        for fp, tenant in (
+            (scope().scope_fingerprint, "TENANT-A"),
+            (scope(user="OTHER").scope_fingerprint, "TENANT-A"),
+            (scope().scope_fingerprint, "TENANT-B"),
+        )
+    ]
+    items = post(logged).json()["items"]
+    assert [r["run_id"] for r in items] == [own]
+    assert post(logged, {"app_id": APP, "run_id": own}, PATH + "/detail").json() == items[0]
+    for rid in hidden:
+        result = post(logged, {"app_id": APP, "run_id": rid}, PATH + "/detail")
+        assert result.json()["error"]["code"] == "OPERATOR_RUN_NOT_FOUND"
+
+
 def test_evidence_delivery_and_review_reason_are_metadata_not_private_content(logged):
     run_id = logged["issue_log"]()
     store = logged["ctx"].agent_run_store

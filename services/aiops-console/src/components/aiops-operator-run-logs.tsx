@@ -26,7 +26,7 @@ export type OperatorRunRecord = {
   trace: OperatorRunEvent[]
   source: string
   agent_version: string | null
-  gateway_version: string
+  gateway_version: string | null
   node_build: string | null
   reason?: string | null
   question?: string | null
@@ -48,6 +48,10 @@ export type OperatorRunRecord = {
 }
 
 const labels: Record<string, string> = {
+  periodic_report: '周期报告',
+  DIAGNOSIS_INTERRUPTED_BY_RESTART: '服务重启中断运行',
+  PERIODIC_REPORT_FAILED: '周期报告生成失败',
+  INVALID_TIME_WINDOW: '报告时间窗无效',
   issued: '已签发',
   running: '执行中',
   succeeded: '成功',
@@ -533,6 +537,7 @@ export function OperatorRunLogs({
 
               <div className="aiops-glass-card space-y-1.5 rounded-xl p-4 text-sm">
                 {showTenantAttribution && <p className="system-xs-medium text-text-accent">所属租户：{attribution}</p>}
+                {run.source === 'periodic_report' && <p>来源：{labels.periodic_report}</p>}
                 <p className="font-medium text-text-primary">问题：{run.question || '未关联'}</p>
                 <p className="system-xs-regular text-text-secondary">
                   QA 引用：{run.qa_id || '未关联'} · 订单号：{run.order_no || '未绑定'} ·{' '}
@@ -575,7 +580,7 @@ export function OperatorRunLogs({
                     版本：{run.agent_version || '未核对'} · 节点回报：
                     {run.agent_version_observed || '未回报'} · 核对：
                     {run.agent_version ? '一致' : operatorReasonLabel(run.agent_version_gap)} ·
-                    Gateway：{run.gateway_version} · 节点构建：{run.node_build || '未回报'}
+                    Gateway：{run.gateway_version || '未记录'} · 节点构建：{run.node_build || '未回报'}
                   </p>
                   <p>
                     结果指纹：{run.result_sha256 ? run.result_sha256.slice(0, 16) : '无'} ·

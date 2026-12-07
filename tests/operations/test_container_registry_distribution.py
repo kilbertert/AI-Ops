@@ -171,6 +171,7 @@ def test_flat_systemd_unit_and_isolated_docker_auth_templates() -> None:
     assert "ExecStartPre=-/usr/bin/docker rm -f aiops-access-jiejia" in unit
     assert "ExecStart=/usr/bin/docker run --rm --name aiops-access-jiejia" in unit
     assert "--network host" in unit
+    assert "--memory 512m --cpus 0.5 --pids-limit 64" in unit
     assert "--read-only" in unit
     assert "--cap-drop ALL" in unit
     assert "--security-opt no-new-privileges:true" in unit

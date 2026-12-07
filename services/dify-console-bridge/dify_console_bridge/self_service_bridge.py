@@ -22,7 +22,7 @@ _TOOL_NAME = re.compile(r"[a-z0-9_]{1,64}")
 _ENV_ID = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?")
 _ENV_PLAN_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}[a-z0-9]|[a-z0-9]")
 _TENANT_REF = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_RUN_ID = re.compile(r"run_[A-Za-z0-9_-]{43}")
+_RUN_ID = re.compile(r"(?:run_[A-Za-z0-9_-]{43}|par_[0-9a-f]{32})")
 _KB_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 _DRAFT_FIELDS = frozenset(

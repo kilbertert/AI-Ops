@@ -2,82 +2,180 @@
 
 from datetime import UTC, datetime
 
-from aiops_diagnostics.common.scalar_rules import format_stored_time
+from aiops_diagnostics.common.async_job_lifecycle import DIAGNOSIS
+from aiops_diagnostics.common.scalar_rules import as_datetime, format_stored_time
+from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.operator import operator_tools
+from aiops_diagnostics.operator.periodic_report_copy import _format_display_range
 
 from .agent_runs import _run_from_row
 
 
 def read_runs(store, caller, app_id, *, page=1, limit=20, run_id=None):
     # 指纹包含本人、租户、角色与场站范围；权限改变后不沿用签发时的可见性。
-    where = """publication_app_id = ? AND scope_fingerprint = ?
-        AND operation = 'operator_agent'
-        AND json_extract(scope_json, '$.caller.b_user_id') = ?
-        AND json_extract(scope_json, '$.effective_tenant_id') = ?"""
-    params = [app_id, caller.scope_fingerprint, caller.caller.b_user_id, caller.effective_tenant_id]
-    if run_id is not None:
-        where += " AND run_id = ?"
-        params.append(run_id)
-    with store._connection() as connection:
-        rows = connection.execute(
-            f"SELECT * FROM agent_runs WHERE {where} ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?",
-            (*params, limit + 1, (page - 1) * limit),
-        ).fetchall()
-        runs = [_run_from_row(row) for row in rows[:limit]]
-        # 问题全文在同库 assistant_questions，沿用同一只读连接与同一指纹判据——
-        # 不走 get_assistant_question：它顺带做过期收敛，是一次写。
-        qa_ids = [run.qa_id for run in runs if run.qa_id]
-        questions = {}
-        if qa_ids:
-            marks = ", ".join("?" for _ in qa_ids)
-            for row in connection.execute(
-                "SELECT qa_id, question FROM assistant_questions "
-                f"WHERE scope_fingerprint = ? AND qa_id IN ({marks})",
-                (caller.scope_fingerprint, *qa_ids),
-            ).fetchall():
-                questions[row["qa_id"]] = row["question"]
-    return [metadata(run, question=questions.get(run.qa_id)) for run in runs], len(rows) > limit
+    with gateway_db.connection(store.path, readonly=True) as conn:
+        return _read_page(conn, caller.effective_tenant_id, app_id, page, limit, run_id, caller=caller)
 
 
 def read_tenant_runs(store, tenant_id: str, app_id: str, *, page: int = 1, limit: int = 20, run_id=None):
-    """经授权平台排障视角：按 `(app_id, tenant_id)` 只读投影全租户脱敏管家运行元数据（ADR-0390）。
+    """经平台授权后，按租户读周期作业，按租户和受管应用读智能体运行。"""
+    with gateway_db.connection(store.path, readonly=True) as conn:
+        return read_tenant_page(conn, tenant_id, app_id, page=page, limit=limit, run_id=run_id)
 
-    - 严禁空租户或平台哨兵 `"-1"` 进入查询（fail-closed）；
-    - 仅投影 `metadata()` 既有白名单字段，绝不暴露答案、证据原文、员工身份或权限指纹；
-    - 问题文本沿用同一只读连接，强制逐条匹配 `(qa_id, scope_fingerprint)` 与 `tenant_id`，
-      防止错绑 `qa_id` 跨指纹/跨租户泄漏，且绝不调用会写库收敛的 `get_assistant_question`。
-    """
-    normalized_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
-    normalized_app = app_id.strip() if isinstance(app_id, str) else ""
-    if not normalized_tenant or normalized_tenant == "-1" or not normalized_app:
+
+def read_tenant_page(conn, tenant_id, app_id, *, page, limit, run_id, include_periodic=True):
+    tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+    app = app_id.strip() if isinstance(app_id, str) else ""
+    if not tenant or tenant == "-1" or not app:
         raise ValueError("tenant_id and app_id are required")
-    where = """publication_app_id = ?
-        AND operation = 'operator_agent'
-        AND json_extract(scope_json, '$.effective_tenant_id') = ?"""
-    params = [normalized_app, normalized_tenant]
-    if run_id is not None:
-        where += " AND run_id = ?"
-        params.append(run_id)
-    with store._connection() as connection:
-        rows = connection.execute(
-            f"SELECT * FROM agent_runs WHERE {where} ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?",
-            (*params, limit + 1, (page - 1) * limit),
-        ).fetchall()
-        runs = [_run_from_row(row) for row in rows[:limit]]
-        qa_ids = list({run.qa_id for run in runs if run.qa_id})
-        questions_by_pair: dict[tuple[str, str], str] = {}
-        if qa_ids:
-            marks = ", ".join("?" for _ in qa_ids)
-            for row in connection.execute(
-                "SELECT qa_id, scope_fingerprint, tenant_id, question FROM assistant_questions "
-                f"WHERE qa_id IN ({marks})",
-                tuple(qa_ids),
-            ).fetchall():
-                if row["tenant_id"] in (None, "", normalized_tenant):
-                    questions_by_pair[(row["qa_id"], row["scope_fingerprint"])] = row["question"]
-    return [
-        metadata(run, question=questions_by_pair.get((run.qa_id, run.scope_fingerprint))) for run in runs
-    ], len(rows) > limit
+    return _read_page(conn, tenant, app, page, limit, run_id, include_periodic=include_periodic)
+
+
+def _read_page(conn, tenant, app, page, limit, run_id, *, caller=None, include_periodic=True):
+    # 同一快照中先只对索引键分页，再读取本页的白名单；两类详情只走各自的表。
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    queries, params = [], []
+    if run_id is None or run_id.startswith("run_"):
+        query = """SELECT created_at, run_id FROM agent_runs WHERE publication_app_id = ?
+            AND operation = 'operator_agent' AND json_extract(scope_json, '$.effective_tenant_id') = ?"""
+        params.extend((app, tenant))
+        if caller is not None:
+            query += " AND scope_fingerprint = ? AND json_extract(scope_json, '$.caller.b_user_id') = ?"
+            params.extend((caller.scope_fingerprint, caller.caller.b_user_id))
+        if run_id is not None:
+            query += " AND run_id = ?"
+            params.append(run_id)
+        queries.append(query)
+    if (
+        include_periodic
+        and (run_id is None or run_id.startswith("par_"))
+        and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='async_jobs'").fetchone()
+    ):
+        query = """SELECT created_at, diagnosis_id AS run_id FROM async_jobs
+            WHERE kind = 'periodic_availability' AND tenant_id = ?"""
+        params.append(tenant)
+        if caller is not None:
+            query += " AND scope_fingerprint = ?"
+            params.append(caller.scope_fingerprint)
+        if run_id is not None:
+            query += " AND diagnosis_id = ?"
+            params.append(run_id)
+        queries.append(query)
+    if not queries:
+        return [], False
+    rows = conn.execute(
+        " UNION ALL ".join(queries) + " ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?",
+        (*params, limit + 1, (page - 1) * limit),
+    ).fetchall()
+    ids = [row["run_id"] for row in rows[:limit]]
+    items = {}
+    if agent_ids := [i for i in ids if i.startswith("run_")]:
+        marks = ",".join("?" for _ in agent_ids)
+        runs = [
+            _run_from_row(r)
+            for r in conn.execute(f"SELECT * FROM agent_runs WHERE run_id IN ({marks})", agent_ids)
+        ]
+        pairs = [(r.qa_id, r.scope_fingerprint) for r in runs if r.qa_id]
+        questions = {}
+        if pairs:
+            marks = ",".join("(?, ?)" for _ in pairs)
+            questions = {
+                (row["qa_id"], row["scope_fingerprint"]): row["question"]
+                for row in conn.execute(
+                    "SELECT qa_id, scope_fingerprint, question FROM assistant_questions "
+                    f"WHERE (qa_id, scope_fingerprint) IN ({marks}) "
+                    "AND (tenant_id IS NULL OR tenant_id = '' OR tenant_id = ?)",
+                    (*[v for pair in pairs for v in pair], tenant),
+                )
+            }
+        items.update(
+            (r.run_id, metadata(r, question=questions.get((r.qa_id, r.scope_fingerprint)))) for r in runs
+        )
+    if periodic_ids := [i for i in ids if i.startswith("par_")]:
+        marks = ",".join("?" for _ in periodic_ids)
+        for row in conn.execute(
+            "SELECT diagnosis_id, language, status, error_code, "
+            "created_at, started_at, completed_at, expires_at, card, window_start, window_end "
+            f"FROM async_jobs WHERE diagnosis_id IN ({marks})",
+            periodic_ids,
+        ):
+            items[row["diagnosis_id"]] = _periodic_metadata(row)
+    return [items[i] for i in ids], len(rows) > limit
+
+
+def _periodic_metadata(row):
+    created, started, completed, expiry = (
+        as_datetime(row[k]) for k in ("created_at", "started_at", "completed_at", "expires_at")
+    )
+    expired = expiry is not None and expiry <= datetime.now(UTC)
+    status = row["status"]
+    state = (
+        "expired"
+        if expired and status in DIAGNOSIS.active
+        else {
+            "completed": "succeeded",
+            "queued": "issued",
+        }.get(status, status)
+    )
+
+    def milliseconds(end, start):
+        return max(0, int((end - start).total_seconds() * 1000))
+
+    trace = []
+    for phase, detail, stamp in (
+        ("dispatch", "queued", created),
+        ("dispatch", "running", started),
+        (
+            "completed" if state == "succeeded" else state,
+            None,
+            completed or (expiry if state == "expired" else None),
+        ),
+    ):
+        if stamp is not None:
+            trace.append(
+                {
+                    "phase": phase,
+                    **({"detail": detail} if detail else {}),
+                    "at": format_stored_time(stamp),
+                    "elapsed_ms": milliseconds(stamp, created),
+                }
+            )
+    period = {"daily": "日报", "weekly": "周报", "monthly": "月报"}.get(row["card"], "周期报告")
+    dates = _format_display_range(row["window_start"], row["window_end"])
+    return {
+        "run_id": row["diagnosis_id"],
+        "qa_id": None,
+        "source": "periodic_report",
+        "state": state,
+        "created_at": format_stored_time(created),
+        "claimed_at": format_stored_time(started) if started else None,
+        "completed_at": format_stored_time(completed) if completed else None,
+        "expires_at": format_stored_time(expiry) if expiry else None,
+        "result_expired": state == "expired" or (expired and status not in DIAGNOSIS.completed),
+        "trace": trace,
+        "elapsed_ms": milliseconds(completed, started or created) if completed else None,
+        "elapsed_source": "recorded_timestamps",
+        "delivery_mode": "diagnosis" if state == "succeeded" else None,
+        "reason": row["error_code"][:128] if row["error_code"] else None,
+        "question": f"运维周期可用报告（{period} {dates}）",
+        "language": row["language"],
+        "order_no": None,
+        "gateway_version": None,
+        "node_build": None,
+        "agent_version": None,
+        "environment": None,
+        "expected_node_id": None,
+        "actual_node_id": None,
+        "agent_version_observed": None,
+        "agent_version_gap": None,
+        "result_sha256": None,
+        "trial": False,
+        "history_run_count": 0,
+        "evidence_tools": [],
+        "tool_summaries": None,
+        "review_reason": None,
+    }
 
 
 def metadata(run, *, question=None):
