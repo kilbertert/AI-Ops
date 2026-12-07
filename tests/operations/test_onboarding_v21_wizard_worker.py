@@ -343,7 +343,7 @@ def test_seed_target_gateway_db_and_env_directory_roundtrip(tmp_path: Path) -> N
                 "operator_manifest_text": manifest_text,
                 "agent_runs_path": str(agent_runs_file),
                 "key_dir": str(key_dir),
-                "registrations": {"gateway_url": "https://api.juxichongdian.cn"},
+                "registrations": {"gateway_url": "https://api.customer.example"},
                 "consumer_target": {
                     "environment": env,
                     "tenant_id": tenant_id,

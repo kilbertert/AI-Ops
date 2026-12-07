@@ -441,7 +441,15 @@ def register(app, context, api=None):
         cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
         try:
             base_spec = AgentSpec.from_dict(binding.agent_spec)
-            if not set(payload.tools) <= set(base_spec.allowed_tools):
+            profile_id = str(row.get("profile_id") or "")
+            if profile_id and getattr(context.settings, "operator_profiles_file", ""):
+                from aiops_diagnostics.execution import node_publication
+
+                target = node_publication.managed_target(
+                    context.settings, profile_id, payload.app_id, row["tenant_id"]
+                )
+                node_publication.compile_native_operator_manifest(target, payload.prompt, payload.tools)
+            elif not set(payload.tools) <= set(base_spec.allowed_tools):
                 raise AgentSpecError("draft tools exceed current operator scope")
             draft_spec = compile_operator_to_spec(
                 prompt=payload.prompt,
@@ -453,6 +461,10 @@ def register(app, context, api=None):
                 suggested_questions=base_spec.suggested_questions,
             )
         except (ValueError, AgentSpecError) as exc:
+            if str(exc) == "CPMS tool missing from node template":
+                raise StandardAPIError(
+                    400, "OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT", "operator tool not supported"
+                ) from exc
             raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
 
         def current_console_scope():

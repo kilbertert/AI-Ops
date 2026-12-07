@@ -1106,6 +1106,55 @@ def test_operator_trial_uses_draft_without_changing_publication(operator, monkey
     assert current == f["route"] and "UNSAVED_NATIVE_DRAFT" not in current.agent_spec["system_prompt"]
 
 
+def test_operator_preview_allows_newly_enabled_environment_tool_and_rejects_unsupported_tool(
+    operator, tmp_path, monkeypatch
+):
+    import sqlite3
+
+    f = operator
+    head = enable_operator_studio(f, monkeypatch, tmp_path, app_id=APP)
+    # Narrow the published version's allowed_tools to only cpms_order_detail while the environment template
+    # still supports cpms_order_billing.
+    with sqlite3.connect(f["db"]) as conn:
+        row = conn.execute(
+            "SELECT snapshot_json FROM agent_versions WHERE agent_id=? AND version_no=?",
+            (f["route"].agent_id, f["route"].agent_version_no),
+        ).fetchone()
+        snap = json.loads(row[0])
+        snap["agent_spec"]["allowed_tools"] = ["cpms_order_detail"]
+        conn.execute(
+            "UPDATE agent_versions SET snapshot_json=? WHERE agent_id=? AND version_no=?",
+            (json.dumps(snap, ensure_ascii=False), f["route"].agent_id, f["route"].agent_version_no),
+        )
+    use_tools(f, "cpms_order_detail", "cpms_order_billing", answer="新增账单工具预览正常。")
+    # Preview enables cpms_order_billing before publishing -> MUST succeed (202).
+    ok = f["client"].post(
+        "/v1/dify/management/operator/preview",
+        headers=head,
+        json={
+            "app_id": APP,
+            "prompt": "DRAFT_WITH_NEW_TOOL",
+            "tools": ["cpms_order_detail", "cpms_order_billing"],
+            "question": "请检查账单",
+            "order_no": ORDER,
+        },
+    )
+    assert ok.status_code == 202, ok.text
+    # Preview with an unsupported/unknown tool -> MUST still reject (400).
+    bad = f["client"].post(
+        "/v1/dify/management/operator/preview",
+        headers=head,
+        json={
+            "app_id": APP,
+            "prompt": "DRAFT_WITH_BAD_TOOL",
+            "tools": ["cpms_order_detail", "cpms_nonexistent_tool"],
+            "question": "请检查账单",
+            "order_no": ORDER,
+        },
+    )
+    assert bad.status_code in (400, 422), bad.text
+
+
 def test_node_provider_has_real_paths_and_no_shared_credentials():
     from aiops_diagnostics.operator.ops_provider import ensure_node_provider
 

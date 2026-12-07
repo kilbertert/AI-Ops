@@ -179,15 +179,15 @@ def test_retracting_does_not_restore_another_version(tmp_path):
     assert chat_execution._bindings_from_store(str(tmp_path / "gateway.db")) == ()
 
 
-def _version(store):
+def _version(store, tenant_id=TENANT, agent_id="agt_1"):
     from execution.test_scoped_agent_runner import _consumer_spec
 
-    spec = _consumer_spec(tenant_id=TENANT, environment=ENVIRONMENT).to_dict()
+    spec = _consumer_spec(tenant_id=tenant_id, environment=ENVIRONMENT).to_dict()
     with sqlite3.connect(store.path) as conn:
         conn.execute(
             "INSERT INTO agent_versions (agent_id,tenant_id,version_no,snapshot_json,"
             "published_by,published_at) VALUES (?,?,1,?,?,?)",
-            ("agt_1", TENANT, json.dumps({"agent_spec": spec}), "test", "2026-01-01"),
+            (agent_id, tenant_id, json.dumps({"agent_spec": spec}), "test", "2026-01-01"),
         )
     return spec
 
@@ -241,10 +241,44 @@ def test_historical_engine_can_be_read_but_not_published_or_restored(tmp_path, e
         )
     assert failure.value.code == "ROUTE_ENGINE_RETIRED"
     assert store.by_key(row.key) == old
+    # Mixed route table (active native tenant + active legacy tenant):
+    # loading/startup MUST succeed so unrelated native tenants stay online,
+    # while selecting the retired route key itself fails closed with 409 ROUTE_ENGINE_RETIRED.
+    from types import SimpleNamespace
+
+    _version(store, tenant_id="TENANT-NATIVE", agent_id="agt_native")
+    store.publish(
+        environment=ENVIRONMENT,
+        tenant_id="TENANT-NATIVE",
+        entry=ENTRY,
+        scenario=SCENARIO,
+        engine="native",
+        agent_id="agt_native",
+        agent_version_no=1,
+        app_id="22222222-2222-2222-2222-222222222222",
+    )
     with sqlite3.connect(store.path) as conn:
-        conn.execute("UPDATE chat_route_bindings SET state='active'")
-    with pytest.raises(chat_execution.ChatBindingError, match="ROUTE_ENGINE_RETIRED"):
-        chat_execution._bindings_from_store(store.path)
+        conn.execute(
+            "UPDATE chat_route_bindings SET state='active' WHERE tenant_id = ?",
+            (TENANT,),
+        )
+    loaded = chat_execution._bindings_from_store(store.path)
+    assert len(loaded) == 2
+    settings = SimpleNamespace(
+        execution_environment=ENVIRONMENT,
+        chat_route_bindings_file=str(store.path),
+        chat_execution_bindings_file="",
+        chat_dify_key_dir="",
+    )
+    selected_native = chat_execution.select_binding(
+        settings, SimpleNamespace(effective_tenant_id="TENANT-NATIVE"), scenario=SCENARIO, entry=ENTRY
+    )
+    assert selected_native is not None and selected_native.engine == "native"
+    with pytest.raises(chat_execution.ChatRunUnavailable) as retired:
+        chat_execution.select_binding(
+            settings, SimpleNamespace(effective_tenant_id=TENANT), scenario=SCENARIO, entry=ENTRY
+        )
+    assert (retired.value.http_status, retired.value.code) == (409, "ROUTE_ENGINE_RETIRED")
 
 
 def test_the_same_key_declared_in_both_places_refuses_startup(tmp_path):

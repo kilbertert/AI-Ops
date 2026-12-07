@@ -293,8 +293,6 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
     for row in store.all():
         if not row.active:
             continue
-        if row.engine != ENGINE_NATIVE:
-            raise ChatBindingError("ROUTE_ENGINE_RETIRED: active route must use native")
         binding = ChatBinding(
             environment=row.environment,
             tenant_id=row.tenant_id,
@@ -310,6 +308,11 @@ def _bindings_from_store(path: str | Path, key_dir: str = "") -> tuple[ChatBindi
             app_id=row.app_id,
             route_revision=row.revision,
         )
+        if row.engine != ENGINE_NATIVE:
+            # 保留历史遗留引擎的活动记录为不可执行条目：不阻断共享网关启动或其他原生租户，
+            # 仅在精确命中该 (environment, tenant_id, entry, scenario) 时由 select_binding 拒绝（409）。
+            bindings.append(binding)
+            continue
         from dataclasses import replace
 
         from aiops_diagnostics.publication.agent_lifecycle import AgentError, AgentStore
@@ -476,6 +479,10 @@ def select_binding(
             and binding.entry == entry
             and binding.scenario == scenario
         ):
+            if binding.engine != ENGINE_NATIVE:
+                raise ChatRunUnavailable(
+                    "ROUTE_ENGINE_RETIRED", "this route engine is retired", http_status=409
+                )
             return binding
     # 没有**活动**绑定，但这条路由可能**被撤回过**。这两种情况必须分开：
     #   * 从来没配过 ⇒ `None`，走原直读（兼容与隔离）；
@@ -530,6 +537,10 @@ def binding_for_key(settings: GatewaySettingsLike, key: str | None) -> ChatBindi
         raise ChatRunUnavailable("EXEC_CONFIG_UNAVAILABLE", "agent run unavailable", retryable=True) from exc
     for binding in bindings:
         if binding.key == key:
+            if binding.engine != ENGINE_NATIVE:
+                raise ChatRunUnavailable(
+                    "ROUTE_ENGINE_RETIRED", "this route engine is retired", http_status=409
+                )
             return binding
     return None
 
@@ -553,8 +564,11 @@ def trial_binding(settings, app_id):
                 and binding.environment == row["environment"]
                 and binding.tenant_id == row["tenant_id"]
                 and binding.app_id == app_id
-                and binding.engine == ENGINE_NATIVE
             ):
+                if binding.engine != ENGINE_NATIVE:
+                    raise ChatRunUnavailable(
+                        "ROUTE_ENGINE_RETIRED", "this route engine is retired", http_status=409
+                    )
                 return replace(binding, trial_app_id=app_id)
     except ChatBindingError as exc:
         raise ChatRunUnavailable("EXEC_CONFIG_UNAVAILABLE", "trial binding unavailable") from exc
