@@ -127,9 +127,14 @@ def test_inventory_covers_all_builtin_codes_and_report_messages():
 
 @pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
 def test_frozen_report_all_surfaces(language):
+    baseline = measured()
+    first = baseline["sites"][0]["unrecovered_hardware_faults"][0]
+    first.update(open_record_count=7281, latest_fault_time=first["fault_time"])
     result = assemble_periodic_report(
-        measured(), AttributionOutcome("skipped_customer_edge"), language=language
+        baseline, AttributionOutcome("skipped_customer_edge"), language=language
     )
+    frozen = result["sections"]["site_operations"][0]["unrecovered_hardware_faults"][0]
+    assert (frozen["open_record_count"], frozen["latest_fault_time"]) == (7281, first["fault_time"])
     sections = result["sections"]
     assert sections["overview"]["meta"]["language"] == language
     assert len(sections["overview"]["plain_summary_lines"]) == 2
@@ -143,6 +148,7 @@ def test_frozen_report_all_surfaces(language):
     md = result["report_markdown"]
     assert all(heading in md for heading in (c["ch1"], c["ch2"], c["ch3"], c["ch4"]))
     assert ORDER in md and ASSET["device_id"] in md
+    assert c["repeated_open"].format(n=7281).strip() in md
     texts = [md, json.dumps(card, ensure_ascii=False)]
     for fmt in ("pdf", "docx", "xlsx"):
         name, _, data = render_periodic_availability_report(fmt=fmt, **args)
@@ -150,6 +156,7 @@ def test_frozen_report_all_surfaces(language):
         text = file_text(data, fmt)
         compact = re.sub(r"\s+", "", text)
         assert ORDER in compact and ASSET["device_id"] in compact
+        assert "7,281" in compact
         assert "skipped_customer_edge" not in text
         if fmt == "xlsx":
             with ZipFile(BytesIO(data)) as z:

@@ -20,6 +20,7 @@ def request(address, **body):
     "action,fields,path",
     [
         ("run-logs", {"page": 2, "limit": 20}, "/run-logs"),
+        ("run-log", {"run_id": "par_" + "a" * 32}, "/run-logs/detail"),
         ("run-log", {"run_id": "run_" + "a" * 43}, "/run-logs/detail"),
     ],
 )
@@ -42,6 +43,7 @@ def test_logs_cross_real_bridge(bridge, upstream, action, fields, path):  # noqa
         {"order_no": "ORDER"},
         {"app_id": None},
         {"action": "run-log", "run_id": "../bad"},
+        {"action": "run-log", "run_id": "par_" + "A" * 32},
         {"action": "status", "page": 1},
     ],
 )
