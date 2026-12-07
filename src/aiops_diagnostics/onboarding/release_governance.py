@@ -490,12 +490,6 @@ def render_tool_ingress_conf(
         "proxy_set_header Authorization $http_authorization;\n"
         "    proxy_set_header Content-Type $http_content_type;",
     )
-    legacy_marker = "location = /v1/internal/consumer-data/agent {"
-    if legacy_marker in consumer:
-        legacy = consumer[consumer.index(legacy_marker) :]
-        consumer += legacy.replace(
-            "/v1/internal/consumer-data/agent", "/v1/internal/charging-status/dify-read"
-        )
     guard = (
         '    if ($https != "on") { return 403; }\n'
         f'    if ($realip_remote_addr !~ "^({allowed})$") {{ return 403; }}\n'

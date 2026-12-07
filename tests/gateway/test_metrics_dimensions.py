@@ -226,13 +226,9 @@ def test_a_null_retrieval_status_is_rejected_at_validation_not_at_sqlite(tmp_pat
 
 #: #799 的剩余欠账，按文件名钉住：**只许减少**。
 #:
-#: `trial`：`consumer_trial` / `dify_workflow_trial` 的 `JobRegistration` 只登记
-#: 「这是哪种作业」，真正的指标行由 `_record_trial_metric` 经 `ROUTE_TRIAL` 写。
 #: `qa`：operator 预览路径（`gateway_runtime:1138/:1190`、`gateway_api:6395`）今天
 #: 压根不写指标行 —— 它与 #799 的其余部分分开，见该 issue 的评论。
 BARE_LITERAL_ALLOWED = {
-    ("consumer/consumer_trial.py", "trial"),
-    ("execution/dify_workflow_trial.py", "trial"),
     ("gateway/gateway_runtime.py", "qa"),
     ("gateway/gateway_api.py", "qa"),
 }
@@ -240,7 +236,7 @@ BARE_LITERAL_ALLOWED = {
 
 def test_the_allow_list_only_shrinks():
     """白名单不能变成新的第二份词表：条目数只许减少。"""
-    assert len(BARE_LITERAL_ALLOWED) <= 4, (
+    assert len(BARE_LITERAL_ALLOWED) <= 2, (
         "白名单变长了 —— 新增生产点应引用 metrics_store 的常量，不是加到这里"
     )
 

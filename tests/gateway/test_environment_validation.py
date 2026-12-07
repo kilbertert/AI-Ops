@@ -492,16 +492,17 @@ def test_consumer_validation_checks_tools_and_reference_not_completed_alone():
     ]
     snapshot = {"blocks": [{"kind": "reference", "reference_id": "source-a"}]}
     adapter = SimpleNamespace(
-        caller=SimpleNamespace(scope_fingerprint="f" * 64), scope={"order_no": "order-a", "app_id": "app-a"}
+        caller=SimpleNamespace(scope_fingerprint="f" * 64),
+        scope={"order_no": "order-a", "app_id": "app-a", "workflow_sha256": "a" * 64},
     )
-    run = SimpleNamespace(run_id="run-a", scope_fingerprint="f" * 64, workflow_id="workflow-a")
+    run = SimpleNamespace(
+        run_id="run-a", scope_fingerprint="f" * 64, snapshot={"calls": calls, "rendered_result": snapshot}
+    )
     context = SimpleNamespace(
         consumer_candidate_trials=SimpleNamespace(
             read=lambda p: {"status": "completed"}, leases={"qa-a": adapter}
         ),
-        dify_run_store=SimpleNamespace(
-            by_qa=lambda _: run, context=lambda _: dict(calls=calls), snapshot=lambda _: snapshot
-        ),
+        agent_run_store=SimpleNamespace(by_qa=lambda _: run),
     )
     payload = dict(
         trial_id="qa-a", expected_reference="source-a", expected_scope="f" * 64, case_sha256="c" * 64

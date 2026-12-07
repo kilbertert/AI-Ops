@@ -23,6 +23,10 @@ from aiops_diagnostics.common.bounded_http import (
 )
 from aiops_diagnostics.common.endpoint_policy import is_loopback_host
 
+WORKFLOW_ID_PATTERN = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
 _EXPORT_RETRY = RetryPolicy(max_retries=2)
 
 

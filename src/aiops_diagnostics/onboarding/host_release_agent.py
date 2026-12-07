@@ -136,7 +136,6 @@ _RETAINED_TOOL_PATHS = {
     _RELAY_PATH,
     "/v1/internal/consumer-knowledge",
     "/v1/internal/consumer-knowledge/catalogue",
-    "/v1/internal/charging-status/dify-read",
     *("/v1/internal/consumer-data/" + cap for cap in ("agent", "knowledge", "status", "billing")),
 }
 

@@ -11,7 +11,7 @@ from aiops_diagnostics.consumer.knowledge_access import (
     catalogue_token,
     catalogue_workspace,
 )
-from consumer.test_consumer_chat_service import done
+from consumer.consumer_test_helpers import done
 from consumer.test_consumer_flow_contract import BASE, CEILING, graph
 from consumer.test_consumer_knowledge_flow import ask, setup
 

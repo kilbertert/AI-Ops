@@ -212,7 +212,7 @@ def test_resolve_follows_the_pinned_version_not_the_latest(store):
 
 
 def test_readback_after_a_new_publish_keeps_the_original_wording(tmp_path, monkeypatch):
-    from consumer.test_consumer_live_context import Flow, ask, done, wire
+    from consumer.test_consumer_live_context import ask, done, wire
 
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, _ = wire(env, monkeypatch, tmp_path)
@@ -224,7 +224,6 @@ def test_readback_after_a_new_publish_keeps_the_original_wording(tmp_path, monke
         assert resolve(runtime.store, TENANT, version=v1, language="zh")["status_lede"].startswith(
             "第一版：「"
         )
-        Flow.skip = False
         first = ask(env).json()
         assert done(env, first["qa_id"]).json()["status"] == "completed"
         original = done(env, first["qa_id"]).json()["result"]
@@ -251,11 +250,10 @@ def test_tampered_readback_is_still_refused(tmp_path, monkeypatch):
     """按版本复现不能变成"什么都放行"：正文被改过仍要拒绝。"""
     import sqlite3
 
-    from consumer.test_consumer_live_context import Flow, ask, done, wire
+    from consumer.test_consumer_live_context import ask, done, wire
 
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, _ = wire(env, monkeypatch, tmp_path)
-        Flow.skip = False
         first = ask(env).json()
         assert done(env, first["qa_id"]).json()["status"] == "completed"
         with sqlite3.connect(env["db"]) as db:

@@ -10,7 +10,6 @@ import pytest
 
 from aiops_diagnostics.common.environment_registry import EnvironmentRegistryError
 from aiops_diagnostics.consumer import consumer_agent
-from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
 from aiops_diagnostics.dify import DifyRunSpec, DifyRunStore, SelfServiceStore
 from aiops_diagnostics.execution.chat_data_grant import DataGrantError, DataGrantStore
 from aiops_diagnostics.execution.chat_execution import ChatBinding, ChatRunUnavailable
@@ -22,6 +21,7 @@ from aiops_diagnostics.execution.turn_guard import (
 )
 from aiops_diagnostics.gateway import gateway_schema
 from aiops_diagnostics.gateway.gateway_store import GatewayStore
+from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
 from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord
 from aiops_diagnostics.knowledge import media_service
 from aiops_diagnostics.knowledge.knowledge_retrieval import (
@@ -309,14 +309,13 @@ def test_candidate_turn_guard_skips_local_registry_requires_calls_and_closes() -
         guard.read_order_data(runtime, "billing", "ORD-9", read_snapshot=lambda *_: {})["status"] == "found"
     )
 
-    # ConsumerTrial.turn_guard 透传外部注入的 CandidateTurnGuard 并同步 binding
+    from execution.test_scoped_agent_runner import _consumer_spec
+
     route = RouteBinding(
-        "test", "T1", "consumer", "candidate_consumer_service", "dify", "", 0, app_id="a1", state="draft"
+        "test", "T1", "consumer", "candidate_consumer_service", "native", "", 0, app_id="a1", state="draft"
     )
-    trial = ConsumerTrial(
-        "", None, route, {"content": {}, "knowledge_base_ids": ["kb-1"]}, "q", draft=True, guard=guard
-    )
-    assert trial.turn_guard(caller) is guard
+    trial = NativeAgentTrial(_consumer_spec(), route, "q", draft=True, guard=guard)
+    assert trial.guard is guard and trial.engine == "native"
 
     guard.close()
     assert ("close", None) in events

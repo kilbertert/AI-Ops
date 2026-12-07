@@ -378,7 +378,7 @@ def test_target_startup_rejects_mixed_or_invalid_knowledge_configuration(central
 
 
 def test_original_http_agent_answer_and_media_recheck_local_admission(central, tmp_path, monkeypatch):
-    from consumer.test_consumer_chat_service import done
+    from consumer.consumer_test_helpers import done
     from consumer.test_consumer_knowledge_flow import ask, setup, wire
     from execution.test_app_runtime_dify_entry import dify_chat
 

@@ -40,9 +40,9 @@ Gateway 负责身份、权限、预算与来源，最终回答自然表达。对
 不替换签名信任、不手改插件目录。两个插件分别安装；只有安装响应200不代表已可执行。
 
 ```bash
-uv run python tools/verification/verify_consumer_chatflow.py --agent-conversation \
-  --knowledge-plugin <已签名0.0.2包> --plugin-public-key plugins/consumer_knowledge/signing/public.pem \
-  --out <新私有报告.json>
+# 注：原 tools/verification/verify_consumer_chatflow.py 已按 ADR-0410 清退，
+# 当前 C 端多轮会话验证通过原生运行时测试套件执行：
+PYTHONPATH=src:tests uv run pytest -q tests/consumer/test_consumer_native_chat.py tests/consumer/test_consumer_agent.py
 uv run python tools/content/upgrade_consumer_flow.py <原应用草稿.yml> --gateway <可信根地址> \
   --agent-conversation --knowledge-plugin <已安装0.0.2完整标识> --out <新草稿.yml>
 ```

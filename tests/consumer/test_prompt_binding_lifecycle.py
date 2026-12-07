@@ -9,7 +9,7 @@ from execution.test_app_runtime_node_entry import _Resolver
 
 from aiops_diagnostics.consumer import consumer_binding
 from aiops_diagnostics.execution import chat_execution
-from consumer.test_consumer_chat_service import ask, configure, done
+from consumer.consumer_test_helpers import ask, configure, done
 from consumer.test_consumer_knowledge_flow import Workflow
 from consumer.test_consumer_knowledge_flow import ask as ask_knowledge
 from consumer.test_consumer_publication import Console, prepare, publish, retract
@@ -40,13 +40,7 @@ def test_publication_keeps_pinned_answer_but_retraction_refuses_it(tmp_path, mon
             assert response.status_code == 200, response.text
 
         if stage == "before_read":
-            original = Workflow.run
-
-            def run(self, **kwargs):
-                next_version()
-                return original(self, **kwargs)
-
-            monkeypatch.setattr(Workflow, "run", run)
+            Workflow.before = next_version
         elif stage == "after_read":
             Workflow.after = next_version
         qa = ask_knowledge(env).json()["qa_id"]

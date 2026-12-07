@@ -51,6 +51,44 @@ def register(app, context):
 
     register_consumer_callback_dispatcher(context, candidate_trial.PREFIX, _dispatch_candidate_callback)
 
+    from aiops_diagnostics.onboarding import release_consumer_broker, release_trial
+
+    context.release_consumer_leases = {}
+
+    async def release_callback(ctx, request, capability, token):
+        if capability != "agent":
+            raise StandardAPIError(403, "GRANT_CAPABILITY_MISMATCH", "candidate callback refused")
+        from starlette.concurrency import run_in_threadpool
+
+        from aiops_diagnostics.onboarding import registry as environment_registry
+
+        raw = bytearray()
+        try:
+            async with asyncio.timeout(15):
+                async for part in request.stream():
+                    raw.extend(part)
+                    if len(raw) > 6000:
+                        return JSONResponse({"error": {"code": "INVALID_REQUEST"}}, status_code=413)
+            raw_bytes = bytes(raw)
+            release_consumer_broker.verify_callback_signature(
+                ctx.settings.internal_token_secret,
+                token,
+                request.headers.get(release_consumer_broker.TIMESTAMP_HEADER, ""),
+                request.headers.get(release_consumer_broker.SIGNATURE_HEADER, ""),
+                raw_bytes,
+            )
+            body = json.loads(raw_bytes, object_pairs_hook=environment_registry._unique_object)
+            result = await run_in_threadpool(release_consumer_broker.callback, ctx, token, body)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            return JSONResponse(
+                {"error": {"code": "CANDIDATE_TRIAL_REFUSED"}},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+
+    register_consumer_callback_dispatcher(context, "rct_", release_callback)
+
     @app.post("/v1/internal/environment-trial")
     async def manage_trial(request: Request):
         key = context.settings.environment_task_key
@@ -92,6 +130,15 @@ def register(app, context):
                 action, getattr(context.settings, "role", ""), payload.get("capability"), payload=payload
             ):
                 consume_proof(context.settings, request.headers.get("X-AIOps-Local-Dispatch", ""), raw)
+            if action in {"publication-consumer-run", "publication-consumer-complete"}:
+                handler = (
+                    release_consumer_broker.control_run
+                    if action == "publication-consumer-run"
+                    else release_trial.complete_consumer
+                )
+                return JSONResponse(
+                    await asyncio.to_thread(handler, context, payload), headers={"Cache-Control": "no-store"}
+                )
             if action in {"operator-candidate-run", "operator-complete"}:
                 from aiops_diagnostics.onboarding import operator_trial_broker
 

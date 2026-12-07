@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
 
-from consumer.test_consumer_chat_service import done
+from consumer.consumer_test_helpers import done
 from consumer.test_consumer_knowledge_flow import setup, wire
 
 

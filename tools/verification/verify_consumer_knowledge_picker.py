@@ -1,5 +1,6 @@
-"""真Dify插件/选库/发布验证，由verify_consumer_chatflow的隔离栈调用。"""
+"""在隔离的 Dify 环境验证知识插件、选库与发布。"""
 
+import argparse
 import json
 import sys
 import time
@@ -11,8 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "content"))
 
 from aiops_diagnostics.consumer.knowledge_access import PROVIDER, catalogue_token
 from aiops_diagnostics.dify import ConsoleApiSettings, DifyConsoleAdmin
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/dify-console-bridge"))
 
 
 def install_signed_plugin(root, base, headers, workspace, check):
@@ -98,28 +97,68 @@ def verify_picker(root, base, env, setup, app, gateway, database, content, knowl
     def select(libraries):
         code, draft = stack.http_json(draft_url, headers=headers)
         assert code == 200
-        from upgrade_consumer_flow import select_knowledge
+        from upgrade_consumer_flow import agent_conversation, live_documents, select_knowledge
 
-        draft = select_knowledge({"workflow": draft}, libraries, identifier)["workflow"]
+        from aiops_diagnostics.consumer.agent_contract import AGENT_PLUGIN
+
+        admin = DifyConsoleAdmin(ConsoleApiSettings(base, stack.ADMIN_API_KEY, install_timeout=180))
+        if AGENT_PLUGIN not in admin.installed_plugin_ids(workspace):
+            code, installed = stack.http_json(
+                base + "/console/api/workspaces/current/plugin/install/marketplace",
+                "POST",
+                {"plugin_unique_identifiers": [AGENT_PLUGIN]},
+                headers,
+            )
+            check("官方 Agent 策略已受理", code in {200, 201})
+            if installed.get("task_id"):
+                admin._await_install_task(workspace, installed["task_id"], expected=[AGENT_PLUGIN])
+            check("官方 Agent 策略已就绪", AGENT_PLUGIN in admin.installed_plugin_ids(workspace))
+        selected = select_knowledge({"workflow": draft}, libraries, identifier)
+        draft = agent_conversation(live_documents(selected), identifier)["workflow"]
         code, body = stack.http_json(
             draft_url,
             "POST",
-            {k: draft[k] for k in ("graph", "features", "hash", "conversation_variables")},
+            {k: draft[k] for k in ("graph", "features", "hash", "conversation_variables")}
+            | {
+                "environment_variable_patch": {
+                    "environment_variables": draft["environment_variables"],
+                    "deleted_environment_variable_ids": [],
+                }
+            },
             headers,
         )
         check("node selection saved", code == 200)
 
-    pub_headers = {"Authorization": "Bearer " + stack.PUBLISH_KEY}
-    from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
+    session = headers["Authorization"].removeprefix("Bearer ")
 
-    grants = KnowledgeGrants(database)
-    for library in ("kb-own", "kb-b"):
-        grants.grant(stack.TENANT, "env-local", library, "isolated-acceptance")
+    def manage(path, body, key):
+        return stack.http_json(
+            gateway + "/v1/dify/management/" + path,
+            "POST",
+            {"app_id": app["app_id"], **body},
+            {"Authorization": "Bearer " + key, "X-AIOps-Console-Session": session},
+        )
 
     def action(name, **fields):
-        return stack.http_json(
-            gateway + "/v1/dify/" + name, "POST", {"app_id": app["app_id"], **fields}, pub_headers
+        code, current = manage("status", {}, stack.PUBLISH_KEY)
+        check("当前应用受管", code == 200 and current.get("managed"))
+        fields["revision"] = current["route_revision"]
+        if name == "publish":
+            fields["draft"] = current["draft_sha256"]
+        return manage("version" if name == "restore" else name, fields, stack.PUBLISH_KEY)
+
+    def preview(question):
+        code, opened = manage(
+            "trial", {"order_no": stack.ORDER_LATEST, "question": question}, stack.TRIAL_KEY
         )
+        check("候选试用受理", code == 202)
+        deadline = time.monotonic() + 100
+        while time.monotonic() < deadline:
+            code, result = manage("trial/result", {"trial_id": opened["trial_id"]}, stack.TRIAL_KEY)
+            if code != 200 or result.get("status") not in {"queued", "running"}:
+                return result
+            time.sleep(0.2)
+        raise TimeoutError("候选试用未结束")
 
     app_headers = {"Authorization": "Bearer " + stack.TOKEN, "X-Business-Entry": "consumer"}
 
@@ -140,13 +179,6 @@ def verify_picker(root, base, env, setup, app, gateway, database, content, knowl
         assert code == 200 and answer.get("status") == "completed", answer
         return answer, knowledge.requests[count:]
 
-    document = json.loads(content.read_text())
-    document["entries"]["KB-C-008"] = {
-        "state": "approved",
-        "title": "B库指引",
-        "answers": {"zh": "审核后的B库指导", "en": "Reviewed B guidance."},
-    }
-    content.write_text(json.dumps(document))
     select(["kb-own"])
     code, published = action("publish")
     check("picker version published", code == 200)
@@ -220,31 +252,25 @@ def verify_picker(root, base, env, setup, app, gateway, database, content, knowl
     browser = json.loads((root / "picker-browser-result.json").read_text())
     check("browser selects B in knowledge node", browser.get("passed") is True)
     code, draft = stack.http_json(draft_url, headers=headers)
-    actual_node = next(n["data"] for n in draft["graph"]["nodes"] if n["id"] == "knowledge")
+    from aiops_diagnostics.consumer.knowledge_access import selected_libraries
+
+    actual_node = next(n["data"] for n in draft["graph"]["nodes"] if n["id"] == "answer")
     (root / "picker-browser-node.json").write_text(json.dumps(actual_node))
     check(
         "browser selection persisted",
-        actual_node["tool_configurations"]["knowledge_base_ids"]["value"] == ["kb-b"],
+        list(
+            selected_libraries(
+                {"tool_configurations": actual_node["agent_parameters"]["tools"]["value"][0]["settings"]}
+            )
+        )
+        == ["kb-b"],
     )
     # 管理API需要该隔离工作区原有owner；浏览器editor已完成选库/保存，不改变这条前提。
     role("owner")
     _, calls = ask()
     check("draft B keeps published A", len(calls) == 1 and "/kb-own/" in calls[0][0])
     before = len(knowledge.requests)
-    trial_headers = {"Authorization": "Bearer " + stack.TRIAL_KEY}
-    code, trial = stack.http_json(
-        gateway + "/v1/dify/trial",
-        "POST",
-        {"app_id": app["app_id"], "order_no": stack.ORDER_LATEST, "question": "怎么开始充电？"},
-        trial_headers,
-    )
-    assert code == 202, trial
-    until = time.monotonic() + 90
-    while time.monotonic() < until:
-        code, result = stack.http_json(gateway + "/v1/dify/trial/" + trial["trial_id"], headers=trial_headers)
-        if result.get("status") not in {"queued", "running"}:
-            break
-        time.sleep(0.2)
+    result = preview("怎么开始充电？")
     (root / "picker-trial-result.json").write_text(json.dumps(result, ensure_ascii=False))
     check(
         "trial searches B and delivers reviewed answer",
@@ -264,10 +290,8 @@ def verify_picker(root, base, env, setup, app, gateway, database, content, knowl
     check("restore searches A", len(calls) == 1 and "/kb-own/" in calls[0][0])
     import hashlib
 
-    from upgrade_consumer_flow import live_documents
-
-    code, draft = stack.http_json(draft_url, headers=headers)
-    candidate = live_documents({"workflow": draft})["workflow"]
+    code, candidate = stack.http_json(draft_url, headers=headers)
+    check("v6 draft available", code == 200)
     for variable in candidate["environment_variables"]:
         if variable["name"] in {"cpms_status_enabled", "cpms_billing_enabled"}:
             variable["value"] = "true"
@@ -340,45 +364,42 @@ def verify_picker(root, base, env, setup, app, gateway, database, content, knowl
         )
     app_headers.pop("Accept-Language")
     if (root / "prompt-browser-enabled").exists():
-        import subprocess
-        import threading
-
-        from dify_console_bridge.bridge import BridgeSettings, make_server
-
-        namespace = env["DIFY_TEST_NAMESPACE"]
-        origin = "http://" + subprocess.check_output(["docker", "port", namespace, "3000"], text=True).strip()
-        bridge = make_server(
-            BridgeSettings(
-                listen_host="0.0.0.0",
-                listen_port=5004,
-                dify_base_url=base,
-                gateway_base_url=gateway,
-                publish_key=stack.PUBLISH_KEY,
-                trial_key=stack.TRIAL_KEY,
-                console_origin=origin,
-                workspace_id=workspace,
-            )
+        (root / "prompt-browser-ready.json").write_text(
+            json.dumps({"headers": headers, "app_id": app["app_id"]})
         )
-        threading.Thread(target=bridge.serve_forever, daemon=True).start()
-        try:
-            (root / "prompt-browser-ready.json").write_text(
-                json.dumps(
-                    {
-                        "headers": headers,
-                        "app_id": app["app_id"],
-                        "version_no": published["version_no"],
-                        "gateway": gateway,
-                    }
-                )
-            )
-            until = time.monotonic() + 350
-            while not (root / "prompt-browser-result.json").exists() and time.monotonic() < until:
-                time.sleep(0.2)
-            result = root / "prompt-browser-result.json"
-            check(
-                "指定SYSTEM页面编辑与预览",
-                result.exists() and json.loads(result.read_text()).get("passed") is True,
-            )
-        finally:
-            bridge.shutdown()
-            bridge.server_close()
+        deadline = time.monotonic() + 180
+        receipt = root / "prompt-browser-result.json"
+        while not receipt.exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        check("浏览器保存 Agent 指令", receipt.exists() and json.loads(receipt.read_text())["passed"])
+        marker = "提示词页面保存核对"
+        question = "查询 " + stack.ORDER_LATEST + " 状态"
+        check("草稿未改变正式回答", marker not in str(ask(question)[0]))
+        result = preview(question)
+        check("预览读取新提示词", result.get("status") == "completed" and marker in str(result["result"]))
+        check("发布提示词", action("publish")[0] == 200 and marker in str(ask(question)[0]))
+        check(
+            "恢复提示词",
+            action("restore", version_no=published["version_no"])[0] == 200
+            and marker not in str(ask(question)[0]),
+        )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path, help="私有 JSON 验收报告")
+    parser.add_argument("--knowledge-plugin", required=True, type=Path, help="已签名的知识插件包")
+    parser.add_argument("--plugin-public-key", required=True, type=Path, help="匹配签名包的公钥")
+    parser.add_argument(
+        "--prompt-browser", action="store_true", help="在浏览器编辑客服指令并核对预览、发布与恢复"
+    )
+    args = parser.parse_args(argv)
+    if not args.knowledge_plugin.is_file() or not args.plugin_public_key.is_file():
+        parser.error("必须提供已签名插件与匹配公钥的文件路径")
+    from knowledge_picker_stack import run
+
+    return run(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

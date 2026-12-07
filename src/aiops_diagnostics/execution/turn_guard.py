@@ -87,16 +87,6 @@ class TurnGuard(Protocol):
         read_snapshot: Callable[..., dict[str, Any]],
     ) -> dict[str, Any]: ...
 
-    def prepare_temp_app(
-        self,
-        admin: Any,
-        workspace_id: str,
-        trial_id: str,
-        dsl: str,
-        *,
-        on_app_id: Callable[[str], None] | None = None,
-    ) -> str: ...
-
     def close(self) -> None: ...
 
 
@@ -279,18 +269,6 @@ class LiveTurnGuard:
     ) -> dict[str, Any]:
         return _read_local_order_data(self, runtime, resource, order_no, read_snapshot=read_snapshot)
 
-    def prepare_temp_app(
-        self,
-        admin: Any,
-        workspace_id: str,
-        trial_id: str,
-        dsl: str,
-        *,
-        on_app_id: Callable[[str], None] | None = None,
-    ) -> str:
-        del admin, workspace_id, trial_id, dsl, on_app_id
-        raise ChatRunUnavailable("TRIAL_NOT_SUPPORTED", "正式轮次不支持创建临时试运行应用", http_status=400)
-
     def close(self) -> None:
         return None
 
@@ -407,20 +385,6 @@ class StudioTrialTurnGuard:
         read_snapshot: Callable[..., dict[str, Any]],
     ) -> dict[str, Any]:
         return _read_local_order_data(self, runtime, resource, order_no, read_snapshot=read_snapshot)
-
-    def prepare_temp_app(
-        self,
-        admin: Any,
-        workspace_id: str,
-        trial_id: str,
-        dsl: str,
-        *,
-        on_app_id: Callable[[str], None] | None = None,
-    ) -> str:
-        app_id = admin.import_app_dsl(workspace_id, yaml_content=dsl, name="WF01 trial " + trial_id)
-        if on_app_id is not None:
-            on_app_id(app_id)
-        return app_id
 
     def close(self) -> None:
         return None

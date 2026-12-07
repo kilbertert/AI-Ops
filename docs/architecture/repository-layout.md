@@ -10,10 +10,10 @@
 | `identity/` | 公司主体、调用者范围与共享授权规则 |
 | `data/`、`health/` | 共享只读数据访问与状态、健康指标/报告 |
 | `knowledge/`、`conversation/` | 知识检索/媒体/开户、会话/澄清/固定FAQ |
-| `publication/`、`execution/` | 内容发布生命周期（含声明式 `agent_spec.py`、路由指针推进 `route_advancement.py` 与 Dify DSL 编译收敛 `dify_dsl_sync.py`）、节点委派合同/统一轮次守卫 `turn_guard.py`（ADR-0384）/统一工具目录 `tool_catalog.py` 与中心原生运行器 `scoped_agent_runner.py`（ADR-0385）/工作流试用编排（`dify_workflow_trial.py`）/运行账本 |
+| `publication/`、`execution/` | 内容发布生命周期（含声明式 `agent_spec.py`、路由指针推进 `route_advancement.py` 与 Dify DSL 编译收敛 `dify_dsl_sync.py`）、节点委派合同/统一轮次守卫 `turn_guard.py`（ADR-0384）/统一工具目录 `tool_catalog.py` 与中心原生运行器 `scoped_agent_runner.py`（ADR-0385）/运行账本 |
 | `onboarding/` | 环境目录登记、草稿/冻结计划、任务状态机、SSH 远程执行器（`*_ssh_runner.py`）、受管应用生命周期与跨环境远端发布（`managed_apps.py`、`remote_app_management.py`、`self_service_*`）、候选试跑与环境正式发布（保持严格无环单向分层，见 ADR-0339 / ADR-0376） |
 | `admin/` | `aiops-admin` 运维子命令按域拆分（`onboarding`、`dify`、`knowledge`、`maintenance` 与共用 `common`），根层 `admin_cli.py` 仅做薄 Typer 根应用装配 |
-| `dify/`、`gateway/` | `dify/` 为严格单向的外部 Dify 协议适配器与专属表存储，经 `ports.py` / `__init__.py` 三大深模块门面（`DifyWorkspacePort`、`DifyStudioPort`、`DifyChatRuntimePort`）对外暴露且向上零依赖（ADR-0376）；`gateway/` 负责 HTTP 装配、分域路由（含 `routers/dify_management.py`、`routers/operator_run_logs.py`）、原生运行器装配 `native_agent_runtime.py`（ADR-0385）、双角色配置 Profile `gateway_config.py`/`gateway_config_groups.py`（ADR-0386）、调度/存储/观测 |
+| `dify/`、`gateway/` | `dify/` 为严格单向的外部 Dify 协议适配器与专属表存储，经 `ports.py` / `__init__.py` 两大管理面门面（`DifyWorkspacePort`、`DifyStudioPort`，ADR-0410 已清退遗留 Chatflow 运行时端口）对外暴露且向上零依赖（ADR-0376）；`gateway/` 负责 HTTP 装配、分域路由（含 `routers/dify_management.py`、`routers/operator_run_logs.py`）、原生运行器与试运行装配 `native_agent_runtime.py`（ADR-0385）、双角色配置 Profile `gateway_config.py`/`gateway_config_groups.py`（ADR-0386）、调度/存储/观测 |
 | `common/` | 跨领域 HTTP、文件、配置、双协议模型工具循环 `model_request.py`（ADR-0385）、只读环境登记 `environment_registry.py`/`business_environments.py`（ADR-0384）、错误（`setup_errors.py`）、标量/生命周期原语（`scalar_rules.py`、`async_job_lifecycle.py`、`platform_constants.py`）与语言原语；不吸收业务编排 |
 | 仓库根 | 已登记的构建、项目指令与交付入口；业务代码、工具和新文档进入对应目录 |
 | Python包根 | 版本初始化及三个现役命令实现；新业务模块进入上述职责包 |

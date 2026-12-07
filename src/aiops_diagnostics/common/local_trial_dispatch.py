@@ -23,12 +23,19 @@ def requires_local_proof(action, role=None, capability=None, payload=None):
         and "runtime_sha256" in payload["candidate"]
     )
     return (
-        action in {"operator-candidate-run", "operator-complete", "operator-validation-evidence"}
+        action
+        in {
+            "operator-candidate-run",
+            "operator-complete",
+            "operator-validation-evidence",
+            "publication-consumer-run",
+            "publication-consumer-complete",
+        }
         or oci_consumer_open
         or (
             role in (None, "customer-edge")
             and (
-                action in {"start", "publication-operator-start"}
+                action in {"start", "publication-operator-start", "publication-trial-start"}
                 or action == "business-step"
                 and capability in {"order", "offline"}
             )

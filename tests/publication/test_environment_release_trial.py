@@ -1,16 +1,14 @@
-"""正式应用停用试跑沿原ConsumerTrial与工具回调，不要求目标拥有Console管理凭据。"""
+"""正式应用停用试跑由原生运行器复核工具证据，不要求目标拥有Console管理凭据。"""
 
 # ruff: noqa: F811 - 原合成真实Gateway夹具复用。
 import json
 import time
 from types import SimpleNamespace
-from uuid import uuid4
 
 import pytest
 from execution.test_app_runtime_node_entry import _Resolver
 
 from aiops_diagnostics.common.private_files import write_private_text
-from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
 from aiops_diagnostics.knowledge import delegated_knowledge_client
 from aiops_diagnostics.knowledge.knowledge_retrieval import (
     KnowledgeSearchResult,
@@ -70,36 +68,10 @@ def target(prepared, dual, monkeypatch):
     )
     requests = []
 
-    class Dify:
-        def __init__(self, *a, **kw):
-            pass
+    from execution.test_scoped_agent_runner import _provider
 
-        def run(self, **kw):
-            requests.append(kw)
-            ids = [str(uuid4()) for _ in range(4)]
-            kw["on_started"](*ids)
-            for resource in ("status", "knowledge"):
-                response = dual.f["client"].post(
-                    "/v1/internal/consumer-data/agent",
-                    headers={"Authorization": "Bearer " + kw["inputs"]["data_grant"]},
-                    json={
-                        "resource": resource,
-                        "order_no": "ORDER-B-2" if resource == "status" else "",
-                        "knowledge_base_ids": ["kb-own"],
-                        "query": "启动充电",
-                    },
-                )
-                assert response.status_code == 200, response.text
-            return ChatflowReply(*ids, "按设备提示启动。", {})
-
-        def stop(self, **kw):
-            pass
-
-    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_trial.DifyChatflowClient", Dify)
-    monkeypatch.setattr(
-        "aiops_diagnostics.consumer.consumer_trial.DifyConsoleAdmin",
-        lambda *a: pytest.fail("target must not access Console admin"),
-    )
+    ctx.runtime._native_model_transport = lambda _: (_provider(), "fixture")
+    _wire_published_consumer(ctx, requests, monkeypatch)
     return ctx, doc, spec, case, caller, requests
 
 
@@ -122,11 +94,11 @@ def finish(target):
     raise AssertionError("trial unfinished")
 
 
-def test_formal_application_trial_uses_actual_callback_without_opening_admission(target):
+def test_formal_application_trial_uses_native_tools_without_opening_admission(target):
     ctx, doc, spec, case, caller, requests = target
     started, result = finish(target)
     assert result["state"] == "passed", result
-    assert len(requests) == 1 and requests[0]["key"] == "synthetic-app-key"
+    assert len(requests) == 1 and ctx.agent_run_store.by_qa(started["trial_id"]).exec_config_confirmed
     assert trial.start(ctx, {"operation": doc["id"], "spec": spec}) == started
     assert len(requests) == 1
     body = environment_registry.load(ctx.settings.environment_registry_file)
@@ -349,8 +321,8 @@ def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkey
         dispatches.append(run_id)
         return "已有本轮记录，请结合现场核对。"
 
-    drive_native(dual.f, model)
     consumer, proof = finish(target)
+    drive_native(dual.f, model)
     assert proof["state"] == "passed"
     trials = {}
     for capability in ("order", "offline"):
@@ -367,7 +339,7 @@ def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkey
     verified = trial.complete(ctx, {"operation": doc["id"], "spec": spec, "trials": trials})
     assert verified["state"] == "passed" and len(verified["operator_runs"]) == 2
     assert set(verified["operator_runs"]) == set(dispatches)
-    assert verified["run_id"] == ctx.dify_run_store.by_qa(consumer["trial_id"]).run_id
+    assert verified["run_id"] == ctx.agent_run_store.by_qa(consumer["trial_id"]).run_id
     # complete对每个operator能力重核现行公司身份与发布目标：同一case token再解、
     # 同一runtime sha再比对，而非沿用start时的一次授权或租约。
     assert len(identities) == checks + 2 and len(targets) == checks + 2
@@ -385,9 +357,9 @@ def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkey
     # 仍在、case 260s闭合——租约存活本身不许把交付TTL借进复证。
     import sqlite3
 
-    with sqlite3.connect(ctx.dify_run_store.path) as db:
+    with sqlite3.connect(ctx.agent_run_store.path) as db:
         db.execute(
-            "UPDATE chat_dify_runs SET expires_at='2000-01-01T00:00:00+00:00' WHERE qa_id=?",
+            "UPDATE agent_runs SET expires_at='2000-01-01T00:00:00+00:00' WHERE qa_id=?",
             (consumer["trial_id"],),
         )
     with pytest.raises(ValueError, match="run identity mismatch"):
@@ -400,6 +372,7 @@ def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkey
             },
         )
     checks = len(identities)
+    assert ctx.agent_run_store.get(verified["run_id"]).state == "expired"
     proven = trial.complete(ctx, {"operation": doc["id"], "spec": spec, "trials": trials})
     assert proven["state"] == "passed" and proven["observed_at"] >= verified["observed_at"]
     assert (proven["run_id"], proven["scope_fingerprint"], proven["operator_runs"]) == (
@@ -887,3 +860,192 @@ def test_operator_handoff_resume_reads_edge_without_replaying(target, monkeypatc
     assert starts == [True] and reads == [
         {"app_id": doc["apps"]["operator"]["app_id"], "trial_id": "qa-fixture"}
     ]
+
+
+@pytest.mark.parametrize("outcome", ["completed", "identity", "evidence", "expiry"])
+def test_formal_consumer_edge_handoff(target, tmp_path, monkeypatch, outcome):
+    import shutil
+    import socket
+    from pathlib import Path
+
+    from execution.test_scoped_agent_runner import _provider
+    from fastapi.testclient import TestClient
+    from gateway.test_native_turn_relay import serving
+    from gateway.test_remote_tool_endpoint import _make_edge_app
+
+    from aiops_diagnostics.common.http_auth import build_internal_token_headers
+    from aiops_diagnostics.common.local_trial_dispatch import local_proof
+
+    old, doc, spec, case, caller, calls = target
+    env, tenant = doc["environment"], doc["tenant_id"]
+    edge_app, es, store = _make_edge_app(
+        tmp_path / "edge",
+        environment=env,
+        tenant_id=tenant,
+        tenant_enabled=False,
+        with_consumer_binding=False,
+    )
+    center_app, cs, _ = _make_edge_app(
+        tmp_path / "center",
+        role="control-plane",
+        environment="41",
+        tenant_id=tenant,
+        dify_publish_api_key="test-control-key",
+        with_consumer_binding=False,
+    )
+    edge, center = edge_app.state.gateway, center_app.state.gateway
+    es.environment_task_key = cs.environment_task_key = "task-key"
+    es.internal_token_secret = cs.internal_token_secret = "shared-internal-secret"
+    shutil.copytree(
+        old.settings.data_home / "environment-publications", es.data_home / "environment-publications"
+    )
+    es.chat_dify_key_dir = old.settings.chat_dify_key_dir
+    monkeypatch.setattr(edge.runtime, "_require_chat_order_visible", old.runtime._require_chat_order_visible)
+    center.agent_manager.allowed_models = {"aiops-api"}
+    center.runtime._native_model_transport = lambda _: (_provider(), "test-model-key")
+    _wire_published_consumer(center, calls, monkeypatch)
+    assert not getattr(edge.runtime, "_native_model_transport", None) and not getattr(
+        edge.runtime, "_native_model_step", None
+    )
+
+    def post(client, settings, body, *, proof=True):
+        raw = json.dumps(body).encode()
+        headers = build_internal_token_headers(settings.environment_task_key, 300, int(time.time()))
+        with local_proof(settings, raw) as nonce:
+            if proof:
+                headers["X-AIOps-Local-Dispatch"] = nonce
+            return client.post("/v1/internal/environment-trial", content=raw, headers=headers)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        path = Path(cs.environment_registry_file)
+        registry = json.loads(path.read_text())
+        row = registry["environments"][0]
+        row.update(id=env, enabled=False, gateway_url=f"http://127.0.0.1:{sock.getsockname()[1]}")
+        row["tenants"][0]["enabled"] = False
+        write_private_text(path, json.dumps(registry))
+        if outcome == "expiry":
+            case["expires_at"] = time.time() + 0.5
+        with (
+            serving(edge_app, sock),
+            TestClient(edge_app, client=("127.0.0.1", 3200)) as ec,
+            TestClient(center_app, client=("127.0.0.1", 3201)) as cc,
+        ):
+            start = {"action": "publication-trial-start", "operation": doc["id"], "spec": spec}
+            assert post(ec, es, start, proof=False).status_code == 403
+            response = post(ec, es, start)
+            assert response.status_code == 200, response.text
+            opened = response.json()
+            trial_id = opened["trial_id"]
+            candidate = opened["candidate"]
+            assert case["consumer_session"] not in response.text
+            assert "candidate" not in trial.trial_path(edge, doc["id"], "consumer").read_text()
+            assert edge.agent_run_store.by_qa(trial_id).run_id == opened["run_id"]
+            assert edge.runtime.get_trial(caller[0], trial_id)["status"] == "running"
+            if outcome == "expiry":
+                deadline = time.monotonic() + 3
+                while trial_id in edge.release_consumer_leases and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            else:
+                from aiops_diagnostics.onboarding import release_consumer_broker as broker
+
+                descriptor = {k: v for k, v in candidate.items() if k != "candidate_token"}
+                # 仅持有效租约令牌但缺签名或签名被篡改，不得认领或取数。
+                unsigned = ec.post(
+                    "/v1/internal/consumer-data/agent",
+                    headers={"Authorization": "Bearer " + candidate["candidate_token"]},
+                    json={
+                        "action": "claim",
+                        "candidate": descriptor,
+                        "descriptor_sha256": broker.descriptor_sha256(descriptor),
+                    },
+                )
+                assert unsigned.status_code == 403 and edge.release_consumer_leases[trial_id].state == "open"
+                bad_sig = ec.post(
+                    "/v1/internal/consumer-data/agent",
+                    headers={
+                        "Authorization": "Bearer " + candidate["candidate_token"],
+                        broker.TIMESTAMP_HEADER: str(int(time.time())),
+                        broker.SIGNATURE_HEADER: "0" * 64,
+                    },
+                    json={
+                        "action": "claim",
+                        "candidate": descriptor,
+                        "descriptor_sha256": broker.descriptor_sha256(descriptor),
+                    },
+                )
+                assert bad_sig.status_code == 403 and edge.release_consumer_leases[trial_id].state == "open"
+                # 混合拒答记录后仍成功读取 status + knowledge 时，规范化证据摘要保持一致。
+                assert broker.evidence_digest(
+                    [
+                        {"tool": "orders", "arguments": {}, "result": {"status": "refused"}},
+                        {"tool": "status", "arguments": {"order_no": "O1"}, "result": {"status": "found"}},
+                    ],
+                    {"blocks": []},
+                ) == broker.evidence_digest(
+                    [{"tool": "status", "arguments": {"order_no": "O1"}, "result": {"status": "found"}}],
+                    {"blocks": []},
+                )
+                run = {"action": "publication-consumer-run", **candidate}
+                assert post(cc, cs, run, proof=False).status_code == 403 and not calls
+                result = post(cc, cs, run).json()
+                assert result["status"] == "succeeded", result
+                assert len(calls) == 1 and post(cc, cs, run).json()["status"] == "failed" and len(calls) == 1
+                if outcome == "identity":
+                    caller[0] = _Resolver().resolve("token-a", required_scope="aiops:orders:read")
+                if outcome == "evidence":
+                    result["evidence_sha256"] = "0" * 64
+                complete = {
+                    "action": "publication-consumer-complete",
+                    "candidate": {k: v for k, v in candidate.items() if k != "candidate_token"},
+                    "candidate_token": candidate["candidate_token"],
+                    **{k: v for k, v in result.items() if k not in {"trial_id", "run_id"}},
+                }
+                assert post(ec, es, complete, proof=False).status_code == 403
+                response = post(ec, es, complete)
+                if outcome == "completed":
+                    assert response.status_code == 200, response.text
+                    resumed = post(ec, es, start).json()
+                    assert resumed["status"] == "completed" and "candidate" not in resumed
+                    assert trial.read(edge, {"operation": doc["id"], **resumed})["state"] == "passed"
+                else:
+                    assert response.status_code == 403
+            assert not edge.release_consumer_leases
+            with store._connection() as db:
+                assert (
+                    db.execute(
+                        "SELECT COUNT(*) FROM agent_runs WHERE state IN ('issued','running')"
+                    ).fetchone()[0]
+                    == 0
+                )
+                assert (
+                    db.execute(
+                        "SELECT COUNT(*) FROM async_jobs WHERE status IN ('queued','running')"
+                    ).fetchone()[0]
+                    == 0
+                )
+                assert db.execute(
+                    "SELECT status FROM async_jobs WHERE diagnosis_id=?", (trial_id,)
+                ).fetchone()[0] == ("completed" if outcome == "completed" else "failed")
+
+
+def test_release_consumer_read_rechecks_order_ownership_after_cpms(target, monkeypatch):
+    from aiops_diagnostics.data import charging_status
+
+    ctx, doc, spec, case, _, _ = target
+    adapter = trial.LocalConsumer(ctx, doc, spec, case)
+    order = adapter.scope["order_no"]
+    visible = [True]
+
+    def check_visible(_caller, candidate_order):
+        if not visible[0] or candidate_order != order:
+            raise ValueError("order ownership revoked")
+
+    def read_and_revoke(*_a, **_kw):
+        visible[0] = False
+        return {"orderNo": order, "status": 1, "secret_marker": "never-cross-host"}
+
+    monkeypatch.setattr(ctx.runtime, "_require_chat_order_visible", check_visible)
+    monkeypatch.setattr(charging_status, "read_charging_status", read_and_revoke)
+    with pytest.raises(ValueError, match="order ownership revoked"):
+        adapter.read("status", order)

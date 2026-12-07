@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -596,6 +596,8 @@ class GatewayStore:
         node_trial: bool = False,
         source_app_id: str = "",
         managed_draft: bool = False,
+        connection: sqlite3.Connection | None = None,
+        running: bool = False,
     ) -> dict[str, Any]:
         """Create a **试运行** job (#772 F / #781). Shares ``async_jobs``.
 
@@ -618,7 +620,9 @@ class GatewayStore:
         language = _language(language)
         now = now_utc()
         trial_id = TRIAL_ID_PREFIX + uuid.uuid4().hex
-        with self._connection(write=True) as connection:
+        with (
+            nullcontext(connection) if connection is not None else self._connection(write=True)
+        ) as connection:
             self._expire_diagnoses(connection, now)
             connection.execute(
                 """
@@ -627,7 +631,7 @@ class GatewayStore:
                     internal_run_id, status, created_at, updated_at, deadline_at,
                     kind, trial_draft_fingerprint, trial_initiator, tenant_id,
                     trial_source_app_id, trial_managed_draft
-                ) VALUES (?, ?, ?, ?, NULL, ?, ?, 'queued', ?, ?, ?, 'trial', ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'trial', ?, ?, ?, ?, ?)
                 """,
                 (
                     trial_id,
@@ -636,6 +640,7 @@ class GatewayStore:
                     redact_text(question),
                     language,
                     "node-sop-trial" if node_trial else "dify-workflow-trial" if workflow_trial else None,
+                    "running" if running else "queued",
                     format_stored_time(now),
                     format_stored_time(now),
                     format_stored_time(now + DIAGNOSIS_DEADLINE),

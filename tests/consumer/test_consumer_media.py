@@ -7,7 +7,7 @@ import pytest
 from execution.test_app_runtime_dify_entry import dify_chat
 
 from aiops_diagnostics.consumer.consumer_knowledge import load_content
-from consumer.test_consumer_chat_service import done
+from consumer.consumer_test_helpers import done
 from consumer.test_consumer_knowledge_flow import ask, setup, wire
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"test-image"

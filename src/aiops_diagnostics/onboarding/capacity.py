@@ -141,7 +141,7 @@ def business_run(root, staged, spec, capability, *, consumer_running=None):
         control=True,
     )
     # consumer-start 只把作业排进执行器；临时应用导入/发布与意图分类都发生在
-    # 被测 run 落库之前（ConsumerTrial.execute）。窗口起点是那个 run 的创建时刻，
+    # 被测 run 落库之前（NativeAgentTrial.execute）。窗口起点是那个 run 的创建时刻，
     # 所以放行信号必须取自窗口本身，不能取自 consumer-start 返回。
     if consumer_running is not None:
         window_end = time.monotonic() + 150
@@ -298,7 +298,7 @@ def run_window(context, payload):
         adapter = context.consumer_candidate_trials.leases[payload["trial_id"]]
         if adapter.scope["app_id"] != payload["app_id"]:
             raise ValueError("capacity app mismatch")
-        run = context.dify_run_store.by_qa(payload["trial_id"])
+        run = context.agent_run_store.by_qa(payload["trial_id"])
         started = run.created_at if run else None
     else:
         raise ValueError("invalid capacity entry")

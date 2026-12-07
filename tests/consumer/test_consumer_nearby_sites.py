@@ -38,8 +38,8 @@ from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
 from aiops_diagnostics.gateway.gateway_runtime import GatewayRuntime
 from aiops_diagnostics.gateway.gateway_store import GatewayStore
 from aiops_diagnostics.publication.agent_spec import ENTRY_CONSUMER, AgentSpec
+from consumer.consumer_test_helpers import done as poll_dify_done
 from consumer.test_consumer_agent import wire as wire_dify_agent
-from consumer.test_consumer_chat_service import done as poll_dify_done
 from consumer.test_consumer_sites import HEADERS as SITES_HEADERS
 from consumer.test_consumer_sites import _Caller, _Directory
 from consumer.test_consumer_sites import client as sites_client

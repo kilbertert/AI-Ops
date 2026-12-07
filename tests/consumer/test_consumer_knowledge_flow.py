@@ -1,18 +1,16 @@
 """知识回调与答案必须同一轮，安全指导与取数凭据按 v6 Agent 合同执行。"""
 
 import json
-import uuid
 from threading import Event
 
 import pytest
 from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
 
 from aiops_diagnostics.consumer.consumer_agent import final_answer
-from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
 from aiops_diagnostics.execution.chat_data_grant import DataGrantStore
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.knowledge.knowledge_retrieval import KnowledgeSearchUnavailable, MediaResourceSigner
-from consumer.test_consumer_chat_service import Client, configure, done
+from consumer.consumer_test_helpers import configure, done
 
 
 class Knowledge:
@@ -86,36 +84,9 @@ def setup(env, monkeypatch, tmp_path):
     return runtime, kb, path
 
 
-class Workflow(Client):
-    token = ""
-    result = None
-    extra = {}
+class Workflow:
+    before = None
     after = None
-    env = None
-    reply_text = "按设备提示启动。"
-
-    def run(self, **kwargs):
-        self.calls.append(kwargs)
-        ids = [str(uuid.uuid4()) for _ in range(4)]
-        kwargs["on_started"](*ids)
-        Workflow.token = kwargs["inputs"]["data_grant"]
-        r = self.env["client"].post(
-            "/v1/internal/consumer-data/agent",
-            headers={"Authorization": "Bearer " + self.token},
-            json={
-                "resource": "knowledge",
-                "query": kwargs["query"],
-                "knowledge_base_ids": ["kb-own"],
-            },
-        )
-        if r.status_code == 200:
-            self.result = r.json()
-        else:
-            self.result = {"status": "error", "http_status": r.status_code}
-        if Workflow.after:
-            Workflow.after()
-        text = self.reply_text if self.result.get("status") == "found" else "暂无适用资料。"
-        return ChatflowReply(*ids, text, {})
 
 
 def ask(env):
@@ -130,6 +101,8 @@ def wire(env, monkeypatch):
     def model_step(*, messages, **kwargs):
         last = messages[-1]
         if last["role"] == "user":
+            if Workflow.before:
+                Workflow.before()
             env["native_contexts"].append(json.loads(last["content"].splitlines()[-1].split("：", 1)[1]))
             q = last["content"].splitlines()[0].split("：", 1)[-1]
             return ModelTurnResult(
@@ -138,18 +111,13 @@ def wire(env, monkeypatch):
                 finish_reason="tool_calls",
             )
         result = json.loads(last["content"])
-        text = Workflow.reply_text if result.get("status") == "found" else "暂无适用资料。"
+        text = "按设备提示启动。" if result.get("status") == "found" else "暂无适用资料。"
         if Workflow.after:
             Workflow.after()
         return ModelTurnResult(content=text, finish_reason="stop")
 
     env["app"].state.gateway.runtime._native_model_step = model_step
-    Workflow.env = env
-    Workflow.after = None
-    Workflow.extra = {}
-    Workflow.token = ""
-    Workflow.reply_text = "按设备提示启动。"
-    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Workflow)
+    Workflow.after = Workflow.before = None
 
 
 def test_workflow_retrieves_once_and_returns_only_the_approved_answer(tmp_path, monkeypatch):
@@ -168,7 +136,7 @@ def test_workflow_retrieves_once_and_returns_only_the_approved_answer(tmp_path, 
         for path in ("/v1/internal/consumer-data/agent", "/v1/internal/consumer-knowledge"):
             response = env["client"].post(
                 path,
-                headers={"Authorization": "Bearer " + Workflow.token},
+                headers={"Authorization": "Bearer invalid"},
                 json={"resource": "knowledge", "query": "test", "knowledge_base_ids": ["kb-own"]},
             )
             assert response.status_code == 401

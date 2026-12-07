@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from common.source_ast_cache import iter_python_files, parse_source_ast
-from consumer.test_consumer_chat_service import Client, configure, done
+from consumer.consumer_test_helpers import Client, configure, done
 from consumer.test_consumer_live_context import wire
 from dify.test_dify_trial import ORDER, TRIAL_KEY, _client
 from execution.test_app_runtime_dify_entry import HEADERS, ORDER_A, dify_chat
@@ -48,6 +48,11 @@ RETIRED_MODULES = frozenset(
 #: ADR-0383 退役的 C 端 v1–5 历史回调与外置意图分类器子模块。
 RETIRED_SUBMODULES = frozenset(
     [
+        "consumer.consumer_chat_service",
+        "consumer.consumer_trial",
+        "execution.dify_workflow_trial",
+        "dify.dify_chat_workflow",
+        "dify.dify_chatflow",
         "consumer.legacy_callbacks",
         "consumer.consumer_intent",
     ]
@@ -57,6 +62,11 @@ RETIRED_SUBMODULES = frozenset(
 @pytest.mark.parametrize("module", sorted(RETIRED_MODULES | RETIRED_SUBMODULES))
 def test_retired_modules_are_not_installed(module):
     assert importlib.util.find_spec("aiops_diagnostics." + module) is None
+
+
+def test_chatflow_verifier_is_retired():
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "tools/verification/verify_consumer_chatflow.py").exists()
 
 
 def test_current_code_does_not_import_retired_modules():
@@ -139,6 +149,7 @@ def test_independent_admin_entry_uses_selected_private_config(tmp_path, monkeypa
         ("get", "/v1/standard/diagnoses/old"),
         ("post", "/v1/standard/diagnoses/old/cancel"),
         ("post", "/v1/agents/old/debug-run"),
+        ("post", "/v1/internal/charging-status/dify-read"),
         ("post", "/v1/dify/tools/order_snapshot"),
         ("post", "/v1/dify/ops/tenant/order_list"),
         ("post", "/v1/dify/publish"),

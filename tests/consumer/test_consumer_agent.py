@@ -6,9 +6,9 @@ import pytest
 from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
 from execution.test_app_runtime_node_entry import ORDER_A
 
+from consumer.consumer_test_helpers import done
 from consumer.test_consumer_billing import backend as backend
 from consumer.test_consumer_billing import composition_source
-from consumer.test_consumer_chat_service import done
 from consumer.test_consumer_knowledge_flow import setup
 
 

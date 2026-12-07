@@ -2,82 +2,18 @@
 
 import json
 import sqlite3
-import uuid
 
 import pytest
 from execution.test_app_runtime_dify_entry import HEADERS, dify_chat
 from execution.test_app_runtime_node_entry import ORDER_A, ORDER_B, ORDER_C
 
-from aiops_diagnostics.consumer.billing import is_billing_question
 from aiops_diagnostics.consumer.consumer_knowledge import live_answer
-from aiops_diagnostics.consumer.presentation import is_order_status_question
-from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
-from aiops_diagnostics.identity.order_identity import extract_order_identifier
-from consumer.test_consumer_chat_service import Client, done
+from consumer.consumer_test_helpers import done
 from consumer.test_consumer_knowledge_flow import setup
 
 
-class Flow(Client):
-    env = None
+class Flow:
     after = None
-    skip = False
-    token = ""
-
-    def run(self, **kwargs):
-        self.calls.append(kwargs)
-        ids = [str(uuid.uuid4()) for _ in range(4)]
-        kwargs["on_started"](*ids)
-        Flow.token = kwargs["inputs"]["data_grant"]
-        language = kwargs["inputs"]["language"]
-        conv = json.loads(kwargs["inputs"]["conversation_context"])
-        question = kwargs["query"]
-        headers = {"Authorization": "Bearer " + self.token}
-        answer_text = "按设备提示启动。"
-
-        if not Flow.skip:
-            selected = conv.get("selected_order") or extract_order_identifier(question) or ""
-            wants_billing = is_billing_question(question)
-            wants_order = (
-                bool(selected)
-                or wants_billing
-                or is_order_status_question(question)
-                or "order" in question.lower()
-                or "订单" in question
-            )
-            if wants_order:
-                order_no = selected
-                if not order_no:
-                    listed = self.env["client"].post(
-                        "/v1/internal/consumer-data/agent",
-                        headers=headers,
-                        json={"resource": "orders"},
-                    )
-                    assert listed.status_code == 200, listed.text
-                    order_no = listed.json().get("latest_order_no") or ""
-                resource = "billing" if wants_billing else "status"
-                r = self.env["client"].post(
-                    "/v1/internal/consumer-data/agent",
-                    headers=headers,
-                    json={"resource": resource, "order_no": order_no},
-                )
-                if r.status_code != 200:
-                    raise RuntimeError(r.text)
-                payload = r.json()
-                if payload.get("status") == "found":
-                    answer_text = live_answer(payload["snapshot"], language)["blocks"][0]["text"]
-                else:
-                    answer_text = payload.get("message") or "无法读取订单。"
-            else:
-                r = self.env["client"].post(
-                    "/v1/internal/consumer-data/agent",
-                    headers=headers,
-                    json={"resource": "knowledge", "query": question, "knowledge_base_ids": ["kb-own"]},
-                )
-                if r.status_code != 200:
-                    raise RuntimeError(r.text)
-        if Flow.after:
-            Flow.after()
-        return ChatflowReply(*ids, answer_text, {})
 
 
 def wire(env, monkeypatch, tmp_path):
@@ -146,8 +82,7 @@ def wire(env, monkeypatch, tmp_path):
 
     runtime._native_model_step = step
     env["bindings"].write_text(json.dumps(doc))
-    Flow.env, Flow.after, Flow.skip = env, None, False
-    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Flow)
+    Flow.after = None
     return runtime, kb
 
 
@@ -270,7 +205,7 @@ def test_order_read_scope_failure_prevents_any_workflow_or_business_read(tmp_pat
         monkeypatch.setattr(resolver, "resolve", resolve)
         result = ask(env)
         assert result.status_code == 401
-        assert Client.calls == [] and env["upstream"].calls == 0 and not kb.calls
+        assert env["native_contexts"] == [] and env["upstream"].calls == 0 and not kb.calls
 
 
 def test_worker_rechecks_expiry_after_final_authorization(tmp_path, monkeypatch):

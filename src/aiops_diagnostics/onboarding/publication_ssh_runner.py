@@ -173,6 +173,37 @@ def target_task(root, staged, bundle, action, *, observe_only=False, verificatio
         return json.loads(result)
 
 
+def broker_consumer(root, target, spec, opened):
+    candidate = opened["candidate"]
+    descriptor = {k: v for k, v in candidate.items() if k != "candidate_token"}
+    if descriptor != {
+        "operation": spec["id"],
+        "environment": spec["environment"],
+        "tenant_id": spec["tenant_id"],
+        "app_id": spec["consumer"]["app_id"],
+        "trial_id": opened["trial_id"],
+        "run_id": opened["run_id"],
+    }:
+        raise ValueError("release candidate mismatch")
+    completion = {
+        "action": "publication-consumer-complete",
+        "candidate": descriptor,
+        "candidate_token": candidate["candidate_token"],
+        "status": "failed",
+    }
+    try:
+        outcome = local_trial(root, {}, "", {"action": "publication-consumer-run", **candidate}, control=True)
+        if any(outcome[k] != opened[k] for k in ("run_id", "trial_id")) or outcome["status"] != "succeeded":
+            raise ValueError("formal consumer inference failed")
+        completion.update(
+            raw_answer=outcome["raw_answer"], evidence_sha256=outcome["evidence_sha256"], status="succeeded"
+        )
+    finally:
+        settled = local_trial(root, target, spec["environment"], completion)
+    if settled != {"status": "completed", "trial_id": opened["trial_id"]}:
+        raise ValueError("formal consumer completion unconfirmed")
+
+
 def verify(root, source, spec, identifier):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -183,6 +214,8 @@ def verify(root, source, spec, identifier):
             spec["environment"],
             {"action": "publication-trial-start", "operation": identifier, "spec": spec},
         )
+        if started.get("status") == "awaiting_control":
+            broker_consumer(root, source["target"], spec, started)
         end = time.monotonic() + 210
         while True:
             result = local_trial(

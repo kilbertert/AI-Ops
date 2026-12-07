@@ -879,6 +879,7 @@ def test_host_release_agent_tool_ingress_sync_rollback_and_probe(
     retired = [
         "~ ^/v1/internal/charging-status/(execution-config|claims|completions)/run_[A-Za-z0-9_-]+$",
         "= /v1/internal/execution-node/capabilities",
+        "= /v1/internal/charging-status/dify-read",
         '~ "^/v1/internal/operator-runs/run_[A-Za-z0-9_-]+/'
         '(completions|stream-chunks|tools/(fixture)/(authorization|evidence))$"',
         '~ "^/v1/internal/operator-runs/run_[A-Za-z0-9_-]+/cpms/(fixture)$"',

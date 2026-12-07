@@ -78,7 +78,7 @@ def start_trial(
         runtime._trial_jobs.add(trial_id)
         runtime._trial_contexts[trial_id] = (resolved_context, draft, order_no, language)
         if getattr(draft, "engine", "") == ENGINE_NATIVE:
-            _submit_native_trial(runtime, trial_id, resolved_context)
+            _submit_native_trial(runtime, trial_id, resolved_context, getattr(draft, "guard", None))
             return trial
         future = runtime._executor.submit(runtime._execute_trial, trial_id)
         runtime._futures[trial_id] = future
@@ -87,7 +87,7 @@ def start_trial(
     return trial
 
 
-def _submit_native_trial(runtime: Any, trial_id: str, caller: ScopeContext) -> None:
+def _submit_native_trial(runtime: Any, trial_id: str, caller: ScopeContext, guard: Any) -> None:
     handoff = threading.Event()
     runtime._trial_handoffs[trial_id] = handoff
 
@@ -101,6 +101,11 @@ def _submit_native_trial(runtime: Any, trial_id: str, caller: ScopeContext) -> N
     def finish_before_start(status: str, code: str | None = None) -> None:
         # 轮询看到终态后可以立即再试，不必等原生推理池空闲。
         try:
+            if guard is not None:
+                try:
+                    guard.close()
+                except Exception:
+                    status, code = "failed", "TRIAL_FAILED"
             with runtime._trial_lock:
                 runtime._release_trial(trial_id)
                 runtime.store.update_standard_diagnosis(trial_id, status=status, error_code=code)

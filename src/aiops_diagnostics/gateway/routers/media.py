@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Header, Request, Response, status
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from aiops_diagnostics.consumer import consumer_chat_service, consumer_photo
+from aiops_diagnostics.consumer import consumer_binding, consumer_photo
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.gateway.dependencies import GatewayDeps
 from aiops_diagnostics.gateway.errors import StandardAPIError
@@ -35,7 +35,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             if binding is None or not binding.photo_enabled:
                 raise StandardAPIError(404, "PHOTO_UNAVAILABLE", "photo input unavailable")
             photo = context.runtime.consumer_photos.put(
-                caller.scope_fingerprint, consumer_chat_service.fingerprint(binding), b""
+                caller.scope_fingerprint, consumer_binding.fingerprint(binding), b""
             )
             body = bytearray()
             try:
@@ -51,7 +51,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 bytes(body),
                 request.headers.get("Content-Type", "").split(";")[0],
             )
-            consumer_chat_service.current(context.runtime, caller, binding)
+            consumer_binding.current(context.runtime, caller, binding)
             context.runtime.consumer_photos.complete_upload(photo, image)
             completed = True
             return JSONResponse(
