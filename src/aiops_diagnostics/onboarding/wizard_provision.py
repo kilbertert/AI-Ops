@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
+from aiops_diagnostics.common.config import canonical_provider_base_url
 from aiops_diagnostics.common.private_files import (
     ensure_private_directory,
     validate_private_file,
@@ -50,6 +51,7 @@ from aiops_diagnostics.dify import (
     workflow_content,
 )
 from aiops_diagnostics.execution import execution_manifest
+from aiops_diagnostics.execution.operator_profiles import edge_model_profile
 from aiops_diagnostics.knowledge import knowledge_delegation
 from aiops_diagnostics.knowledge.kb_onboarding import (
     KbAdminClient,
@@ -85,8 +87,6 @@ from aiops_diagnostics.operator.ops_provider import ensure_node_provider
 seed_target_gateway_db = wizard_target_seed.seed_target_gateway_db
 activate_environment_registry = wizard_target_seed.activate_environment_registry
 connect_consumer_plugin = wizard_target_seed.connect_consumer_plugin
-
-NODE_RUNTIME_ENV_ROOT = Path("/etc/aiops-node-runtime/environments")
 
 
 def _quote_env(value: str) -> str:
@@ -327,9 +327,9 @@ def prepare_control_plane_bundle(
         prev_tpl, "AIOPS_GATEWAY_MEDIA_SIGNING_SECRET"
     ) or secrets.token_hex(24)
 
-    runtime_dir_target = f"/etc/aiops-access-{env}/runtime"
+    runtime_dir_target = str(wizard_target_seed.config_root(env) / "runtime")
     key_dir_target = f"/var/lib/aiops-access-{env}/keys"
-    registry_target = f"/etc/aiops-access-{env}/registry/environment.json"
+    registry_target = str(wizard_target_seed.config_root(env) / "registry/environment.json")
 
     raw_dify_chat_tpl = tpl_vals.get("AIOPS_GATEWAY_DIFY_CHAT_BASE_URL", "").strip()
     raw_dify_chat_settings = str(getattr(settings, "dify_chat_base_url", "") or "").strip()
@@ -620,18 +620,17 @@ def prepare_control_plane_bundle(
             shutil.copyfile(src_key, dst_key)
         dst_key.chmod(0o600)
 
-    # 4. 读取 41 节点 agent-runs.json 与 exec-manifest.json，并合成客户机 runtime-bundle.tar
-    node_dir = NODE_RUNTIME_ENV_ROOT / env
-    agent_runs_file = node_dir / "agent-runs.json"
-    manifest_file = node_dir / "exec-manifest.json"
-    if not agent_runs_file.is_file() or not manifest_file.is_file():
-        raise WizardProvisionError("ENVIRONMENT_NODE_RUNTIME_CONFIG_MISSING")
-    agent_runs_data = json.loads(agent_runs_file.read_text(encoding="utf-8"))
-    manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-    execution_manifest.from_text(json.dumps(manifest_data))
-
-    node_model = dict(manifest_data["model"])
-    node_model_options = dict(manifest_data.get("model_options") or {})
+    # 安装清单只取受管模型的公开属性，不再从旧节点读取配置和令牌。
+    op_cred = json.loads(Path(op_model["credential_file"]).read_text(encoding="utf-8"))
+    op_public = edge_model_profile(op_model, op_cred)
+    model = {
+        "model_key": op_model["name"],
+        "provider_key": op_model["provider"],
+        "adapter_key": op_model["plugin"],
+        "endpoint": canonical_provider_base_url(op_cred["endpoint_url"]),
+    }
+    options = dict(op_model["completion_params"])
+    options["stop_sequences"] = options.pop("stop", [])
     op_tool_defs = [
         {"name": t.name, "description": t.description, "input_schema": t.input_schema()}
         for t in operator_tools.tools()
@@ -640,8 +639,8 @@ def prepare_control_plane_bundle(
         "schema": execution_manifest.OPERATOR_SCHEMA,
         "name": "operator-cpms-readonly",
         "history_policy": execution_manifest.FIXED_HISTORY_POLICY,
-        "model": node_model,
-        "model_options": node_model_options,
+        "model": model,
+        "model_options": options,
         "system_messages": [operator_agent.sop()],
         "tools": op_tool_defs,
     }
@@ -649,8 +648,8 @@ def prepare_control_plane_bundle(
         "schema": execution_manifest.AGENT_SCHEMA,
         "name": "operator-cpms-readonly",
         "history_policy": execution_manifest.AGENT_HISTORY,
-        "model": node_model,
-        "model_options": node_model_options,
+        "model": model,
+        "model_options": options,
         "system_messages": [operator_agent.sop() + "\n" + operator_agent.INSTRUCTIONS],
         "tools": op_tool_defs,
     }
@@ -659,8 +658,9 @@ def prepare_control_plane_bundle(
     )
     execution_manifest.from_text(operator_manifest_text)
 
-    op_cred = json.loads(Path(op_model["credential_file"]).read_text(encoding="utf-8"))
-    con_cred = json.loads(Path(con_model["credential_file"]).read_text(encoding="utf-8"))
+    con_public = edge_model_profile(
+        con_model, json.loads(Path(con_model["credential_file"]).read_text(encoding="utf-8"))
+    )
 
     delegation_doc = {
         "schema": "aiops-knowledge-delegation/1",
@@ -677,16 +677,11 @@ def prepare_control_plane_bundle(
         "profiles": [
             {
                 "id": f"operator-{env}",
-                "model": {**op_model, "credential_file": f"{runtime_dir_target}/operator-model.json"},
-                "consumer_models": (
-                    [{**con_model, "credential_file": f"{runtime_dir_target}/consumer-model.json"}]
-                    if con_model != op_model
-                    else []
-                ),
+                "model": op_public,
+                "consumer_models": [con_public] if con_public != op_public else [],
                 "target": {
                     "environment": env,
                     "entry": "operator",
-                    "config_file": f"{runtime_dir_target}/agent-runs.json",
                     "manifest_file": f"{runtime_dir_target}/operator-manifest.json",
                     "cpms_base_url": f"https://{api_domain}/charging-pile",
                     "proxy_base_url": "https://gateway-egress:9443",
@@ -707,13 +702,13 @@ def prepare_control_plane_bundle(
         "operator_kb_id": operator_kb_id,
         "enabled": False,
     }
+    previous_tenants = [t for t in _environment_tenants(registry_path, env) if t["id"] != tenant_id]
     env_registry_doc = _build_environment_registry_doc(
         environment=env,
         api_domain=api_domain,
         tenant_id=tenant_id,
-        enabled=True,
-        tenants=[t for t in _environment_tenants(registry_path, env) if t["id"] != tenant_id]
-        + [{"id": tenant_id, "enabled": True}],
+        enabled=any(t["enabled"] for t in previous_tenants),
+        tenants=[*previous_tenants, {"id": tenant_id, "enabled": False}],
     )
     seed_doc = {
         "native_seed_contract": seed_contract,
@@ -727,7 +722,6 @@ def prepare_control_plane_bundle(
         "operator_kb_id": operator_kb_id,
         "consumer_flags": con_flags,
         "operator_manifest_text": operator_manifest_text,
-        "agent_runs_path": f"{runtime_dir_target}/agent-runs.json",
         "key_dir": key_dir_target,
         "registrations": registrations_doc,
         "consumer_target": consumer_target_entry,
@@ -740,7 +734,7 @@ def prepare_control_plane_bundle(
         frozen_workflow = workflow_content(DifyDslClient(source).export_dsl(workflow_id=con_workflow_id))
         allowed_models = getattr(getattr(context, "agent_manager", None), "allowed_models", ())
         seed_doc["native_operator_model"] = (
-            node_model["model_key"] if node_model["model_key"] in allowed_models else None
+            model["model_key"] if model["model_key"] in allowed_models else None
         )
         fields = consumer_spec_fields(
             frozen_workflow,
@@ -752,15 +746,12 @@ def prepare_control_plane_bundle(
 
     runtime_tar = wdir / "runtime-bundle.tar"
     files_to_pack: dict[str, bytes] = {
-        "runtime/agent-runs.json": (json.dumps(agent_runs_data, sort_keys=True).encode() + b"\n"),
         "runtime/operator-manifest.json": (
             json.dumps(operator_profile_manifest, ensure_ascii=False, sort_keys=True).encode() + b"\n"
         ),
         "runtime/operator-profiles.json": (json.dumps(op_profile_doc, sort_keys=True).encode() + b"\n"),
         "runtime/consumer-targets.json": (json.dumps(consumer_targets_doc, sort_keys=True).encode() + b"\n"),
         "runtime/registrations.json": (json.dumps(registrations_doc, sort_keys=True).encode() + b"\n"),
-        "runtime/operator-model.json": (json.dumps(op_cred, sort_keys=True).encode() + b"\n"),
-        "runtime/consumer-model.json": (json.dumps(con_cred, sort_keys=True).encode() + b"\n"),
         "runtime/knowledge-delegation.json": (json.dumps(delegation_doc, sort_keys=True).encode() + b"\n"),
         "runtime/gateway-seed.json": (json.dumps(seed_doc, sort_keys=True).encode() + b"\n"),
         "registry/environment.json": (json.dumps(env_registry_doc, sort_keys=True).encode() + b"\n"),

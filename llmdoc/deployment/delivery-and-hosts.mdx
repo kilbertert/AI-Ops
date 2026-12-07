@@ -16,12 +16,7 @@ code:
     - src/aiops_diagnostics/gateway/gateway_schema.py
     - src/aiops_diagnostics/__init__.py
     - deploy/record-manual-deploy.sh
-    - deploy/node-runtime/README.md
-    - deploy/node-runtime/environment.md
-    - deploy/node-runtime/environment.compose.yaml
-    - deploy/node-runtime/aiops-environment-node@.service
-    - deploy/node-runtime/gateway-callback.conf.template
-    - deploy/node-runtime/gateway-callback-locations.conf.template
+    - deploy/gateway-tool-ingress.conf.template
     - tools/content/render_node_callback.py
     - tools/content/render_execution_ingress.py
     - tools/verification/verify_dify_idempotent_import.py
@@ -96,7 +91,6 @@ code:
 | Gateway 控制面 | 41 | main 合并不部署。现役 CD 显式选择 `target_sha`，用 `deploy-41.sh --commit <sha>` 同步源码；受控容器切换须另传 `--oci-image <repo>@sha256:<digest>`（ADR-0382）。 |
 | 远端受管应用 | 客户机运行中的 Gateway 容器 | 控制面经钉扎 SSH 调用 `docker exec -i aiops-access-<env> /opt/aiops/venv/bin/aiops-admin environment-app-bundle`，以标准输入传递 `aiops-app-bundle/1`。容器内使用同版本 Store 在单事务中发布。宿主执行器 `host_release_agent.py` 不写业务表；缺少该命令时先升级容器，不回退到宿主写库（ADR-0380）。 |
 | Gateway release notes | GitHub Releases | 部署成功后发布同 tag 的单版本 Release；说明失败单独重跑，不回滚服务；分节与重跑细则见 `docs/agents/actions-delivery.md#版本发布` |
-| Java 节点 jar+声明+回调 | 41 node-runtime | 手工三件套（见 [execution-node-contract](../execution/execution-node-contract.mdx)）：git archive→离线 mvn→`dev-host cp --artifact-sha256`→原子 `current`→定向重建→就绪轮询 |
 | model-proxy | 41 | 随 Gateway 镜像走；Compose+镜像成对切换（见 [execution-node-contract](../execution/execution-node-contract.mdx)） |
 | Dify 栈+console bridge+web 镜像 | 36 `/opt/dify` | 独立版本化：上游 1.17.1+`patches/`（sha256 校验 apply，拒陈旧补丁）+`web-patches/` 重建镜像（**只认 webpack**，Turbopack 零产物）；`DIFY_WEB_IMAGE` 切换必须 `--force-recreate`；36 侧组装支持原始三 COPY 与 `docker cp` 成品树单 COPY 两种等价形式 |
 | Dify 应用 DSL | Dify console | `deploy/dify-chat/*.dsl.yml` 版本化资产；改 prompt 要 `--live-documents` 迁移+`/v1/dify/publish` 才算生效 |
@@ -107,7 +101,6 @@ code:
 | 环境工具HTTPS扩展 | 既有TLS虚拟主机 | `build-ingress.sh`从合并修订共享节点路由/客服片段，生成固定回环上游和实际连接来源限制；每路径校验TLS/来源，Gateway保留运行授权；安装需独立批准，不等于目标已开通 |
 | 环境执行入口 | 目标TLS虚拟主机 | `build-execution-ingress.sh`+`execution-ingress.md`（ADR-0274）：经 `tools/content/render_execution_ingress.py` 生成 `aiops-execution-ingress.conf`——**反方向**入口：目标→共享平台 HTTPS dispatch；上游限 RFC1918/回环 IPv4、64KiB body 上限、server 层 `Snail-Ai-Token` 头隔离 |
 | 环境用户助手精确入口 | 目标TLS虚拟主机 | `build-user-ingress.sh`（ADR-0319）：固定合并修订 git archive `ops/nginx/environment-user-ingress{.conf,-proxy.inc,-routes.txt}` 并做 `__ENV__` 替换——**环境号是部署参数、凭据永不入制品**（0600 root 持有片段现场生成，缺失即 `nginx -t` 失败 fail-closed），确定性 tar+SHA256SUMS；精确路径白名单唯一声明在 routes.txt，`tests/operations/test_environment_user_ingress.py` 用真实 nginx 双向钉住 |
-| 环境节点栈 | 目标 `/opt/aiops-node-runtime/environments/<env>/current` | `build-environment-node.sh`（ADR-0275）打包锁定 node JAR + `deploy/node-runtime/environment.*` 资产（environment-node + gateway-egress 容器、`Internal=true` 外部网络、`aiops-environment-node@<env>.service` 模板），构建时 jar sha256 必对 `deploy/m2-live-03/images.lock.json` 的 node 条目 |
 | GitLab 镜像 | 公司 GitLab ai-products/ai-ops | `gitlab-mirror.yml` 镜像每个 push 的 ref。**镜像不是运行源**——镜像成功≠CI/合并/部署；其独立失败≠部署失败 |
 
 ## dev-host 传输合同
@@ -133,7 +126,6 @@ code:
 ## deploy-41.sh 各闸
 
 - **陈旧审批闸**：目标 commit 是当前生产 commit 的祖先 → 拒；job 并发串行化但不给审批排序；`--rollback-to` 自豁免。
-- **节点制品闸**（ADR-0188）：目标祖先里最后一个碰 `services/execution-node/` 的 commit ≤ 运行容器 `AIOPS_NODE_BUILD`（读 `docker inspect` 不读 runtime.env——env 与容器窗口就是真 bug）。不过 → "先部署节点，再重跑 CD"。机制背景见 [execution-node-contract](../execution/execution-node-contract.mdx)。
 - **源码同步模式的依赖漂移闸**：pyproject 按依赖**声明**比（注释差异曾卡死 CD）；uv.lock 按解析包集比（去掉本项目自身版本）。漂移 → 停并指向依赖更新手册；41 上绝不自动安装（uv sync 会替换 editable 安装悄悄弄坏 src 同步）。
 - **健康+自动回滚**：变更阶段累积状态绝不早退（远端 `set -e` 中断曾留半部署）；检查 = mutate_rc==0 + systemctl active + `/health` 版本==`<semver>+<sha12>`；回滚恢复自带备份并用同一解析器核对部署前版本；marker 只走 stdout 给 `classify-remote-result.sh` 分类（测试钉住失败分类法）。
 - **源码同步模式的 console 预检**：替换源码前先用候选代码验活 Dify 控制台配置。
@@ -169,7 +161,6 @@ code:
 
 - `deploy/README.md`（部署索引：尾号=主机逻辑名、`mN-*`=里程碑试验码非主机）
 - `deploy/deploy-41.sh`（各闸）+ `deploy/classify-remote-result.sh`（失败分类法）
-- `deploy/node-runtime/README.md`（最承重的节点交付文档）
 - `ops/environments/gateway/README.md`（现行客户 OCI 分发与历史 V1 审计边界；已撤回的 `ops/environments/env95/` 随 ADR-0342 退役，历史文本保留于 Git `a4cf295e`）
 - `deploy/m2-live-03/images.lock.json`（制品身份合同）
 - `ops/dify-exposure-registry.md`（暴露唯一声明）

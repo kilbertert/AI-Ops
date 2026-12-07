@@ -6,7 +6,6 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -386,99 +385,8 @@ def request(client):
 
 
 #: 合成节点声明的工具契约版本。真实节点从 `CpmsReadTool` 侧的常量发出同一个值。
-CONTRACT = {"X-AI-Ops-Tool-Contract": operator_cpms.TOOL_CONTRACT}
 #: 订单诊断用的两个工具。`TOOL_NAMES` 现在是全量声明，站点工具属于无订单回合。
 ORDER_TOOLS = ("cpms_order_detail", "cpms_charging_samples")
-
-
-def node(f, run_id, *, tools=ORDER_TOOLS, before_complete=None, answer=None, contract=True):
-    client = f["client"]
-    head = {"Authorization": "Bearer " + NODE_A_TOKEN}
-    publication = client.post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-    assert publication.status_code == 200, publication.text
-    head["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-    if contract:
-        head.update(CONTRACT)
-    for tool in tools:
-        path = f"/v1/internal/operator-runs/{run_id}/tools/{tool}"
-        expected_contract = (
-            operator_cpms.OBJECT_CONTRACT
-            if operator_tools.tool(tool).kind == "object"
-            else operator_cpms.TOOL_CONTRACT
-        )
-        tool_head = {**head, "X-AI-Ops-Tool-Contract": expected_contract} if contract else head
-        response = client.post(
-            path + "/authorization",
-            headers=tool_head,
-            json={"arguments": {"order_no": f["state"]["order"]}},
-        )
-        if not contract:
-            # 旧节点不声明契约：挡在领授权这一步，而不是等完成回调里缺字段。
-            assert response.status_code == 403, response.text
-            assert response.json()["error"]["code"] == "OPERATOR_TOOL_CONTRACT_OUTDATED"
-            return response
-        assert response.status_code == 200, response.text
-        grant = response.json()
-        assert grant["site_ids"] == ["SITE-1"]
-        assert grant["contract"] == expected_contract
-        assert grant["inputs"] == operator_cpms.tool_inputs(
-            tool, operator_cpms.run_values(tool, f["state"]["order"])
-        )
-        request = grant["request"]
-        assert request == operator_cpms.tool_request(
-            tool, operator_cpms.run_values(tool, f["state"]["order"])
-        )
-        url = grant["base_url"] + request["path"]
-        if request["query"]:
-            url += "?" + request["query"]
-        response = client.get(url, headers={"Authorization": "Bearer " + grant["bearer"]})
-        assert response.status_code == 200, response.text
-        assert "PRIVATE-PHONE" not in response.text
-        if operator_tools.tool(tool).kind == "object":
-            # object 工具的节点证据 = 响应 `value` 经声明形状逐字投影。
-            evidence = {
-                "tool": tool,
-                "inputs": grant["inputs"],
-                "source": operator_tools.tool(tool).source,
-                "observed_at": datetime.now(UTC).isoformat(),
-                "data": response.json()["data"]["value"],
-            }
-        else:
-            evidence = operator_cpms.project_evidence(response.json(), f["state"]["order"], tool)
-            assert set(evidence) == {"tool", "order_no", "source", "observed_at", "data"}
-            evidence.pop("order_no")
-            evidence["inputs"] = grant["inputs"]
-        response = client.post(
-            path + "/evidence",
-            headers=tool_head,
-            json={"authorization_id": grant["authorization_id"], "evidence": evidence},
-        )
-        assert response.status_code == 200, response.text
-    if before_complete:
-        before_complete()
-    if answer is None:
-        answer = {
-            "reply": "本轮记录："
-            + str(
-                f["ctx"]
-                .operator_cpms.tasks[run_id]
-                .evidence["cpms_order_detail"]["data"]
-                .get("stoppedReasonContent")
-                or "未提供停止原因"
-            )
-            + "。请结合现场情况核对。",
-            "evidence_tools": list(tools),
-        }
-    return client.post(
-        f"/v1/internal/operator-runs/{run_id}/completions",
-        headers=head,
-        json={
-            "status": "completed",
-            "answer": answer["reply"]
-            if isinstance(answer, dict) and set(answer) == {"reply", "evidence_tools"}
-            else json.dumps(answer, ensure_ascii=False),
-        },
-    )
 
 
 def drive_native(f, script):
@@ -550,7 +458,6 @@ def use_caller_scope_directory(f, monkeypatch):
 
 def test_caller_bearer_refreshes_operator_scope_at_each_read(operator, monkeypatch):
     f = operator
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     qa = request(f["client"]).json()["qa_id"]
     assert terminal(f, qa).json()["status"] == "completed"
 
@@ -599,7 +506,6 @@ def test_http_operator_qa_and_poll_work_without_inside_token(operator, monkeypat
     """端到端 HTTP 路由验证：_trial_operator_scope=None 时 POST/GET/cancel 透传个人 Bearer。"""
     f = operator
     use_caller_scope_directory(f, monkeypatch)
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
 
     headers = {"Authorization": "Bearer operator-private", "X-Business-Entry": "operator"}
     order_no = f["state"]["order"]
@@ -634,43 +540,8 @@ def test_caller_scope_upms_error_fails_closed(operator, monkeypatch):
     assert operator["state"]["calls"] == [("/shopuser/getShops?userId=OPERATOR-A", "Bearer operator-private")]
 
 
-def test_operator_dispatch_waits_for_a_valid_run_after_the_old_timeout(operator, monkeypatch):
-    from aiops_diagnostics.execution import agent_runs
-
-    def platform(spec, **kwargs):
-        # 模拟82秒完成：旧75秒运输期限会在回调之前退出，测试无需真的等待。
-        if spec.timeout < 82:
-            raise agent_runs.AgentRunDispatchError("agent platform unavailable")
-        payload = json.loads(spec.body)
-        assert 82 <= spec.timeout <= agent_runs.RUN_TTL_SECONDS
-        assert payload["timeout"] == 60  # 既有平台字段不变；当前Snail内部固定等300秒。
-        assert node(operator, payload["sid"]).status_code == 200
-        return {"content": ""}
-
-    monkeypatch.setattr(agent_runs, "request_json", platform)
-    response = request(operator["client"])
-    assert response.status_code == 202
-    final = terminal(operator, response.json()["qa_id"])
-    assert final.json()["status"] == "completed", final.text
-
-
-def test_dispatch_refuses_an_expired_deadline_before_platform_access(monkeypatch):
-    from datetime import UTC, datetime, timedelta
-
-    from aiops_diagnostics.execution import agent_runs
-
-    called = []
-    monkeypatch.setattr(agent_runs, "request_json", lambda *a, **kw: called.append(True))
-    dispatcher = agent_runs.SnailDispatcher()
-    dispatcher.deadline_at = datetime.now(UTC) - timedelta(seconds=1)
-    with pytest.raises(agent_runs.AgentRunDispatchError):
-        dispatcher.dispatch(None, "run-expired")
-    assert called == []
-
-
 def test_operator_runs_two_cpms_tools_and_original_readback(operator, monkeypatch):
     f = operator
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     assert response.status_code == 202, response.text
     final = terminal(f, response.json()["qa_id"])
@@ -718,24 +589,6 @@ def test_refused_data_or_completion_cannot_succeed(operator, monkeypatch, fault)
     final = terminal(f, response.json()["qa_id"])
     assert final.status_code != 200 or final.json()["status"] != "completed", final.text
     assert not final.json().get("result")
-
-
-def _authorized(f, run_id):
-    """替身节点领一次授权，返回 (headers, grant)。"""
-    head = {"Authorization": "Bearer " + NODE_A_TOKEN, **CONTRACT}
-    publication = f["client"].post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-    head["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-    tool = operator_cpms.TOOL_NAMES[0]
-    response = f["client"].post(
-        f"/v1/internal/operator-runs/{run_id}/tools/{tool}/authorization", headers=head, json={}
-    )
-    assert response.status_code == 200, response.text
-    return head, response.json()
-
-
-def _refusal(response):
-    assert response.status_code == 403, response.text
-    return response.json()["error"]["code"]
 
 
 def test_draft_toggle_does_not_publish_and_disabled_tool_cannot_be_called(operator, monkeypatch):
@@ -816,7 +669,7 @@ def test_refusals_happen_before_business_reads(operator, monkeypatch, fault):
         elif fault == "payload":
             body = {"order_no": "OTHER"}
         denied = f["client"].post(path, headers=head, json=body)
-        assert denied.status_code in {403, 422}, denied.text
+        assert denied.status_code == 404, denied.text
         assert len(f["state"]["calls"]) == 0  # 模型调用前不读订单；错误节点/授权仍不能取数。
         assert not f["ctx"].operator_cpms.tasks[run.run_id].evidence
     finally:
@@ -825,7 +678,6 @@ def test_refusals_happen_before_business_reads(operator, monkeypatch, fault):
 
 def test_readback_checks_current_order_scope_without_replacing_evidence(operator, monkeypatch):
     f = operator
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     qa = response.json()["qa_id"]
     assert terminal(f, qa).json()["status"] == "completed"
@@ -844,7 +696,6 @@ def test_scope_revoke_during_node_read_is_not_only_checked_at_start(operator, mo
             f["resolver"].current = scope("SITE-OTHER")
 
     f["state"]["hook"] = hook
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     assert response.status_code == 202
     final = terminal(f, response.json()["qa_id"])
@@ -1291,7 +1142,6 @@ def test_readback_reauthenticates_diagnosis_scope(operator, monkeypatch):
     from aiops_diagnostics.identity.caller_auth import CALLER_AUTH_FORBIDDEN, CallerAuthError
 
     f = operator
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     qa = response.json()["qa_id"]
     assert terminal(f, qa).json()["status"] == "completed"
@@ -1314,7 +1164,6 @@ def test_readback_reauthenticates_diagnosis_scope(operator, monkeypatch):
 @pytest.mark.parametrize("header", ["X-Third-Session", "third-session"])
 def test_readback_refuses_shared_session_before_cpms(operator, monkeypatch, header):
     f = operator
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     qa = request(f["client"]).json()["qa_id"]
     assert terminal(f, qa).json()["status"] == "completed"
     before = len(f["state"]["calls"])
@@ -1335,7 +1184,6 @@ def tenant_owner():
 def test_tenant_owner_uses_only_selected_orders_site(operator, monkeypatch):
     f = operator
     f["resolver"].current = tenant_owner()
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     submitted = request(f["client"])
     assert submitted.status_code == 202, submitted.text
     final = terminal(f, submitted.json()["qa_id"])
@@ -1351,7 +1199,6 @@ def test_tenant_owner_uses_only_selected_orders_site(operator, monkeypatch):
 def test_owner_readback_refuses_changed_order_site(operator, monkeypatch):
     f = operator
     f["resolver"].current = tenant_owner()
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     qa = request(f["client"]).json()["qa_id"]
     assert terminal(f, qa).json()["status"] == "completed"
     snapshot = f["ctx"].agent_run_store.by_qa(qa).snapshot
@@ -1366,7 +1213,6 @@ def test_employee_with_several_sites_gets_one_site_in_task_grant(operator, monke
     f["resolver"].current = replace(
         scope(), data_scope=DataScope(type="organ", site_ids=("SITE-1", "SITE-OTHER")), scope_fingerprint=""
     )
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     submitted = request(f["client"])
     assert submitted.status_code == 202
     assert terminal(f, submitted.json()["qa_id"]).json()["status"] == "completed"
@@ -1454,7 +1300,6 @@ def test_order_written_without_the_word_order_still_reaches_the_order_turn(opera
     并且真的去 CPMS 读了那张单。
     """
     f = operator
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = f["client"].post(
         "/v1/assistant/questions",
         headers=HEADERS,
@@ -1472,7 +1317,6 @@ def test_order_written_without_the_word_order_still_reaches_the_order_turn(opera
 
 
 def _asked(f, monkeypatch, question):
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     return f["client"].post("/v1/assistant/questions", headers=HEADERS, json={"question": question})
 
 
@@ -1560,46 +1404,6 @@ TIMELINE_ROW = {
     "meterNow": 1234.5,
     "extra": "DROPPED-BY-PROJECTION",
 }
-
-
-def _timeline_grant(f, run_id, head):
-    """替身节点领时序工具授权（object 契约版本），返回 (headers, grant)。"""
-    tool_head = {**head, "X-AI-Ops-Tool-Contract": operator_cpms.OBJECT_CONTRACT}
-    response = f["client"].post(
-        f"/v1/internal/operator-runs/{run_id}/tools/cpms_charging_timeline/authorization",
-        headers=tool_head,
-        json={"arguments": {"order_no": f["state"]["order"]}},
-    )
-    assert response.status_code == 200, response.text
-    return tool_head, response.json()
-
-
-def _deliver_detail(f, run_id):
-    """走完详情工具的授权+代理+证据上报，使 detail 进入 delivered。"""
-    head, grant = _authorized(f, run_id)
-    request = grant["request"]
-    body = f["client"].get(
-        grant["base_url"] + request["path"],
-        headers={"Authorization": "Bearer " + grant["bearer"]},
-    )
-    assert body.status_code == 200, body.text
-    evidence = operator_cpms.project_evidence(body.json(), f["state"]["order"], "cpms_order_detail")
-    evidence.pop("order_no")
-    evidence["inputs"] = grant["inputs"]
-    recorded = f["client"].post(
-        f"/v1/internal/operator-runs/{run_id}/tools/cpms_order_detail/evidence",
-        headers=head,
-        json={"authorization_id": grant["authorization_id"], "evidence": evidence},
-    )
-    assert recorded.status_code == 200, recorded.text
-    return head
-
-
-def _timeline_get(f, grant):
-    return f["client"].get(
-        grant["base_url"] + grant["request"]["path"],
-        headers={"Authorization": "Bearer " + grant["bearer"]},
-    )
 
 
 def test_charging_timeline_reads_tsdata_rows_in_the_order_window(operator, monkeypatch):

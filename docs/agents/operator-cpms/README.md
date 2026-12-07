@@ -14,23 +14,23 @@
 模型参数排查见[手册](../dify-model-parameters.md)，不能用普通模型回复代替订单工具验收。
 
 站点查询在取证前传`address_terms`数组，最终答复复用同一组关键词；节点代理和直接查询
-共用有界读取，旧`address`字符串保持字面兼容。部署须同步节点jar、工具声明和Gateway，
+共用有界读取，旧`address`字符串保持字面兼容。发布应核对工具声明与 Gateway 制品，
 详见[真实工具链QA](site-query-real-path-qa.md)。关键词匹配不等于距离或行政区精确定位。
 
-目标：Java 节点以 CPMS 正式只读 API 取证，旧七工具不作为新链依赖。
+原生运行器以 CPMS 正式只读 API 取证，旧七工具不作为新链依赖。
 管家问答现区分无订单咨询/站点搜索与单订单诊断，订单不是聊天门槛；
 见[场景](conversation.feature)、[QA与限制](conversation-qa.md)。
 流程与验收分别见 [acceptance.feature](acceptance.feature) 和 [qa-plan.md](qa-plan.md)。
 
-运营只维护业务SOP和工具选择。新管家发布/试用自动追加工具与证据要求，Java节点以自然语言
+运营只维护业务SOP和工具选择。新管家发布/试用自动追加工具与证据要求，原生运行器以自然语言
 交付最后完整模型轮；结构化协议仅用于工具交互。旧JSON协议只保留历史与回退解释。
-遇到`OPERATOR_INVALID_ANSWER`时核对节点制品、输出模式和完成回合边界，不能通过放宽
+遇到`OPERATOR_INVALID_ANSWER`时核对 Gateway 制品、输出模式和完成回合边界，不能通过放宽
 证据校验止错。详见[输出契约QA](output-contract-qa.md)与[决策](../../adr/0163-operator-output-is-a-runtime-contract.md)。
 
 ## 失败原因排查
 
 模型服务额度不足时，原问答与Dify预览应显示补充额度提示；普通模型/节点拒绝只能说明依赖不可用。
-仅反复修改SOP或重试无法恢复耗尽的账户。失败分类要求节点与Gateway配套部署，
+仅反复修改SOP或重试无法恢复耗尽的账户。
 核对步骤和回归见[输出契约QA](output-contract-qa.md#额度失败回归2026-11-04)。
 本次候选修复的部署与实测状态见[验收记录](../../validation/2026-11-04-operator-failure-propagation.md)。
 
@@ -73,8 +73,7 @@
 
 ## 配置与复跑
 
-沿用 `CHAT_NODE_TARGETS_FILE`，管家行增加 `entry: operator`、`cpms_base_url`（公司 CPMS HTTPS 基址）、`proxy_base_url`（节点可达的 Gateway HTTPS 基址）。节点清单模板的工具集合以 `operator_tools.json` 为唯一声明（节点经 `-Daiops.node.tools-file` 读同一份文件）；不在模板或 Dify 配置中填写公司令牌。业务入口为原 `POST/GET /v1/assistant/questions`，必须是operator身份；新合同允许无订单咨询，
-需要订单事实时模型提议对象，系统授权后才读取。下述首片的显式订单要求不适用于所有新问题。
+原生运行器使用受管 profile、冻结的 SOP 与工具白名单。业务入口仍为 `POST/GET /v1/assistant/questions`，只接受当前管家身份。无订单可咨询；提议读取订单时必须先授权。
 
 `cpms_order_communications` 的源合同、候选与不可用边界见[事件候选与通讯缺口](communications.md)；源读取复用下述地址。
 
@@ -99,14 +98,10 @@ HTTPS server 可包含 [operator-token.conf.template](../../../ops/dify-login-pr
 运营正常登录后，原试运行按钮携带其 Dify 会话交给 Gateway；草稿清单仅冻进试用 run，正式指针不变。无近期登录凭据时明确拒绝，不运行旧 Python 试用。发布与历史恢复继续使用原按钮；全部关闭工具能发布为空清单，新诊断拒绝。
 
 ```bash
-M3NODE_DEPS=<锁定依赖目录> M3NODE_JDK_IMAGE=<锁定JDK镜像digest> \
-  uv run python tools/experiments/m2_close/m3node/verify_operator_cpms.py --out <私有报告目录>
-uv run pytest tests/operations/test_operator_cpms.py tests/test_node_runtime_deploy.py
+uv run pytest tests/operations/test_operator_cpms.py tests/test_runtime_retirement.py
 ```
 
-报告中真 Gateway/Java 节点，CPMS/模型/目录/Dify 草稿为合成；节点真实获取授权、消费HTTP结果、上报完成。覆盖正常、供应商失败、末轮截断、草稿试用及发布全关。单工具 HTTP 验收还覆盖参数注入、错归属、畸形/超大响应、重定向与到期。
-
-部署前先交付合并制品：更新节点 JAR、Gateway、节点回调配置及控制台桥/登录代理。仅部署代码不启用管家目标。真实账号、真实接口与运营控制台验收通过前，不删除旧工具或旧配置；退役必须核对实际调用与应用引用。
+发布按[Gateway 部署索引](../../../deploy/README.md)核验合并制品；模型替身与只读数据夹具不能证明客户环境已验收。
 
 工具登记命令（在已配置控制台与目标文件的环境中）：
 
@@ -115,7 +110,7 @@ aiops-admin --config <Gateway配置> ensure-node-provider \
   --app-id <已登记管家应用> --gateway-url <Gateway的HTTPS地址> --db <现有gateway.db>
 ```
 
-新 provider 名为 `cpms-node`，不保存共享业务凭据。定义指向真实 `/v1/operator-tools/{tool}` 受控端点；没有节点任务凭据时403，不返回固定说明冒充结果。正式执行仍由节点调用固定 CPMS GET 路径；Dify 编辑器用工具选择发布权限，试用按钮运行该节点。
+新 provider 名为 `cpms-node`，不保存共享业务凭据。定义指向真实 `/v1/operator-tools/{tool}` 受控端点；直接请求始终返回 403，不返回固定说明冒充结果。正式工具调用由受控原生运行器完成。Dify 编辑器保留工具目录，目录端点不提供业务取数。
 
 ## 真实 Dify 隔离补验方法
 
@@ -180,7 +175,7 @@ Dify1.17.1更新载荷需要original_provider、credentials和icon；现役命�
 可以编辑业务顺序；发布快照包含实际SOP与所选工具，后续修改必须重新预览/发布。
 仓库种子文件不会热改线上提示词，不默认把旧根SOP的SQL/Redis操作变成可执行能力。
 原H5与Dify预览共享同一个模型执行合同及受控历史，读到旧答案前重新验证其对象可见性。
-详见[验收](../../acceptance/operator-agent-loop-qa-plan.md)及[节点迁移](../../../deploy/node-runtime/README.md#迁移到管家统一模型循环operator-agent1)。
+详见[验收](../../acceptance/operator-agent-loop-qa-plan.md)及[原生执行边界](../../adr/0410-retire-legacy-dify-and-java-node-chat-runtimes.md)。
 
 ### 自然语言答复的事实复核
 

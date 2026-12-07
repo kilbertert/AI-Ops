@@ -16,7 +16,6 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Any
 
 from aiops_diagnostics.common.async_job_lifecycle import QUESTION
@@ -74,6 +73,9 @@ class ActiveTask:
     language: str = "zh"
     trial: bool = False
     candidate: bool = False
+    candidate_token: str = field(default="", repr=False)
+    descriptor_sha256: str = ""
+    claimed: bool = False
     #: 本次运行可接受答复未完成时最多重派一次。
     resamples: int = 0
     #: 本轮已回喂模型的业务拒绝（`FEEDBACK_REFUSALS` 里的码）。
@@ -365,16 +367,31 @@ def refresh_scope(service: Any, caller: Any, *, allow_empty: bool = False, beare
 def prune_tasks(service: Any) -> None:
     for key, (_, _, end, _) in list(service.candidate_authorizations.items()):
         if time.monotonic() >= end:
-            del service.candidate_authorizations[key]
+            expire_candidate(service, key)
     for key in list(service.tasks):
         run = service.context.agent_run_store.get(key)
         if run is None or expired(run) or run.state in {"failed", "revoked", "expired"}:
-            del service.tasks[key]
+            task = service.tasks.pop(key, None)
+            if task is not None and task.candidate_token:
+                service.candidate_authorizations.pop(key, None)
+                if not service.context.agent_run_store.fail(key, "candidate_expired"):
+                    service.context.agent_run_store.refuse(key, "candidate_expired")
+                service.context.store.update_assistant_question(
+                    task.qa_id, status="failed", error_code="ENVIRONMENT_TRIAL_EXPIRED"
+                )
 
 
 def expire_candidate(service: Any, run_id: str) -> None:
     with service.lock:
         service.candidate_authorizations.pop(run_id, None)
+        task = service.tasks.get(run_id)
+        if task is not None and task.candidate_token:
+            service.tasks.pop(run_id, None)
+            if not service.context.agent_run_store.fail(run_id, "candidate_expired"):
+                service.context.agent_run_store.refuse(run_id, "candidate_expired")
+            service.context.store.update_assistant_question(
+                task.qa_id, status="failed", error_code="ENVIRONMENT_TRIAL_EXPIRED"
+            )
 
 
 def stamp_gate_refusal(service: Any, run_id: str, code: str) -> None:
@@ -440,32 +457,6 @@ def binding_for_run(service, run):
     return chat_execution.binding_for_key(service.context.settings, run.chat_binding)
 
 
-def _candidate_config(binding, run, node_token, manifest):
-    from aiops_diagnostics.execution import execution_manifest
-
-    config = AgentRunConfig.load(Path(binding.config_file))
-    if (config.environment, config.snail_app_id, str(config.snail_agent_id), config.expected_node_id) != (
-        run.environment,
-        run.app_id,
-        run.agent_id,
-        run.expected_node_id,
-    ):
-        raise OperatorRefused("OPERATOR_NODE_CHANGED")
-    if not any(
-        n.active and n.node_id == run.expected_node_id and n.environment == run.environment
-        for n in config.node_token_hashes.values()
-    ):
-        raise OperatorRefused("OPERATOR_NODE_REJECTED")
-    if node_token is not None:
-        node = config.authenticate_node(node_token)
-        if node is None or node.node_id != run.expected_node_id or node.environment != run.environment:
-            raise OperatorRefused("OPERATOR_NODE_REJECTED")
-    identity = execution_manifest.from_text(run.execution_manifest).identity
-    if identity != run.expected_agent_version or (manifest is not None and manifest != identity):
-        raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
-    return config
-
-
 def authenticate_inner(
     service: Any,
     run_id: str,
@@ -482,8 +473,6 @@ def authenticate_inner(
     }:
         raise OperatorRefused("OPERATOR_RUN_INACTIVE")
     binding = binding_for_run(service, run)
-    if (run.chat_binding or "").startswith(CANDIDATE_PREFIX):
-        return run, _candidate_config(binding, run, node_token, manifest)
     if node_token is not None:
         raise OperatorRefused("OPERATOR_NODE_REJECTED")
     if binding is None:
@@ -523,23 +512,9 @@ def authorize_execution_inner(
     if not still_authorized(binding, run, trial=task.trial) or binding.entry != "operator":
         raise OperatorRefused("OPERATOR_PUBLICATION_CHANGED")
     if task.candidate:
-        from aiops_diagnostics.execution import execution_manifest
-
         lease = _candidate_lease(service, run)
         if lease[0] is not task.authorize or lease[3] != task.binding:
             raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
-        if task.authorize().scope_fingerprint != run.scope_fingerprint:
-            raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
-        run, config = service._authenticate(run_id, node_token=node_token, manifest=manifest)
-        if tool is not None and (
-            tool not in TOOL_NAMES
-            or tool not in execution_manifest.from_text(run.execution_manifest).tool_names
-            or not allowed_in(tool, run)
-        ):
-            raise OperatorRefused("OPERATOR_TOOL_DISABLED")
-        if run.state not in {"issued", "running"} or expired(run):
-            raise OperatorRefused("OPERATOR_RUN_INACTIVE")
-        return task, run, config
     if not _is_native_operator_run(binding, run):
         raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
     from aiops_diagnostics.publication.agent_spec import AgentSpec, AgentSpecError
@@ -767,6 +742,7 @@ def authorize_readback(
         if lease is None or candidate_authorize is not lease[0]:
             raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
         caller = candidate_authorize()
+        service._authenticate(run.run_id)
     else:
         caller = _invoke_refresh_scope(
             service, caller, allow_empty=bool(run and not diagnoses_an_order(run)), bearer=bearer

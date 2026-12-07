@@ -95,7 +95,6 @@
         "tests/test_runtime_retirement.py": 34,
         "tests/gateway/test_request_observation.py": 33,
         "tests/conversation/test_faq_gateway_api.py": 32,
-        "tests/tooling/test_m3_node_link_completion.py": 31,
         "tests/gateway/test_gateway_schema.py": 30,
         "tests/common/test_answer_caller_shapes.py": 30,
         "tests/common/test_scalar_rules.py": 29,
@@ -145,7 +144,6 @@
           "src/aiops_diagnostics/publication/**",
           "src/aiops_diagnostics/gateway/**",
           "src/aiops_diagnostics/gateway_server.py",
-          "services/execution-node/**",
           "services/model-proxy/**",
           "tests/common/**",
           "tests/identity/**",
@@ -290,7 +288,6 @@
           "tests/test_env_41_editable_guard.py",
           "tests/test_env_example.py",
           "tests/test_h5_assistant_routes.py",
-          "tests/test_node_runtime_deploy.py",
           "tests/test_parallel_setup.py",
           "tests/test_release_version.py",
           "llmdoc/deployment/**",
@@ -308,7 +305,7 @@
           "ops/knowledge-console/**"
         ],
         "verify": [
-          "uv run pytest tests/tooling tests/operations/test_app_bundle.py tests/operations/test_container_registry_distribution.py tests/operations/test_environment_*.py tests/operations/test_onboarding_*.py tests/test_cd_deploy_scripts.py tests/test_release_version.py tests/test_node_runtime_deploy.py"
+          "uv run pytest tests/tooling tests/operations/test_app_bundle.py tests/operations/test_container_registry_distribution.py tests/operations/test_environment_*.py tests/operations/test_onboarding_*.py tests/test_cd_deploy_scripts.py tests/test_release_version.py"
         ]
       },
       "V1": {

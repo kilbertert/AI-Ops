@@ -12,7 +12,7 @@
 只读核对方法沿[环境手册](../env-41-runbook.md)：读取实际进程配置，服务身份运行查询，不构造ASGI应用。
 
 事件查询先取范围内当前设备（最多1000），再使用device_id/时间索引；订单使用device_id索引。
-新增索引制品为deploy/node-runtime/device-offline-index.sql，须另行批准在线DDL后执行；缺索引拒绝新工具，
+既有[索引脚本](../../../deploy/device-offline-index.sql)独立于 Gateway 部署，须另行批准在线DDL后执行；缺索引拒绝新工具，
 不能按当前device_code查询冒充完整历史。此项不由普通Gateway源码CD自动修改数据库。
 每类候选最多5000条，超限明确拒绝并要求缩小范围，不以截断样本计算全量占比。
 离线读面显式设置当前连接的REPEATABLE READ并启动只读一致快照，不依赖MySQL全局默认；
@@ -22,18 +22,8 @@
 
 ## 配套发布与恢复
 
-1. 从合并修订取Gateway制品和`operator_tools.json`，按[节点手册](../../../deploy/node-runtime/README.md)
-   备份现役工具声明、Gateway执行模板、回调配置与配置、核零在飞。Java使用现有object/request-target/2，不需新增执行器。
-2. 完成已批准索引并检查EXPLAIN后，只替换节点挂载的工具声明，保持原属主/权限，重建node使缓存重新加载；确认心跳tools_sha256
-   等于合并声明。Gateway执行模板也须由合并声明补齐新工具，保留模型、选项、原工具与属主权限；
-   仅更新node声明或Dify目录会被candidate以“CPMS tool missing from node template”拒绝。
-   在原页面预览前，用实际DifyDslSource和node_publication.candidate回读校验。
-   同时用`tools/content/render_node_callback.py`从合并声明重渲染回调白名单，保留现场Lua/TLS配置；
-   用callback服务身份执行`nginx -t`后按节点手册定点重启callback；不要以root校验，
-   某些nginx构建会按默认www用户调整临时目录属主，使大证据POST落盘时报Permission denied。
-   核client-temp/proxy-temp属主为该服务账号、权限0700；不递归改其他路径。
-   遗漏白名单会在工具授权前返回404，不能靠重试解决。
-   Gateway标准CD通过后，健康与变更文件SHA一致。
+1. 从合并修订取 Gateway 与工具声明，保留原生发布版本、模型选项与工具选择作为恢复依据。
+2. 已单独获批的索引变更完成后核对 EXPLAIN。索引不存在时保持工具拒绝；不通过 Java 节点或直接扫描补救。
 3. 根据已经核对的配置来源设置业务时区，生产配置/服务操作按本任务授权和变更单执行；不改业务表。
 4. 登记受控工具目录，原Dify应用勾选新工具并补离线SOP；保存/预览不切正式。原页面发布后才启用。
    不批量给其他租户/应用加工具；旧订单分析仍用其已发布清单。

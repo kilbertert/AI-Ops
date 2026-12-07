@@ -374,12 +374,16 @@ def _environment_dispatch(context, *, trial=False):
         config = context.obj.get("config_file")
         import re
 
-        match = re.fullmatch(r"/etc/aiops-access-([a-z0-9][a-z0-9_-]{0,31})/production.env", str(config))
-        target_profile = bool(trial and match)
+        from aiops_diagnostics.onboarding.wizard_target_seed import config_root
+
+        match = (
+            re.fullmatch(r"aiops-access-([a-z0-9][a-z0-9_-]{0,31})", config.parent.name) if config else None
+        )
+        target_profile = bool(trial and match and config == config_root(match[1]) / "production.env")
         environment = match[1] if target_profile else "41"
         # 目标配置由既有服务身份所有，不能让调用者指定另一身份或路径。
-        user = pwd.getpwuid(config.stat().st_uid).pw_name if target_profile else "aiops41"
-        if os.getuid() != pwd.getpwnam(user).pw_uid or (
+        expected_uid = config.stat().st_uid if target_profile else pwd.getpwnam("aiops41").pw_uid
+        if os.getuid() != expected_uid or (
             not target_profile and config != Path("/etc/aiops-41/gateway.env")
         ):
             raise ValueError("central service identity and fixed configuration required")
@@ -425,15 +429,26 @@ def _environment_dispatch(context, *, trial=False):
             connection = http.client.HTTPConnection(
                 host,
                 port,
-                timeout=220 if payload.get("action") == "business-step" else 30,
+                timeout=220 if payload.get("action") in {"business-step", "operator-candidate-run"} else 30,
                 source_address=("::1" if ":" in host else "127.0.0.1", 0),
             )
-            try:
+            from contextlib import closing, nullcontext
+
+            from aiops_diagnostics.common.local_trial_dispatch import local_proof, requires_local_proof
+
+            proof_required = getattr(settings, "database_file", None) is not None and requires_local_proof(
+                payload.get("action"), capability=payload.get("capability"), payload=payload
+            )
+            with (
+                local_proof(settings, raw) if proof_required else nullcontext(None) as proof,
+                closing(connection),
+            ):
                 connection.request(
                     "POST",
                     "/v1/internal/environment-trial",
-                    body=json.dumps(payload),
+                    body=raw,
                     headers={
+                        **({"X-AIOps-Local-Dispatch": proof} if proof else {}),
                         **build_internal_token_headers(settings.environment_task_key, 300, int(time.time())),
                         "Content-Type": "application/json",
                     },
@@ -443,8 +458,6 @@ def _environment_dispatch(context, *, trial=False):
                 if response.status != 200 or len(body) > 65536:
                     raise ValueError("local candidate trial refused")
                 result = json.loads(body)
-            finally:
-                connection.close()
         else:
             result = call(f"http://{host}:{port}", settings.environment_task_key, payload)
     except (OSError, ValueError, RuntimeError, KeyError) as exc:

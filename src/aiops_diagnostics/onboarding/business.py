@@ -148,12 +148,25 @@ def installation(context, spec):
     from aiops_diagnostics.onboarding.projection import validate_candidate
 
     settings = context.settings
-    root = Path(f"/etc/aiops-access-{settings.environment}")
+    from aiops_diagnostics.onboarding.wizard_target_seed import config_root
+
+    root = config_root(settings.environment)
     app = Path(f"/opt/aiops-access-{settings.environment}")
     if str(settings.server_config_file) != str(root / "production.env") or (app / "pending.json").exists():
         raise ValueError("installed validation target required")
-    build = json.loads((app / "current/manifest.json").read_text())
     expected = spec["installed"]
+    receipt = root / "runtime/installed-receipt.json"
+    oci = receipt.exists() or receipt.is_symlink()
+    if oci:
+        from aiops_diagnostics.onboarding.projection import oci_runtime
+
+        if settings.role != "customer-edge" or (app / "current/manifest.json").exists():
+            raise ValueError("invalid OCI installation")
+        files, manifest, build = oci_runtime(
+            root, settings.environment, expected["runtime_sha256"], tenant=spec["tenant_id"]
+        )
+    else:
+        build = json.loads((app / "current/manifest.json").read_text())
     if (
         build["version"] != __import__("aiops_diagnostics").__version__
         or build["revision"] != expected["source_revision"]
@@ -165,16 +178,17 @@ def installation(context, spec):
     ):
         if hashlib.sha256(file.read_bytes()).hexdigest() != expected[key]:
             raise ValidationRefused("ENVIRONMENT_VALIDATION_INSTALLATION_CHANGED")
-    validate_candidate(
-        root / "production.env",
-        root / "registry/environment.json",
-        settings.environment,
-        runtime=root / "runtime",
-        candidate_tenant=spec["tenant_id"],
-    )
-    files, manifest = runtime_files(
-        root / "runtime/runtime.tar", expected["runtime_sha256"], settings.environment
-    )
+    if not oci:
+        validate_candidate(
+            root / "production.env",
+            root / "registry/environment.json",
+            settings.environment,
+            runtime=root / "runtime",
+            candidate_tenant=spec["tenant_id"],
+        )
+        files, manifest = runtime_files(
+            root / "runtime/runtime.tar", expected["runtime_sha256"], settings.environment
+        )
     registration = json.loads(files["registrations.json"])
     if (
         manifest["tenant_id"] != spec["tenant_id"]
@@ -198,7 +212,7 @@ def installation(context, spec):
             spec["tenant_id"],
             registration["workspace_id"],
             entry,
-            "environment-runtime",
+            "wizard-worker" if oci else "environment-runtime",
         ):
             raise ValidationRefused("ENVIRONMENT_VALIDATION_REGISTRATION_CHANGED")
     if (
@@ -379,6 +393,8 @@ def step(context, payload, *, start_trial, read_trial, resolve_identity):
             )
             record["trial_id"] = started["trial_id"]
             write_private_text(file, json.dumps(record))
+            if started.get("status") == "awaiting_control":
+                return started
         deadline = time.monotonic() + 200
         while True:
             result = read_trial(context, {"app_id": spec["operator_app"], "trial_id": record["trial_id"]})

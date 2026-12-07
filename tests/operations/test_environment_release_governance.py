@@ -343,7 +343,10 @@ def test_wizard_worker_upgrade_rejects_missing_docker(
 def test_cross_region_cp_defaults_to_480s() -> None:
     import inspect
 
-    assert inspect.signature(wizard_worker._dev_host_cp).parameters["timeout_sec"].default == 480
+    assert (
+        inspect.signature(wizard_worker.wizard_host_steps._dev_host_cp).parameters["timeout_sec"].default
+        == 480
+    )
     assert (
         inspect.signature(wizard_worker.PinnedCustomerHost.copy_file).parameters["timeout_sec"].default == 480
     )
@@ -388,7 +391,7 @@ def test_extract_allowed_tool_sources_and_render_revision_tool_ingress_exact_par
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     for rel in (
         "src/aiops_diagnostics/operator/operator_tools.json",
-        "deploy/node-runtime/gateway-callback-locations.conf.template",
+        "deploy/gateway-tool-ingress.conf.template",
         "ops/nginx/dify-consumer-callback.conf",
     ):
         dst = repo / rel
@@ -417,7 +420,7 @@ def test_extract_allowed_tool_sources_and_render_revision_tool_ingress_exact_par
     rendered_other_host = release_worker._render_revision_tool_ingress(repo, rev1, 8792, ["192.0.2.10"])
     assert rendered_other_host["tool_ingress_sha256"] == rendered["tool_ingress_sha256"]
 
-    # 新增工具后 sha256 必须变化
+    # 工具目录变化不得扩大原生工具入口
     orig_tools_path = repo_root / "src/aiops_diagnostics/operator/operator_tools.json"
     tools_doc = json.loads(orig_tools_path.read_text("utf-8"))
     tools_doc["tools"].append(
@@ -433,9 +436,9 @@ def test_extract_allowed_tool_sources_and_render_revision_tool_ingress_exact_par
     subprocess.run(["git", "commit", "-q", "-m", "add tool"], cwd=repo, check=True)
     rev2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     rendered_v2 = release_worker._render_revision_tool_ingress(repo, rev2, 8788, sources)
-    assert rendered_v2["tool_ingress_sha256"] != rendered["tool_ingress_sha256"]
-    assert "cpms_synthetic_extra" in rendered_v2["tool_conf"]
-    assert "chExtra/query/[A-Za-z0-9_-]{1,80}" in rendered_v2["tool_conf"]
+    assert rendered_v2["tool_ingress_sha256"] == rendered["tool_ingress_sha256"]
+    assert "cpms_synthetic_extra" not in rendered_v2["tool_conf"]
+    assert "chExtra/query/[A-Za-z0-9_-]{1,80}" not in rendered_v2["tool_conf"]
 
 
 def test_release_governance_tool_ingress_diff_probe_and_legacy_compat(tmp_path: Path) -> None:
@@ -447,13 +450,13 @@ def test_release_governance_tool_ingress_diff_probe_and_legacy_compat(tmp_path: 
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
-    for rel in ("ops/nginx", "deploy/node-runtime", "src/aiops_diagnostics/operator"):
+    for rel in ("ops/nginx", "deploy", "src/aiops_diagnostics/operator"):
         (repo / rel).mkdir(parents=True)
     (repo / "ops/nginx/environment-user-ingress.conf").write_text("location = /v1/faq/catalog {}\n")
     (repo / "ops/nginx/environment-user-ingress-proxy.inc").write_text("proxy_pass http://127.0.0.1:8788;\n")
     (repo / "ops/nginx/environment-user-ingress-routes.txt").write_text("GET /v1/faq/catalog\n")
-    (repo / "deploy/node-runtime/gateway-callback-locations.conf.template").write_text(
-        (repo_root / "deploy/node-runtime/gateway-callback-locations.conf.template").read_text("utf-8")
+    (repo / "deploy/gateway-tool-ingress.conf.template").write_text(
+        (repo_root / "deploy/gateway-tool-ingress.conf.template").read_text("utf-8")
     )
     (repo / "ops/nginx/dify-consumer-callback.conf").write_text(
         (repo_root / "ops/nginx/dify-consumer-callback.conf").read_text("utf-8")
@@ -473,17 +476,8 @@ def test_release_governance_tool_ingress_diff_probe_and_legacy_compat(tmp_path: 
     rev19 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     subprocess.run(["git", "tag", "-a", "v1.43.19", "-m", "v1.43.19", rev19], cwd=repo, check=True)
 
-    t2 = {
-        "schema": "aiops-operator-tools/1",
-        "tools": [
-            *t1["tools"],
-            {
-                "name": "cpms_order_settlement",
-                "request": {"method": "GET", "path_template": "/chOrderInfo/settlement/{order_no}"},
-            },
-        ],
-    }
-    (repo / "src/aiops_diagnostics/operator/operator_tools.json").write_text(json.dumps(t2))
+    template = repo / "deploy/gateway-tool-ingress.conf.template"
+    template.write_text(template.read_text().replace("proxy_read_timeout 45s", "proxy_read_timeout 50s"))
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "v20"], cwd=repo, check=True)
     rev20 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
@@ -1122,26 +1116,15 @@ def test_node_toolpack_renderers_match_declared_tools_and_callback():
 
     root = Path(__file__).resolve().parents[2]
     tools = (root / "src/aiops_diagnostics/operator/operator_tools.json").read_text()
-    locations = (root / "deploy/node-runtime/gateway-callback-locations.conf.template").read_text()
-    origin = "https://localhost:9444"
-    render = runpy.run_path(str(root / "tools/content/render_node_callback.py"))["render_egress"]
-    assert release_governance.render_node_egress_callback_conf(
-        tools, locations, gateway_url=origin
-    ) == render(origin)
     assert release_governance.render_operator_tool_defs_from_json(tools) == [
         {"name": t.name, "description": t.description, "input_schema": t.input_schema()}
         for t in operator_tools.tools()
     ]
     with pytest.raises(ValueError):
         release_governance.render_operator_tool_defs_from_json("{}")
-    with pytest.raises(ValueError):
-        release_governance.render_node_egress_callback_conf(tools, locations, gateway_url=origin + "/path")
 
 
-@pytest.mark.parametrize("has_node", [True, False])
-def test_day2_stages_target_defs_and_syncs_existing_central_node(tmp_path, monkeypatch, has_node):
-    import shlex
-
+def test_day2_stages_target_defs_without_a_node(monkeypatch):
     from aiops_diagnostics.operator import operator_tools
 
     root = Path(__file__).resolve().parents[2]
@@ -1170,46 +1153,6 @@ def test_day2_stages_target_defs_and_syncs_existing_central_node(tmp_path, monke
         return {"run_uid": 1, "run_gid": 1}
 
     monkeypatch.setattr(release_worker, "run_host_agent", customer_agent)
-    monkeypatch.setattr(host_release_agent, "ETC_BASE", tmp_path / "etc")
-    monkeypatch.setattr(host_release_agent, "OPT_BASE", tmp_path / "opt")
-    cfg = host_release_agent.ETC_BASE / "aiops-node-runtime/environments" / env
-    base = host_release_agent.OPT_BASE / "aiops-node-runtime/environments" / env
-    old = base / "releases/old"
-    tool_rel = "src/aiops_diagnostics/operator/operator_tools.json"
-    if has_node:
-        cfg.mkdir(parents=True)
-        (cfg / "runtime.env").write_text(f"AIOPS_ENV_DIST={old}\nAIOPS_NODE_BUILD=old\nUNRELATED=keep\n")
-        (cfg / "callback.conf").write_text("old callback")
-        (old / "node").mkdir(parents=True)
-        (old / "node/aiops-execution-node.jar").write_bytes(b"existing jar")
-        (old / tool_rel).parent.mkdir(parents=True)
-        (old / tool_rel).write_bytes(b"old declaration")
-        (base / "current").symlink_to(old)
-
-    restarts = []
-    staged = tmp_path / "received.json"
-
-    def central_cp(_target, path, _remote, **_kw):
-        assert has_node
-        staged.write_bytes(path.read_bytes())
-
-    def central_exec(_target, cmd, **_kw):
-        assert switched
-        if "test -f" in cmd:
-            stdout = "present" if has_node else "absent"
-        elif cmd.startswith("mktemp"):
-            stdout = "/tmp/aiops-toolpack.1234567890"
-        elif cmd.startswith("unlink"):
-            stdout = ""
-        else:
-            payload = json.loads(shlex.split(cmd)[-1]) | {"stage_file": str(staged)}
-            with monkeypatch.context() as m:
-                m.setattr(host_release_agent.subprocess, "run", lambda argv, **kw: restarts.append(argv))
-                out = host_release_agent.cmd_sync_node_toolpack(payload)
-                assert host_release_agent.cmd_sync_node_toolpack(payload) == out
-            stdout = json.dumps(out)
-        return SimpleNamespace(returncode=0, stdout=stdout)
-
     job = dict(
         job_id="test",
         environment=env,
@@ -1226,90 +1169,114 @@ def test_day2_stages_target_defs_and_syncs_existing_central_node(tmp_path, monke
         pinned_factory=lambda *a, **kw: host,
         read_central_fn=lambda *a, **kw: b"",
         public_smoke_fn=lambda *_: {"passed": True},
-        exec_central_fn=central_exec,
-        cp_central_fn=central_cp,
     )
     assert done["passed"], done
     assert done["result"]["operator_manifest_changed"]
-    assert done["result"]["node_synced"] is has_node
-    if has_node:
-        assert restarts == [["systemctl", "restart", "aiops-environment-node@customer.service"]]
-        assert (old / tool_rel).read_bytes() == b"old declaration"
-        dist = (base / "current").resolve()
-        assert (dist / tool_rel).read_bytes() == subprocess.check_output(
-            ["git", "show", f"{rev}:{tool_rel}"], cwd=root
+    assert "node_synced" not in done["result"]
+
+
+def test_rollback_renders_only_remote_tools_from_pre_extraction_revision(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    old = tmp_path / "deploy/node-runtime/gateway-callback-locations.conf.template"
+    old.parent.mkdir(parents=True)
+    block = (root / "deploy/gateway-tool-ingress.conf.template").read_text().split("\n", 1)[1]
+    java = "    location = /v1/internal/execution-node/capabilities { return 404; }\n"
+    old.write_text(java + block + java)
+    dify = Path("ops/nginx/dify-consumer-callback.conf")
+    (tmp_path / dify).parent.mkdir(parents=True)
+    (tmp_path / dify).write_text((root / dify).read_text())
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "test: old release",
+    )
+    legacy_rev = git("rev-parse", "HEAD")
+    assert release_governance.revision_tool_locations(tmp_path, "HEAD") == block
+    rendered = release_worker._render_revision_tool_ingress(tmp_path, "HEAD", 8788, ["192.0.2.1"])[
+        "tool_conf"
+    ]
+    assert "/v1/internal/remote-tools/execute" in rendered and "/v1/internal/execution-node" not in rendered
+    nested = block.replace(
+        "limit_except POST { deny all; }", "limit_except POST {\n            deny all;\n        }"
+    )
+    old.write_text(java + nested + java)
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "test: nested directive",
+    )
+    assert release_governance.revision_tool_locations(tmp_path, "HEAD") == nested
+    old.write_text(java)
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "test: missing relay",
+    )
+    with pytest.raises(ValueError, match="RELEASE_REMOTE_TOOL_LOCATION_MISSING"):
+        release_worker._render_revision_tool_ingress(tmp_path, "HEAD", 8788, ["192.0.2.1"])
+
+    missing = git("rev-parse", "HEAD")
+    for name in (
+        "tools/content/render_node_callback.py",
+        "src/aiops_diagnostics/onboarding/host_release_agent.py",
+    ):
+        dest = tmp_path / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes((root / name).read_bytes())
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "test: retirement renderer",
+    )
+    git("update-ref", "refs/remotes/origin/main", git("rev-parse", "HEAD"))
+
+    import tarfile
+
+    output = tmp_path / "ingress.tar.gz"
+
+    def build(rev):
+        return subprocess.run(
+            [
+                "bash",
+                str(root / "ops/environments/gateway/build-ingress.sh"),
+                rev,
+                str(output),
+                "http://127.0.0.1:8788",
+                "192.0.2.1",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
         )
-        assert "cpms_order_settlement" in (cfg / "callback.conf").read_text()
-        runtime = (cfg / "runtime.env").read_text()
-        assert f"AIOPS_ENV_DIST={dist}\n" in runtime and f"AIOPS_NODE_BUILD={rev[:12]}-" in runtime
-        assert "UNRELATED=keep\n" in runtime
-    else:
-        assert not staged.exists() and not base.exists() and not restarts
 
-
-def test_sync_node_toolpack_rejects_bad_digest_symlinks_and_rolls_back_on_restart_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import hashlib
-
-    from aiops_diagnostics.onboarding import host_release_agent
-
-    env = "cust"
-    rev = "b" * 40
-    etc = tmp_path / "etc"
-    opt = tmp_path / "opt"
-    cfg = etc / "aiops-node-runtime/environments" / env
-    base = opt / "aiops-node-runtime/environments" / env
-    old = base / "releases" / ("a" * 40)
-    tool_rel = Path("src/aiops_diagnostics/operator/operator_tools.json")
-    (old / tool_rel).parent.mkdir(parents=True)
-    (old / tool_rel).write_bytes(b"old-tools")
-    (old / "node").mkdir()
-    (old / "node/aiops-execution-node.jar").write_bytes(b"jar-bytes")
-    (base / "current").symlink_to(old)
-    cfg.mkdir(parents=True)
-    old_runtime = f"AIOPS_ENV_DIST={old}\nAIOPS_NODE_BUILD=old-123\n"
-    old_callback = "old-callback\n"
-    (cfg / "runtime.env").write_text(old_runtime, encoding="utf-8")
-    (cfg / "callback.conf").write_text(old_callback, encoding="utf-8")
-
-    stage_file = tmp_path / "pack.json"
-    pack_bytes = json.dumps({"tools": "new-tools", "callback": "new-callback\n"}).encode("utf-8")
-    stage_file.write_bytes(pack_bytes)
-    good_sha = hashlib.sha256(pack_bytes).hexdigest()
-
-    monkeypatch.setattr(host_release_agent, "ETC_BASE", etc)
-    monkeypatch.setattr(host_release_agent, "OPT_BASE", opt)
-
-    # 1. Digest mismatch fails closed
-    with pytest.raises(ValueError, match="NODE_TOOLPACK_TRANSFER_INVALID"):
-        host_release_agent.cmd_sync_node_toolpack(
-            {"env": env, "revision": rev, "stage_file": str(stage_file), "artifact_sha256": "0" * 64}
-        )
-
-    # 2. Restart failure rolls back current symlink, runtime config, and callback.conf
-    calls: list[list[str]] = []
-
-    def flaky_run(argv: list[str], **kwargs: object) -> object:
-        calls.append(list(argv))
-        if len(calls) == 1:
-            raise subprocess.CalledProcessError(1, argv)
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(host_release_agent.subprocess, "run", flaky_run)
-    with pytest.raises(subprocess.CalledProcessError):
-        host_release_agent.cmd_sync_node_toolpack(
-            {"env": env, "revision": rev, "stage_file": str(stage_file), "artifact_sha256": good_sha}
-        )
-    assert len(calls) == 2
-    assert (base / "current").resolve() == old.resolve()
-    assert (cfg / "runtime.env").read_text(encoding="utf-8") == old_runtime
-    assert (cfg / "callback.conf").read_text(encoding="utf-8") == old_callback
-
-    # 3. Symlinked callback.conf fails closed
-    (cfg / "callback.conf").unlink()
-    (cfg / "callback.conf").symlink_to(tmp_path / "other.conf")
-    with pytest.raises(ValueError, match="NODE_CONFIG_PATH_INVALID"):
-        host_release_agent.cmd_sync_node_toolpack(
-            {"env": env, "revision": rev, "stage_file": str(stage_file), "artifact_sha256": good_sha}
-        )
+    assert build(missing).returncode != 0 and not output.exists()
+    built = build(legacy_rev)
+    assert built.returncode == 0, built.stderr
+    with tarfile.open(output) as archive:
+        assert archive.extractfile("./REVISION").read().decode().strip() == legacy_rev
+        assert archive.extractfile("./aiops-tool-ingress.conf").read().decode() == rendered

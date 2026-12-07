@@ -26,16 +26,14 @@ def test_existing_entry_points():
 
 
 def test_worker_supplies_current_transport_to_allowlist(monkeypatch, tmp_path):
-    read, cp, execute = Mock(), Mock(), Mock()
+    execute = Mock()
     step = Mock(return_value={"ok": True})
-    monkeypatch.setattr(wizard_worker, "_dev_host_read", read)
-    monkeypatch.setattr(wizard_worker, "_dev_host_cp", cp)
     monkeypatch.setattr(wizard_host_steps, "_step_allowlist", step)
 
     result = wizard_worker._step_allowlist(tmp_path, "central", "192.0.2.1", exec_fn=execute)
 
     assert result == {"ok": True}
-    step.assert_called_once_with(tmp_path, "central", "192.0.2.1", exec_fn=execute, read_fn=read, cp_fn=cp)
+    step.assert_called_once_with(tmp_path, "central", "192.0.2.1", exec_fn=execute)
 
 
 def test_seed_uses_gateway_stores_instead_of_sqlite_connections():

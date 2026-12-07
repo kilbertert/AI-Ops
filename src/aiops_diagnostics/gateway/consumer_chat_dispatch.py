@@ -497,16 +497,6 @@ def _require_current_native_agent_qa(context, caller, qa, request, *, hooks: Cha
         raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
 
 
-def _is_consumer_run(context: Any, run_id: str) -> bool:
-    """这条 run 是 C 端运行还是管家运行。"""
-    run = context.agent_run_store.peek(run_id)
-    return run is not None and run.operation not in {
-        "operator_order_diagnosis",
-        "operator_conversation",
-        "operator_agent",
-    }
-
-
 def _require_current_chat_order(context, caller, qa, request, *, hooks: ChatDispatchHooks):
     from aiops_diagnostics.consumer import consumer_chat_service
     from aiops_diagnostics.operator import operator_cpms

@@ -175,10 +175,9 @@ def _wire_published_consumer(ctx, observed, monkeypatch):
 
 def test_published_consumer_original_http_path_and_restore_keep_old_operator(target, dual, monkeypatch):
     import httpx
-    from operations.test_operator_cpms import node, request, terminal
+    from operations.test_operator_cpms import request, terminal
 
     from aiops_diagnostics.onboarding.registry import EnvironmentRegistry
-    from aiops_diagnostics.operator import operator_cpms
 
     ctx, doc, _, _, caller, requests_seen = target
     original_resolver = ctx.caller_resolver
@@ -249,9 +248,6 @@ def test_published_consumer_original_http_path_and_restore_keep_old_operator(tar
     from operations.test_operator_cpms import use_tools
 
     use_tools(dual.f, "cpms_order_detail")
-    monkeypatch.setattr(
-        operator_cpms.SnailDispatcher, "dispatch", lambda _, config, run_id: node(dual.f, run_id)
-    )
     old = request(dual.f["client"])
     assert old.status_code == 202, old.text
     assert terminal(dual.f, old.json()["qa_id"]).json()["status"] == "completed"
@@ -260,15 +256,13 @@ def test_published_consumer_original_http_path_and_restore_keep_old_operator(tar
 def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkeypatch):
     from operations.test_device_offline import END, START, event, order
     from operations.test_device_offline import run as analyze
-    from operations.test_operator_agent import call_tool
-    from operations.test_operator_agent import finish as finish_operator
-    from operations.test_operator_cpms import ORDER, scope
+    from operations.test_operator_cpms import ORDER, drive_native, scope
 
     from aiops_diagnostics.common.private_files import write_private_text
     from aiops_diagnostics.dify.self_service_store import SelfServiceStore
     from aiops_diagnostics.execution import node_publication
     from aiops_diagnostics.onboarding import trial_runtime as environment_trial
-    from aiops_diagnostics.operator import offline_tool, operator_cpms
+    from aiops_diagnostics.operator import offline_tool
 
     ctx, doc, spec, case, _, requests = target
     doc["installed"]["runtime_sha256"] = "a" * 64
@@ -343,29 +337,19 @@ def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkey
     monkeypatch.setattr(offline_tool, "require_current", lambda *a: None)
     dispatches = []
 
-    def node_dispatch(_, config, run_id):
-        task = ctx.operator_cpms.tasks[run_id]
+    def model(messages):
+        run_id, task = next(iter(ctx.operator_cpms.tasks.items()))
         if "设备 D " in task.question:
-            _, head, _ = call_tool(
-                dual.f, run_id, offline_tool.NAME, {"device": "D", "start": START, "end": END}
-            )
+            result = yield offline_tool.NAME, {"device": "D", "start": START, "end": END}
         else:
-            call_tool(dual.f, run_id, "cpms_order_detail", {"order_no": ORDER})
-            call_tool(dual.f, run_id, "cpms_charging_samples", {"order_no": ORDER})
-            _, head, _ = call_tool(dual.f, run_id, "cpms_order_process_stats")
-        finish_operator(dual.f, run_id, head, "已有本轮记录，请结合现场核对。", [])
+            yield "cpms_order_detail", {"order_no": ORDER}
+            yield "cpms_charging_samples", {"order_no": ORDER}
+            result = yield "cpms_order_process_stats", {}
+        assert result["status"] == "found", result
         dispatches.append(run_id)
+        return "已有本轮记录，请结合现场核对。"
 
-    errors = []
-
-    def dispatch(*args):
-        try:
-            return node_dispatch(*args)
-        except Exception as exc:
-            errors.append(str(exc))
-            raise
-
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+    drive_native(dual.f, model)
     consumer, proof = finish(target)
     assert proof["state"] == "passed"
     trials = {}
@@ -378,7 +362,7 @@ def test_three_formal_runs_complete_from_real_tool_evidence(target, dual, monkey
             if read["status"] not in {"queued", "running", "pending"}:
                 break
             time.sleep(0.01)
-        assert read["status"] == "completed", (read, errors)
+        assert read["status"] == "completed", read
     checks = len(identities)
     verified = trial.complete(ctx, {"operation": doc["id"], "spec": spec, "trials": trials})
     assert verified["state"] == "passed" and len(verified["operator_runs"]) == 2
@@ -857,3 +841,49 @@ command()
         server.shutdown()
         thread.join(timeout=3)
         server.server_close()
+
+
+@pytest.mark.parametrize("observed", ["completed", "running", "failed"])
+def test_operator_handoff_resume_reads_edge_without_replaying(target, monkeypatch, observed):
+    from aiops_diagnostics.onboarding import trial_runtime
+
+    ctx, doc, spec, case, *_ = target
+    doc["installed"]["runtime_sha256"] = "a" * 64
+    spec["installed"] = dict(doc["installed"])
+    case["cases"]["order"] = {"question": "test"}
+    case["operator_token"] = "fixture"
+    payload = {"operation": doc["id"], "spec": spec, "capability": "order"}
+    # 安装身份与案例在此用固定输入；真实受权回读由 edge trial 测试覆盖。
+    monkeypatch.setattr(trial, "document", lambda *_: doc)
+    starts = []
+
+    def open_once(*_):
+        starts.append(True)
+        return {
+            "trial_id": "qa-fixture",
+            "status": "awaiting_control",
+            "candidate": {"candidate_token": "oct_fixture"},
+        }
+
+    monkeypatch.setattr(trial_runtime, "start", open_once)
+    opened = trial.start_operator(ctx, payload)
+    path = trial.trial_path(ctx, doc["id"], "order")
+    assert opened["candidate"] and "oct_fixture" not in path.read_text()
+    reads = []
+
+    def read(_, value):
+        reads.append(value)
+        return {"status": observed}
+
+    monkeypatch.setattr(trial_runtime, "read", read)
+    if observed == "completed":
+        result = trial.start_operator(ctx, payload)
+        assert result == {"trial_id": "qa-fixture", "status": "completed"}
+        assert json.loads(path.read_text())["result"] == result
+    else:
+        with pytest.raises(ValueError, match="formal operator start unconfirmed or changed"):
+            trial.start_operator(ctx, payload)
+        assert json.loads(path.read_text())["result"]["status"] == "awaiting_control"
+    assert starts == [True] and reads == [
+        {"app_id": doc["apps"]["operator"]["app_id"], "trial_id": "qa-fixture"}
+    ]

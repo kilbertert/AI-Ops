@@ -1,7 +1,6 @@
 """管家页面验收装配：真实Dify、Gateway、Java；合成公司身份、CPMS和模型。"""
 
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -68,7 +67,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 def verify_operator(root, base, env, setup, check):
-    import verify_dify_chat_entry as stack
+    import dify_acceptance_stack as stack
     from dify_console_bridge.bridge import BridgeSettings, make_server
     from operations.test_operator_cpms import environment
 
@@ -80,7 +79,7 @@ def verify_operator(root, base, env, setup, check):
         DifyWorkspaces,
     )
     from aiops_diagnostics.execution import node_publication
-    from aiops_diagnostics.operator import operator_cpms, operator_tools
+    from aiops_diagnostics.operator import operator_tools
     from aiops_diagnostics.operator.ops_provider import ensure_node_provider
 
     work = root / "operator"
@@ -226,37 +225,14 @@ def verify_operator(root, base, env, setup, check):
                 },
             )
 
-            def dispatch(_, config, run):
-                classes = os.environ["PROMPT_NODE_CLASSES"]
-                cmd = [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--network",
-                    "container:" + env["DIFY_TEST_NAMESPACE"],
-                    "--user",
-                    f"{os.getuid()}:{os.getgid()}",
-                    "-v",
-                    classes + ":/out:ro",
-                    "-v",
-                    os.environ["M3NODE_DEPS"] + ":/deps:ro",
-                    "eclipse-temurin@sha256:5d90b26c0784ccf55af55f97cbcf7f3969c66a06299c93bdc72649219942a48f",
-                    "java",
-                    "-cp",
-                    "/out:/deps/lib/*",
-                    "m3node.NodeLinkAcceptance",
-                    "--run-id=" + run,
-                    "--gateway=" + f["gateway_base"],
-                    "--model=" + model_url,
-                    "--scenario=normal",
-                    "--node-token=node-token-alpha-0123456789",
-                    "--managed-publication",
-                ]
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=110)
-                (work / (run + ".log")).write_text(result.stdout + result.stderr)
-                result.check_returncode()
+            from aiops_diagnostics.common.config import ProviderConfig
+            from aiops_diagnostics.common.model_request import chat_tool_step
 
-            patch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+            ctx.runtime._native_model_transport = lambda _: (
+                ProviderConfig(name="synthetic", base_url=model_url, wire_api="chat", model="synthetic"),
+                "fixture",
+            )
+            ctx.runtime._native_model_step = chat_tool_step
             from aiops_diagnostics.onboarding.managed_apps import SelfService, draft_fingerprint
             from aiops_diagnostics.onboarding.self_service_identity import ManagerIdentity
 

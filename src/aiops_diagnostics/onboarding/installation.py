@@ -35,14 +35,13 @@ def binding(settings, target):
         raise tasks.TaskRefused("ENVIRONMENT_INSTALLATION_CONFIG_REQUIRED")
     node_file = matches[0]["node_file"]
     node, node_sha = runtime._private_json(node_file)
-    if not isinstance(node, dict) or set(node) != {
+    if not isinstance(node, dict) or set(node) - {"config_file"} != {
         "environment",
-        "config_file",
         "manifest_file",
         "proxy_base_url",
     }:
         raise ValueError("installation node invalid")
-    _, config_sha = runtime._private_json(node["config_file"])
+    config_sha = runtime._private_json(node["config_file"])[1] if "config_file" in node else None
     _, manifest_sha = runtime._private_json(node["manifest_file"])
     return node_file, plans._digest([node_sha, config_sha, manifest_sha])
 

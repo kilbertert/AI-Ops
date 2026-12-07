@@ -96,7 +96,7 @@ def test_wizard_jobs_lifecycle_and_secret_rejection(tmp_path: Path) -> None:
         request={"environment": "jiejia", "api_domain": "api.juxichongdian.cn"},
     )
     assert job1["state"] == "queued"
-    assert len(job1["steps"]) == 5
+    assert [step["step"] for step in job1["steps"]] == list(wizard_jobs.INFRA_STEPS)
 
     # 幂等复用尚未终态的同类任务
     job_dup = wizard_jobs.enqueue_job(
@@ -261,7 +261,7 @@ def _native_seed(seed):
     return {
         **seed,
         "operator_manifest_text": json.dumps(manifest),
-        "native_seed_contract": 2,
+        "native_seed_contract": 3,
         "native_operator_model": model,
         "consumer_agent_spec": spec.to_dict(),
     }
@@ -426,7 +426,6 @@ def test_wizard_worker_runs_substeps_and_halts_on_failure(tmp_path: Path, monkey
         run_cmd=lambda *_a, **_k: SimpleNamespace(returncode=0), copy_file=lambda *_a, **_k: None
     )
     monkeypatch.setattr(wizard_worker, "_step_allowlist", lambda *_a, **_k: {"ok": True})
-    monkeypatch.setattr(wizard_worker, "_step_execution_node", lambda *_a, **_k: {"ok": True})
     monkeypatch.setattr(
         wizard_worker,
         "_step_cold_install_and_onboard",
@@ -556,41 +555,16 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
         encoding="utf-8",
     )
 
-    node_root = tmp_path / "node-env"
-    node_jiejia = node_root / "jiejia"
-    node_jiejia.mkdir(parents=True)
-    (node_jiejia / "agent-runs.json").write_text(
-        json.dumps({"environment": "jiejia", "nodes": []}), encoding="utf-8"
-    )
-    (node_jiejia / "exec-manifest.json").write_text(
-        json.dumps(
-            {
-                "schema": "m3-exec-config/1",
-                "name": "aiops-environment-jiejia",
-                "history_policy": "none",
-                "model": {
-                    "provider_key": "openai",
-                    "adapter_key": "openai-compatible",
-                    "model_key": "deepseek-v4-1-flash-261017",
-                    "endpoint": "https://model-proxy:9101",
-                },
-                "model_options": {"max_tokens": 100, "temperature": 0.1, "stop_sequences": []},
-                "system_messages": ["hi"],
-                "tools": [
-                    {
-                        "name": "mysql_readonly",
-                        "description": "query db",
-                        "input_schema": "{}",
-                    }
-                ],
-            }
-        ),
+    op_cred = tmp_path / "op-cred.json"
+    op_cred.write_text(
+        '{"api_key":"test-model-secret-not-for-edge","endpoint_url":"https://model.example","function_calling_type":"tool_call","max_tokens_to_sample":200,"extra_header":"test-private-upstream-header"}',
         encoding="utf-8",
     )
-    op_cred = tmp_path / "op-cred.json"
-    op_cred.write_text('{"api_key":"k"}', encoding="utf-8")
     con_cred = tmp_path / "con-cred.json"
-    con_cred.write_text('{"api_key":"k"}', encoding="utf-8")
+    con_cred.write_text(
+        '{"api_key":"test-model-secret-not-for-edge","endpoint_url":"https://model.example","function_calling_type":"tool_call","max_tokens_to_sample":200,"extra_header":"test-private-upstream-header"}',
+        encoding="utf-8",
+    )
     dify_db = tmp_path / "gateway.db"
 
     class _FakeConsole:
@@ -617,7 +591,6 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
             return {"data": []}
 
     plugin_calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(wizard_provision, "NODE_RUNTIME_ENV_ROOT", node_root)
     monkeypatch.setattr(wizard_provision, "_ensure_kb_pair", lambda *_a, **_k: ("kb-c-1", "kb-o-1"))
     monkeypatch.setattr(
         wizard_provision,
@@ -626,7 +599,17 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
     )
     monkeypatch.setattr(wizard_provision, "DifyConsoleAdmin", _FakeConsole)
     monkeypatch.setattr(wizard_provision, "ensure_knowledge_connection", lambda *_a, **_k: None)
-    monkeypatch.setattr(wizard_provision.operator_prep, "model", lambda _s: {"credential_file": str(op_cred)})
+    monkeypatch.setattr(
+        wizard_provision.operator_prep,
+        "model",
+        lambda _s: {
+            "credential_file": str(op_cred),
+            "name": "deepseek-v4-1-flash-261017",
+            "provider": "openai",
+            "plugin": "openai-compatible",
+            "completion_params": {"max_tokens": 100},
+        },
+    )
     monkeypatch.setattr(wizard_provision.self_service_prepare, "model_credentials", lambda *_a, **_k: None)
     monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_models", lambda *_a, **_k: [])
     monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_plugins", lambda *_a, **_k: [])
@@ -645,7 +628,15 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
     monkeypatch.setattr(
         wizard_provision.consumer_prep,
         "profile",
-        lambda *_a, **_k: {"model": {"credential_file": str(con_cred)}},
+        lambda *_a, **_k: {
+            "model": {
+                "credential_file": str(con_cred),
+                "name": "consumer-model",
+                "provider": "openai",
+                "plugin": "openai-compatible",
+                "completion_params": {"max_tokens": 100},
+            }
+        },
     )
 
     def _fake_ensure_key(_c, key_dir, _ws, app_id, *, database=None):
@@ -688,7 +679,7 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
         ctx,
         reg_path,
         {
-            "native_seed_contract": 2,
+            "native_seed_contract": 3,
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
             "tenant_id": "1990990768688599040",
@@ -716,6 +707,18 @@ def test_prepare_control_plane_bundle_avoids_loopback_and_enables_customer_flags
     extract_dir = tmp_path / "extracted-runtime"
     extract_dir.mkdir(mode=0o700)
     with tarfile.open(out["runtime_bundle_path"], "r") as tf:
+        assert "runtime/agent-runs.json" not in tf.getnames()
+        profile = json.load(tf.extractfile("runtime/operator-profiles.json"))["profiles"][0]
+        assert "config_file" not in profile["target"]
+        assert {"runtime/operator-model.json", "runtime/consumer-model.json"}.isdisjoint(tf.getnames())
+        assert b"test-model-secret-not-for-edge" not in Path(out["runtime_bundle_path"]).read_bytes()
+        assert b"test-private-upstream-header" not in Path(out["runtime_bundle_path"]).read_bytes()
+        for model in (profile["model"], *profile["consumer_models"]):
+            assert "credential_file" not in model and "api_key" not in model
+            assert model["capabilities"] == {
+                "function_calling_type": "tool_call",
+                "max_tokens_to_sample": 200,
+            }
         deleg_raw = tf.extractfile("runtime/knowledge-delegation.json").read()
     deleg_path = extract_dir / "knowledge-delegation.json"
     deleg_path.write_bytes(deleg_raw)
@@ -846,7 +849,8 @@ def test_step_customer_nginx_renders_canonical_tool_ingress_and_resolves_nginx_b
     assert res == {"ok": True}
     tool_conf = copied["/tmp/wizard-jiejia-aiops-tool-ingress.conf"]
     assert "location = /v1/internal/consumer-knowledge" in tool_conf
-    assert "/v1/internal/operator-runs/" in tool_conf
+    assert "/v1/internal/operator-runs/" not in tool_conf
+    assert "/v1/internal/remote-tools/execute" in tool_conf
     assert "36[.]156[.]159[.]175" in tool_conf
     assert "47[.]97[.]160[.]153" in tool_conf
     assert "10[.]0[.]0[.]9" in tool_conf
@@ -855,33 +859,18 @@ def test_step_customer_nginx_renders_canonical_tool_ingress_and_resolves_nginx_b
     assert commands and "NGINX_BIN=" in commands[0] and "/www/server/nginx/sbin/nginx" in commands[0]
 
 
-def test_step_allowlist_renders_execution_ingress_with_out_and_preserves_modes(monkeypatch) -> None:
-    from aiops_diagnostics.onboarding import wizard_worker
-
-    repo_root = Path(__file__).resolve().parents[2]
-    copied: dict[str, str] = {}
-    exec_calls: list[tuple[str, str]] = []
-
-    monkeypatch.setattr(
-        wizard_worker,
-        "_dev_host_read",
-        lambda *_a, **_k: b'if ($realip_remote_addr !~ "^(124[.]243[.]178[.]156)$") { return 403; }\n',
-    )
-
-    def _fake_cp(_target: str, local_file: Path, remote_dest: str, **_kwargs) -> None:
-        copied[remote_dest] = local_file.read_text(encoding="utf-8")
+def test_allowlist_updates_only_dify():
+    exec_calls = []
 
     def _fake_exec(target: str, _cmd: str, *, input_text: str | None = None, **_kwargs):
         exec_calls.append((target, input_text or ""))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(wizard_worker, "_dev_host_cp", _fake_cp)
-    res = wizard_worker._step_allowlist(repo_root, "41", "8.148.223.139", exec_fn=_fake_exec)
-    assert res == {"ok": True}
-    rendered = copied["/tmp/wizard-aiops-execution-ingress.conf"]
-    assert "124[.]243[.]178[.]156|8[.]148[.]223[.]139" in rendered
-    assert any(target == "36" and "chmod(0o644)" in script for target, script in exec_calls)
-    assert any(target == "41" and "chmod(0o600)" in script for target, script in exec_calls)
+    assert wizard_worker._step_allowlist(Path("."), "central", "192.0.2.1", exec_fn=_fake_exec) == {
+        "ok": True
+    }
+    assert [target for target, _ in exec_calls] == ["36"]
+    assert "chmod(0o644)" in exec_calls[0][1]
 
 
 def test_execute_infra_provision_job_completes_failed_when_allowlist_raises(
@@ -924,10 +913,7 @@ def test_execute_infra_provision_job_completes_failed_when_allowlist_raises(
     assert complete_evt["error_code"] == "ALLOWLIST_EXECUTION_ERROR"
 
 
-def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps(
-    tmp_path: Path, monkeypatch, published_consumer_dsl
-) -> None:
-    import re
+def prepare_trial_bundle(tmp_path, monkeypatch):
     import types
 
     from aiops_diagnostics.consumer import consumer_publication
@@ -957,43 +943,15 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     )
     tpl_dir = reg_dir / "wizard-templates"
     tpl_dir.mkdir(mode=0o700)
-    (tpl_dir / "jiejia.env").write_text(
-        'AIOPS_MYSQL_HOST="10.0.0.32"\nAIOPS_MYSQL_PASSWORD="ro-pw"\nAIOPS_REDIS_PASSWORD="red-pw"\n',
-        encoding="utf-8",
-    )
-    node_root = tmp_path / "node-env"
-    node_jiejia = node_root / "jiejia"
-    node_jiejia.mkdir(parents=True)
-    (node_jiejia / "agent-runs.json").write_text(
-        json.dumps({"environment": "jiejia", "nodes": []}), encoding="utf-8"
-    )
-    (node_jiejia / "exec-manifest.json").write_text(
-        json.dumps(
-            {
-                "schema": "m3-exec-config/1",
-                "name": "aiops-environment-jiejia",
-                "history_policy": "none",
-                "model": {
-                    "provider_key": "openai",
-                    "adapter_key": "openai-compatible",
-                    "model_key": "deepseek-v4-1-flash-261017",
-                    "endpoint": "https://model-proxy:9101",
-                },
-                "model_options": {"max_tokens": 100, "temperature": 0.1, "stop_sequences": []},
-                "system_messages": ["hi"],
-                "tools": [
-                    {
-                        "name": "mysql_readonly",
-                        "description": "query db",
-                        "input_schema": "{}",
-                    }
-                ],
-            }
-        ),
+    (tpl_dir / "edge-test.env").write_text(
+        'AIOPS_MYSQL_HOST="192.0.2.32"\nAIOPS_MYSQL_PASSWORD="ro-pw"\nAIOPS_REDIS_PASSWORD="red-pw"\n',
         encoding="utf-8",
     )
     cred = tmp_path / "cred.json"
-    cred.write_text('{"api_key":"k"}', encoding="utf-8")
+    cred.write_text(
+        '{"api_key":"test-model-secret-not-for-edge","endpoint_url":"https://model.example","function_calling_type":"tool_call","max_tokens_to_sample":200,"extra_header":"test-private-upstream-header"}',
+        encoding="utf-8",
+    )
 
     class _FakeConsole:
         def __init__(self, *_a, **_k) -> None:
@@ -1022,7 +980,7 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
 
     def _fake_copy_consumer(_c, _s, _w, job_id, *_a, **_k):
         seen_job_ids.append(job_id)
-        return "con-created"
+        return wizard_provision.self_service_prepare.consumer_app_id(_w, job_id)
 
     def _fake_ensure_key(_c, key_dir, _ws, app_id, *, database=None):
         _ = database
@@ -1034,16 +992,25 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         return str(p)
 
     fake_console = _FakeConsole()
-    monkeypatch.setattr(wizard_provision, "NODE_RUNTIME_ENV_ROOT", node_root)
     monkeypatch.setattr(wizard_provision, "_ensure_kb_pair", lambda *_a, **_k: ("kb-c-1", "kb-o-1"))
     monkeypatch.setattr(
         wizard_provision,
         "ensure_workspace",
-        lambda **_k: SimpleNamespace(workspace_id="ws-jiejia"),
+        lambda **_k: SimpleNamespace(workspace_id="ws-edge-test"),
     )
     monkeypatch.setattr(wizard_provision, "DifyConsoleAdmin", lambda *_a, **_k: fake_console)
     monkeypatch.setattr(wizard_provision, "ensure_knowledge_connection", lambda *_a, **_k: None)
-    monkeypatch.setattr(wizard_provision.operator_prep, "model", lambda _s: {"credential_file": str(cred)})
+    monkeypatch.setattr(
+        wizard_provision.operator_prep,
+        "model",
+        lambda _s: {
+            "credential_file": str(cred),
+            "name": "deepseek-v4-1-flash-261017",
+            "provider": "openai",
+            "plugin": "openai-compatible",
+            "completion_params": {"max_tokens": 100},
+        },
+    )
     monkeypatch.setattr(wizard_provision.self_service_prepare, "model_credentials", lambda *_a, **_k: None)
     monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_models", lambda *_a, **_k: [])
     monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_plugins", lambda *_a, **_k: [])
@@ -1062,7 +1029,15 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     monkeypatch.setattr(
         wizard_provision.consumer_prep,
         "profile",
-        lambda *_a, **_k: {"model": {"credential_file": str(cred)}},
+        lambda *_a, **_k: {
+            "model": {
+                "credential_file": str(cred),
+                "name": "consumer-model",
+                "provider": "openai",
+                "plugin": "openai-compatible",
+                "completion_params": {"max_tokens": 100},
+            }
+        },
     )
     monkeypatch.setattr(wizard_provision, "ensure_service_key", _fake_ensure_key)
     monkeypatch.setattr(
@@ -1083,7 +1058,7 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         dify_inner_api_key="inner-k",
         dify_console_base_url="http://127.0.0.1:15001",
         dify_console_api_key="console-k",
-        public_base_url="https://api.mall.qushiyun.com",
+        public_base_url="https://control.example",
         chat_dify_key_dir=str(tmp_path / "ctrl-keys"),
         execution_environment="41",
     )
@@ -1094,13 +1069,22 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
         ),
         str(reg_path),
         {
-            "native_seed_contract": 2,
-            "environment": "jiejia",
-            "api_domain": "api.juxichongdian.cn",
-            "tenant_id": "1990990768688599040",
-            "tenant_name": "捷佳",
+            "native_seed_contract": 3,
+            "environment": "edge-test",
+            "api_domain": "api.customer.example",
+            "tenant_id": "tenant-test",
+            "tenant_name": "测试客户",
         },
     )
+    return out, seen_job_ids, fake_console
+
+
+def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps(
+    tmp_path, monkeypatch, published_consumer_dsl
+):
+    import re
+
+    out, seen_job_ids, fake_console = prepare_trial_bundle(tmp_path, monkeypatch)
     assert out["ok"] is True
     assert len(seen_job_ids) == 2
     assert all(re.fullmatch(r"[a-f0-9-]{36}", jid) for jid in seen_job_ids)
@@ -1129,8 +1113,8 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     ):
         assert ptr in tpl_vals
         assert ptr not in boot_vals
-    assert tpl_vals["AIOPS_UPMS_BASE_URL"] == "https://api.juxichongdian.cn/upms"
-    assert tpl_vals["AIOPS_GATEWAY_CHARGING_STATUS_BASE_URL"] == "https://api.juxichongdian.cn/charging-pile"
+    assert tpl_vals["AIOPS_UPMS_BASE_URL"] == "https://api.customer.example/upms"
+    assert tpl_vals["AIOPS_GATEWAY_CHARGING_STATUS_BASE_URL"] == "https://api.customer.example/charging-pile"
 
     with tarfile.open(out["runtime_bundle_path"], "r") as tf:
         op_manifest = json.loads(tf.extractfile("runtime/operator-manifest.json").read().decode("utf-8"))
@@ -1140,7 +1124,7 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     agent_manifest = json.loads(seed_doc["operator_manifest_text"])
     assert agent_manifest["schema"] == "operator-agent/1"
     assert len(agent_manifest["tools"]) == 13
-    assert seed_doc["key_dir"] == "/var/lib/aiops-access-jiejia/keys"
+    assert seed_doc["key_dir"] == "/var/lib/aiops-access-edge-test/keys"
     from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
     from aiops_diagnostics.publication.agent_lifecycle import AgentStore
 
@@ -1173,7 +1157,7 @@ def test_prepare_control_plane_bundle_passes_uuid_request_ids_when_creating_apps
     with pytest.raises(wizard_provision.WizardProvisionError, match="ENVIRONMENT_INCOMPLETE_NATIVE_SEED"):
         wizard_provision.seed_target_gateway_db(db, legacy_seed)
     assert ChatRouteBindingStore(db).all() == route_before
-    malformed = {**legacy_seed, "native_seed_contract": 2}
+    malformed = {**legacy_seed, "native_seed_contract": 3}
     with pytest.raises(wizard_provision.WizardProvisionError, match="ENVIRONMENT_INCOMPLETE_NATIVE_SEED"):
         wizard_provision.seed_target_gateway_db(db, malformed)
     assert ChatRouteBindingStore(db).all() == route_before
@@ -1352,46 +1336,6 @@ def test_seed_target_gateway_db_upgrades_legacy_consumer_snapshot_without_schema
     assert content["schema"] == "aiops-consumer-live/1"
 
 
-def test_step_execution_node_normalizes_jar_filename_perms_and_checks_running(monkeypatch) -> None:
-    from aiops_diagnostics.onboarding import wizard_worker
-
-    repo_root = Path(__file__).resolve().parents[2]
-    captured_scripts: list[str] = []
-    monkeypatch.setattr(wizard_worker, "_dev_host_cp", lambda *_a, **_k: None)
-
-    def fake_exec(_target: str, _cmd: str, *, input_text: str = "", **_kwargs):
-        captured_scripts.append(input_text)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    res = wizard_worker._step_execution_node(
-        repo_root,
-        "41",
-        environment="jiejia",
-        api_domain="api.juxichongdian.cn",
-        exec_fn=fake_exec,
-    )
-    assert res == {"ok": True}
-    assert len(captured_scripts) == 1
-    script = captured_scripts[0]
-    assert "rel_dir / 'node' / 'aiops-execution-node.jar'" in script
-    assert "os.chown(_p, 0, 0)" in script
-    assert "_p.chmod(0o755 if _p.is_dir() else 0o644)" in script
-    assert "AIOPS_EXEC_MANIFEST=/etc/m2live/exec-manifest.json" in script
-    assert "AIOPS_EXEC_MANIFEST={cfg_dir}" not in script
-    assert "State.Status" in script
-    assert "RestartCount" in script
-    assert "app_row.get('token')" in script
-    assert "/openapi/v1/user/register" in script
-    assert "/openapi/v1/user/agent" in script
-    assert "Snail-Ai-App-Id" in script
-    assert "Snail-Ai-Token" in script
-    assert "chatModelId" in script
-    assert "Heartbeat rejected" in script
-    assert "(selected_cm or {}).get('configJson')" in script
-    assert "'model_options': model_options" in script
-    assert "('maxTokens', 'max_tokens', 'max_tokens')" in script
-
-
 def _operator_seed(tmp_path: Path):
     env = "jiejia"
     tenant_id = "1990990768688599040"
@@ -1459,6 +1403,12 @@ def _operator_seed(tmp_path: Path):
         ]
 
     return db, _native_seed(base_seed), native_manifest
+
+
+def test_version_two_seed_still_reads_a_legacy_bundle(tmp_path: Path) -> None:
+    db, seed, _ = _operator_seed(tmp_path)
+    seed["native_seed_contract"] = 2
+    assert wizard_provision.seed_target_gateway_db(db, seed)["ok"]
 
 
 def test_seed_target_gateway_db_upgrades_operator_manifest_when_model_options_change(tmp_path: Path) -> None:
@@ -1656,39 +1606,11 @@ def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
         'AIOPS_MYSQL_HOST="10.0.0.32"\nAIOPS_MYSQL_PASSWORD="ro-pw"\nAIOPS_REDIS_PASSWORD="red-pw"\n',
         encoding="utf-8",
     )
-    node_root = tmp_path / "node-env"
-    node_jiejia = node_root / "jiejia"
-    node_jiejia.mkdir(parents=True)
-    (node_jiejia / "agent-runs.json").write_text(
-        json.dumps({"environment": "jiejia", "nodes": []}), encoding="utf-8"
-    )
-    (node_jiejia / "exec-manifest.json").write_text(
-        json.dumps(
-            {
-                "schema": "m3-exec-config/1",
-                "name": "aiops-environment-jiejia",
-                "history_policy": "none",
-                "model": {
-                    "provider_key": "openai",
-                    "adapter_key": "openai-compatible",
-                    "model_key": "deepseek-v4-1-flash-261017",
-                    "endpoint": "https://model-proxy:9101",
-                },
-                "model_options": {"max_tokens": 100, "temperature": 0.1, "stop_sequences": []},
-                "system_messages": ["hi"],
-                "tools": [
-                    {
-                        "name": "mysql_readonly",
-                        "description": "query db",
-                        "input_schema": "{}",
-                    }
-                ],
-            }
-        ),
+    cred = tmp_path / "cred.json"
+    cred.write_text(
+        '{"api_key":"test-model-secret-not-for-edge","endpoint_url":"https://model.example","function_calling_type":"tool_call","max_tokens_to_sample":200,"extra_header":"test-private-upstream-header"}',
         encoding="utf-8",
     )
-    cred = tmp_path / "cred.json"
-    cred.write_text('{"api_key":"k"}', encoding="utf-8")
 
     expected_op_id = wizard_provision.operator_prep.native_operator_app_id("jiejia", "1990990768688599040")
     called_paths: list[str] = []
@@ -1724,7 +1646,6 @@ def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
         p.chmod(0o600)
         return str(p)
 
-    monkeypatch.setattr(wizard_provision, "NODE_RUNTIME_ENV_ROOT", node_root)
     monkeypatch.setattr(wizard_provision, "_ensure_kb_pair", lambda *_a, **_k: ("kb-c-1", "kb-o-1"))
     monkeypatch.setattr(
         wizard_provision,
@@ -1733,7 +1654,17 @@ def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
     )
     monkeypatch.setattr(wizard_provision, "DifyConsoleAdmin", lambda *_a, **_k: _FakeConsole())
     monkeypatch.setattr(wizard_provision, "ensure_knowledge_connection", lambda *_a, **_k: None)
-    monkeypatch.setattr(wizard_provision.operator_prep, "model", lambda _s: {"credential_file": str(cred)})
+    monkeypatch.setattr(
+        wizard_provision.operator_prep,
+        "model",
+        lambda _s: {
+            "credential_file": str(cred),
+            "name": "deepseek-v4-1-flash-261017",
+            "provider": "openai",
+            "plugin": "openai-compatible",
+            "completion_params": {"max_tokens": 100},
+        },
+    )
     monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_models", lambda *_a, **_k: [])
     monkeypatch.setattr(wizard_provision.self_service_prepare, "consumer_plugins", lambda *_a, **_k: [])
     monkeypatch.setattr(
@@ -1756,7 +1687,15 @@ def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
     monkeypatch.setattr(
         wizard_provision.consumer_prep,
         "profile",
-        lambda *_a, **_k: {"model": {"credential_file": str(cred)}},
+        lambda *_a, **_k: {
+            "model": {
+                "credential_file": str(cred),
+                "name": "consumer-model",
+                "provider": "openai",
+                "plugin": "openai-compatible",
+                "completion_params": {"max_tokens": 100},
+            }
+        },
     )
     monkeypatch.setattr(wizard_provision, "ensure_service_key", _fake_ensure_key)
     monkeypatch.setattr(
@@ -1785,7 +1724,7 @@ def test_prepare_control_plane_bundle_native_operator_skips_dify_operator_calls(
         SimpleNamespace(settings=settings),
         str(reg_path),
         {
-            "native_seed_contract": 2,
+            "native_seed_contract": 3,
             "environment": "jiejia",
             "api_domain": "api.juxichongdian.cn",
             "tenant_id": "1990990768688599040",

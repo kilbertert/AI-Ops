@@ -2425,11 +2425,9 @@ PY
 - 报告状态只能用：`draft_ready` / `pr_open` / `merged_waiting_deploy` / `live` /
   `blocked`；未实测一律写"待验证"。
 
-## 正式节点常驻服务
+## 原生问答运行时
 
-节点运行根及访问声明见 `.dev-host.toml`，安装、内部回调、Gateway 发布接线、
-验收后退役和恢复步骤见[正式节点手册](../../deploy/node-runtime/README.md)。
-所有主机访问继续使用 `dev-host`；只同步已合并制品，先核对摘要再安装服务。
+Gateway 发布不再部署或检查 Java 常驻服务。使用[部署索引](../../deploy/README.md)核验目标制品、运行角色与已授权的 HTTPS 入口；退役前的节点记录仅用于历史审计。
 
 ## 出站地址收紧后的配置恢复
 

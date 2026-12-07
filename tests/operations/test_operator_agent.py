@@ -3,49 +3,9 @@
 import json
 
 import pytest
-from execution.test_m2_close_contract import NODE_A_TOKEN
 
 from aiops_diagnostics.operator import operator_agent, operator_cpms
 from operations.test_operator_cpms import HEADERS, ORDER, TIMELINE_ROW, drive_native, environment, terminal
-
-
-def call_tool(f, run_id, tool, arguments=None):
-    client = f["client"]
-    headers = {"Authorization": "Bearer " + NODE_A_TOKEN}
-    publication = client.post("/v1/internal/charging-status/execution-config/" + run_id, headers=headers)
-    assert publication.status_code == 200, publication.text
-    headers["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-    kind = operator_cpms._declared(tool).kind
-    headers["X-AI-Ops-Tool-Contract"] = "request-target/2" if kind == "object" else "request-target/1"
-    path = f"/v1/internal/operator-runs/{run_id}/tools/{tool}"
-    response = client.post(path + "/authorization", headers=headers, json={"arguments": arguments or {}})
-    assert response.status_code == 200, response.text
-    grant = response.json()
-    request = grant["request"]
-    response = client.get(
-        grant["base_url"] + request["path"] + ("?" + request["query"] if request["query"] else ""),
-        headers={"Authorization": "Bearer " + grant["bearer"]},
-    )
-    assert response.status_code == 200, response.text
-    evidence = f["ctx"].operator_cpms.tasks[run_id].evidence[tool]
-    observed = {k: evidence[k] for k in ["tool", "source", "data", "observed_at"]}
-    observed["inputs"] = grant["inputs"]
-    response = client.post(
-        path + "/evidence",
-        headers=headers,
-        json={"authorization_id": grant["authorization_id"], "evidence": observed},
-    )
-    assert response.status_code == 200, response.text
-    return observed, headers, publication.json()
-
-
-def finish(f, run, headers, reply, tools):
-    r = f["client"].post(
-        f"/v1/internal/operator-runs/{run}/completions",
-        headers=headers,
-        json={"status": "completed", "answer": reply},
-    )
-    assert r.status_code == 200, r.text
 
 
 def test_model_can_select_order_and_receive_calculation_before_answer(tmp_path, monkeypatch):

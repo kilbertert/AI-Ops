@@ -436,19 +436,6 @@ class _Orders:
         )
 
 
-class _Dispatcher:
-    """平台替身经真实领取、完成路由模拟节点回呼，不调用模型。"""
-
-    calls: list[str] = []
-    claim = None
-
-    def dispatch(self, config, run_id: str) -> str:
-        type(self).calls.append(run_id)
-        if type(self).claim is not None:
-            type(self).claim(run_id)
-        return "ok"
-
-
 def _write_agent_run_config(tmp_path: Path) -> Path:
     path = tmp_path / "agent-runs.json"
     path.write_text(
@@ -585,11 +572,8 @@ def redis_stub():
 
 
 @pytest.fixture
-def clean_stubs(monkeypatch):
+def clean_stubs():
     _Orders.calls = []
-    _Dispatcher.calls = []
-    monkeypatch.setattr("aiops_diagnostics.gateway.gateway_api.SnailDispatcher", lambda: _Dispatcher())
-    return _Dispatcher
 
 
 def _runs(tmp_path: Path) -> list[dict]:
@@ -611,7 +595,7 @@ def test_real_session_of_the_order_owner_reads_directly_and_delegation_is_retire
     module = _load()
     with _cpms_stub() as cpms, _live_gateway(tmp_path, redis_stub.port, cpms) as base:
         assert module.main(_argv(tree, base, command="run", out=tree["out"])) == 0
-    assert not _Dispatcher.calls and not _runs(tmp_path)
+    assert not _runs(tmp_path)
     receipt = json.loads((tree["out"] / "sent.json").read_text())
     assert receipt["confirmed"] and receipt["delegated_http_status"] == 404
     assert redis_stub.get_keys == [f"app:3rd_session:{SESSION}"]
@@ -623,7 +607,7 @@ def test_an_unknown_session_is_rejected_without_dispatching(tmp_path, redis_stub
         assert _load().main(_argv(tree, base, command="run")) == 1
     assert json.loads((tree["out"] / "sent.json").read_text())["http_status"] == 401
     assert redis_stub.get_keys == ["app:3rd_session:expired-or-unknown"]
-    assert _Dispatcher.calls == [] and _Orders.calls == [] and _runs(tmp_path) == []
+    assert _Orders.calls == [] and _runs(tmp_path) == []
 
 
 @pytest.mark.parametrize(
@@ -644,7 +628,7 @@ def test_invalid_credentials_are_rejected_before_redis_get(tmp_path, redis_stub,
         )
     assert response.status_code == 401
     assert redis_stub.get_keys == []
-    assert _Dispatcher.calls == [] and _Orders.calls == [] and _runs(tmp_path) == []
+    assert _Orders.calls == [] and _runs(tmp_path) == []
 
 
 @pytest.mark.parametrize(
@@ -671,7 +655,7 @@ def test_the_entry_header_must_say_consumer(tmp_path, redis_stub, clean_stubs, h
     with _cpms_stub() as cpms, _live_gateway(tmp_path, redis_stub.port, cpms) as base:
         response = httpx.get(f"{base}/v1/orders/{ORDER_OWN}/charging-status", headers=sent, trust_env=False)
     assert response.status_code == expected
-    assert _Dispatcher.calls == [] and _runs(tmp_path) == []
+    assert _runs(tmp_path) == []
 
 
 def test_another_persons_order_is_refused_for_a_real_session(tmp_path, redis_stub, clean_stubs):
@@ -682,7 +666,6 @@ def test_another_persons_order_is_refused_for_a_real_session(tmp_path, redis_stu
     with _cpms_stub() as cpms, _live_gateway(tmp_path, redis_stub.port, cpms) as base:
         assert module.main(_argv(tree, base, command="run", out=tree["out"])) == 1
     assert json.loads((tree["out"] / "sent.json").read_text())["http_status"] == 404
-    assert _Dispatcher.calls == [], "被拒的请求走到了平台派发"
     assert _Orders.calls == [(C_OWNER, ORDER_OTHER)]
     assert _runs(tmp_path) == []
 
@@ -695,7 +678,7 @@ def test_a_session_that_belongs_to_another_tenant_cannot_see_the_order(tmp_path,
     with _cpms_stub() as cpms, _live_gateway(tmp_path, redis_stub.port, cpms) as base:
         assert module.main(_argv(tree, base, command="run", out=tree["out"])) == 1
     assert json.loads((tree["out"] / "sent.json").read_text())["http_status"] == 404
-    assert _Dispatcher.calls == [] and _runs(tmp_path) == []
+    assert _runs(tmp_path) == []
 
 
 def test_the_evidence_of_a_real_run_carries_neither_credential(gateway, tree):

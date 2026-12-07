@@ -256,12 +256,12 @@ def test_sse_stream_replay_resume_replace_cancel_and_isolation(tmp_path: Path) -
             (draft["seq"] + 1, "run_cancelled")
         ]
 
-        # Internal stream-chunks callback rejects unauthenticated requests
+        # Java stream-chunks callback has been retired
         unauth = client.post(
             "/v1/internal/operator-runs/run_missing/stream-chunks",
             json={"delta": "hi"},
         )
-        assert unauth.status_code == 403
+        assert unauth.status_code == 404
 
 
 def test_qa_events_seven_day_retention_enforced_on_read_and_write(tmp_path: Path) -> None:

@@ -20,7 +20,7 @@
 | `tests/<职责>/` | 对应职责的行为测试；管家使用`tests/operations/`，避免与Python标准库`operator`冲突 |
 | `tests/`根 | 现有跨服务部署、仓库规则、退役检查与共享夹具；新增业务测试进入职责目录 |
 | `tools/content/`、`verification/`、`experiments/`、`inventory/` | 内容生成/迁移、验证探针、隔离实验、公司源码索引；tools根只留说明与统一测试命令 |
-| `services/`、`integrations/` | 独立运行服务源码（`execution-node/`、`model-proxy/`、`dify-console-bridge/`、`dify-login-proxy/`、`aiops-console/` 独立管理台 SPA）、公司侧集成补丁；新增常驻服务不得放进 `src/aiops_diagnostics/` 或 `tools/` |
+| `services/`、`integrations/` | 独立运行服务源码（`model-proxy/`、`dify-console-bridge/`、`dify-login-proxy/`、`aiops-console/` 独立管理台 SPA）、公司侧集成补丁；新增常驻服务不得放进 `src/aiops_diagnostics/` 或 `tools/` |
 | `deploy/<服务>/`、`ops/`既有目录 | 成套部署资产、环境清单/代理配置和运行手册；Gateway根层交付脚本保持唯一实现；各部署面归属索引见`deploy/README.md` |
 | `.agents/`、`.claude/` | 跨宿主（Antigravity / Codex / Claude Code）项目级验证技能发现入口（`.agents/skills.json` 与 `.agents/skills/*` 指向 `.claude/skills/*`，不复制脚本） |
 | `llmdoc/` | `@tokenroll/llmdoc` 维护的 agent 检索面（`.mdx` 文档与 `meta.json` 台账）；位置与目录名由该工具契约固定，只能位于仓库根。临时调查材料放本机 `.llmdoc-tmp/`（已 gitignore），不进入检查清单。根层 `.llmdocignore` 同属该工具契约：逐行 minimatch 声明 intentional no-doc 面（过程档案/元数据），匹配路径不再产生 unmapped/dirty 信号 |
@@ -64,7 +64,7 @@ Python Thin Harness和诊断/设备CLI已完整删除；独立aiops-admin保留�
 C端与管家原H5、Dify原生预览及独立CPMS/跨主体拒绝已通过，证据见
 [退役真实验收](../validation/2026-10-29-runtime-retirement-live.md)。历史故障准确率不在此结论内。
 
-第一片将现役Java节点16个文件从`tools/experiments/m2_close/node/`整体迁至`services/execution-node/`，
+第一片曾将Java节点16个文件从`tools/experiments/m2_close/node/`整体迁至`services/execution-node/`，
 同步所有现役源码/构建/实验引用；原Java文件逐字不变，宿主安装目录不变。
 隔离驱动继续在tools，Gateway镜像不再包含节点源码。验证见
 [第一片回执](../validation/2026-10-29-execution-node-layout.md)。

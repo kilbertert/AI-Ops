@@ -87,7 +87,6 @@ class WizardRuntimeHooks:
     db_executor: Callable[[str, tuple[str, ...]], None] | None = None
     db_reverify_runner: Callable[[str], dict[str, Any]] | None = None
     allowlist_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None
-    node_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     nginx_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     live_probe: Callable[[str], dict[str, Any]] | None = None
     kb_uploader: Callable[[str, str, str, bytes], dict[str, Any]] | None = None
@@ -462,7 +461,7 @@ def _dispatch_infra(
 
     # 先行做完整输入契约校验；非法 IP / 域名 / 非 HTTPS 地址立即 400 拒绝，绝不入队。
     allow_plan = infra_orchestrator.plan_egress_allowlist(env, wp["egress_ip"])
-    node_plan = infra_orchestrator.plan_execution_node(env, gateway_url=wp["gateway_url"])
+    gateway_url = infra_orchestrator.validate_gateway_url(wp["gateway_url"])
     nginx_plan = infra_orchestrator.render_customer_nginx_extensions(
         env,
         api_domain=wp["api_domain"],
@@ -470,10 +469,7 @@ def _dispatch_infra(
         allow_sources=allow_sources,
     )
 
-    if any(
-        runner is not None
-        for runner in (hooks.allowlist_runner, hooks.node_runner, hooks.nginx_runner, hooks.live_probe)
-    ):
+    if any(runner is not None for runner in (hooks.allowlist_runner, hooks.nginx_runner, hooks.live_probe)):
         result = infra_orchestrator.provision_environment_infra(
             env,
             egress_ip=wp["egress_ip"],
@@ -482,7 +478,6 @@ def _dispatch_infra(
             local_port=wp.get("local_port", 8788),
             allow_sources=allow_sources,
             allowlist_runner=hooks.allowlist_runner,
-            node_runner=hooks.node_runner,
             nginx_runner=hooks.nginx_runner,
             live_probe=hooks.live_probe,
         )
@@ -493,7 +488,7 @@ def _dispatch_infra(
         "environment": env,
         "egress_ip": allow_plan["egress_ip"],
         "api_domain": nginx_plan["api_domain"],
-        "gateway_url": node_plan["gateway_url"],
+        "gateway_url": gateway_url,
         "local_port": nginx_plan["local_port"],
         "allow_sources": allow_sources,
         "tenant_id": str(wp.get("tenant_id") or "").strip(),
@@ -554,7 +549,9 @@ def _dispatch_kb(
     )
 
 
-def _dispatch_self_validate(wp: dict[str, Any], hooks: WizardRuntimeHooks) -> dict[str, Any]:
+def _dispatch_self_validate(
+    wp: dict[str, Any], context, path, identity, hooks: WizardRuntimeHooks
+) -> dict[str, Any]:
     required_keys = {
         "environment",
         "tenant_id",
@@ -577,12 +574,17 @@ def _dispatch_self_validate(wp: dict[str, Any], hooks: WizardRuntimeHooks) -> di
             raise wizard_validation.WizardValidationRefused("ENVIRONMENT_WIZARD_INVALID")
     runner = hooks.validator_runner
     if runner is None:
-        base_gw = wp["company_gateway_url"]
+        _require_enrolled_host(path, identity, wp["environment"])
+        base_gw = wizard_runtime.validation_gateway(
+            path, wp["environment"], wp["tenant_id"], wp["company_gateway_url"]
+        )
 
         def runner(cases_payload: dict[str, Any]) -> dict[str, Any]:
             enriched = {**cases_payload, "company_gateway_url": base_gw}
             return wizard_runtime.run_live_self_validation(
                 enriched,
+                context=context,
+                registry_path=path,
                 http_caller=hooks.http_caller,
             )
 
@@ -627,7 +629,7 @@ def _dispatch_publish_environment(
     enrolled = _require_enrolled_host(path, identity, env)
     gateway_url = str(wp.get("gateway_url") or "").strip()
     if gateway_url:
-        infra_orchestrator._validate_https_url(gateway_url)
+        infra_orchestrator.validate_gateway_url(gateway_url)
     elif enrolled.get("api_domain"):
         gateway_url = f"https://{enrolled['api_domain']}"
     req_payload = {
@@ -984,7 +986,7 @@ def dispatch_wizard(
         if action in {"kb_upload", "kb_install_starter_faq"}:
             return _dispatch_kb(action, wp, context, path, hooks)
         if action == "self_validate":
-            return _dispatch_self_validate(wp, hooks)
+            return _dispatch_self_validate(wp, context, path, identity, hooks)
         if action == "publish_environment":
             return _dispatch_publish_environment(wp, path, identity, hooks)
         if action == "post_publish_smoke":

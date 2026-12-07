@@ -291,36 +291,6 @@ def test_a_wrong_node_token_is_refused_before_anything_else(grants):
 
 
 # ── 路由面：参数解析与运行类型分派（#1191 那个 bug 就在这里） ──────────────
-def test_the_authorization_body_carries_only_arguments():
-    """#1191 的 bug：请求模型是空模型，带参数就 422，参数从来没被读出来。
-
-    现在只允许 `arguments` 一个字段，空体仍然合法（订单诊断工具）。
-    """
-    from pydantic import ValidationError
-
-    from aiops_diagnostics.gateway.gateway_api import OperatorToolAuthorizationRequest
-
-    assert OperatorToolAuthorizationRequest().arguments == {}
-    assert OperatorToolAuthorizationRequest(arguments={"address": "站点"}).arguments == {"address": "站点"}
-    for forbidden in ({"tenant_id": "T-2"}, {"site_ids": ["S"]}, {"arguments": {"a": 1}}):
-        with pytest.raises(ValidationError):
-            OperatorToolAuthorizationRequest(**forbidden)
-
-
-def test_the_same_endpoint_dispatches_by_the_runs_own_operation():
-    """同一个端点服务两类运行，判据是 run 自己的 operation，不是调用方自报。"""
-    from aiops_diagnostics.gateway.gateway_api import _is_consumer_run
-
-    def context(operation):
-        return SimpleNamespace(
-            agent_run_store=SimpleNamespace(peek=lambda _id: SimpleNamespace(operation=operation))
-        )
-
-    assert _is_consumer_run(context("charging_status"), RUN) is True
-    assert _is_consumer_run(context("operator_order_diagnosis"), RUN) is False
-    assert _is_consumer_run(context("operator_conversation"), RUN) is False
-
-
 def test_second_authorization_preserves_read_evidence_and_proxy_envelope(grants):
     first = grant(grants)
     request = first["request"]

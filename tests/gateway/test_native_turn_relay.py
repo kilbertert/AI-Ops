@@ -164,6 +164,12 @@ def pair(tmp_path):
         )
         edge = create_gateway_app(settings=es, store=store)
         center = create_gateway_app(settings=cs, store=cstore)
+        assert {r.path for r in center.routes if r.path.startswith("/v1/internal/native-turns")} == {
+            "/v1/internal/native-turns"
+        }
+        assert {r.path for r in edge.routes if r.path.startswith("/v1/internal/native-turns")} == {
+            "/v1/internal/native-turns/callback"
+        }
         ct = center.state.gateway
         ec = edge.state.gateway
         ct.agent_manager.allowed_models = frozenset({consumer.model})

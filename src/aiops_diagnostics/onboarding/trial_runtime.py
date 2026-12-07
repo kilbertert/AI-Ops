@@ -19,19 +19,20 @@ from aiops_diagnostics.dify import (
     TrialInitiator,
     build_trial_scope,
 )
-from aiops_diagnostics.execution.node_capabilities import require_compatible
-from aiops_diagnostics.execution.node_publication import NodeTarget, all_targets
+from aiops_diagnostics.execution.node_publication import NodeTarget, all_targets, operator_snapshot
+from aiops_diagnostics.execution.operator_profiles import approved_model_names
 from aiops_diagnostics.gateway.metrics_store import ROUTE_TRIAL
 from aiops_diagnostics.onboarding.artifacts import runtime_files
-from aiops_diagnostics.onboarding.projection import validate_candidate
+from aiops_diagnostics.onboarding.projection import oci_runtime, validate_candidate
 from aiops_diagnostics.operator.cpms_task_store import CANDIDATE_PREFIX
 from aiops_diagnostics.operator.operator_cpms import OperatorRefused
 
 
 @dataclass(frozen=True)
 class InstalledCandidate(NodeTarget):
-    """停用环境的验收工件；没有聊天引擎或可发布指针。"""
+    """停用环境的验收工件；仅供原生验收，不创建可发布指针。"""
 
+    engine: str = "native"
     route_revision: int = 0
 
     @property
@@ -85,7 +86,9 @@ def identity(context, bearer):
 
 def target(context, app_id, expected_sha256):
     settings = context.settings
-    root = Path(f"/etc/aiops-access-{settings.environment}")
+    from aiops_diagnostics.onboarding.wizard_target_seed import config_root
+
+    root = config_root(settings.environment)
     installation = Path(f"/opt/aiops-access-{settings.environment}")
     if (
         not settings.server_config_file
@@ -94,20 +97,34 @@ def target(context, app_id, expected_sha256):
         or settings.operator_profiles_file != str(root / "runtime/operator-profiles.json")
         or settings.execution_environment != settings.environment
         or (installation / "pending.json").exists()
-        or not (installation / "current/manifest.json").is_file()
     ):
         raise TrialRefused("ENVIRONMENT_TRIAL_NOT_INSTALLED")
-    build = json.loads((installation / "current/manifest.json").read_text())
-    if build["version"] != __import__("aiops_diagnostics").__version__:
-        raise TrialRefused("ENVIRONMENT_TRIAL_NOT_INSTALLED")
-    files, manifest = runtime_files(root / "runtime/runtime.tar", expected_sha256, settings.environment)
-    validate_candidate(
-        root / "production.env",
-        root / "registry/environment.json",
-        settings.environment,
-        runtime=root / "runtime",
-        candidate_tenant=manifest["tenant_id"],
-    )
+    receipt = root / "runtime/installed-receipt.json"
+    oci = receipt.exists() or receipt.is_symlink()
+    if oci:
+        if settings.role != "customer-edge" or (installation / "current/manifest.json").exists():
+            raise TrialRefused("ENVIRONMENT_TRIAL_NOT_INSTALLED")
+        files, manifest, _ = oci_runtime(root, settings.environment, expected_sha256)
+        owner = "wizard-worker"
+        manifest_text = manifest["operator_manifest_text"]
+        build_path = receipt
+    else:
+        build_path = installation / "current/manifest.json"
+        if (
+            not build_path.is_file()
+            or json.loads(build_path.read_bytes())["version"] != __import__("aiops_diagnostics").__version__
+        ):
+            raise TrialRefused("ENVIRONMENT_TRIAL_NOT_INSTALLED")
+        files, manifest = runtime_files(root / "runtime/runtime.tar", expected_sha256, settings.environment)
+        validate_candidate(
+            root / "production.env",
+            root / "registry/environment.json",
+            settings.environment,
+            runtime=root / "runtime",
+            candidate_tenant=manifest["tenant_id"],
+        )
+        manifest_text = files["operator-manifest.json"].decode()
+        owner = "environment-runtime"
     registration = json.loads(files["registrations.json"])
     if registration["operator_app_id"] != app_id:
         raise TrialRefused("ENVIRONMENT_TRIAL_APP_MISMATCH")
@@ -120,7 +137,7 @@ def target(context, app_id, expected_sha256):
         or row["workspace_id"] != registration["workspace_id"]
         or row["profile_id"] != "operator-" + settings.environment
         or row["revision"] != 1
-        or row["created_by"] != "environment-runtime"
+        or row["created_by"] != owner
     ):
         raise TrialRefused("ENVIRONMENT_TRIAL_APP_MISMATCH")
     workspace = DifyWorkspaces(settings.database_file).row(manifest["tenant_id"], settings.environment)
@@ -137,7 +154,7 @@ def target(context, app_id, expected_sha256):
                 "environment": settings.environment,
                 "workspace_id": registration["workspace_id"],
                 "entry": "consumer",
-                "created_by": "environment-runtime",
+                "created_by": owner,
                 "revision": 1,
             }.items()
         )
@@ -147,22 +164,27 @@ def target(context, app_id, expected_sha256):
         (t for t in all_targets(settings) if t.app_id == app_id and t.environment == settings.environment),
         None,
     )
-    if expected is None:
+    if expected is None or expected.entry != "operator" or expected.tenant_id != manifest["tenant_id"]:
         raise TrialRefused("ENVIRONMENT_TRIAL_APP_MISMATCH")
-    require_compatible(settings.database_file, expected, json.loads(files["operator-manifest.json"]))
+    allowed = approved_model_names(settings) or getattr(
+        getattr(context, "agent_manager", None), "allowed_models", ()
+    )
+    if "agent_spec" not in operator_snapshot(manifest_text, allowed):
+        raise TrialRefused("ENVIRONMENT_TRIAL_MANIFEST_INVALID")
     binding = InstalledCandidate.from_target(expected, row["revision"])
     fingerprint = tuple(
         hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (
             root / "production.env",
             root / "registry/environment.json",
-            installation / "current/manifest.json",
+            build_path,
         )
     )
-    return expected, binding, files["operator-manifest.json"].decode(), row, fingerprint, workspace, consumer
+    return expected, binding, manifest_text, row, fingerprint, workspace, consumer
 
 
 def start(context, payload):
+    from aiops_diagnostics.gateway.chat_job_runner import execute_native_agent_qa
     from aiops_diagnostics.gateway.gateway_runtime import JobRegistration
 
     if (
@@ -188,10 +210,18 @@ def start(context, payload):
             fresh = identity(context, bearer)
         except (ValueError, RuntimeError, OSError) as exc:
             raise TrialRefused("ENVIRONMENT_TRIAL_CHANGED") from exc
+        if time.monotonic() >= end:
+            raise TrialRefused("ENVIRONMENT_TRIAL_EXPIRED")
         if current != snapshot or fresh.scope_fingerprint != caller.scope_fingerprint:
             raise TrialRefused("ENVIRONMENT_TRIAL_CHANGED")
         return fresh
 
+    from aiops_diagnostics.onboarding.operator_trial_broker import open_candidate
+
+    remote = (
+        getattr(context.settings, "role", "") == "customer-edge"
+        and getattr(context.runtime, "_native_model_step", None) is None
+    )
     qa = context.operator_cpms.start(
         caller,
         binding,
@@ -204,11 +234,14 @@ def start(context, payload):
         registration=JobRegistration(route_type=ROUTE_TRIAL),
         trial_manifest=manifest,
         candidate=True,
+        open_candidate=open_candidate if remote else None,
+        worker=execute_native_agent_qa,
     )
     return {
         "trial_id": qa["qa_id"],
         "status": qa["status"],
         "environment": binding.environment,
+        **({"candidate": qa["candidate"], "run_id": qa["candidate"]["run_id"]} if remote else {}),
         "scope": "inactive-operator-business-trial",
         "activated": False,
     }

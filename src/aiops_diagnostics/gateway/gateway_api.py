@@ -32,9 +32,6 @@ from aiops_diagnostics.dify import DifyRunStore, DifyWorkspaces, KeyOperations
 from aiops_diagnostics.execution.agent_runs import (
     AgentRunStore,
 )
-from aiops_diagnostics.execution.agent_runs import (
-    SnailDispatcher as SnailDispatcher,
-)
 from aiops_diagnostics.gateway import caller_auth_wiring as _auth_wiring
 from aiops_diagnostics.gateway import consumer_chat_dispatch as _chat_dispatch
 from aiops_diagnostics.gateway import conversation_helpers as _conv_helpers
@@ -65,9 +62,6 @@ from aiops_diagnostics.gateway.consumer_chat_dispatch import (
 )
 from aiops_diagnostics.gateway.consumer_chat_dispatch import (
     _claim_payload as _claim_payload,
-)
-from aiops_diagnostics.gateway.consumer_chat_dispatch import (
-    _is_consumer_run as _is_consumer_run,
 )
 from aiops_diagnostics.gateway.consumer_chat_dispatch import (
     _require_consumer_self as _require_consumer_self,
@@ -253,9 +247,6 @@ from aiops_diagnostics.gateway.schemas import (
 )
 from aiops_diagnostics.gateway.schemas import (
     OperatorPreviewRequest as OperatorPreviewRequest,
-)
-from aiops_diagnostics.gateway.schemas import (
-    OperatorToolAuthorizationRequest as OperatorToolAuthorizationRequest,
 )
 from aiops_diagnostics.identity.caller_auth import (
     CallerContextResolver,

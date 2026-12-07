@@ -182,6 +182,26 @@ def test_export_keeps_target_environment_and_secrets_out_of_receipt(wiring):
         runtime.export(settings, payload, node, output)
 
 
+def test_node_free_archive_contains_only_public_model_profiles(wiring):
+    from aiops_diagnostics.onboarding import projection
+
+    settings, payload, node, output, *_ = wiring
+    ref = json.loads(node.read_bytes())
+    del ref["config_file"]
+    node.write_text(json.dumps(ref))
+    runtime.export(settings, payload, node, output)
+    with tarfile.open(output) as archive:
+        for member in archive:
+            assert not member.name.endswith("-model.json")
+            body = archive.extractfile(member).read()
+            assert (
+                b'"api_key"' not in body and b'"synthetic"' not in body and b'"credential_file"' not in body
+            )
+            write_private_text(output.parent / member.name, body.decode())
+    _, draft, _ = runtime._applications(settings, payload)
+    projection.validate_runtime(output.parent, draft)
+
+
 @pytest.mark.parametrize(
     "change", ["node-environment", "tenant", "cancel", "app-content", "enabled", "output-permission"]
 )

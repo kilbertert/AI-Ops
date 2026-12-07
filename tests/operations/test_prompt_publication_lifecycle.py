@@ -3,7 +3,7 @@
 import pytest
 
 from aiops_diagnostics.operator import operator_cpms
-from operations.test_operator_cpms import HEADERS, environment, node, request, terminal
+from operations.test_operator_cpms import HEADERS, ORDER, drive_native, environment, request, terminal
 
 
 @pytest.mark.parametrize("stage", ["before_tools", "before_complete", "completed"])
@@ -14,13 +14,15 @@ def test_operator_prompt_publish_preserves_old_run(tmp_path, monkeypatch, stage)
             f["candidate"]["prompt"] = "SECOND_STYLE"
             f["publish"](f["route"].route_revision)
 
-        def dispatch(_, cfg, run):
+        def model(messages):
             if stage == "before_tools":
                 publish_next()
-            response = node(f, run, before_complete=publish_next if stage == "before_complete" else None)
-            assert response.status_code == 200, response.text
+            yield "cpms_order_detail", {"order_no": ORDER}
+            if stage == "before_complete":
+                publish_next()
+            return "已核对本轮记录。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         started = request(f["client"])
         assert started.status_code == 202, started.text
         qa = started.json()["qa_id"]

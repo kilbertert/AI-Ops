@@ -56,7 +56,7 @@ code:
 
 入口 `POST /v1/assistant/questions` platform=operator → `select_binding(scenario="operator_order_diagnosis")` → 公司 Bearer 必须 → `all_targets` 必须有匹配的 `(entry, app_id, tenant, environment, cpms_base_url, proxy_base_url)` 否则 `OPERATOR_TARGET_MISSING`；登记器启用时 `node_publication.target_for` 另拒 `environment`/`cpms_base_url` 与登记行冲突的目标（`ValueError "node target conflicts with registered environment"`）。
 
-模型循环在 Java 节点（`ReportingChatSessionRuntime`，Spring AI，合同见 [execution/execution-node-contract](../execution/execution-node-contract.mdx)）；Python 侧是授权、证据记录与答案验收的权威。
+原生 ScopedAgentRunner 执行冻结的声明式 AgentSpec。
 
 ## SOP 与声明
 
@@ -90,7 +90,7 @@ code:
 - `operator_answer_review.py`：模型只判**凭空断言**；`station_names[]` 由程序对照 `known_facts()` 核验——模型的 allow 不能覆盖程序检查（ADR-0225/0219）；`currencies[]` 仅摘录观察，币种名称/符号/单位本身不作 reject/uncertain 依据（ADR-0250 更新 0219 币种部分），金额变造、换汇推算、字段冒充仍按凭空断言 reject。verdict 之外带 `reason` 机器码：`allowed`/`unsupported_station`/`unsupported_claim`/`review_uncertain`/`review_unavailable`/`review_quota_exhausted`/`review_auth_rejected`（节点模型失败路径补 `model_failed`/`model_quota_exhausted`/`model_stream_incomplete`；`unsupported_currency` 不再产生，历史行仍可在 run-log 白名单投影）；verdict 只作观察不再扣答复（ADR-0252），`review()` 吞错面含 `AttributeError`——settings/provider 缺属性收敛 `unavailable` 不穿出。SYSTEM 把 status 码表限定在订单详情（不适用遥测 status），且"订单结束/NoError/空样本不能证明正常，肯定正常须独立过程依据否则 reject"。`REVIEW_VERSION=sha256(SYSTEM)`，1024 tokens，`reasoning_effort="none"`。站点说明复核按 run 判——同一问题不同 run 得不同结论合法。独立 `site_note_review.py` 已删（#1372），职责并入本层。
 - `analysis()` 只对已取证据计算；`order_billing/order_pricing/order_analysis` 用 `Decimal` 按历史费率核金额——`cpms_order_amount_check`/`cpms_order_process_stats` 的 `model_inputs=[]`，模型不能提交金额当核验事实。局部算术相符推不出优惠资格、原始计量、支付到账或整单无多收。
 - 过程统计与时序兜底（ADR-0322，SOP §2.2）：`cpms_charging_samples` 监测表只覆盖运营商启动单且保留约 7 天——远程/普通启动单与汽车桩 0 行是**结构性结果**，不证明设备正常也不证明时序库无数据。监测表无行时统计改消费同一授权订单+设备+窗口的 `cpms_charging_timeline` 证据（设备与窗口只从已交付订单详情裁出，`cpms_proxy.charging_timeline`）；取证前置是 detail + samples/timeline **至少其一**，两源均无行拒绝，不落零样本统计对象。行级 `txSerialNo` 多于一个 = 窗口混入相邻交易，**统计不跨流水号合并**——metrics 留空、limitations 说明，跨流水平均出的功率不归属任何一单。验收侧另核验时序 `window_end` 逐字等于详情 stopTime——终止态订单缺 stopTime 即拒，不按运行中语义放行 now 窗口。
-- Java 侧预算：`GuardedChatModel` `modelCalls >= 12` → `MODEL_BUDGET`（见 [execution-node-contract](../execution/execution-node-contract.mdx)）。
+- 历史 Java 侧预算：`GuardedChatModel` `modelCalls >= 12` → `MODEL_BUDGET`（见 [execution-node-contract](../execution/execution-node-contract.mdx)）。
 
 ## AI 抽屉面（ADR-0337）
 
@@ -119,4 +119,4 @@ code:
 - `src/aiops_diagnostics/operator/operator_evidence.py`（evidence_only 只读渲染）
 - `src/aiops_diagnostics/operator/attachments.py` + `download_center.py` + `qa_events.py` + `feedback.py` + `report_export.py`（抽屉面五件）
 - `ops/nginx/operator-h5-assistant.conf`（暴露白名单）
-- `services/execution-node/.../GuardedChatModel.java`（12 次预算）
+- `src/aiops_diagnostics/execution/scoped_agent_runner.py`（原生工具循环）

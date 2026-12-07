@@ -57,6 +57,27 @@ def local_trial(root, target, environment, payload, *, control=False):
             "environment-trial-dispatch",
         ]
     )
+    # OCI 冷装不带宿主 venv；使用正在运行的固定容器及其服务身份。
+    container = "aiops-gateway-41" if control else f"aiops-access-{environment}"
+    docker_cmd = shlex.join(
+        [
+            "docker",
+            "exec",
+            "-i",
+            *([] if control else ["-e", f"AIOPS_GATEWAY_PORT={target['port']}"]),
+            container,
+            "/opt/aiops/venv/bin/aiops-admin",
+            "--config",
+            config,
+            "environment-trial-dispatch",
+        ]
+    )
+    if control:
+        check = "docker inspect --format '{{.State.Running}}' aiops-gateway-41 2>/dev/null"
+        command = f'if [ "$({check})" = true ]; then {docker_cmd}; else {command}; fi'
+    else:
+        receipt = f"/etc/aiops-access-{environment}/runtime/installed-receipt.json"
+        command = f"if test -f {receipt}; then {docker_cmd}; else {command}; fi"
     try:
         result = subprocess.check_output(
             ["dev-host", "exec", host, "--allow-service-exec", "--timeout", "240", "--", command],
@@ -80,7 +101,60 @@ def local_trial(root, target, environment, payload, *, control=False):
         raise
     if len(result) > 65536:
         raise ValueError("validation response too large")
-    return json.loads(result)
+    value = json.loads(result)
+    if not isinstance(value, dict):
+        raise ValueError("invalid validation response")
+    return value
+
+
+def broker_operator(root, target, spec, opened, *, call):
+    settle_operator(
+        spec,
+        opened,
+        control_run=lambda candidate: call(
+            root, {}, "", {**candidate, "action": "operator-candidate-run"}, control=True
+        ),
+        complete=lambda payload: call(root, target, spec["environment"], payload),
+    )
+
+
+def settle_operator(spec, opened, *, control_run, complete):
+    candidate = opened["candidate"]
+    if not isinstance(candidate, dict) or set(candidate) != {
+        "app_id",
+        "environment",
+        "tenant_id",
+        "trial_id",
+        "run_id",
+        "candidate_token",
+        "spec",
+        "scope_packet",
+        "inputs",
+    }:
+        raise ValueError("invalid candidate descriptor")
+    if (
+        candidate["environment"],
+        candidate["tenant_id"],
+        candidate["app_id"],
+        candidate["trial_id"],
+        candidate["run_id"],
+    ) != (spec["environment"], spec["tenant_id"], spec["operator_app"], opened["trial_id"], opened["run_id"]):
+        raise ValueError("candidate does not match staged validation")
+    result = {"status": "failed"}
+    central = control_run(candidate)
+    if (central["run_id"], central["trial_id"]) != (candidate["run_id"], candidate["trial_id"]):
+        raise ValueError("candidate result mismatch")
+    if central.get("status") not in {"failed", "succeeded"}:
+        raise ValueError("unconfirmed candidate result")
+    if central["status"] == "succeeded":
+        result = {"status": "succeeded", "raw_answer": central["raw_answer"]}
+    complete(
+        {
+            "action": "operator-complete",
+            **{k: candidate[k] for k in ("app_id", "trial_id", "run_id", "candidate_token")},
+            **result,
+        },
+    )
 
 
 def execute(root, request, identifier, owner):
@@ -124,6 +198,15 @@ def execute(root, request, identifier, owner):
                     "observe_only": bool(previous),
                 },
             )
+            if capability != "consumer" and target.get("status") == "awaiting_control":
+                request({"validation": "continue", "id": identifier, "owner": owner})
+                broker_operator(root, staged["target"], spec, target, call=local_trial)
+                target = local_trial(
+                    root,
+                    staged["target"],
+                    spec["environment"],
+                    {"action": "business-step", "spec": spec, "capability": capability, "observe_only": True},
+                )
             if capability != "consumer" or target.get("state") == "blocked":
                 result = target
             else:

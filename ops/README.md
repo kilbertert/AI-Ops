@@ -8,7 +8,7 @@
 | 客户机 Gateway 容器分发与历史 V1 预演边界 | [Gateway 分发与预演](environments/gateway/README.md)：阿里云 ACR OCI `@sha256` 容器镜像（唯一主路线，ADR-0363）；历史离线 wheelhouse 制品池与 `build.sh` 已按 [ADR-0379](../docs/adr/0379-retire-offline-artifact-pool-and-modularize-release-console.md) 退役，仅保留 V1 候选审计契约 |
 | Gateway部署、依赖升级、恢复、只读现场核对 | [环境手册](../docs/agents/env-41-runbook.md)、[依赖升级](../docs/agents/env-41-dependency-update.md) |
 | Dify控制台连接预检与预览恢复 | [连接手册](../docs/agents/operator-cpms/dify-console-preflight.md)：HTTPS或已登记隧道回环地址；部署与启动均校验 |
-| Dify/节点配套交付 | [Dify 36 架构总览](../deploy/dify-36/ARCHITECTURE.md)、[Dify资产](../deploy/dify-36/README.md)、[节点资产](../deploy/node-runtime/README.md) |
+| Dify 与工具入口交付 | [Dify 36 架构总览](../deploy/dify-36/ARCHITECTURE.md)、[Dify资产](../deploy/dify-36/README.md)、[工具入口](environments/gateway/ingress.md) |
 | 平台按客户开通两端与知识空间 | [自助开通](../docs/agents/operator-cpms/self-service.md)、[业务环境清单](../docs/agents/operator-cpms/business-environments-catalogue.md) |
 | 消费者编辑、试用、发布与恢复 | [正式发布手册](../docs/agents/consumer-wf01/live-release.md) |
 | 管家协议/路由迁移和恢复 | [迁移手册](../docs/agents/operator-route-migration.md) |

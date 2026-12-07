@@ -25,29 +25,6 @@ from aiops_diagnostics.operator import operator_tools
 from aiops_diagnostics.publication.agent_lifecycle import SAFE_ID, AgentConfig
 
 
-class ChargingStatusDelegationRequest(BaseModel):
-    """委派入口的请求体：**空**。
-
-    环境、appId、agentId、sid 都不接受：``extra="forbid"`` 下多一个字段就是 422。
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-
-class NodeClaimRequest(BaseModel):
-    """节点领取端点的请求体：同样为空，用于拒绝任何覆盖身份或业务范围的尝试。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-
-class OperatorToolAuthorizationRequest(BaseModel):
-    """领工具授权时的请求体：**只有**模型提议的参数，别的一律 422。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    arguments: dict[str, str | list[str]] = Field(default_factory=dict, max_length=8)
-
-
 class RemoteToolExecuteRequest(BaseModel):
     """跨主机单跳签名只读工具执行请求体（ADR-0387，extra='forbid'）。"""
 
@@ -72,26 +49,6 @@ class RemoteToolExecuteRequest(BaseModel):
             elif not isinstance(value, (str, list)):
                 raise ValueError("this tool expects text arguments")
         return self
-
-
-class NodeLoopCompletionRequest(BaseModel):
-    """整轮终局通知的请求体。只有状态与一个短原因码，**没有业务数据、没有身份字段**。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    status: Literal["completed", "failed"]
-    reason: str | None = Field(
-        default=None, max_length=96, pattern=r"^([a-z0-9_]*|tool_refused:[A-Za-z0-9_]{1,80})$"
-    )
-
-
-class OperatorStreamChunkRequest(BaseModel):
-    """执行节点推送最终答复阶段增量文本分片的内部受控请求体。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    delta: str = Field(min_length=1, max_length=2000)
-    chunk_index: int | None = Field(default=None, ge=0)
 
 
 class HealthReportJobRequest(BaseModel):
@@ -335,13 +292,6 @@ class ManagedTrialResultRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     app_id: str = Field(pattern=MANAGED_APP_ID_PATTERN)
     trial_id: str = Field(pattern=r"^tr_[a-f0-9]{32}$")
-
-
-class NodeCapabilitiesRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    schemas: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(min_length=1, max_length=10)
-    tool_contract: str = Field(min_length=1, max_length=64)
-    tools_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class FAQAnswerRequest(BaseModel):

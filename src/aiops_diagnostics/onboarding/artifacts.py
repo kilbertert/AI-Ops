@@ -361,26 +361,29 @@ def runtime_files(archive, digest, environment):
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise ValueError("runtime archive digest mismatch")
     required = {
-        "agent-runs.json",
         "operator-manifest.json",
         "operator-profiles.json",
         "consumer-targets.json",
         "registrations.json",
-        "operator-model.json",
-        "consumer-model.json",
     }
     files = {}
     with tarfile.open(archive) as bundle:
         for index, member in enumerate(bundle):
             if (
                 index >= 8
-                or member.name not in required | {"manifest.json"}
+                or member.name
+                not in required
+                | {"manifest.json", "agent-runs.json", "operator-model.json", "consumer-model.json"}
                 or not member.isfile()
                 or member.name in files
                 or member.size > 1048576
             ):
                 raise ValueError("invalid runtime member")
             files[member.name] = bundle.extractfile(member).read()
+    if "operator-model.json" in files or "consumer-model.json" in files:
+        required.update(("operator-model.json", "consumer-model.json"))
+    if "agent-runs.json" in files:
+        required.add("agent-runs.json")
     if set(files) != required | {"manifest.json"}:
         raise ValueError("runtime files missing")
 
@@ -435,8 +438,8 @@ def compose_runtime(
     after, manifest = runtime_files(incoming, incoming_sha, environment)
     if manifest["schema"] != "aiops-environment-runtime/1":
         raise ValueError("incoming runtime must be original candidate")
-    shared = set(after) - {"manifest.json", "registrations.json", "consumer-targets.json"}
-    if not shared_update and any(before[name] != after[name] for name in shared):
+    shared = (set(before) | set(after)) - {"manifest.json", "registrations.json", "consumer-targets.json"}
+    if not shared_update and any(before.get(name) != after.get(name) for name in shared):
         raise ValueError("shared runtime change requires separate configuration window")
     existing = json.loads(before["consumer-targets.json"])["targets"]
     proposed = json.loads(after["consumer-targets.json"])["targets"]

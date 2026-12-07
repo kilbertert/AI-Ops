@@ -216,6 +216,10 @@ def verify(root, source, spec, identifier):
                 "capability": capability,
             },
         )
+        if started.get("status") == "awaiting_control":
+            from aiops_diagnostics.onboarding.validation_ssh_runner import broker_operator
+
+            broker_operator(root, source["target"], spec, started, call=local_trial)
         deadline = time.monotonic() + 200
         while True:
             result = local_trial(

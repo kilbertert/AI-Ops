@@ -15,17 +15,9 @@ import re
 import threading
 import time
 from datetime import UTC, datetime
-from pathlib import Path
 
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
-from aiops_diagnostics.common.turn_metadata import TurnCompletionMetadata
 from aiops_diagnostics.data.sources import SourceError
-from aiops_diagnostics.execution import execution_manifest
-from aiops_diagnostics.execution.agent_runs import (
-    AgentRunConfig,
-    AgentRunDispatchError,
-    SnailDispatcher,
-)
 from aiops_diagnostics.execution.run_deliverability import deliverable, expired
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.operator import (
@@ -54,8 +46,6 @@ from aiops_diagnostics.operator.cpms_evidence import (
     TOOL_REFUSED_PREFIX,
     _answer_refused,
     _declared,
-    _failure_code,
-    _failure_reason,
     _provenance,
     cpms_get,
     diagnoses_an_order,
@@ -89,11 +79,7 @@ from aiops_diagnostics.operator.cpms_sites import (
     site_tool_result,  # noqa: F401
     tool_site_keywords,  # noqa: F401
 )
-from aiops_diagnostics.operator.cpms_task_store import ActiveTask
 from aiops_diagnostics.operator.operator_conversation import OperatorRefused
-
-# 同一 run 最多一次有界重派，复用其已经读取的证据。
-MAX_RESAMPLES = 1
 
 
 def cpms_site_reader(base: str, bearer: str):
@@ -276,6 +262,8 @@ class OperatorCpms:
         language="zh",
         trial_manifest=None,
         candidate=False,
+        worker,
+        open_candidate=None,
         agent_id="operator_main",
         attachments=None,
         attempt_no=1,
@@ -287,38 +275,33 @@ class OperatorCpms:
             or not binding.key.startswith(cpms_task_store.CANDIDATE_PREFIX)
         ):
             raise OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
-        conversation_turn = registration.conversation_turn
         if order and not is_order_identifier(order):
             raise OperatorRefused("ORDER_INVALID")
         operator_scope(caller, allow_empty=not order)
         current = authorize()
         if current.scope_fingerprint != caller.scope_fingerprint:
             raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
-        base, proxy = canonical_gateway_url(base), canonical_gateway_url(proxy)
-        manifest_text = trial_manifest if trial_manifest is not None else binding.manifest_text
-        if json.loads(manifest_text).get("schema") != operator_agent.SCHEMA:
-            raise OperatorRefused("OPERATOR_PUBLICATION_UPGRADE_REQUIRED")
-        manifest = execution_manifest.from_text(manifest_text)
-        order_site_id = ""
-        current = authorize()
-        if current.scope_fingerprint != caller.scope_fingerprint:
-            raise OperatorRefused("OPERATOR_SCOPE_CHANGED")
+        base = canonical_gateway_url(base)
+        from aiops_diagnostics.publication.agent_spec import compile_operator_manifest_to_spec
+
+        spec = compile_operator_manifest_to_spec(trial_manifest)
         with self.lock:
             self._prune()
             if len(self.tasks) >= 20:
                 raise OperatorRefused("OPERATOR_BUSY")
             if candidate and len(self.candidate_authorizations) >= 20:
                 raise OperatorRefused("OPERATOR_BUSY")
-            config = AgentRunConfig.load(Path(binding.config_file))
             store = self.context.agent_run_store
-            run = store.issue(
+            run = store.issue_native(
                 scope=caller,
                 order_no="",
-                config=config,
+                environment=binding.environment,
+                app_id=binding.app_id,
+                agent_id=agent_id,
                 gateway_version=__import__("aiops_diagnostics").__version__,
-                expected_agent_version=manifest.identity,
+                expected_agent_version=spec.fingerprint(),
                 chat_binding=binding.key,
-                execution_manifest=manifest_text,
+                execution_manifest=spec.canonical_json(),
                 route_revision=binding.route_revision,
                 publication_app_id=binding.app_id,
                 operation="operator_agent",
@@ -338,66 +321,47 @@ class OperatorCpms:
             if not store.bind_qa(run.run_id, qa["qa_id"]):
                 store.fail(run.run_id, "qa_binding_failed")
                 raise OperatorRefused("OPERATOR_BIND_FAILED")
-            self.tasks[run.run_id] = ActiveTask(
-                caller,
-                binding,
-                authorize,
-                bearer,
-                base,
-                proxy,
-                order_site_id,
-                conversation_turn=conversation_turn,
-                selected_order=order,
-                attachments=attachment_rows,
-                question=question,
-                language=language,
-                trial=trial_manifest is not None,
-                candidate=candidate,
-                qa_id=qa["qa_id"],
-                agent_id=agent_id,
-                attempt_no=max(1, int(attempt_no)),
-                parent_qa_id=parent_qa_id,
-                claim_id=getattr(registration, "claim_id", None),
-            )
-            qa_events = getattr(self.context, "qa_events", None)
-            if qa_events is not None:
-                from aiops_diagnostics.publication.agent_content import operator_agent_brief
-
-                qa_events.append(
-                    qa["qa_id"],
-                    "run_started",
-                    {
-                        "qa_id": qa["qa_id"],
-                        "conversation_id": conversation_turn[0] if conversation_turn else None,
-                        "turn_no": conversation_turn[2] if conversation_turn else None,
-                        "attempt_no": max(1, int(attempt_no)),
-                        "agent": operator_agent_brief(language, agent_id),
-                        "started_at": qa["created_at"],
-                    },
+            self.candidate_authorizations[run.run_id] = (authorize, bearer, time.monotonic() + 300, binding)
+            expiry = threading.Timer(300, self._expire_candidate, args=(run.run_id,))
+            expiry.daemon = True
+            expiry.start()
+        if open_candidate is not None:
+            try:
+                return open_candidate(
+                    self, run, qa, binding, spec, caller, authorize, bearer, base, question, language
                 )
-                if attachment_rows:
-                    names = ", ".join(str(item["file_name"]) for item in attachment_rows[:3])
-                    self._trace(run.run_id, "attachment_parse", "running", summary=names)
-                    self._trace(
-                        run.run_id,
-                        "attachment_parse",
-                        "succeeded",
-                        duration_ms=0,
-                        summary=f"已加载 {len(attachment_rows)} 份附件上下文",
-                    )
-            if candidate:
-                self.candidate_authorizations[run.run_id] = (
-                    authorize,
-                    bearer,
-                    time.monotonic() + 300,
-                    binding,
+            except Exception:
+                store.fail(run.run_id, "candidate_open_failed")
+                self.context.store.update_assistant_question(
+                    qa["qa_id"], status="failed", error_code="ENVIRONMENT_TRIAL_REFUSED"
                 )
-                expiry = threading.Timer(300, self._expire_candidate, args=(run.run_id,))
-                expiry.daemon = True
-                expiry.start()
+                with self.lock:
+                    self.tasks.pop(run.run_id, None)
+                    self.candidate_authorizations.pop(run.run_id, None)
+                raise
         self.context.runtime._qa_registrations[qa["qa_id"]] = registration
         try:
-            future = self.context.runtime._executor.submit(self._worker, run.run_id, qa["qa_id"], config)
+            future = self.context.runtime._executor.submit(
+                worker,
+                self.context.runtime,
+                qa["qa_id"],
+                caller,
+                language,
+                registration,
+                question,
+                binding,
+                gateway_version=run.gateway_version,
+                order_no=order,
+                operator_service=self,
+                bearer=bearer,
+                authorize=authorize,
+                cpms_base_url=base,
+                agent_id=agent_id,
+                is_trial=True,
+                trial_spec=spec,
+                preissued_run=run,
+                qa_events=getattr(self.context, "qa_events", None),
+            )
         except Exception:  # noqa: BLE001 - 提交失败不能留下带公司凭据的待执行任务。
             self.context.agent_run_store.fail(run.run_id, "operator_schedule_failed")
             self.context.store.update_assistant_question(qa["qa_id"], status="failed", error_code="QA_FAILED")
@@ -810,210 +774,6 @@ class OperatorCpms:
                 raise OperatorRefused("OPERATOR_COMPLETE_REJECTED")
             return {"run_id": run_id, "state": completed.state}
 
-    def _untouched(self, run_id, task) -> bool:
-        del task
-        run = self.context.agent_run_store.get(run_id)
-        return run is not None and run.state in {"issued", "running"}
-
-    def _raise_node_failure(self, run_id):
-        run = self.context.agent_run_store.get(run_id)
-        if run is not None and run.state == "failed":
-            reason = (run.reason or "").removeprefix("operator_node_failed: ")
-            if reason in NODE_FAILURE_CODES:
-                raise OperatorRefused(NODE_FAILURE_CODES[reason])
-            if reason.startswith(TOOL_REFUSED_PREFIX):
-                raise OperatorRefused("OPERATOR_DEPENDENCY_UNAVAILABLE")
-
-    def _worker(self, run_id, qa_id, config):
-        store = self.context.store
-        try:
-            if not store.update_assistant_question(qa_id, status="running"):
-                raise OperatorRefused("OPERATOR_RUN_INACTIVE")
-            dispatcher = SnailDispatcher()
-            run = self.context.agent_run_store.get(run_id)
-            dispatcher.deadline_at = run.expires_at
-            try:
-                manifest = json.loads(run.execution_manifest or "{}")
-                manifest_tool_count = len(manifest.get("tools") or []) if isinstance(manifest, dict) else 0
-            except (TypeError, ValueError):
-                manifest_tool_count = 0
-            task = self.tasks[run_id]
-            self._trace(run_id, "authorize", "running")
-            task.messages = self._messages(task)
-            self._trace(run_id, "authorize", "succeeded", duration_ms=0)
-            dispatcher.question = task.question
-            dispatch_started_at = time.monotonic()
-            while True:
-                try:
-                    dispatch_started_at = time.monotonic()
-                    self._trace(
-                        run_id,
-                        "dispatch",
-                        detail=f"tools={manifest_tool_count}" if manifest_tool_count else None,
-                    )
-                    dispatcher.dispatch(config, run_id)
-                except AgentRunDispatchError:
-                    self._raise_node_failure(run_id)
-                    if self.context.agent_run_store.get(run_id).state == "succeeded":
-                        break
-                    if task.completion_refusal:
-                        raise OperatorRefused(task.completion_refusal) from None
-                    if not self._untouched(run_id, task):
-                        raise
-                    if task.resamples >= MAX_RESAMPLES:
-                        raise
-                    task.resamples += 1
-                    self._trace(run_id, "resample", detail="dispatch_refused")
-                    logging.getLogger("aiops.operator").warning(
-                        "operator_resample attempt=%d reason=dispatch_refused", task.resamples
-                    )
-                    continue
-                self._raise_node_failure(run_id)
-                if not self._untouched(run_id, task):
-                    break
-                if task.completion_refusal:
-                    raise OperatorRefused(task.completion_refusal)
-                if task.resamples >= MAX_RESAMPLES:
-                    raise OperatorRefused("OPERATOR_MODEL_OUTPUT_UNSTABLE")
-                task.resamples += 1
-                self._trace(run_id, "resample", detail="no_answer_accepted")
-                logging.getLogger("aiops.operator").warning(
-                    "operator_resample attempt=%d reason=no_answer_accepted", task.resamples
-                )
-            self._trace(
-                run_id,
-                "dispatch",
-                "succeeded",
-                duration_ms=max(0, int((time.monotonic() - dispatch_started_at) * 1000)),
-            )
-            task = self.tasks[run_id]
-            current = task.authorize()
-            result = self.authorize_readback(
-                current, qa_id, task.bearer, candidate_authorize=task.authorize if task.candidate else None
-            )
-            if store.update_assistant_question(qa_id, status="completed", result=result):
-                self._trace(run_id, "completed", "succeeded")
-                completed_run = self.context.agent_run_store.get(run_id)
-                snapshot = (completed_run.snapshot or {}) if completed_run else {}
-                delivery_mode = str(snapshot.get("delivery_mode") or "diagnosis")
-                from aiops_diagnostics.operator.qa_events import project_steps_from_trace, replace_notice
-
-                steps = project_steps_from_trace(
-                    completed_run.trace if completed_run else [], language=task.language
-                )
-                elapsed_ms = (
-                    task.finished_elapsed_ms
-                    if task.finished_elapsed_ms is not None
-                    else max(0, int((time.monotonic() - task.started_at) * 1000))
-                )
-                citations = list((result or {}).get("citations") or [])
-                qa_events = getattr(self.context, "qa_events", None)
-                if qa_events is not None:
-                    final_text = "\n\n".join(
-                        str(b.get("text") or "")
-                        for b in (result or {}).get("blocks", [])
-                        if b.get("kind") == "text"
-                    )
-                    needs_replace = delivery_mode == "evidence_only" or (
-                        qa_events.has_delta_events(qa_id)
-                        and qa_events.streamed_text(qa_id).strip() != final_text.strip()
-                    )
-                    closing_events: list[tuple[str, dict]] = []
-                    if needs_replace:
-                        closing_events.append(
-                            (
-                                "message_replace",
-                                {
-                                    "delivery_mode": delivery_mode,
-                                    "blocks": list((result or {}).get("blocks") or []),
-                                    "notice": replace_notice(
-                                        task.language, evidence_only=delivery_mode == "evidence_only"
-                                    ),
-                                },
-                            )
-                        )
-                    if citations:
-                        closing_events.append(("citations", {"citations": citations}))
-                    closing_events.append(
-                        (
-                            "message_done",
-                            {
-                                "status": "completed",
-                                "elapsed_ms": elapsed_ms,
-                                "delivery_mode": delivery_mode,
-                                "reasoning_duration_ms": elapsed_ms,
-                                "step_count": len(steps),
-                                "citation_count": len(citations),
-                                "result": result,
-                            },
-                        )
-                    )
-                    qa_events.append_many(qa_id, closing_events)
-                active_order_no = completed_run.order_no if completed_run and completed_run.order_no else None
-                self.context.runtime._complete_conversation_turn(
-                    task.conversation_turn,
-                    task.question,
-                    result,
-                    metadata=TurnCompletionMetadata(
-                        status_qa_id=qa_id,
-                        active_order_no=active_order_no,
-                        attempt_no=task.attempt_no,
-                        parent_qa_id=task.parent_qa_id,
-                        attachment_ids=[str(item["file_id"]) for item in task.attachments]
-                        if task.attachments
-                        else None,
-                        citations=citations,
-                        steps=steps,
-                        elapsed_ms=elapsed_ms,
-                        delivery_mode=delivery_mode,
-                        preserve_completed=task.attempt_no > 1,
-                        claim_id=task.claim_id,
-                    ),
-                )
-        except Exception as exc:  # noqa: BLE001 - 后台失败必须收敛，凭据及上游正文不进日志。
-            failure_code = _failure_code(exc)
-            failed_task = self.tasks.get(run_id)
-            if failed_task is not None and ("route", "dispatch_agent") in failed_task.open_steps:
-                self._trace(run_id, "dispatch", "failed")
-            self._trace(run_id, "failed", "failed", detail=failure_code)
-            reason = _failure_reason(exc)
-            if not self.context.agent_run_store.fail(run_id, failure_code):
-                self.context.agent_run_store.refuse(run_id, failure_code)
-            task = self.tasks.get(run_id)
-            if task is not None:
-                # 槽位释放必须先于终态发布：轮询到 failed 的客户端会立刻续问，
-                # 反序会让已终结的会话仍以 CONVERSATION_BUSY 拒答。
-                self.context.runtime._release_conversation_turn(
-                    task.conversation_turn,
-                    preserve_completed=task.attempt_no > 1,
-                    claim_id=task.claim_id,
-                )
-            store.update_assistant_question(qa_id, status="failed", error_code=_failure_code(exc))
-            qa_events = getattr(self.context, "qa_events", None)
-            if qa_events is not None and not qa_events.has_terminal_event(qa_id):
-                elapsed_ms = (
-                    max(0, int((time.monotonic() - task.started_at) * 1000)) if task is not None else 0
-                )
-                qa_events.append(
-                    qa_id,
-                    "run_failed",
-                    {
-                        "status": "failed",
-                        "elapsed_ms": elapsed_ms,
-                        "error": {
-                            "code": failure_code,
-                            "message": failure_code,
-                            "retryable": failure_code != "OPERATOR_MODEL_QUOTA_EXHAUSTED",
-                        },
-                    },
-                )
-            logging.getLogger("aiops.operator").warning(
-                "operator_run_failed reason=%s code=%s", reason, _failure_code(exc)
-            )
-        finally:
-            with self.lock:
-                self.tasks.pop(run_id, None)
-
     def result(self, caller, qa_id):
         run = self.context.agent_run_store.by_qa(qa_id)
         if (
@@ -1038,22 +798,7 @@ class OperatorCpms:
             if run is None or not deliverable(run) or not run.exec_config_confirmed or not run.snapshot:
                 raise OperatorRefused("OPERATOR_RESULT_UNAVAILABLE")
         else:
-            config = AgentRunConfig.load(Path(binding.config_file))
-            if execution_manifest.from_text(run.execution_manifest).identity != run.expected_agent_version:
-                raise OperatorRefused("OPERATOR_MANIFEST_MISMATCH")
-            run = self.context.agent_run_store.get(run.run_id)
-            if run is None or not deliverable(run) or not run.exec_config_confirmed or not run.snapshot:
-                raise OperatorRefused("OPERATOR_RESULT_UNAVAILABLE")
-            if (
-                (config.environment, config.snail_app_id, str(config.snail_agent_id), config.expected_node_id)
-                != (run.environment, run.app_id, run.agent_id, run.expected_node_id)
-                or run.actual_node_id != run.expected_node_id
-                or not any(
-                    node.active and node.node_id == run.actual_node_id and node.environment == run.environment
-                    for node in config.node_token_hashes.values()
-                )
-            ):
-                raise OperatorRefused("OPERATOR_NODE_CHANGED")
+            raise OperatorRefused("OPERATOR_RESULT_RETRACTED")
         if operator_agent.is_agent(run):
             scope = operator_scope(caller, allow_empty=True)
             for item in run.snapshot.get("evidence", {}).values():

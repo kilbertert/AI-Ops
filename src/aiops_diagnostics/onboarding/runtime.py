@@ -20,6 +20,7 @@ from aiops_diagnostics.dify import (
 )
 from aiops_diagnostics.execution import execution_manifest
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig
+from aiops_diagnostics.execution.operator_profiles import edge_model_profile
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.onboarding import candidate_knowledge, drafts, plans, registry, tasks
 from aiops_diagnostics.onboarding import consumer_prep as environment_consumer
@@ -113,19 +114,21 @@ def render(settings, payload, node_file, *, allow_renewal=False):
     )
     node, node_digest = _private_json(node_file)
     if (
-        set(node) != {"environment", "config_file", "manifest_file", "proxy_base_url"}
+        set(node) - {"config_file"} != {"environment", "manifest_file", "proxy_base_url"}
         or node["environment"] != draft["id"]
     ):
         raise ValueError("runtime node environment invalid")
-    config, config_digest = _private_json(node["config_file"])
+    config = config_digest = None
     template, template_digest = _private_json(node["manifest_file"])
-    parsed = AgentRunConfig.load(Path(node["config_file"]))
     execution_manifest.load(node["manifest_file"])
-    if parsed.environment != draft["id"] or not any(
-        n.active and n.environment == parsed.environment and n.node_id == parsed.expected_node_id
-        for n in parsed.node_token_hashes.values()
-    ):
-        raise ValueError("runtime node identity invalid")
+    if "config_file" in node:
+        config, config_digest = _private_json(node["config_file"])
+        parsed = AgentRunConfig.load(Path(node["config_file"]))
+        if parsed.environment != draft["id"] or not any(
+            n.active and n.environment == parsed.environment and n.node_id == parsed.expected_node_id
+            for n in parsed.node_token_hashes.values()
+        ):
+            raise ValueError("runtime node identity invalid")
     if canonical_gateway_url(node["proxy_base_url"]) != "https://gateway-egress:9443":
         raise ValueError("runtime callback must use the dedicated environment egress")
     from aiops_diagnostics.common.endpoint_policy import require_secure_endpoint
@@ -207,7 +210,7 @@ def render(settings, payload, node_file, *, allow_renewal=False):
     target = {
         "environment": draft["id"],
         "entry": "operator",
-        "config_file": root + "/agent-runs.json",
+        **({"config_file": root + "/agent-runs.json"} if config is not None else {}),
         "manifest_file": root + "/operator-manifest.json",
         "cpms_base_url": draft["cpms_base_url"],
         "proxy_base_url": node["proxy_base_url"],
@@ -223,18 +226,26 @@ def render(settings, payload, node_file, *, allow_renewal=False):
     from aiops_diagnostics.consumer.consumer_publication import flags_of
 
     consumer_target.update(flags_of(consumer["consumer_source"]["workflow"]))
+    op_cred = _private_json(model["credential_file"])[0]
+    con_cred = _private_json(consumer_model["credential_file"])[0]
+    if config is None:
+        op_profile = edge_model_profile(model, op_cred)
+        con_profile = edge_model_profile(consumer_model, con_cred)
+        legacy = {}
+    else:
+        op_profile = {**model, "credential_file": root + "/operator-model.json"}
+        con_profile = {**consumer_model, "credential_file": root + "/consumer-model.json"}
+        legacy = {"agent-runs.json": config, "operator-model.json": op_cred, "consumer-model.json": con_cred}
     bodies = {
-        "agent-runs.json": config,
+        **legacy,
         "operator-manifest.json": manifest,
         "operator-profiles.json": {
             "schema": "operator-profiles/1",
             "profiles": [
                 {
                     "id": "operator-" + draft["id"],
-                    "model": {**model, "credential_file": root + "/operator-model.json"},
-                    "consumer_models": [{**consumer_model, "credential_file": root + "/consumer-model.json"}]
-                    if consumer_model != model
-                    else [],
+                    "model": op_profile,
+                    "consumer_models": [con_profile] if consumer_model != model else [],
                     "target": target,
                 }
             ],
@@ -249,8 +260,6 @@ def render(settings, payload, node_file, *, allow_renewal=False):
             "consumer_app_id": consumer_target["app_id"],
             "enabled": False,
         },
-        "operator-model.json": _private_json(model["credential_file"])[0],
-        "consumer-model.json": _private_json(consumer_model["credential_file"])[0],
     }
     result = {
         "schema": "aiops-environment-runtime/1",

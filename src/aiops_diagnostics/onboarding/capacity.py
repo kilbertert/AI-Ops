@@ -103,6 +103,16 @@ def business_run(root, staged, spec, capability, *, consumer_running=None):
         spec["environment"],
         {"action": "business-step", "spec": spec, "capability": capability, "observe_only": False},
     )
+    if capability != "consumer" and target.get("status") == "awaiting_control":
+        from aiops_diagnostics.onboarding.validation_ssh_runner import broker_operator
+
+        broker_operator(root, staged["request"]["target"], spec, target, call=local_trial)
+        target = local_trial(
+            root,
+            staged["request"]["target"],
+            spec["environment"],
+            {"action": "business-step", "spec": spec, "capability": capability, "observe_only": True},
+        )
     if target.get("state") == "blocked":
         return target
     if capability != "consumer":
