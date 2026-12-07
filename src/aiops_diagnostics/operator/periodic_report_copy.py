@@ -23,6 +23,12 @@ REPORT_COPY = {
         "monthly": "Monthly report",
         "all_sites": "All authorized sites",
         "selected": "Selected sites: {n}",
+        "selected_scope": "Selected sites",
+        "report_scope": "Report scope",
+        "partial_window_note": (
+            "This period is still in progress. Data through {time} cover {duration}. For a full "
+            "review, select a completed period or the last 7 or 30 days."
+        ),
         "cutoff": "Data through {time}",
         "range": "{start} to {end}",
         "page": "Page {n}",
@@ -364,6 +370,12 @@ REPORT_COPY = {
         "monthly": "月报",
         "all_sites": "全部授权场站",
         "selected": "已选 {n} 个场站",
+        "selected_scope": "选定场站",
+        "report_scope": "统计范围",
+        "partial_window_note": (
+            "本周期尚未结束（实际仅统计至 {time}，累计观测{duration}）；"
+            "若需复盘完整周期运营，请改选已结束周期或近 7/30 天。"
+        ),
         "cutoff": "统计截至 {time}",
         "range": "{start} 至 {end}",
         "page": "第 {n} 页",
@@ -613,6 +625,12 @@ REPORT_COPY = {
         "monthly": "月報",
         "all_sites": "所有授權場站",
         "selected": "已選取 {n} 個場站",
+        "selected_scope": "已選取場站",
+        "report_scope": "統計範圍",
+        "partial_window_note": (
+            "本期尚未結束，資料僅統計至 {time}，共觀測 {duration}。"
+            "如需檢視完整週期，請改選已結束的週期或最近 7 天或 30 天。"
+        ),
         "cutoff": "資料截至 {time}",
         "range": "{start} 至 {end}",
         "page": "第 {n} 頁",
@@ -870,6 +888,13 @@ REPORT_COPY = {
         "monthly": "Monatsbericht",
         "all_sites": "Alle freigegebenen Standorte",
         "selected": "Ausgewählte Standorte: {n}",
+        "selected_scope": "Ausgewählte Standorte",
+        "report_scope": "Berichtsumfang",
+        "partial_window_note": (
+            "Der Zeitraum ist noch nicht abgeschlossen. Bis {time} wurden Daten für {duration} "
+            "erfasst. Wählen Sie für einen vollständigen Rückblick einen abgeschlossenen Zeitraum "
+            "oder die letzten 7 oder 30 Tage."
+        ),
         "cutoff": "Datenstand: {time}",
         "range": "{start} bis {end}",
         "page": "Seite {n}",
@@ -1247,6 +1272,12 @@ REPORT_COPY = {
         "monthly": "Rapport mensuel",
         "all_sites": "Tous les sites autorisés",
         "selected": "Sites sélectionnés : {n}",
+        "selected_scope": "Sites sélectionnés",
+        "report_scope": "Périmètre du rapport",
+        "partial_window_note": (
+            "La période est en cours. Les données arrêtées au {time} couvrent {duration}. Pour un "
+            "bilan complet, choisissez une période terminée ou les 7 ou 30 derniers jours."
+        ),
         "cutoff": "Données arrêtées au {time}",
         "range": "Du {start} au {end}",
         "page": "Page {n}",
@@ -1620,6 +1651,12 @@ REPORT_COPY = {
         "monthly": "Informe mensual",
         "all_sites": "Todos los emplazamientos autorizados",
         "selected": "Emplazamientos seleccionados: {n}",
+        "selected_scope": "Emplazamientos seleccionados",
+        "report_scope": "Ámbito del informe",
+        "partial_window_note": (
+            "El período sigue en curso. Los datos hasta {time} abarcan {duration}. Para un análisis "
+            "completo, seleccione un período finalizado o los últimos 7 o 30 días."
+        ),
         "cutoff": "Datos hasta {time}",
         "range": "Del {start} al {end}",
         "page": "Página {n}",
@@ -1995,6 +2032,12 @@ REPORT_COPY = {
         "monthly": "Relatório mensal",
         "all_sites": "Todos os locais autorizados",
         "selected": "Locais selecionados: {n}",
+        "selected_scope": "Locais selecionados",
+        "report_scope": "Âmbito do relatório",
+        "partial_window_note": (
+            "O período ainda não terminou. Os dados até {time} abrangem {duration}. Para uma análise "
+            "completa, selecione um período encerrado ou os últimos 7 ou 30 dias."
+        ),
         "cutoff": "Dados até {time}",
         "range": "De {start} a {end}",
         "page": "Página {n}",
@@ -2366,6 +2409,12 @@ REPORT_COPY = {
         "monthly": "Báo cáo tháng",
         "all_sites": "Tất cả trạm được phép truy cập",
         "selected": "Số trạm đã chọn: {n}",
+        "selected_scope": "Trạm đã chọn",
+        "report_scope": "Phạm vi báo cáo",
+        "partial_window_note": (
+            "Kỳ này chưa kết thúc. Tính đến {time}, thời gian quan sát là {duration}. Để xem trọn kỳ, "
+            "hãy chọn một kỳ đã kết thúc hoặc 7 hay 30 ngày gần nhất."
+        ),
         "cutoff": "Dữ liệu tính đến {time}",
         "range": "Từ {start} đến {end}",
         "page": "Trang {n}",
@@ -2718,6 +2767,12 @@ REPORT_COPY = {
         "monthly": "Сарын тайлан",
         "all_sites": "Үзэх эрхтэй бүх станц",
         "selected": "Сонгосон станцын тоо: {n}",
+        "selected_scope": "Сонгосон станцууд",
+        "report_scope": "Тайлангийн хамрах хүрээ",
+        "partial_window_note": (
+            "Энэ тайлант үе дуусаагүй байна. {time} хүртэлх ажиглалтын хугацаа: {duration}. Бүрэн "
+            "дүнг харахын тулд дууссан үе эсвэл сүүлийн 7 эсвэл 30 хоногийг сонгоно уу."
+        ),
         "cutoff": "Мэдээллийн огноо: {time}",
         "range": "{start} – {end}",
         "page": "{n}-р хуудас",
@@ -3080,6 +3135,12 @@ REPORT_COPY = {
         "monthly": "รายงานประจำเดือน",
         "all_sites": "ทุกสถานีที่ได้รับสิทธิ์เข้าถึง",
         "selected": "สถานีที่เลือก: {n} แห่ง",
+        "selected_scope": "สถานีที่เลือก",
+        "report_scope": "ขอบเขตรายงาน",
+        "partial_window_note": (
+            "รอบนี้ยังไม่สิ้นสุด ข้อมูลถึง {time} ครอบคลุมระยะเวลา {duration} หากต้องการดูผลทั้งรอบ "
+            "ให้เลือกรอบที่สิ้นสุดแล้ว หรือเลือกย้อนหลัง 7 หรือ 30 วัน"
+        ),
         "cutoff": "ข้อมูลถึง {time}",
         "range": "ตั้งแต่ {start} ถึง {end}",
         "page": "หน้า {n}",
@@ -3386,6 +3447,12 @@ REPORT_COPY = {
         "monthly": "របាយការណ៍ប្រចាំខែ",
         "all_sites": "គ្រប់ស្ថានីយដែលមានសិទ្ធិមើល",
         "selected": "ស្ថានីយដែលបានជ្រើស៖ {n}",
+        "selected_scope": "ស្ថានីយដែលបានជ្រើស",
+        "report_scope": "វិសាលភាពរបាយការណ៍",
+        "partial_window_note": (
+            "រយៈពេលនេះមិនទាន់បញ្ចប់ទេ។ គិតត្រឹម {time} រយៈពេលសង្កេតគឺ {duration}។ "
+            "ដើម្បីពិនិត្យលទ្ធផលពេញលេញ សូមជ្រើសរយៈពេលដែលបានបញ្ចប់ ឬជ្រើស 7 ឬ 30 ថ្ងៃចុងក្រោយ។"
+        ),
         "cutoff": "ទិន្នន័យគិតត្រឹម {time}",
         "range": "ពី {start} ដល់ {end}",
         "page": "ទំព័រ {n}",
@@ -3716,6 +3783,7 @@ _LEDGER_KEYS = {
     "请求开始": "period_start",
     "请求结束（不含）": "period_end",
     "统计截至": "as_of",
+    "统计范围": "report_scope",
     "场站数": "site_count",
     "AI归因状态": "ai_status",
     "统计规则版本": "model_version",

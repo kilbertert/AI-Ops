@@ -37,7 +37,7 @@ from aiops_diagnostics.operator.periodic_report_export import (
     render_periodic_availability_report,
 )
 from operations.test_periodic_availability import fault, outage, report
-from operations.test_periodic_availability_phase1b import run
+from operations.test_periodic_availability_phase1b import period_report, run
 
 ASSET = dict(
     site_id="1",
@@ -55,9 +55,9 @@ ASSET = dict(
 ORDER = "ORD-1971001100123456790"
 
 
-def measured(site="Harbor"):
+def measured(site="Harbor", *, build=report):
     item = dict(ASSET, site_name=site)
-    return report(
+    return build(
         assets=[item],
         orders=[dict(item, order_no=ORDER, status=2, stopped_reason_content="handshake [187]")],
         faults=[dict(fault(1, None), **item, error_code="0x02", error_reason="module A unavailable")],
@@ -273,7 +273,7 @@ def test_non_default_legacy_records_tolerate_partial_rows_and_nonfinite_duration
 def test_five_dispatch_columns_merge_idle_sites_without_altering_site_inventory(language):
     assets = [dict(ASSET, site_id=str(i), site_name=f"Depot-{i}", device_id=f"d{i}") for i in (1, 2)]
     r = assemble_periodic_report(
-        dict(report(assets=assets), period_type="weekly"),
+        period_report(assets=assets),
         AttributionOutcome("skipped_no_anomalies"),
         language=language,
     )
@@ -300,7 +300,11 @@ def test_dispatch_assigns_facts_kit_and_action_to_separate_columns(language):
 
 @pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
 def test_pdf_preserves_shaped_glyphs_and_filename_end_date(language):
-    r = assemble_periodic_report(measured(), AttributionOutcome("skipped_customer_edge"), language=language)
+    r = assemble_periodic_report(
+        measured(build=period_report),
+        AttributionOutcome("skipped_customer_edge"),
+        language=language,
+    )
     name, _, pdf = render_periodic_availability_report(**export_args(r), fmt="pdf", language=language)
     text = file_text(pdf, "pdf")
     assert "\uffff" not in text and "\ufffd" not in text, f"corrupted glyph in {language} PDF"
@@ -328,3 +332,107 @@ def test_legacy_report_without_meta_timezone_defaults_to_asia_shanghai():
     r["sections"]["overview"]["meta"].pop("timezone", None)
     card = build_periodic_summary_card(**export_args(r), language="en")
     assert card["date_range"] == "2026-07-01 to 2026-07-01"
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+@pytest.mark.parametrize(("requested", "count"), [(None, 1), (["1"], 1), (["1", "2"], 2), (["forbidden"], 0)])
+def test_scope_depends_on_request_but_only_names_authorized_sites(language, requested, count):
+    assets = [dict(ASSET, site_id=str(i + 1), site_name="East|\r\nWest\x01") for i in range(count)]
+    b = report(assets=assets)
+    if not count:
+        b["reason_code"] = "SCOPE_EMPTY"
+    r = assemble_periodic_report(
+        b, AttributionOutcome("skipped_no_anomalies"), language=language, requested_site_ids=requested
+    )
+    meta = r["sections"]["overview"]["meta"]
+    assert meta["scope_mode"] == ("all" if requested is None else "selected")
+    assert "requested_site_ids" not in meta and "site_ids" not in meta
+    assert "forbidden" not in repr(r)
+    c = report_copy(language)
+    subtitle = r["report_markdown"].splitlines()[2]
+    if language == "zh":
+        label = "全部授权场站" if requested is None else ("选定场站：East West" if count == 1 else "选定场站")
+        assert f"运营范围：{label}（共 {count} 个场站 /" in subtitle
+    else:
+        label = (
+            f"{c['all_sites']} ({count})"
+            if requested is None
+            else (c["selected_scope"] if not count else c["selected"].format(n=count))
+        )
+        if requested is not None and count == 1:
+            label += ": East West"
+        assert f" | {label} | " in subtitle
+    expected = (
+        c["all_sites"]
+        if requested is None
+        else (
+            "East West"
+            if count == 1
+            else (c["selected_scope"] if not count else c["selected"].format(n=count))
+        )
+    )
+    assert build_periodic_summary_card(**export_args(r))["site_name"] == expected
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+def test_legacy_export_recovers_selection_without_mutating_result(language):
+    r = assemble_periodic_report(measured(), AttributionOutcome("skipped_customer_edge"), language=language)
+    meta = r["sections"]["overview"]["meta"]
+    del meta["scope_mode"]
+    args = export_args(r)
+    c = report_copy(language)
+    for fmt in ("xlsx", "docx"):
+        _, _, data = render_periodic_availability_report(**args, fmt=fmt, site_ids=["1", "forbidden"])
+        text = file_text(data, fmt)
+        expected = (
+            c["report_scope"] + "\nHarbor"
+            if fmt == "xlsx"
+            else ("选定场站：Harbor" if language == "zh" else c["selected"].format(n=1) + ": Harbor")
+        )
+        assert expected in text and c["all_sites"] not in text and "forbidden" not in text
+    assert "scope_mode" not in meta
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+@pytest.mark.parametrize(("hours", "idle"), [(17.7, False), (24, True), (36, True)])
+def test_partial_period_discloses_cutoff_but_only_delays_idle_dispatch(language, hours, idle):
+    warning_site = dict(ASSET, site_id="2", device_id="w")
+    b = period_report(
+        assets=[ASSET, warning_site],
+        observed_hours=hours,
+        faults=[dict(fault(i, i + 1), **warning_site) for i in (1, 3, 5)],
+    )
+    r = assemble_periodic_report(
+        b, AttributionOutcome("skipped_customer_edge"), language=language, timezone="UTC"
+    )
+    overview = r["sections"]["overview"]
+    c = report_copy(language)
+    p2 = {row["site_id"]: row["idle_only"] for row in overview["dispatch_priorities"]["P2"]}
+    assert p2 == ({"1": True, "2": False} if idle else {"2": False})
+    station = next(s for s in r["sections"]["site_operations"] if s["site_id"] == "1")
+    assert station["idle_only"] is idle
+    cutoff, zh_duration = {
+        17.7: ("07-01 17:42", "约 17.7 小时"),
+        24: ("07-02 00:00", "约 1.0 天"),
+        36: ("07-02 12:00", "约 1.5 天"),
+    }[hours]
+    note = c["partial_window_note"].format(
+        time="2026-" + cutoff,
+        duration=zh_duration if language == "zh" else format_duration_human(hours * 3600, language=language),
+    )
+    assert overview["plain_summary_lines"][0].endswith(note)
+    assert note in r["report_markdown"].split(c["ch2"], 1)[0]
+
+
+def test_selected_site_name_with_known_snowflake_id_survives_all_formats():
+    sid = "2080622942717681665"
+    name = f"Depot {sid}"
+    b = report(assets=[dict(ASSET, site_id=sid, site_name=name)])
+    r = assemble_periodic_report(
+        b, AttributionOutcome("skipped_no_anomalies"), language="zh", requested_site_ids=(sid,)
+    )
+    assert f"选定场站：{name}" in r["report_markdown"].splitlines()[2]
+    assert build_periodic_summary_card(**export_args(r), site_ids=(sid,))["site_name"] == name
+    for fmt in ("pdf", "docx", "xlsx"):
+        _, _, blob = render_periodic_availability_report(**export_args(r), site_ids=(sid,), fmt=fmt)
+        assert name in file_text(blob, fmt)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import sys
 import threading
@@ -439,6 +440,7 @@ class GatewayRuntime:
                 window_start=job["window_start"],
                 window_end=job["window_end"],
                 result=result,
+                site_ids=job.get("site_ids"),
                 fmt=export_format,
                 language=language,
                 timezone=display_timezone,
@@ -505,6 +507,17 @@ class GatewayRuntime:
             report_id, context.scope_fingerprint, allowed_prefixes=(PERIODIC_REPORT_ID_PREFIX,)
         )
         if job:
+            raw_sites = job.get("site_ids_json")
+            if raw_sites is not None:
+                try:
+                    parsed = json.loads(raw_sites)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("invalid stored site_ids_json") from exc
+                if not isinstance(parsed, list):
+                    raise ValueError("stored site_ids_json must be a JSON array")
+                job["site_ids"] = [str(item) for item in parsed]
+            else:
+                job.setdefault("site_ids", None)
             job["export"] = self.store.get_periodic_export_meta(report_id)
         return job
 

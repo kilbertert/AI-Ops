@@ -193,6 +193,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             window_start=job["window_start"],
             window_end=job["window_end"],
             result=job["result"],
+            site_ids=job.get("site_ids"),
             fmt=fmt,
             language=job.get("language"),
         )

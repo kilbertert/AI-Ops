@@ -64,6 +64,7 @@ from aiops_diagnostics.operator.periodic_availability_report import (
     _percent_points,
     _reader_note,
     _reading_blocks,
+    _scope_label,
     _subtitle,
     _warning,
     block_kind,
@@ -172,17 +173,6 @@ def _rate_status(ratio):
     if value >= 0.90:
         return "normal"
     return "warning" if value >= 0.80 else "critical"
-
-
-def _site_label(site_ids, sites, clean, copy):
-    if site_ids is None:
-        return copy["all_sites"]
-    if len(site_ids) != 1:
-        return copy["selected"].format(n=len(site_ids))
-    selected = str(site_ids[0])
-    fallback = sites[0] if len(sites) == 1 and sites[0].get("site_id") is None else {}
-    site = next((s for s in sites if str(s.get("site_id")) == selected), fallback)
-    return clean(site["site_name"]) if site.get("site_name") else clean(selected, key="site_id")
 
 
 def _card_summary(overview, kpi, funnel, faults, offline, cutoff, clean):
@@ -348,7 +338,9 @@ def build_periodic_summary_card(
             "ai_diagnosis_status", (result.get("ai_diagnosis_trace") or {}).get("status")
         ),
         "date_range": date_range,
-        "site_name": _site_label(site_ids, sites, clean, copy),
+        "site_name": _scope_label(
+            overview.get("meta"), sites, language, site_ids, compact=True, preserve=_preserved_ids(result)
+        ),
         "summary": summary,
         "metrics": {
             "gun_time_availability": _percent(availability),
@@ -454,6 +446,7 @@ def _ledger_tables(result, card, language, timezone=DEFAULT_DISPLAY_TIMEZONE):
         ("请求开始", _format_display_datetime(card["window_start"], timezone)),
         ("请求结束（不含）", _format_display_datetime(card["window_end"], timezone)),
         ("统计截至", _format_display_datetime(card["effective_end"], timezone)),
+        ("统计范围", cell(card["site_name"])),
         ("场站数", card["site_count"]),
         ("AI 归因状态", cell(status_text if status else None)),
     ]
@@ -1348,6 +1341,7 @@ def render_periodic_availability_report(
     window_end,
     result,
     fmt="docx",
+    site_ids=None,
     language: str | None = None,
     timezone: str | None = None,
 ) -> tuple[str, str, bytes]:
@@ -1355,6 +1349,10 @@ def render_periodic_availability_report(
         raise ValueError("unsupported export format")
     language = report_language(result, language)
     display_tz = report_timezone(result, timezone)
+    if site_ids is not None:
+        if isinstance(site_ids, (str, bytes)) or not isinstance(site_ids, (list, tuple, set, frozenset)):
+            raise ValueError("site_ids must be a sequence of site identifiers")
+        site_ids = tuple(str(s) for s in site_ids)
     with _EXPORT_RENDER_LOCK:
         # 摘要覆盖冻结正文与影响标题的请求元数据，缓存不持有原始报告。
         digest = hashlib.sha256()
@@ -1362,12 +1360,22 @@ def render_periodic_availability_report(
             result
         ):
             digest.update(part.encode("utf-8"))
-        key = (report_id, fmt, language, display_tz, digest.digest(), period_type, window_start, window_end)
+        key = (
+            report_id,
+            fmt,
+            language,
+            display_tz,
+            digest.digest(),
+            period_type,
+            window_start,
+            window_end,
+            site_ids,
+        )
         if key in _EXPORT_CACHE:
             _EXPORT_CACHE.move_to_end(key)
             return _EXPORT_CACHE[key]
         entry = _render_file(
-            report_id, period_type, window_start, window_end, result, fmt, language, display_tz
+            report_id, period_type, window_start, window_end, result, fmt, language, display_tz, site_ids
         )
         size = len(entry[2])
         if size <= _EXPORT_CACHE_BYTES:
@@ -1380,7 +1388,9 @@ def render_periodic_availability_report(
         return entry
 
 
-def _render_file(report_id, period_type, window_start, window_end, result, fmt, language, display_tz):
+def _render_file(
+    report_id, period_type, window_start, window_end, result, fmt, language, display_tz, site_ids
+):
     c = report_copy(language)
     card = build_periodic_summary_card(
         report_id=report_id,
@@ -1388,6 +1398,7 @@ def _render_file(report_id, period_type, window_start, window_end, result, fmt, 
         window_start=window_start,
         window_end=window_end,
         result=result,
+        site_ids=site_ids,
         language=language,
         timezone=display_tz,
     )
@@ -1432,6 +1443,8 @@ def _render_file(report_id, period_type, window_start, window_end, result, fmt, 
         effective_end=card["effective_end"],
         timezone=display_tz,
     )
+    if site_ids is not None:
+        meta.setdefault("scope_mode", "selected")
     # 持久化的报告可能只有基线；只投影已有实测值，不补造批次或分类结果。
     quality = _export_quality(result, language)
     categories = ((result.get("sections") or {}).get("root_cause_distribution") or {}).get("categories")
@@ -1462,7 +1475,9 @@ def _render_file(report_id, period_type, window_start, window_end, result, fmt, 
             record.append((ledger_label(label, language), _cell(value, key, timezone=display_tz)))
     headers = ("核算记录", "内容") if language == DEFAULT_LANGUAGE else (c["metric"], c["value"])
     tables = chain(tables, [(ledger_label("报告信息", language), headers, record)])
-    subtitle = _subtitle(meta, sites, kpi, language, display_tz)
+    subtitle = _subtitle(
+        meta, sites, kpi, language, display_tz, site_ids=site_ids, preserve=_preserved_ids(result)
+    )
     print_title = c["title"]
     if fmt == "pdf":
         return f"{safe}.pdf", PDF_CONTENT_TYPE, _pdf(print_title, subtitle, card, tables, language)
