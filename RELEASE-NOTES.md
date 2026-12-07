@@ -15,6 +15,13 @@
 > 不事后补写（事后凭 commit 标题重构「用户感知」是编造），历史缺口原样保留。
 > 当前缺口：`1.29.0`–`1.40.0`（截至 2026-11-23）。
 
+## [1.58.0] - 2026-12-07
+
+### Changed
+- **完成原生问答运行时统一并彻底退役 Java/Snail 节点与 Dify Chatflow 运行时执行路径（ADR-0410，#1940、#1973、#1976）**：
+  - **彻底清退 Java/Snail 执行节点运行时与编排（#1973）**：移除 `services/execution-node`、`deploy/node-runtime` 与执行节点派发/渲染/编排代码及 CLI/运维单元；V2.1 上线向导、候选验收与 Day-2 升级全部统一为原生运行时（`native-inproc` / `native-edge-relay`）加客户机受管 OCI 容器交付，零数据库 Schema 迁移（保持 `VERSION = 4`），历史只读记录保持可查；
+  - **清退遗留 Dify Chatflow 问答运行时并保留 Dify 管理编排与知识面（#1976）**：删除 `consumer_chat_service`、`consumer_trial`、`dify_chatflow`、`dify_chat_workflow`、`dify_workflow_trial` 及 `POST /v1/internal/charging-status/dify-read` 遗留回调端点；将发布消费端正式验收与客户边缘机回调统一迁移至 `NativeAgentTrial` 及带 HMAC 签名校验的 `release_consumer_broker` 跨主机三步闭环，并补齐进程异常中断时的原子 `agent_runs` 绑定与启动恢复收尾；完整保留 Dify 作为管理编排层、DSL 控制台与知识检索面的全部受控路由与端口契约。
+
 ## [1.57.2] - 2026-12-07
 
 ### Fixed
