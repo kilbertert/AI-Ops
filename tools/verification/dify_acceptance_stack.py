@@ -40,6 +40,9 @@ THIRD_TOKEN = "dify-chat-real-token-c"
 THIRD_USER = "USER-C"
 ORDER_TENANT_B = "ORDER-5001"
 TRIAL_KEY = "dify-chat-trial-key"
+OPERATOR_TRIAL_KEY = "synthetic-operator-session-exchange-key"
+OPERATOR_TOKEN = "synthetic-operator-token"
+OPERATOR_USER = "operator-a"
 
 
 def _free_port() -> int:
@@ -741,7 +744,7 @@ def _start_gateway(
         bindings.chmod(0o600)
 
     env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if not managed_route or not k.startswith("AIOPS_")},
         "AIOPS_M2_MODEL_KEY": "synthetic-not-a-real-key",
         "AIOPS_DATA_HOME": str(case / "data"),
         "AIOPS_CONFIG_HOME": str(case / "config"),
@@ -801,6 +804,59 @@ def _start_gateway(
         "AIOPS_M2_PLATFORM_CONSUMER": "1",
         "PYTHONPATH": f"{REPO / 'src'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
     }
+    if managed_route:
+        from aiops_diagnostics.common.private_files import write_private_text
+
+        with settings_file.open("a") as config:
+            config.write(f"AIOPS_UPMS_BASE_URL={cpms_base}/upms\n")
+        credentials = write_private_text(
+            case / "operator-model.json",
+            json.dumps(
+                {
+                    "endpoint_url": model_url,
+                    "api_key": env["AIOPS_M2_MODEL_KEY"],
+                    "function_calling_type": "tool_call",
+                    "max_tokens_to_sample": 8192,
+                }
+            ),
+        )
+        profiles = write_private_text(
+            case / "operator-profiles.json",
+            json.dumps(
+                {
+                    "schema": "operator-profiles/1",
+                    "profiles": [
+                        {
+                            "id": "operator-env-local",
+                            "name": "隔离验收",
+                            "model": {
+                                "plugin": PLUGIN_ID,
+                                "provider": PROVIDER_NAME,
+                                "name": "synthetic",
+                                "credential_file": str(credentials),
+                                "completion_params": {"max_tokens": 8192},
+                            },
+                            "target": {
+                                "entry": "operator",
+                                "environment": "env-local",
+                                "manifest_file": str(manifest),
+                                "config_file": str(node_config),
+                                "cpms_base_url": cpms_base,
+                            },
+                        }
+                    ],
+                }
+            ),
+        )
+        env.update(
+            {
+                "AIOPS_GATEWAY_OPERATOR_PROFILES_FILE": str(profiles),
+                "AIOPS_GATEWAY_OPERATOR_TRIAL_LOGIN_URL": cpms_base,
+                "AIOPS_GATEWAY_OPERATOR_TRIAL_KEY": OPERATOR_TRIAL_KEY,
+                "AIOPS_M2_OPERATOR_TOKEN": OPERATOR_TOKEN,
+                "AIOPS_M2_OPERATOR_USER": OPERATOR_USER,
+            }
+        )
     base = f"http://127.0.0.1:{port}"
     process = subprocess.Popen(
         [sys.executable, str(REPO / "tools/experiments/m2_close/gateway_launcher.py")],

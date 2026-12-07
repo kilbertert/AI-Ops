@@ -16,6 +16,38 @@ import dify_acceptance_stack as stack
 import yaml
 
 
+class Company(stack.CpmsHandler):
+    def reply(self, data):
+        body = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/__aiops/internal/operator-token":
+            return self.send_error(404)
+        if self.headers.get("Authorization") != "Bearer " + stack.OPERATOR_TRIAL_KEY:
+            return self.send_error(401)
+        session = json.loads(self.rfile.read(int(self.headers["Content-Length"]))).get("session")
+        if not isinstance(session, str) or not session.strip():
+            return self.send_error(401)
+        self.reply({"token": stack.OPERATOR_TOKEN, "user_id": stack.OPERATOR_USER, "tenant_id": stack.TENANT})
+
+    def do_GET(self):
+        if self.path != "/upms/user/info":
+            return super().do_GET()
+        if self.headers.get("Authorization") != "Bearer " + stack.OPERATOR_TOKEN:
+            return self.send_error(401)
+        self.reply(
+            {
+                "code": 0,
+                "data": {"sysUser": {"id": stack.OPERATOR_USER, "tenantId": stack.TENANT, "type": "1"}},
+            }
+        )
+
+
 class Knowledge(BaseHTTPRequestHandler):
     requests = []
     document_rows = None
@@ -163,12 +195,108 @@ def _prepare(root, plugin, key):
     )
 
 
-def inside(root, verify_picker):
+def seed_picker(root, app, workspace, check):
+    from aiops_diagnostics.common.private_files import write_private_text
     from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
     from aiops_diagnostics.dify import SelfServiceStore
     from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentManager, AgentStore
     from aiops_diagnostics.publication.agent_manifest import admin_context
 
+    database = root / "gateway/data/gateway.db"
+    database.parent.mkdir(mode=0o700, parents=True)
+    manager = AgentManager(AgentStore(database))
+    admin = admin_context(stack.TENANT)
+    agent = manager.create(
+        admin,
+        name="选库验收",
+        description="隔离验证",
+        config=AgentConfig(
+            agent_type="customer",
+            prompt="验收",
+            knowledge_base_ids=(),
+            model="aiops-api",
+            output_contract="blocks-v1",
+        ),
+    )
+    manager.publish(admin, agent.agent_id, expected_revision=agent.revision)
+    check(
+        "工作区与租户",
+        stack._seed_workspace(database, stack.TENANT, workspace, "dify-chat-acceptance"),
+    )
+    check(
+        "应用登记",
+        stack._seed_registry(
+            database,
+            [
+                {
+                    "tenant_id": stack.TENANT,
+                    "business_entry": "consumer",
+                    "app_id": app["app_id"],
+                    "agent_name": "选库验收",
+                }
+            ],
+        ),
+    )
+    SelfServiceStore(database).register(
+        app_id=app["app_id"],
+        tenant_id=stack.TENANT,
+        workspace_id=workspace,
+        agent_name="选库验收",
+        profile_id="",
+        actor="isolated-acceptance",
+        entry="consumer",
+        environment="env-local",
+        targets={
+            "knowledge_base_ids": ["kb-own"],
+            "live_order_status": True,
+            "live_billing_record": True,
+        },
+    )
+    content = root / "reviewed.json"
+    write_private_text(
+        content,
+        json.dumps(
+            {
+                "schema": "aiops-consumer-reviewed/1",
+                "state": "published",
+                "tenant_id": stack.TENANT,
+                "environment": "env-local",
+                "entries": {},
+                "support": {},
+                "media": {},
+            }
+        ),
+    )
+    target = root / "consumer-targets.json"
+    write_private_text(
+        target,
+        json.dumps(
+            {
+                "schema": "aiops-consumer-targets/1",
+                "targets": [
+                    {
+                        "app_id": app["app_id"],
+                        "tenant_id": stack.TENANT,
+                        "environment": "env-local",
+                        "content_file": str(content),
+                        "knowledge_base_ids": ["kb-own"],
+                        "live_order_status": True,
+                        "live_billing_record": True,
+                    }
+                ],
+            }
+        ),
+    )
+    keys = root / "gateway/keys"
+    keys.mkdir(mode=0o700)
+    write_private_text(keys / (app["app_id"] + ".key"), app["service_key"])
+    grants = KnowledgeGrants(database)
+    for library in ("kb-own", "kb-b"):
+        grants.grant(stack.TENANT, "env-local", library, "isolated-acceptance")
+    return database, content, target
+
+
+def inside(root, verify_picker):
     report = {"passed": False, "checks": [], "root": str(root)}
 
     def check(name, passed):
@@ -185,7 +313,7 @@ def inside(root, verify_picker):
                 close.callback(server.shutdown)
                 return f"http://127.0.0.1:{server.server_port}"
 
-            model, cpms, kb = serve(Model) + "/v1", serve(stack.CpmsHandler), serve(Knowledge)
+            model, cpms, kb = serve(Model) + "/v1", serve(Company), serve(Knowledge)
             env = stack._dify_env(
                 root, model_url=model, port=5001, project=os.environ["DIFY_TEST_NAMESPACE"], network="unused"
             )
@@ -213,96 +341,8 @@ def inside(root, verify_picker):
             stack.DSL = stack.DIFY_DIR / "consumer-service.dsl.yml"
             app = stack._import_second_app(base, setup["console_headers"], f"http://127.0.0.1:{port}")
             check("客服应用", bool(app.get("workflow_id") and app.get("service_key")))
-            database = root / "gateway/data/gateway.db"
-            database.parent.mkdir(mode=0o700, parents=True)
-            manager = AgentManager(AgentStore(database))
-            admin = admin_context(stack.TENANT)
-            agent = manager.create(
-                admin,
-                name="选库验收",
-                description="隔离验证",
-                config=AgentConfig(
-                    agent_type="customer",
-                    prompt="验收",
-                    knowledge_base_ids=(),
-                    model="aiops-api",
-                    output_contract="blocks-v1",
-                ),
-            )
-            manager.publish(admin, agent.agent_id, expected_revision=agent.revision)
             workspace = stack._console_workspace(base, setup["console_headers"])
-            check(
-                "工作区与租户",
-                stack._seed_workspace(database, stack.TENANT, workspace, "dify-chat-acceptance"),
-            )
-            check(
-                "应用登记",
-                stack._seed_registry(
-                    database,
-                    [
-                        {
-                            "tenant_id": stack.TENANT,
-                            "business_entry": "consumer",
-                            "app_id": app["app_id"],
-                            "agent_name": "选库验收",
-                        }
-                    ],
-                ),
-            )
-            SelfServiceStore(database).register(
-                app_id=app["app_id"],
-                tenant_id=stack.TENANT,
-                workspace_id=workspace,
-                agent_name="选库验收",
-                profile_id="",
-                actor="isolated-acceptance",
-                entry="consumer",
-                environment="env-local",
-                targets={
-                    "knowledge_base_ids": ["kb-own"],
-                    "live_order_status": True,
-                    "live_billing_record": True,
-                },
-            )
-            content = root / "reviewed.json"
-            content.write_text(
-                json.dumps(
-                    {
-                        "schema": "aiops-consumer-reviewed/1",
-                        "state": "published",
-                        "tenant_id": stack.TENANT,
-                        "environment": "env-local",
-                        "entries": {},
-                        "support": {},
-                        "media": {},
-                    }
-                )
-            )
-            target = root / "consumer-targets.json"
-            target.write_text(
-                json.dumps(
-                    {
-                        "schema": "aiops-consumer-targets/1",
-                        "targets": [
-                            {
-                                "app_id": app["app_id"],
-                                "tenant_id": stack.TENANT,
-                                "environment": "env-local",
-                                "content_file": str(content),
-                                "knowledge_base_ids": ["kb-own"],
-                                "live_order_status": True,
-                                "live_billing_record": True,
-                            }
-                        ],
-                    }
-                )
-            )
-            keys = root / "gateway/keys"
-            keys.mkdir(mode=0o700)
-            (keys / (app["app_id"] + ".key")).write_text(app["service_key"])
-            grants = KnowledgeGrants(database)
-            for library in ("kb-own", "kb-b"):
-                grants.grant(stack.TENANT, "env-local", library, "isolated-acceptance")
+            database, content, target = seed_picker(root, app, workspace, check)
             gateway, address, diag = stack._start_gateway(
                 root=root,
                 model_url=model,

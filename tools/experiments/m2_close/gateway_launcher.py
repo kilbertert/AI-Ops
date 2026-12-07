@@ -89,7 +89,7 @@ def _synthetic_order_source(_settings, scope):
     finally:
         connection.close()
     source = SimpleNamespace(
-        list_orders=lambda **_: rows,
+        list_orders=lambda *, page_size=None, **_: rows[:page_size],
         get_orders=lambda no: [row for row in rows if row["order_no"] == no],
     )
     return contextlib.contextmanager(lambda: (yield source))()
@@ -122,6 +122,24 @@ class LocalResolver:
     def resolve(self, token: str, *, required_scope: str, **kwargs: Any) -> ScopeContext:
         from aiops_diagnostics.identity.caller_auth import CallerAuthError
 
+        if (
+            token == os.environ.get("AIOPS_M2_OPERATOR_TOKEN")
+            and token
+            and kwargs.get("platform_entry") == "operator"
+        ):
+            subject = SubjectRecord(
+                b_user_id=os.environ["AIOPS_M2_OPERATOR_USER"], c_user_id="", tenant_id=TENANT, user_type="1"
+            )
+            return ScopeContext.build(
+                caller=subject,
+                subject=subject,
+                effective_tenant_id=TENANT,
+                delegated=False,
+                data_scope=DataScope(type="all"),
+                roles=frozenset(),
+                permissions=frozenset({required_scope}),
+                resolved_at=datetime.now(UTC),
+            )
         if token == TOKEN:
             c_user, tenant = C_USER, TENANT
         elif OTHER_TOKEN and token == OTHER_TOKEN:
@@ -210,7 +228,9 @@ def main() -> int:
     app.state.gateway.conversation_store = SQLiteConversationStore(settings.database_file)
     # 选单数据源（APP-RUNTIME-01）：只替换**数据**，不替换选单逻辑。见模块文档第 4 条。
     import aiops_diagnostics.gateway.gateway_api as _gateway_api
+    from aiops_diagnostics.gateway import native_agent_runtime
 
+    native_agent_runtime.scoped_mysql_source = _synthetic_order_source
     _gateway_api.scoped_mysql_source = _synthetic_order_source
     print(
         json.dumps(
