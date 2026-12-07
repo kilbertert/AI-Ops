@@ -171,7 +171,11 @@ def test_consumer_order_shortcut_uses_its_workflow(tmp_path, monkeypatch):
         assert response.status_code == 202, response.text
         result = done(env, response.json()["qa_id"]).json()
         assert result["status"] == "completed", result
-        assert Client.calls and env["upstream"].calls == 1
+        assert (
+            env["app"].state.gateway.agent_run_store.by_qa(response.json()["qa_id"]).expected_node_id
+            == "native-inproc"
+        )
+        assert env["upstream"].calls == 1
         with sqlite3.connect(env["db"]) as connection:
             assert connection.execute("SELECT count(*) FROM async_jobs WHERE kind='order'").fetchone()[0] == 0
 

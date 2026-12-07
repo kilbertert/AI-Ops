@@ -5,8 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from aiops_diagnostics.operator import operator_cpms
-from operations.test_operator_conversation import drive_site_tool
-from operations.test_operator_cpms import HEADERS, NODE_A_TOKEN, environment, terminal
+from operations.test_operator_cpms import HEADERS, drive_native, environment, terminal
 
 
 @pytest.mark.parametrize("terms", [["广州", "天河"], ["天河"]])
@@ -41,24 +40,12 @@ def test_compound_place_uses_site_search_in_real_tool_path(tmp_path, monkeypatch
 
         monkeypatch.setattr(operator_cpms, "cpms_get", cpms)
 
-        def dispatch(_, config, run_id):
-            drive_site_tool(f, run_id, {"address_terms": terms})
-            headers = {"Authorization": "Bearer " + NODE_A_TOKEN}
-            publication = f["client"].post(
-                "/v1/internal/charging-status/execution-config/" + run_id, headers=headers
-            )
-            headers["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-            response = f["client"].post(
-                f"/v1/internal/operator-runs/{run_id}/completions",
-                headers=headers,
-                json={
-                    "status": "completed",
-                    "answer": "HuaJing Station",
-                },
-            )
-            assert response.status_code == 200, response.text
+        def model(messages):
+            result = yield "cpms_site_search", {"address_terms": terms}
+            assert result["data"]["records"][0]["name"] == "HuaJing Station"
+            return "HuaJing Station"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         response = f["client"].post(
             "/v1/assistant/questions", headers=HEADERS, json={"question": "帮我找一下广州天河附近的充电站"}
         )

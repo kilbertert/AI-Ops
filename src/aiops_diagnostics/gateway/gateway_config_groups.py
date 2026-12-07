@@ -451,24 +451,17 @@ class OnboardingConfig:
             raise ValueError("agent run delegation requires charging status settings")
         if self.execution_manifest_file and not self.agent_run_config_file:
             raise ValueError("execution manifest requires agent run delegation")
-        if self.consumer_chatflow_enabled and not (
-            settings.dify_chat_base_url and self.execution_environment
-        ):
-            raise ValueError("consumer chatflow requires Dify and execution environment")
+        if self.consumer_chatflow_enabled and not self.execution_environment:
+            raise ValueError("consumer service requires an execution environment")
         if self.chat_execution_bindings_file:
             from aiops_diagnostics.execution import chat_execution
 
             if not (self.charging_status_base_url and self.execution_environment):
                 raise ValueError("chat execution requires charging status settings")
             try:
-                bindings = chat_execution.load_bindings(self.chat_execution_bindings_file)
+                chat_execution.load_bindings(self.chat_execution_bindings_file)
             except chat_execution.ChatBindingError as exc:
                 raise ValueError(f"chat execution bindings are unusable: {exc}") from exc
-            if (
-                any(item.engine == chat_execution.ENGINE_DIFY for item in bindings)
-                and not settings.dify_chat_base_url
-            ):
-                raise ValueError("dify chat execution requires a dify base url")
         if include_route_bindings_store:
             self.validate_route_bindings_store(settings=settings)
         if self.execution_manifest_file:
@@ -497,14 +490,9 @@ class OnboardingConfig:
 
         try:
             chat_execution.assert_no_binding_collision(settings)
-            managed = chat_execution._bindings_from_store(self.chat_route_bindings_file)
+            chat_execution._bindings_from_store(self.chat_route_bindings_file)
         except (chat_execution.ChatBindingError, RouteBindingError) as exc:
             raise ValueError(f"chat route bindings are unusable: {exc}") from exc
-        if (
-            any(item.engine == chat_execution.ENGINE_DIFY for item in managed)
-            and not settings.dify_chat_base_url
-        ):
-            raise ValueError("dify chat execution requires a dify base url")
         try:
             ChatRouteBindingStore(Path(self.chat_route_bindings_file).expanduser().absolute())
         except (OSError, sqlite3.Error) as exc:  # pragma: no cover - 权限/磁盘问题

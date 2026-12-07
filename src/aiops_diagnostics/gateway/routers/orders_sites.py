@@ -1,28 +1,18 @@
-"""订单授权查询、充电状态读取（直读/委派）与 C 端站点列表路由。"""
+"""订单授权查询、充电状态读取与 C 端站点列表路由。"""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, Response, status
 
-from aiops_diagnostics import __version__
 from aiops_diagnostics.common.caller_location import (
     STATUS_PERMISSION_NOT_GRANTED,
     parse_caller_location_headers,
 )
 from aiops_diagnostics.common.config import Settings
-from aiops_diagnostics.execution import execution_manifest
-from aiops_diagnostics.execution.agent_runs import (
-    SUCCEEDED,
-    AgentRunConfig,
-    AgentRunConfigError,
-    AgentRunDispatchError,
-)
 from aiops_diagnostics.gateway.dependencies import GatewayDeps
 from aiops_diagnostics.gateway.errors import StandardAPIError
-from aiops_diagnostics.gateway.schemas import ChargingStatusDelegationRequest
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.identity.scope_context import ScopeContext
 
@@ -143,74 +133,3 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
             if exc.code.endswith("UNAVAILABLE"):
                 code_status = 502
             raise StandardAPIError(code_status, exc.code, str(exc)) from exc
-
-    @app.post("/v1/orders/{order_no}/charging-status/delegated")
-    def delegated_charging_status(
-        order_no: str,
-        payload: ChargingStatusDelegationRequest,
-        response: Response,
-        caller: ScopeContext = Depends(deps.authenticated_caller),  # noqa: B008
-        business_entry: Annotated[str | None, Header(alias="X-Business-Entry")] = None,
-    ) -> dict[str, Any]:
-        """将一次已授权的订单充电状态读取委派给可信执行节点。"""
-        del payload
-        response.headers["Cache-Control"] = "no-store"
-        if not selected_settings.agent_run_config_file:
-            raise StandardAPIError(404, "AGENT_RUN_DISABLED", "route not found")
-        api._require_consumer_self_order(caller, business_entry, order_no)
-        api._require_visible_order(context, caller, order_no)
-        try:
-            config = AgentRunConfig.load(Path(selected_settings.agent_run_config_file))
-        except AgentRunConfigError as exc:
-            raise StandardAPIError(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "AGENT_RUN_CONFIG_UNAVAILABLE",
-                "agent run unavailable",
-                retryable=True,
-            ) from exc
-        if config.environment != selected_settings.execution_environment:
-            raise StandardAPIError(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "AGENT_RUN_ENVIRONMENT_MISMATCH",
-                "agent run unavailable",
-                retryable=True,
-            )
-        try:
-            manifest = execution_manifest.load(selected_settings.execution_manifest_file)
-        except execution_manifest.ExecutionManifestError as exc:
-            raise StandardAPIError(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "EXEC_CONFIG_UNAVAILABLE",
-                "agent run unavailable",
-                retryable=True,
-            ) from exc
-        run = context.agent_run_store.issue(
-            scope=caller,
-            order_no=order_no,
-            config=config,
-            gateway_version=__version__,
-            expected_agent_version=(manifest.identity if manifest is not None else None),
-        )
-        try:
-            api.SnailDispatcher().dispatch(config, run.run_id)
-        except AgentRunDispatchError as exc:
-            context.agent_run_store.fail(run.run_id, "platform_unavailable")
-            raise StandardAPIError(
-                status.HTTP_502_BAD_GATEWAY, "AGENT_RUN_UNAVAILABLE", "agent run unavailable"
-            ) from exc
-        try:
-            settled = context.agent_run_store.get(run.run_id)
-        except (ValueError, TypeError) as exc:
-            raise StandardAPIError(502, "AGENT_RUN_NO_RESULT", "agent run produced no result") from exc
-        if settled is None:
-            raise StandardAPIError(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "AGENT_RUN_UNAVAILABLE",
-                "agent run unavailable",
-                retryable=True,
-            )
-        if settled.state != SUCCEEDED:
-            raise StandardAPIError(
-                status.HTTP_502_BAD_GATEWAY, "AGENT_RUN_NO_RESULT", "agent run produced no result"
-            )
-        return api._consumer_charging_result(selected_settings, context, caller, run)

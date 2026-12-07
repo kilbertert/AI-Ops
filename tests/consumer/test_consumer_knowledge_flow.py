@@ -64,6 +64,13 @@ def setup(env, monkeypatch, tmp_path):
     path.chmod(0o600)
     d = json.loads(env["bindings"].read_text())
     d["bindings"][0].update(content_file=str(path), knowledge_base_ids=["kb-own"])
+    from execution.test_scoped_agent_runner import _consumer_spec
+
+    spec = _consumer_spec(
+        tenant_id="TENANT-A", environment="env-a", kb_ids=("kb-own",), live_status=False, live_billing=False
+    ).to_dict()
+    spec["content_snapshot"] = body
+    d["bindings"][0]["agent_spec"] = spec
     env["bindings"].write_text(json.dumps(d))
     runtime = env["app"].state.gateway.runtime
     kb = Knowledge()
@@ -116,6 +123,27 @@ def ask(env):
 
 
 def wire(env, monkeypatch):
+    from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
+
+    env["native_contexts"] = []
+
+    def model_step(*, messages, **kwargs):
+        last = messages[-1]
+        if last["role"] == "user":
+            env["native_contexts"].append(json.loads(last["content"].splitlines()[-1].split("：", 1)[1]))
+            q = last["content"].splitlines()[0].split("：", 1)[-1]
+            return ModelTurnResult(
+                content="",
+                tool_calls=(ToolCall("kb", "knowledge", json.dumps({"query": q})),),
+                finish_reason="tool_calls",
+            )
+        result = json.loads(last["content"])
+        text = Workflow.reply_text if result.get("status") == "found" else "暂无适用资料。"
+        if Workflow.after:
+            Workflow.after()
+        return ModelTurnResult(content=text, finish_reason="stop")
+
+    env["app"].state.gateway.runtime._native_model_step = model_step
     Workflow.env = env
     Workflow.after = None
     Workflow.extra = {}
@@ -135,7 +163,8 @@ def test_workflow_retrieves_once_and_returns_only_the_approved_answer(tmp_path, 
         assert result.json()["status"] == "completed", result.text
         assert result.json()["result"]["blocks"][0]["text"] == "按设备提示启动。"
         assert len(kb.calls) == 1 and kb.calls[0][0] == ("kb-own",)
-        assert DataGrantStore(runtime.store.path).by_token(Workflow.token).state == "revoked"
+        assert runtime.dify_run_store.by_qa(post.json()["qa_id"]) is None
+        assert runtime.agent_run_store.by_qa(post.json()["qa_id"]).state == "succeeded"
         for path in ("/v1/internal/consumer-data/agent", "/v1/internal/consumer-knowledge"):
             response = env["client"].post(
                 path,
@@ -159,28 +188,22 @@ def test_read_cancelled_inside_search_is_not_released(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, kb, _ = setup(env, monkeypatch, tmp_path)
         wire(env, monkeypatch)
-        callback_finished = Event()
+        finished = Event()
 
         def cancel():
             from execution.test_app_runtime_node_entry import _Resolver
 
-            grant = DataGrantStore(runtime.store.path).by_token(Workflow.token)
+            qa_id = next(iter(runtime._qa_registrations))
             runtime.cancel_assistant_qa(
-                _Resolver().resolve("token-a", required_scope="aiops:diagnoses:write"),
-                grant.qa_id,
+                _Resolver().resolve("token-a", required_scope="aiops:orders:read"), qa_id
             )
+            finished.set()
 
         kb.after = cancel
-        monkeypatch.setattr(Workflow, "after", callback_finished.set)
-        result = done(env, ask(env).json()["qa_id"])
-        assert result.json()["status"] == "cancelled"
-        # The public QA can settle before the in-flight knowledge callback returns.
-        assert callback_finished.wait(timeout=5), "knowledge callback did not finish"
-        run = runtime.dify_run_store.by_qa(result.json()["qa_id"])
-        assert run.state == "cancelled"
-        assert runtime.dify_run_store.snapshot(run.run_id) is None
-        calls = (runtime.dify_run_store.context(run.run_id) or {}).get("calls", [])
-        assert all(call.get("result") is None for call in calls)
+        qa = ask(env).json()["qa_id"]
+        assert finished.wait(5) and done(env, qa).json()["status"] == "cancelled"
+        run = runtime.agent_run_store.by_qa(qa)
+        assert run.state == "revoked" and not run.snapshot
 
 
 def test_content_change_after_retrieval_refuses_answer(tmp_path, monkeypatch):
@@ -189,9 +212,11 @@ def test_content_change_after_retrieval_refuses_answer(tmp_path, monkeypatch):
         wire(env, monkeypatch)
 
         def change():
-            path.write_text(path.read_text() + "\n")
+            cfg = json.loads(env["bindings"].read_text())
+            cfg["bindings"][0]["agent_spec"]["system_prompt"] += " changed"
+            env["bindings"].write_text(json.dumps(cfg))
 
-        Workflow.after = change
+        kb.after = change
         result = done(env, ask(env).json()["qa_id"]).json()
         assert result["status"] == "failed" and result.get("result") is None
 
@@ -200,23 +225,20 @@ def test_safety_overrides_model_text_and_support_tool_provides_official_link(tmp
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         _, kb, _ = setup(env, monkeypatch, tmp_path)
 
-        class SupportAgent(Client):
-            def run(self, **kwargs):
-                ids = [str(uuid.uuid4()) for _ in range(4)]
-                kwargs["on_started"](*ids)
-                if "人工" in kwargs["query"]:
-                    r = env["client"].post(
-                        "/v1/internal/consumer-data/agent",
-                        headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
-                        json={"resource": "support"},
-                    )
-                    assert r.status_code == 200, r.text
-                    return ChatflowReply(*ids, "请通过官方入口联系客服。", {})
-                return ChatflowReply(*ids, "正常操作即可。", {})
+        from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
 
-        monkeypatch.setattr(
-            "aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", SupportAgent
-        )
+        def step(*, messages, **kwargs):
+            last = messages[-1]
+            if last["role"] == "user" and "人工" in last["content"]:
+                return ModelTurnResult(
+                    content="", tool_calls=(ToolCall("s", "support", "{}"),), finish_reason="tool_calls"
+                )
+            return ModelTurnResult(
+                content="请核对客服入口。" if last["role"] == "tool" else "正常操作即可。",
+                finish_reason="stop",
+            )
+
+        env["app"].state.gateway.runtime._native_model_step = step
         danger = env["client"].post(
             "/v1/assistant/questions", headers=HEADERS, json={"question": "充电桩冒烟了"}
         )
@@ -267,14 +289,13 @@ def test_other_grant_kind_cannot_read_knowledge_and_no_grant_is_rejected(tmp_pat
             assert response.status_code == 403 and kb.calls == []
 
 
-def test_draft_content_refuses_normal_qa(tmp_path, monkeypatch):
+def test_invalid_spec_refuses_normal_qa_before_any_knowledge_read(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
-        _, kb, path = setup(env, monkeypatch, tmp_path)
-        body = json.loads(path.read_text())
-        body["state"] = "draft"
-        path.write_text(json.dumps(body))
-        assert ask(env).status_code == 503
-        assert Client.calls == [] and kb.calls == []
+        _, kb, _ = setup(env, monkeypatch, tmp_path)
+        cfg = json.loads(env["bindings"].read_text())
+        cfg["bindings"][0]["agent_spec"]["entry"] = "operator"
+        env["bindings"].write_text(json.dumps(cfg))
+        assert ask(env).status_code == 503 and not kb.calls
 
 
 def test_same_path_changed_content_invalidates_completed_qa(tmp_path, monkeypatch):
@@ -283,26 +304,17 @@ def test_same_path_changed_content_invalidates_completed_qa(tmp_path, monkeypatc
         wire(env, monkeypatch)
         qa = ask(env).json()["qa_id"]
         assert done(env, qa).json()["status"] == "completed"
-        path.write_text(path.read_text() + "\n")
+        cfg = json.loads(env["bindings"].read_text())
+        cfg["bindings"][0]["agent_spec"]["system_prompt"] += " changed"
+        env["bindings"].write_text(json.dumps(cfg))
         assert done(env, qa).status_code == 410
 
 
-def test_data_grant_is_already_revoked_when_the_result_becomes_visible(tmp_path, monkeypatch):
-    """终态可读的那一刻，取数凭据必须已经失效。"""
+def test_native_answer_never_creates_a_callback_grant(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         runtime, _, _ = setup(env, monkeypatch, tmp_path)
         wire(env, monkeypatch)
-        observed = []
-        real_update = runtime.store.update_assistant_question
-
-        def watched(qa_id, **kwargs):
-            if kwargs.get("status") == "completed":
-                grant = DataGrantStore(runtime.store.path).by_token(Workflow.token)
-                observed.append(grant.state if grant else "missing")
-            return real_update(qa_id, **kwargs)
-
-        monkeypatch.setattr(runtime.store, "update_assistant_question", watched)
-        post = ask(env)
-        assert post.status_code == 202, post.text
-        assert done(env, post.json()["qa_id"]).json()["status"] == "completed"
-        assert observed == ["revoked"]
+        qa = ask(env).json()["qa_id"]
+        assert done(env, qa).json()["status"] == "completed"
+        with runtime.store._connection() as db:
+            assert db.execute("SELECT COUNT(*) FROM chat_data_grants WHERE qa_id=?", (qa,)).fetchone()[0] == 0

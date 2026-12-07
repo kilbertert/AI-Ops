@@ -20,7 +20,6 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
-from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.deploy_tooling
 
@@ -143,15 +142,18 @@ class _Gateway(BaseHTTPRequestHandler):
     status = 200
     body: dict = {}
     redirect_to: str | None = None
+    retired_status = 404
     redirect_hits = 0
     disconnect = False
 
     def log_message(self, *_args: object) -> None:
         pass
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         payload = self.rfile.read(length) if length else b""
+        if self.path == "/elsewhere":
+            type(self).redirect_hits += 1
         type(self).requests.append(
             {
                 "path": self.path,
@@ -173,15 +175,19 @@ class _Gateway(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = json.dumps(type(self).body).encode()
+
         self.send_response(type(self).status)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:  # noqa: N802
-        type(self).redirect_hits += 1
-        self.send_response(200)
+    def do_POST(self) -> None:  # noqa: N802
+        assert self.headers.get("Authorization") is None and self.headers.get("X-Third-Session") is None
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        assert self.path.endswith("/charging-status/delegated")
+        self.send_response(type(self).retired_status)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -196,13 +202,8 @@ def tree(tmp_path):
 def gateway():
     _Gateway.requests = []
     _Gateway.status = 200
-    _Gateway.body = {
-        "run_id": RUN_ID,
-        "state": "succeeded",
-        "agent_version": "abc",
-        "agent_version_observed": "abc",
-        "agent_version_gap": None,
-    }
+    _Gateway.body = {"order_no": ORDER_OWN, "source": "cpms.chargingInfo", "status_code": "0"}
+    _Gateway.retired_status = 404
     _Gateway.redirect_to = None
     _Gateway.redirect_hits = 0
     _Gateway.disconnect = False
@@ -230,8 +231,6 @@ def _argv(tree, base_url, *, command="preflight", out=None):
         "--out",
         str(out or tree["out"]),
     ]
-    if command == "run":
-        argv.extend(["--state", str(tree["state"])])
     return argv
 
 
@@ -277,8 +276,8 @@ def test_the_send_carries_the_session_as_the_internal_header_and_the_service_tok
     assert request["authorization"] == f"Bearer {SERVICE_TOKEN}"
     assert request["session"] == SESSION
     assert request["entry"] == "consumer"
-    assert request["body"] == "{}"
-    assert request["path"] == f"/v1/orders/{ORDER_OWN}/charging-status/delegated"
+    assert request["body"] == ""
+    assert request["path"] == f"/v1/orders/{ORDER_OWN}/charging-status"
 
 
 def test_run_claims_before_sending_and_refuses_a_second_send(gateway, tree):
@@ -533,7 +532,6 @@ def _live_gateway(tmp_path, redis_port: int, cpms_base: str):
     )
     config.chmod(0o600)
     manifest = _write_manifest(tmp_path)
-    identity = hashlib.sha256(manifest.read_bytes()).hexdigest()
     settings = GatewayServerSettings(
         data_home=tmp_path,
         database_file=tmp_path / "state/gateway/gateway.db",
@@ -566,33 +564,8 @@ def _live_gateway(tmp_path, redis_port: int, cpms_base: str):
                 time.sleep(0.01)
             assert server.started
             base = f"http://127.0.0.1:{listener.getsockname()[1]}"
-            # 平台在「派发期间」让节点来领一次：必须是同一个 app、走真实领取判据。
-            client = TestClient(app)
-
-            def claim(run_id: str) -> None:
-                from aiops_diagnostics.execution.agent_runs import AgentRunDispatchError
-
-                response = client.post(
-                    f"/v1/internal/charging-status/claims/{run_id}",
-                    headers={"Authorization": f"Bearer {NODE_TOKEN}", "X-AI-Ops-Exec-Config": identity},
-                    json={},
-                )
-                if response.status_code != 200:
-                    raise AgentRunDispatchError("claim failed")
-                row = app.state.gateway.agent_run_store.get(run_id)
-                assert row.state == "running" and row.snapshot is not None
-                done = client.post(
-                    f"/v1/internal/charging-status/completions/{run_id}",
-                    headers={"Authorization": f"Bearer {NODE_TOKEN}", "X-AI-Ops-Exec-Config": identity},
-                    json={"status": "completed"},
-                )
-                assert done.status_code == 200
-
-            _Dispatcher.claim = claim
             yield base
         finally:
-            client.close()
-            _Dispatcher.claim = None
             server.should_exit = True
             thread.join(timeout=10)
             assert not thread.is_alive()
@@ -629,21 +602,18 @@ def _runs(tmp_path: Path) -> list[dict]:
         connection.close()
 
 
-def test_real_session_of_the_order_owner_is_accepted_and_dispatched(tmp_path, redis_stub, clean_stubs):
+def test_real_session_of_the_order_owner_reads_directly_and_delegation_is_retired(
+    tmp_path, redis_stub, clean_stubs
+):
     """正对照：真会话 → 本人范围 → 委派入口接受 → 一次派发。"""
     redis_stub.store[f"app:3rd_session:{SESSION}"] = _java_session(C_OWNER)
     tree = _inputs(tmp_path)
     module = _load()
     with _cpms_stub() as cpms, _live_gateway(tmp_path, redis_stub.port, cpms) as base:
         assert module.main(_argv(tree, base, command="run", out=tree["out"])) == 0
-    assert len(_Dispatcher.calls) == 1
-    runs = _runs(tmp_path)
-    assert len(runs) == 1 and runs[0]["state"] == "succeeded"
-    row = runs[0]
-    identity = hashlib.sha256((tmp_path / "exec-manifest.json").read_bytes()).hexdigest()
-    assert row["exec_config_state"] == "matched"
-    assert row["expected_agent_version"] == row["observed_agent_version"] == identity
-    assert row["snapshot_json"] is not None and row["completed_at"] is not None
+    assert not _Dispatcher.calls and not _runs(tmp_path)
+    receipt = json.loads((tree["out"] / "sent.json").read_text())
+    assert receipt["confirmed"] and receipt["delegated_http_status"] == 404
     assert redis_stub.get_keys == [f"app:3rd_session:{SESSION}"]
 
 
@@ -667,10 +637,9 @@ def test_an_unknown_session_is_rejected_without_dispatching(tmp_path, redis_stub
 def test_invalid_credentials_are_rejected_before_redis_get(tmp_path, redis_stub, clean_stubs, headers):
     redis_stub.store[f"app:3rd_session:{SESSION}"] = _java_session(C_OWNER)
     with _cpms_stub() as cpms, _live_gateway(tmp_path, redis_stub.port, cpms) as base:
-        response = httpx.post(
-            f"{base}/v1/orders/{ORDER_OWN}/charging-status/delegated",
+        response = httpx.get(
+            f"{base}/v1/orders/{ORDER_OWN}/charging-status",
             headers={**headers, "X-Business-Entry": "consumer"},
-            json={},
             trust_env=False,
         )
     assert response.status_code == 401
@@ -700,9 +669,7 @@ def test_the_entry_header_must_say_consumer(tmp_path, redis_stub, clean_stubs, h
         else:
             sent[key] = value
     with _cpms_stub() as cpms, _live_gateway(tmp_path, redis_stub.port, cpms) as base:
-        response = httpx.post(
-            f"{base}/v1/orders/{ORDER_OWN}/charging-status/delegated", headers=sent, json={}, trust_env=False
-        )
+        response = httpx.get(f"{base}/v1/orders/{ORDER_OWN}/charging-status", headers=sent, trust_env=False)
     assert response.status_code == expected
     assert _Dispatcher.calls == [] and _runs(tmp_path) == []
 
@@ -729,16 +696,6 @@ def test_a_session_that_belongs_to_another_tenant_cannot_see_the_order(tmp_path,
         assert module.main(_argv(tree, base, command="run", out=tree["out"])) == 1
     assert json.loads((tree["out"] / "sent.json").read_text())["http_status"] == 404
     assert _Dispatcher.calls == [] and _runs(tmp_path) == []
-
-
-def test_run_refuses_to_report_success_without_record_verification(gateway, tree):
-    """不给 `--state` 就不声称核对过记录 —— 「没观测」不等于「核对通过」。"""
-    module = _load()
-    argv = _argv(tree, gateway, command="run")
-    argv = argv[:-2]  # remove --state and its value
-    with pytest.raises(SystemExit):
-        module.main(argv)
-    assert _Gateway.requests == []
 
 
 def test_the_evidence_of_a_real_run_carries_neither_credential(gateway, tree):
@@ -793,31 +750,23 @@ def test_concurrent_runs_send_at_most_once(gateway, tree):
     assert len(_Gateway.requests) == 1
 
 
-@pytest.mark.parametrize(
-    "broken", ["missing-record", "failed", "no-snapshot", "identity", "logs", "substitution"]
-)
+@pytest.mark.parametrize("broken", ["order", "source", "no-status", "still-routed", "logs", "substitution"])
 def test_incomplete_or_mismatched_evidence_cannot_confirm(gateway, tree, monkeypatch, broken):
     module = _load()
-    database = tree["state"] / "gateway/gateway.db"
-    with sqlite3.connect(database) as connection:
-        if broken == "missing-record":
-            connection.execute("DELETE FROM agent_runs")
-        elif broken == "failed":
-            connection.execute("UPDATE agent_runs SET state='failed'")
-        elif broken == "no-snapshot":
-            connection.execute("UPDATE agent_runs SET snapshot_json=NULL")
-        elif broken == "identity":
-            connection.execute("UPDATE agent_runs SET observed_agent_version='different'")
-    if broken == "logs":
+    if broken == "order":
+        _Gateway.body["order_no"] = ORDER_OTHER
+    elif broken == "source":
+        _Gateway.body["source"] = "unknown"
+    elif broken == "no-status":
+        del _Gateway.body["status_code"]
+    elif broken == "still-routed":
+        _Gateway.retired_status = 401
+    elif broken == "logs":
         monkeypatch.setattr(module.live_replay, "docker_logs", lambda _: ("", 1))
-    elif broken == "substitution":
-        monkeypatch.setattr(
-            module.live_replay,
-            "docker_logs",
-            lambda _: (json.dumps({"substituted": ["caller_resolver"]}), 0),
-        )
+    else:
+        monkeypatch.setattr(module.live_replay, "docker_logs", lambda _: ('{"substituted": []}', 0))
     assert module.main(_argv(tree, gateway, command="run")) == 1
-    assert not json.loads(next(tree["out"].glob("*.collect.json")).read_text())["confirmed"]
+    assert not json.loads((tree["out"] / "sent.json").read_text())["confirmed"]
 
 
 def test_proxy_environment_does_not_receive_credentials(gateway, tree, monkeypatch):

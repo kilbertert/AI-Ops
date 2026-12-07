@@ -12,7 +12,6 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Request, status
 
-from aiops_diagnostics.consumer import consumer_trial
 from aiops_diagnostics.consumer.presentation import trial_message
 from aiops_diagnostics.dify import (
     DIFY_KNOWLEDGE_LIST_PATH,
@@ -279,7 +278,7 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
         from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
 
         draft = api._workflow_trial_draft(context, payload.app_id, caller, payload.question, payload.order_no)
-        if not isinstance(draft, (consumer_trial.ConsumerTrial, NativeAgentTrial)):
+        if not isinstance(draft, NativeAgentTrial):
             raise StandardAPIError(409, "TRIAL_TARGET_INVALID", "当前应用不是客户端客服编排")
 
         def authorize():

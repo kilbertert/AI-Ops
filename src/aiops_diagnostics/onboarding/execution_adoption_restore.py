@@ -181,6 +181,13 @@ def _verify_active_bindings_precommit(
         version_no = int(row["agent_version_no"])
         scenario = str(row["scenario"])
         engine = str(row["engine"])
+        if engine != chat_execution.ENGINE_NATIVE:
+            raise AdoptionError("ROUTE_ENGINE_RETIRED")
+        snapshot = (
+            overrides[agent_id]
+            if row in planned_active_rows and agent_id in overrides
+            else _load_snapshot(conn, agent_id, tenant_id, version_no)
+        )
 
         binding = chat_execution.ChatBinding(
             environment=env,
@@ -190,6 +197,7 @@ def _verify_active_bindings_precommit(
             config_file="",
             manifest_file="",
             engine=engine,
+            agent_spec=snapshot.get("agent_spec"),
             workflow_id=str(row["workflow_id"]),
             workflow_key_file=str(row["workflow_key_ref"]),
             agent_version_no=version_no,
@@ -198,11 +206,6 @@ def _verify_active_bindings_precommit(
             route_revision=int(row["revision"]),
         )
         if scenario == chat_execution.SCENARIO_CONSUMER_SERVICE:
-            snapshot = (
-                overrides[agent_id]
-                if row in planned_active_rows and agent_id in overrides
-                else _load_snapshot(conn, agent_id, tenant_id, version_no)
-            )
             try:
                 _validate_consumer_snapshot(
                     snapshot,
@@ -213,28 +216,6 @@ def _verify_active_bindings_precommit(
                 )
             except AdoptionError as exc:
                 raise AdoptionError("ADOPTION_BINDING_VERIFICATION_FAILED") from exc
-        if engine == chat_execution.ENGINE_NODE:
-            try:
-                snapshot = _load_snapshot(conn, agent_id, tenant_id, version_no)
-                manifest_text = _validate_node_snapshot(snapshot)
-            except AdoptionError as exc:
-                raise AdoptionError("ADOPTION_BINDING_VERIFICATION_FAILED") from exc
-            binding = chat_execution.ChatBinding(
-                environment=binding.environment,
-                tenant_id=binding.tenant_id,
-                entry=binding.entry,
-                scenario=binding.scenario,
-                config_file=str(row["node_config_file"]),
-                manifest_file="",
-                manifest_text=manifest_text,
-                engine=binding.engine,
-                workflow_id=binding.workflow_id,
-                workflow_key_file=binding.workflow_key_file,
-                agent_version_no=binding.agent_version_no,
-                agent_id=binding.agent_id,
-                app_id=binding.app_id,
-                route_revision=binding.route_revision,
-            )
         try:
             chat_execution._validate_binding(binding)
         except chat_execution.ChatBindingError as exc:
@@ -357,6 +338,8 @@ def _validate_backup_manifest(manifest: Any, *, db_path: Path, source: str, targ
             for k in ("agent_version_no", "target_version_no", "revision", "target_revision")
         ):
             raise AdoptionError("ADOPTION_BACKUP_INVALID")
+        if route["engine"] != chat_execution.ENGINE_NATIVE:
+            raise AdoptionError("ROUTE_ENGINE_RETIRED")
         if route["scenario"] == chat_execution.SCENARIO_CONSUMER_SERVICE:
             expected_consumer_agents.add(
                 (
@@ -493,12 +476,14 @@ def _restore_from_backup(
     for r in manifest["routes"]:
         src_row = conn.execute(
             """
-            SELECT state, revision, agent_version_no
+            SELECT state, revision, agent_version_no, engine
               FROM chat_route_bindings
              WHERE environment = ? AND tenant_id = ? AND entry = ? AND scenario = ?
             """,
             (source, r["tenant_id"], r["entry"], r["scenario"]),
         ).fetchone()
+        if src_row and src_row["engine"] != chat_execution.ENGINE_NATIVE:
+            raise AdoptionError("ROUTE_ENGINE_RETIRED")
         if (
             src_row is None
             or src_row["state"] != "retracted"

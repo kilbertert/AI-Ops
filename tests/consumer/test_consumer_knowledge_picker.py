@@ -1,7 +1,6 @@
 """节点选库必须决定真实搜索，目录权限不能用于读正文（ADR-0383 收口至 v6 Agent）。"""
 
 import json
-import uuid
 
 import pytest
 from execution.test_app_runtime_dify_entry import dify_chat
@@ -12,8 +11,7 @@ from aiops_diagnostics.consumer.knowledge_access import (
     catalogue_token,
     catalogue_workspace,
 )
-from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
-from consumer.test_consumer_chat_service import Client, done
+from consumer.test_consumer_chat_service import done
 from consumer.test_consumer_flow_contract import BASE, CEILING, graph
 from consumer.test_consumer_knowledge_flow import ask, setup
 
@@ -120,36 +118,20 @@ def test_removing_library_refuses_delivery_at_each_boundary(tmp_path, monkeypatc
         monkeypatch.setattr(kb, "list_knowledge_bases", lambda: libraries, raising=False)
         if phase == "search":
             kb.after = libraries.clear
-        responses = []
+        from consumer.test_consumer_knowledge_flow import Workflow, wire
 
-        class Flow(Client):
-            def run(self, **kwargs):
-                ids = [str(uuid.uuid4()) for _ in range(4)]
-                kwargs["on_started"](*ids)
-                response = env["client"].post(
-                    "/v1/internal/consumer-data/agent",
-                    headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
-                    json={
-                        "resource": "knowledge",
-                        "query": kwargs["query"],
-                        "knowledge_base_ids": ["kb-own"],
-                    },
-                )
-                responses.append(response)
-                if phase == "finish":
-                    libraries.clear()
-                return ChatflowReply(*ids, "按设备提示启动。", {})
-
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Flow)
+        wire(env, monkeypatch)
+        if phase == "finish":
+            Workflow.after = libraries.clear
         qa = ask(env).json()
         result = done(env, qa["qa_id"]).json()
-        assert responses[0].status_code == (503 if phase == "search" else 200)
+        assert len(kb.calls) == 1
         if phase != "readback":
             assert result["status"] == "failed" and result["result"] is None
-            run = runtime.dify_run_store.by_qa(qa["qa_id"])
+            run = runtime.agent_run_store.by_qa(qa["qa_id"])
             assert run.reason == "KNOWLEDGE_SELECTION_UNAVAILABLE"
             if phase == "search":
-                calls = (runtime.dify_run_store.context(run.run_id) or {}).get("calls", [])
+                calls = (run.snapshot or {}).get("calls", [])
                 assert all(c.get("result") is None for c in calls)
         else:
             assert result["status"] == "completed"
@@ -184,62 +166,14 @@ def test_picker_calls_only_selected_library_and_rejects_mismatch_before_cache(tm
 
         monkeypatch.setattr(kb, "search", search)
 
-        class Flow(Client):
-            def run(self, **kwargs):
-                ids = [str(uuid.uuid4()) for _ in range(4)]
-                kwargs["on_started"](*ids)
-                headers = {"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]}
-                path = "/v1/internal/consumer-data/agent"
-                for selected in (None, ["kb-a"], ["foreign"]):
-                    r = env["client"].post(
-                        path,
-                        headers=headers,
-                        json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": selected},
-                    )
-                    assert r.status_code == 200 and r.json()["status"] == "refused", r.text
-                    assert r.json()["code"] == "KNOWLEDGE_SELECTION_UNAVAILABLE"
-                assert not kb.calls
-                good = env["client"].post(
-                    path,
-                    headers=headers,
-                    json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": ["kb-b"]},
-                )
-                assert good.status_code == 200 and good.json()["status"] == "found", good.text
-                mismatch = env["client"].post(
-                    path,
-                    headers=headers,
-                    json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": ["kb-a"]},
-                )
-                assert mismatch.status_code == 200 and mismatch.json()["status"] == "refused"
-                monkeypatch.setattr(kb, "list_knowledge_bases", lambda: [])
-                revoked = env["client"].post(
-                    path,
-                    headers=headers,
-                    json={"resource": "knowledge", "query": "怎么充电", "knowledge_base_ids": ["kb-b"]},
-                )
-                assert revoked.status_code == 200 and revoked.json()["status"] == "refused"
-                monkeypatch.setattr(
-                    kb,
-                    "list_knowledge_bases",
-                    lambda: [{"knowledge_base_id": "kb-b", "audience": "customer"}],
-                )
-                return ChatflowReply(*ids, "按设备提示启动。", {})
+        from consumer.test_consumer_knowledge_flow import wire
 
-        errors = []
-        original_run = Flow.run
-
-        def invoke(self, **kwargs):
-            try:
-                return original_run(self, **kwargs)
-            except Exception as exc:
-                errors.append(str(exc))
-                raise
-
-        monkeypatch.setattr(Flow, "run", invoke)
-        monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Flow)
+        cfg = json.loads(env["bindings"].read_text())
+        cfg["bindings"][0]["agent_spec"]["knowledge_base_ids"] = ["kb-b"]
+        env["bindings"].write_text(json.dumps(cfg))
+        wire(env, monkeypatch)
         qa = ask(env).json()
         result = done(env, qa["qa_id"]).json()
-        assert not errors, errors
         assert result["status"] == "completed", result
         assert len(kb.calls) == 1 and env["upstream"].calls == 0
 
@@ -379,8 +313,13 @@ def test_revoked_previous_knowledge_blocks_stale_history_on_readback_and_followu
         assert (
             env["client"].get("/v1/assistant/questions/" + intro["qa_id"], headers=HEADERS).status_code == 503
         )
-        assert question(env, "check my latest order status", intro["conversation_id"]).status_code == 503
+        next_turn = question(env, "check my latest order status", intro["conversation_id"])
+        assert (
+            next_turn.status_code == 202
+            and done(env, next_turn.json()["qa_id"]).json()["status"] == "completed"
+        )
+        assert env["native_contexts"][-1]["history"] == []
         fresh = question(env, "check my latest order status")
         assert fresh.status_code == 202, fresh.text
         assert done(env, fresh.json()["qa_id"]).json()["status"] == "completed"
-        assert env["upstream"].calls == 1 and len(kb.calls) == 1
+        assert env["upstream"].calls == 2 and len(kb.calls) == 1

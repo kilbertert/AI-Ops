@@ -17,7 +17,7 @@ from aiops_diagnostics.dify import (
     SetupConflict,
     entry_scenario,
 )
-from aiops_diagnostics.execution import chat_execution, node_publication
+from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.node_publication import NodeRouteConflict
 from aiops_diagnostics.gateway.dependencies import request_language
 from aiops_diagnostics.gateway.errors import StandardAPIError
@@ -74,6 +74,7 @@ class MemberRequest(WorkspaceRequest):
 
 
 class PublishRequest(AppRequest):
+    engine: str | None = None
     revision: int = Field(ge=0)
     draft: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     from_published: bool = Field(default=False, strict=True)
@@ -353,6 +354,7 @@ def register(app, context, api=None):
             payload.revision,
             payload.draft,
             from_published=payload.from_published,
+            **({"engine": payload.engine} if payload.engine is not None else {}),
         )
 
     @app.post("/v1/dify/management/versions")
@@ -427,44 +429,31 @@ def register(app, context, api=None):
         if binding is None or binding.app_id != payload.app_id:
             raise operator_cpms.OperatorRefused("OPERATOR_TRIAL_SCOPE_MISMATCH")
 
-        is_native = binding.engine == chat_execution.ENGINE_NATIVE
-        target = None
-        manifest = None
-        draft_spec = None
-        cpms_base_url = ""
-        if is_native:
-            from aiops_diagnostics.operator.cpms_task_store import _native_operator_cpms_base
-            from aiops_diagnostics.publication.agent_spec import (
-                AgentSpec,
-                AgentSpecError,
-                compile_operator_to_spec,
-            )
+        if binding.engine != chat_execution.ENGINE_NATIVE:
+            raise StandardAPIError(409, "ROUTE_ENGINE_RETIRED", "only native routes are executable")
+        from aiops_diagnostics.operator.cpms_task_store import _native_operator_cpms_base
+        from aiops_diagnostics.publication.agent_spec import (
+            AgentSpec,
+            AgentSpecError,
+            compile_operator_to_spec,
+        )
 
-            cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
-            try:
-                base_spec = AgentSpec.from_dict(binding.agent_spec)
-                draft_spec = compile_operator_to_spec(
-                    system_prompt=payload.prompt,
-                    model=base_spec.model,
-                    allowed_tools=payload.tools,
-                    model_options=base_spec.model_options,
-                    max_steps=base_spec.max_steps,
-                    opening_statement=base_spec.opening_statement,
-                    suggested_questions=base_spec.suggested_questions,
-                    content_snapshot=base_spec.content_snapshot,
-                )
-            except (ValueError, AgentSpecError) as exc:
-                raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
-        else:
-            target = node_publication.managed_target(
-                context.settings, row["profile_id"], payload.app_id, row["tenant_id"]
+        cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
+        try:
+            base_spec = AgentSpec.from_dict(binding.agent_spec)
+            if not set(payload.tools) <= set(base_spec.allowed_tools):
+                raise AgentSpecError("draft tools exceed current operator scope")
+            draft_spec = compile_operator_to_spec(
+                prompt=payload.prompt,
+                model=base_spec.model,
+                allowed_tools=payload.tools,
+                model_options=base_spec.model_options,
+                max_steps=base_spec.max_steps,
+                opening_statement=base_spec.opening_statement,
+                suggested_questions=base_spec.suggested_questions,
             )
-            try:
-                manifest = node_publication.compile_native_operator_manifest(
-                    target, payload.prompt, payload.tools
-                )
-            except ValueError as exc:
-                raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
+        except (ValueError, AgentSpecError) as exc:
+            raise StandardAPIError(400, "OPERATOR_PREVIEW_INVALID", "invalid operator draft") from exc
 
         def current_console_scope():
             current, token = console_operator_identity()
@@ -487,37 +476,21 @@ def register(app, context, api=None):
             turn_no,
         )
         try:
-            if is_native:
-                qa = context.runtime.start_native_agent_qa(
-                    caller,
-                    payload.question,
-                    binding=binding,
-                    language=language,
-                    order_no=payload.order_no,
-                    conversation_turn=conv_turn,
-                    operator_service=context.operator_cpms,
-                    bearer=bearer,
-                    authorize=current_console_scope,
-                    cpms_base_url=cpms_base_url,
-                    is_trial=True,
-                    trial_spec=draft_spec,
-                    qa_events=context.qa_events,
-                )
-            else:
-                qa = context.runtime.start_operator_cpms(
-                    context.operator_cpms,
-                    caller,
-                    binding,
-                    payload.order_no,
-                    payload.question,
-                    bearer=bearer,
-                    authorize=current_console_scope,
-                    base=target.cpms_base_url,
-                    proxy=target.proxy_base_url,
-                    conversation_turn=conv_turn,
-                    language=language,
-                    trial_manifest=manifest,
-                )
+            qa = context.runtime.start_native_agent_qa(
+                caller,
+                payload.question,
+                binding=binding,
+                language=language,
+                order_no=payload.order_no,
+                conversation_turn=conv_turn,
+                operator_service=context.operator_cpms,
+                bearer=bearer,
+                authorize=current_console_scope,
+                cpms_base_url=cpms_base_url,
+                is_trial=True,
+                trial_spec=draft_spec,
+                qa_events=context.qa_events,
+            )
         except Exception:
             gw_api._release_conversation_turn(context, conversation, turn_no)
             raise
@@ -622,7 +595,7 @@ def _backfill_knowledge_grants(context, service):
     settings = context.settings
     grants = KnowledgeGrants(settings.database_file)
     for route in service.routes.all():
-        if route.entry != "consumer" or not route.active or route.engine not in {"dify", "native"}:
+        if route.entry != "consumer" or not route.active or route.engine != chat_execution.ENGINE_NATIVE:
             continue
         try:
             snapshot = context.agent_manager.store.version(

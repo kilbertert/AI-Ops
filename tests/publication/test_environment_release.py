@@ -221,7 +221,7 @@ def test_import_rejects_operator_tool_removed_from_target_template(prepared):
         release.import_versions(ctx, doc)
 
 
-def test_delegation_only_import_remains_legacy(prepared):
+def test_delegation_only_import_cannot_activate_native_without_local_grant(prepared):
     ctx, doc = prepared
     # 此模拟旧目标从未有本地授权行，原远端委派仍有效。
     with SelfServiceStore(ctx.settings.database_file).connection(write=True) as conn:
@@ -234,7 +234,13 @@ def test_delegation_only_import_remains_legacy(prepared):
     snapshot = ctx.agent_manager.store.version(
         version["agent_id"], "TENANT-B", version["version_no"]
     ).snapshot
-    assert version["binding"]["engine"] == "dify" and "agent_spec" not in snapshot
+    assert "agent_spec" not in snapshot
+    with pytest.raises(ValueError, match="native publication requires agent_spec"):
+        release.operation(ctx, doc, "publish")
+    assert not any(
+        r.active and r.tenant_id == doc["tenant_id"]
+        for r in ChatRouteBindingStore(ctx.settings.chat_route_bindings_file).all()
+    )
 
 
 def test_import_never_reuses_native_spec_from_an_older_snapshot(prepared):
@@ -278,7 +284,7 @@ def test_route_concurrent_change_is_not_overwritten(prepared):
         tenant_id="TENANT-B",
         entry="consumer",
         scenario="consumer_service",
-        engine="dify",
+        engine="native",
         agent_id=v["agent_id"],
         agent_version_no=v["version_no"],
         app_id="different-app",
@@ -354,8 +360,17 @@ def test_foreign_route_with_same_version_is_not_adopted_or_restored(prepared, fi
     routes = ChatRouteBindingStore(ctx.settings.chat_route_bindings_file)
     wanted = dict(state["versions"]["consumer"]["binding"])
     wanted.pop("state")
-    wanted[field] = value
+    if field != "engine":
+        wanted[field] = value
     foreign = routes.publish(**wanted, expected_revision=0)
+    if field == "engine":
+        # 已存在的旧库才会有这样的行；不能经过现役发布器新建。
+        with routes._connection(write=True) as conn:
+            conn.execute(
+                "UPDATE chat_route_bindings SET engine=? WHERE tenant_id=? AND entry=?",
+                (value, foreign.tenant_id, foreign.entry),
+            )
+        foreign = routes.by_key(foreign.key)
     with pytest.raises(ValueError, match="route changed"):
         release.operation(ctx, doc, "publish")
     with pytest.raises(ValueError, match="route changed"):

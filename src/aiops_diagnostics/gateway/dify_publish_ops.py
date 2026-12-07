@@ -15,6 +15,7 @@ from aiops_diagnostics.consumer import consumer_knowledge
 from aiops_diagnostics.dify import (
     DifyAppBinding,
     DifyDslClient,
+    DifyDslMalformed,
     DifyDslSource,
     DifyWorkspaceError,
     SelfServiceStore,
@@ -140,7 +141,7 @@ def _managed_app_draft(context: Any, app_id: str):
         tenant_id=row["tenant_id"],
         entry="consumer",
         scenario="consumer_service",
-        engine="dify",
+        engine=chat_execution.ENGINE_NATIVE,
         agent_id="",
         agent_version_no=0,
         app_id=app_id,
@@ -168,76 +169,64 @@ def _tenant_in_scope(record_tenant: object, allowed_tenant: object) -> bool:
 def _workflow_trial_draft(
     context: Any, app_id: str, run_context: ScopeContext, question="check order status", selected_order=""
 ):
-    from aiops_diagnostics.execution.dify_workflow_trial import WorkflowTrial
 
     try:
         binding, row, workspace = _managed_app_route(context, app_id)
         draft = False
-    except StandardAPIError:
+    except StandardAPIError as exc:
+        if exc.code not in {"DIFY_APP_NOT_BOUND", "CHAT_ROUTE_BINDING_MISMATCH"}:
+            raise
         binding, row, workspace = _managed_app_draft(context, app_id)
         draft = True
-    if (not draft and not row.active) or not _tenant_in_scope(
-        binding.tenant_id, run_context.effective_tenant_id
-    ):
+    if not _tenant_in_scope(binding.tenant_id, run_context.effective_tenant_id):
         raise StandardAPIError(403, "TRIAL_SCOPE_MISMATCH", "trial scope does not match the bound app")
+    if row.engine != chat_execution.ENGINE_NATIVE:
+        raise StandardAPIError(409, "ROUTE_ENGINE_RETIRED", "only native trials are supported")
+    if row.entry != "consumer" or row.scenario != chat_execution.SCENARIO_CONSUMER_SERVICE:
+        raise StandardAPIError(409, "TRIAL_TARGET_INVALID", "trial requires a consumer service draft")
+    if not draft and not row.active:
+        raise StandardAPIError(403, "TRIAL_SCOPE_MISMATCH", "trial source route is inactive")
     source = DifyDslSource(
         context.settings.dify_console_base_url, app_id, context.settings.dify_console_api_key, workspace
     )
-    if row.engine == "node":
-        from aiops_diagnostics.execution.node_publication import NodeTrial, candidate, target_for
-
-        target = target_for(context.settings, binding)
-        if target is None:
-            raise StandardAPIError(409, "NODE_TARGET_MISSING", "node target unavailable")
-        if target.entry == "operator":
-            raise StandardAPIError(
-                409, "OPERATOR_TRIAL_IDENTITY_REQUIRED", "operator trial requires company authorization"
-            )
-        return NodeTrial(candidate(source, target), row)
     dsl = DifyDslClient(source).export_dsl()
-    if row.scenario == chat_execution.SCENARIO_CONSUMER_SERVICE:
-        from aiops_diagnostics.consumer import consumer_documents
-        from aiops_diagnostics.consumer.agent_contract import publication_settings
-        from aiops_diagnostics.consumer.consumer_publication import frozen_settings, target_for
-        from aiops_diagnostics.consumer.consumer_trial import ConsumerTrial
-        # workflow_content 已从 aiops_diagnostics.dify 门面导入
+    from aiops_diagnostics.consumer import consumer_documents
+    from aiops_diagnostics.consumer.agent_contract import publication_settings
+    from aiops_diagnostics.consumer.consumer_publication import frozen_settings, target_for
+    # workflow_content 已从 aiops_diagnostics.dify 门面导入
 
-        target = target_for(context.settings, binding)
-        if target is None:
-            raise StandardAPIError(409, "CONSUMER_TARGET_MISSING", "consumer trial target missing")
-        candidates = set(order_identifier_candidates(question))
-        if candidates and candidates != {selected_order}:
-            raise StandardAPIError(400, "TRIAL_ORDER_MISMATCH", "试用问题与选定订单不一致")
-        try:
-            frozen = publication_settings(
-                workflow_content(dsl),
-                frozen_settings(target, documents=consumer_documents.enabled(workflow_content(dsl))),
-                context.settings.public_base_url,
-                owned_libraries=lambda: consumer_knowledge.owned_libraries(
-                    context.runtime, row.tenant_id, row.app_id
-                ),
-            )
-        except ValueError as exc:
-            raise StandardAPIError(409, "CONSUMER_FLOW_INVALID", str(exc)) from exc
-        if row.engine == chat_execution.ENGINE_NATIVE:
-            from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
-            from aiops_diagnostics.publication.agent_spec import AgentSpecError
-            from aiops_diagnostics.publication.dify_dsl_sync import compile_dsl_to_agent_spec
+    target = target_for(context.settings, binding)
+    if target is None:
+        raise StandardAPIError(409, "CONSUMER_TARGET_MISSING", "consumer trial target missing")
+    candidates = set(order_identifier_candidates(question))
+    if candidates and candidates != {selected_order}:
+        raise StandardAPIError(400, "TRIAL_ORDER_MISMATCH", "试用问题与选定订单不一致")
+    try:
+        frozen = publication_settings(
+            workflow_content(dsl),
+            frozen_settings(target, documents=consumer_documents.enabled(workflow_content(dsl))),
+            context.settings.public_base_url,
+            owned_libraries=lambda: consumer_knowledge.owned_libraries(
+                context.runtime, row.tenant_id, row.app_id
+            ),
+        )
+    except ValueError as exc:
+        raise StandardAPIError(409, "CONSUMER_FLOW_INVALID", str(exc)) from exc
+    from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
+    from aiops_diagnostics.publication.dify_dsl_sync import compile_dsl_to_agent_spec
 
-            try:
-                spec = compile_dsl_to_agent_spec(dsl, entry="consumer", consumer_settings=frozen)
-            except (ValueError, AgentSpecError) as exc:
-                raise StandardAPIError(409, "CONSUMER_FLOW_INVALID", str(exc)) from exc
-            return NativeAgentTrial(
-                spec=spec,
-                route=row,
-                question=question,
-                source=source,
-                content=frozen.get("content") if isinstance(frozen.get("content"), dict) else None,
-                draft=draft,
-            )
-        return ConsumerTrial(dsl, source, row, frozen, question, draft=draft)
-    return WorkflowTrial(dsl, source, row)
+    try:
+        spec = compile_dsl_to_agent_spec(dsl, entry="consumer", consumer_settings=frozen)
+    except (ValueError, DifyDslMalformed) as exc:
+        raise StandardAPIError(409, "CONSUMER_FLOW_INVALID", str(exc)) from exc
+    return NativeAgentTrial(
+        spec=spec,
+        route=row,
+        question=question,
+        source=source,
+        content=frozen.get("content") if isinstance(frozen.get("content"), dict) else None,
+        draft=draft,
+    )
 
 
 def _publish_allowlist(configured: tuple[str, ...], settings: Any) -> tuple[str, ...]:

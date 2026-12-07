@@ -27,32 +27,26 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
-from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file, write_private_text
+from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file
 from aiops_diagnostics.common.scalar_rules import REFERENCE_PATTERN
 from aiops_diagnostics.consumer import consumer_publication
 from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 from aiops_diagnostics.dify import (
     SCENARIO_CONSUMER,
     SCENARIO_OPERATOR,
-    WORKFLOW_ID_PATTERN,
     DifyRunStore,
     SelfServiceStore,
     SetupConflict,
-    load_workflow_key,
 )
 from aiops_diagnostics.execution import (
-    chat_execution,
     execution_manifest,
     node_capabilities,
     node_publication,
 )
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig, AgentRunStore
 from aiops_diagnostics.execution.chat_route_bindings import (
-    ENGINE_DIFY,
     ENGINE_NATIVE,
-    ENGINE_NODE,
     ChatRouteBindingStore,
     RouteBindingError,
 )
@@ -320,7 +314,7 @@ def _handle_app_state(payload: dict[str, Any], *, etc_root: Path, var_root: Path
     return {
         **extra,
         "native_route_maintenance_contract": 2,
-        "native_route_promotion_contract": 1,
+        "native_only_publication": True,
         "ok": True,
         "environment": env,
         "app": app_row,
@@ -462,24 +456,18 @@ def _handle_app_publish(
     if not isinstance(snapshot, dict) or expected_revision < 0:
         raise AppBundleError("INVALID_APP_PUBLISH")
     workflow_id = _require_str(payload, "workflow_id", error_code="INVALID_APP_PUBLISH", allow_empty=True)
-    key_content = _require_str(payload, "key_content", error_code="INVALID_APP_PUBLISH", allow_empty=True)
     targets = _parse_targets(payload.get("targets_json"), error_code="INVALID_APP_PUBLISH")
 
-    engine = ENGINE_NODE if entry == "operator" else ENGINE_DIFY
-    node_config_file = f"/etc/aiops-access-{env}/runtime/agent-runs.json" if entry == "operator" else ""
-    key_path = var_root / f"aiops-access-{env}" / "keys" / f"{app_id}.key"
-    workflow_key_ref = str(key_path) if entry == "consumer" else ""
+    if payload.get("engine", ENGINE_NATIVE) != ENGINE_NATIVE:
+        return {"ok": False, "conflict": "ROUTE_ENGINE_RETIRED"}
+    if not isinstance(snapshot.get("agent_spec"), dict):
+        return {"ok": False, "conflict": "AGENT_SPEC_INVALID"}
 
     db_path = _resolve_gateway_db(var_root, env)
     self_service = SelfServiceStore(db_path)
     routes = ChatRouteBindingStore(db_path)
     agents = AgentStore(db_path)
 
-    # 检查、agents、routes CAS、operator_apps 与消费端密钥落盘同处单一 BEGIN IMMEDIATE 事务；
-    # 任一步冲突或密钥写盘失败均整事务回滚，不留孤儿版本也不暴露缺密钥路由。
-    should_write_key = bool(key_content and entry == "consumer")
-    prev_key_bytes = key_path.read_bytes() if (should_write_key and key_path.is_file()) else None
-    key_written = False
     try:
         with self_service.connection(write=True) as conn:
             existing_app = self_service.app(app_id, connection=conn)
@@ -506,8 +494,9 @@ def _handle_app_publish(
                     or "agent_spec" not in snapshot
                 ):
                     raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
-                engine, node_config_file, workflow_key_ref = ENGINE_NATIVE, "", ""
-            elif route_row and (not route_row.active or route_row.engine == "native"):
+            elif route_row and route_row.engine != ENGINE_NATIVE:
+                raise _BundleRollback({"ok": False, "conflict": "ROUTE_ENGINE_RETIRED"})
+            elif route_row:
                 # 恢复与切换执行引擎都有独立契约，普通重发不得接管正式指针。
                 raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
 
@@ -524,16 +513,6 @@ def _handle_app_publish(
 
             if entry == "consumer" and "agent_spec" in snapshot:
                 _check_consumer_spec(existing_app, snapshot, targets, env, tenant_id, workspace_id)
-
-            if entry == "consumer" and not keep_native and not should_write_key:
-                if route_row and route_row.app_id == app_id:
-                    if not route_row.workflow_key_ref:
-                        raise _BundleRollback({"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"})
-                    workflow_key_ref = route_row.workflow_key_ref
-                try:
-                    load_workflow_key(workflow_key_ref)
-                except ValueError as exc:
-                    raise _BundleRollback({"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"}) from exc
 
             agent: Agent | None = None
             if route_row is not None and route_row.app_id == app_id:
@@ -604,13 +583,11 @@ def _handle_app_publish(
                     tenant_id=tenant_id,
                     entry=entry,
                     scenario=scenario,
-                    engine=engine,
+                    engine=ENGINE_NATIVE,
                     agent_id=agent.agent_id,
                     agent_version_no=version.version_no,
                     app_id=app_id,
                     workflow_id=workflow_id,
-                    workflow_key_ref=workflow_key_ref,
-                    node_config_file=node_config_file,
                     expected_revision=expected_revision,
                     updated_by=actor,
                     connection=conn,
@@ -652,27 +629,15 @@ def _handle_app_publish(
                 ):
                     raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
                 _check_operator_current(etc_root, env, snapshot)
-            if should_write_key:
-                write_private_text(key_path, key_content.strip() + "\n")
-                key_written = True
     except _BundleRollback as exc:
         return exc.response
-    except Exception:
-        if key_written:
-            if prev_key_bytes is not None:
-                with contextlib.suppress(OSError):
-                    write_private_text(key_path, prev_key_bytes.decode("utf-8"))
-            else:
-                with contextlib.suppress(OSError):
-                    key_path.unlink()
-        raise
-
     return {
         "ok": True,
         "version_no": version.version_no,
         "revision": updated_route.revision,
         "action": "published",
-        **({"engine": updated_route.engine, "state": updated_route.state} if keep_native else {}),
+        "engine": updated_route.engine,
+        "state": updated_route.state,
         "app_id": app_id,
         "agent_id": agent.agent_id,
     }
@@ -835,45 +800,16 @@ def _handle_app_change_version(
             if current is None or current.app_id != app_id or current.revision != expected_revision:
                 raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"})
 
-            next_engine, node_file, key_ref = (
-                current.engine,
-                current.node_config_file,
-                current.workflow_key_ref,
-            )
-            if rollback:
-                next_engine = ENGINE_DIFY if entry == "consumer" else ENGINE_NODE
-                if (
-                    not current.active
-                    or current.engine != ENGINE_NATIVE
-                    or payload.get("engine") != next_engine
-                    or version_no is None
-                ):
-                    raise _BundleRollback({"ok": False, "conflict": "INVALID_ROUTE_ENGINE"})
-                app = self_service.app(app_id, connection=conn)
-                if not app or (app["environment"], app["tenant_id"], app["entry"], app["workspace_id"]) != (
-                    env,
-                    tenant_id,
-                    entry,
-                    workspace_id,
-                ):
-                    raise _BundleRollback({"ok": False, "refused": "SETUP_APP_CONFLICT"})
-            elif promote_native:
-                if (
-                    not current.active
-                    or current.engine != (ENGINE_DIFY if entry == "consumer" else ENGINE_NODE)
-                    or payload.get("engine") != ENGINE_NATIVE
-                    or version_no is None
-                ):
-                    raise _BundleRollback({"ok": False, "conflict": "INVALID_ROUTE_ENGINE"})
-                settings = _pilot_settings(env, tenant_id, db_path)
-                next_engine, node_file, key_ref = ENGINE_NATIVE, "", ""
-            elif restore_native:
-                if current.engine != ENGINE_NATIVE or not current.active or version_no is None:
-                    raise _BundleRollback({"ok": False, "conflict": "NATIVE_REMOTE_UNSUPPORTED"})
-            elif current.engine == ENGINE_NATIVE and version_no is not None:
-                # 老动作不能恢复 native；它不携带中心的模型许可。
+            if (
+                rollback
+                or payload.get("engine", ENGINE_NATIVE) != ENGINE_NATIVE
+                or (version_no is not None and current.engine != ENGINE_NATIVE)
+            ):
+                raise _BundleRollback({"ok": False, "conflict": "ROUTE_ENGINE_RETIRED"})
+            if promote_native or (restore_native and version_no is None):
                 raise _BundleRollback({"ok": False, "conflict": "NATIVE_REMOTE_UNSUPPORTED"})
-
+            if version_no is not None and not restore_native:
+                raise _BundleRollback({"ok": False, "conflict": "NATIVE_REMOTE_UNSUPPORTED"})
             if version_no is None:
                 try:
                     retracted = routes.retract(
@@ -921,7 +857,7 @@ def _handle_app_change_version(
                 if cb_ver != MIN_SERVICEABLE_CALLBACK_VERSION:
                     raise _BundleRollback({"ok": False, "conflict": "CONSUMER_VERSION_UNSUPPORTED"})
 
-            if restore_native or promote_native:
+            if restore_native:
                 app = self_service.app(app_id, connection=conn)
                 if not app or (app["environment"], app["tenant_id"], app["entry"], app["workspace_id"]) != (
                     env,
@@ -934,9 +870,6 @@ def _handle_app_change_version(
                     spec = AgentSpec.from_dict(snap.get("agent_spec"))
                 except AgentSpecError as exc:
                     raise _BundleRollback({"ok": False, "refused": "AGENT_SPEC_INVALID"}) from exc
-                if promote_native and spec.fingerprint() != payload.get("approved_spec_fingerprint"):
-                    # 精确匹配本地生成的 64 位小写 hex 同时拒绝缺失或格式错误的值。
-                    raise _BundleRollback({"ok": False, "refused": "AGENT_SPEC_INVALID"})
                 allowed = payload.get("allowed_models")
                 if (
                     spec.entry != entry
@@ -949,65 +882,23 @@ def _handle_app_change_version(
                     frozen = snap["consumer_service"]
                     _check_consumer_access(conn, app, snap, frozen, env, tenant_id, require_app_kb=True)
                     _check_consumer_spec(app, snap, frozen, env, tenant_id, workspace_id)
-                    if not promote_native:
-                        settings = _rollback_settings(env, db_path)
-                    else:
-                        try:
-                            key_dir = Path(settings.chat_dify_key_dir)
-                            if (
-                                not key_dir.is_absolute()
-                                or key_dir.resolve() != key_dir
-                                or not key_dir.is_dir()
-                            ):
-                                raise ValueError("invalid application key directory")
-                            load_workflow_key(key_dir / f"{app_id}.key")
-                        except (ValueError, OSError, PrivatePathError) as exc:
-                            raise _BundleRollback(
-                                {"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"}
-                            ) from exc
+                    settings = _rollback_settings(env, db_path)
                     _check_history_ceiling(etc_root, settings, app, frozen)
                 else:
                     _check_operator_current(etc_root, env, snap)
 
             workflow_id = str(snap.get("workflow_id") or current.workflow_id or "")
-            if rollback:
-                settings = _rollback_settings(env, db_path)
-                workflow_id = str(snap.get("workflow_id") or "")
-                if entry == "consumer":
-                    try:
-                        canonical_gateway_url(settings.dify_chat_base_url)
-                        key_dir = Path(settings.chat_dify_key_dir)
-                        if not key_dir.is_absolute() or key_dir.resolve() != key_dir or not key_dir.is_dir():
-                            raise ValueError("invalid application key directory")
-                        key_path = key_dir / f"{app_id}.key"
-                        if not WORKFLOW_ID_PATTERN.fullmatch(workflow_id):
-                            raise ValueError("historical workflow missing")
-                        frozen = chat_execution.validate_consumer_snapshot(
-                            snap, app_id=app_id, workflow_id=workflow_id, tenant_id=tenant_id, environment=env
-                        )
-                        _check_consumer_access(conn, app, snap, frozen, env, tenant_id, require_app_kb=True)
-                        _check_history_ceiling(etc_root, settings, app, frozen)
-                        load_workflow_key(key_path)
-                    except (ValueError, OSError, PrivatePathError) as exc:
-                        raise _BundleRollback({"ok": False, "refused": "SETUP_VERSION_MISMATCH"}) from exc
-                    key_ref, node_file = str(key_path), ""
-                else:
-                    node_file = _rollback_node_file(settings, db_path, env, app, snap)
-                    workflow_id, key_ref = "", ""
-
             try:
-                restored = routes.publish(
+                restored = routes.restore(
                     environment=env,
                     tenant_id=tenant_id,
                     entry=entry,
                     scenario=scenario,
-                    engine=next_engine,
+                    engine=ENGINE_NATIVE,
                     agent_id=current.agent_id,
                     agent_version_no=target_ver,
                     app_id=current.app_id,
                     workflow_id=workflow_id,
-                    workflow_key_ref=key_ref,
-                    node_config_file=node_file,
                     expected_revision=expected_revision,
                     updated_by=actor,
                     connection=conn,
@@ -1017,22 +908,14 @@ def _handle_app_change_version(
                     raise _BundleRollback({"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}) from None
                 raise AppBundleError(exc.code) from exc
 
-            if rollback:
-                previous = agents.version(
-                    current.agent_id, tenant_id, current.agent_version_no, connection=conn
-                ).snapshot
-                # 失效的原生规范本身可能正是回退原因；这种版本不能签发有效的同规范运行。
-                with contextlib.suppress(AgentSpecError):
-                    identity = AgentSpec.from_dict(previous.get("agent_spec")).fingerprint()
-                    AgentRunStore.revoke_active_native_binding(conn, current, identity)
             return {
                 "ok": True,
                 "app_id": app_id,
                 "entry": entry,
                 "revision": restored.revision,
                 "state": restored.state,
-                "action": "promoted" if promote_native else "restored",
-                **({"engine": restored.engine} if rollback or restore_native or promote_native else {}),
+                "action": "restored",
+                "engine": restored.engine,
                 "version_no": target_ver,
             }
     except _BundleRollback as exc:

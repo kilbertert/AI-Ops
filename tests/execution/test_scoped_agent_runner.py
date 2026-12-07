@@ -47,9 +47,7 @@ from aiops_diagnostics.execution.agent_runs import (
     AgentRunStore,
 )
 from aiops_diagnostics.execution.chat_execution import (
-    ENGINE_DIFY,
     ENGINE_NATIVE,
-    ENGINE_NODE,
     ChatBinding,
     ChatRunUnavailable,
 )
@@ -1539,7 +1537,7 @@ def test_remote_signed_tool_executor_preserves_key_and_db_boundary(coords) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_gateway_engine_coexistence_retraction_trial_and_instant_rollback(tmp_path: Path) -> None:
+def test_gateway_native_retraction_and_draft_trial(tmp_path: Path) -> None:
     db = tmp_path / "gateway.db"
     gateway_schema.ensure(db)
     agent_store = AgentStore(db)
@@ -1549,162 +1547,7 @@ def test_gateway_engine_coexistence_retraction_trial_and_instant_rollback(tmp_pa
     run_store = AgentRunStore(db)
     qa_events = QAEventStore(db)
 
-    # 准备 Dify 密钥文件与 Node 配置/清单文件，证明三引擎并存互不干扰
-    key_dir = tmp_path / "dify_keys"
-    key_dir.mkdir(mode=0o700)
-    wf_uuid = "11111111-2222-3333-4444-555555555555"
-    app_dify_id = "aaaaaaaa-1111-2222-3333-444444444444"
-    dify_key_file = key_dir / f"{app_dify_id}.key"
-    dify_key_file.write_text("app-dify-secret-key", encoding="utf-8")
-    dify_key_file.chmod(0o600)
-
-    node_cfg = tmp_path / "node.json"
-    node_cfg.write_text(
-        json.dumps(
-            {
-                "environment": "test",
-                "snail_base_url": "http://127.0.0.1:8080",
-                "snail_app_id": "snail-app-1",
-                "snail_app_token": "app-token-test",
-                "snail_agent_id": 1001,
-                "snail_open_id": "open-id-test",
-                "expected_node_id": "node-1",
-                "nodes": [
-                    {
-                        "node_id": "node-1",
-                        "environment": "test",
-                        "token_sha256": hashlib.sha256(b"tok-node-secret").hexdigest(),
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    node_cfg.chmod(0o600)
-
-    c_spec = _consumer_spec()
-    op_spec = _operator_spec(tools=("cpms_order_detail",))
-
-    # T1: engine="dify" 现役路由；同时快照里也并存 agent_spec 便于灰度切 native 再秒级回滚回 dify
-    ctx_t1 = _admin_scope("T1")
-    a1 = manager.create(
-        ctx_t1,
-        name="c-t1",
-        description="t1",
-        config=AgentConfig(
-            agent_type="customer",
-            prompt=c_spec.system_prompt,
-            knowledge_base_ids=c_spec.knowledge_base_ids,
-            model=c_spec.model,
-            output_contract="blocks-v1",
-        ),
-    )
-    v1 = agent_store.publish(
-        a1.agent_id,
-        "T1",
-        expected_revision=a1.revision,
-        snapshot=embed_in_snapshot(
-            {
-                "app_id": app_dify_id,
-                "workspace_id": "ws-1",
-                "workflow_id": wf_uuid,
-                "consumer_service": {
-                    "callback_version": 6,
-                    "knowledge_base_ids": ["kb-faq"],
-                    "live_order_status": True,
-                    "live_billing_record": True,
-                    "content": {
-                        "tenant_id": "T1",
-                        "environment": "test",
-                        "state": "published",
-                        "support": {"phone": "400-123-4567"},
-                    },
-                },
-            },
-            c_spec,
-        ),
-        published_by="admin-1",
-    )
-    r_dify = routes.publish(
-        environment="test",
-        tenant_id="T1",
-        entry="consumer",
-        scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
-        engine=ENGINE_DIFY,
-        agent_id=a1.agent_id,
-        agent_version_no=v1.version_no,
-        app_id=app_dify_id,
-        workflow_id=wf_uuid,
-        workflow_key_ref=str(dify_key_file),
-        expected_revision=0,
-        updated_by="admin-1",
-    )
-
-    # T2: engine="node" 现役管家路由
-    ctx_t2 = _admin_scope("T2")
-    a2 = manager.create(
-        ctx_t2,
-        name="op-t2",
-        description="t2",
-        config=AgentConfig(
-            agent_type="operations",
-            prompt=op_spec.system_prompt,
-            knowledge_base_ids=(),
-            model=op_spec.model,
-            output_contract="diagnosis-v1",
-        ),
-    )
-    from aiops_diagnostics.execution import execution_manifest
-
-    node_manifest = json.dumps(
-        {
-            "schema": "operator-agent/1",
-            "name": "op-t2",
-            "history_policy": execution_manifest.AGENT_HISTORY,
-            "model": {
-                "model_key": "qwen3-32b",
-                "provider_key": "qwen",
-                "adapter_key": "openai",
-                "endpoint": "http://127.0.0.1:9999/v1",
-            },
-            "model_options": {},
-            "system_messages": [op_spec.system_prompt],
-            "tools": [
-                {
-                    "name": "cpms_order_detail",
-                    "description": "query order detail",
-                    "input_schema": json.dumps(
-                        {"type": "object", "properties": {"order_no": {"type": "string"}}}
-                    ),
-                }
-            ],
-        },
-        ensure_ascii=False,
-    )
-    v2 = agent_store.publish(
-        a2.agent_id,
-        "T2",
-        expected_revision=a2.revision,
-        snapshot=embed_in_snapshot(
-            {"app_id": "app-node", "workspace_id": "ws-2", "node_manifest": node_manifest},
-            op_spec,
-        ),
-        published_by="admin-1",
-    )
-    r_node = routes.publish(
-        environment="test",
-        tenant_id="T2",
-        entry="operator",
-        scenario=operator_cpms.SCENARIO,
-        engine=ENGINE_NODE,
-        agent_id=a2.agent_id,
-        agent_version_no=v2.version_no,
-        app_id="app-node",
-        node_config_file=str(node_cfg),
-        expected_revision=0,
-        updated_by="admin-1",
-    )
-
+    c_spec = _consumer_spec(tenant_id="T3")
     # T3: engine="native"（不要求 workflow_key_file 或 node_config_file）
     ctx_t3 = _admin_scope("T3")
     a3 = manager.create(
@@ -1762,25 +1605,16 @@ def test_gateway_engine_coexistence_retraction_trial_and_instant_rollback(tmp_pa
         chat_route_bindings_file=str(db),
         execution_environment="test",
         chat_execution_bindings_file="",
-        chat_dify_key_dir=str(key_dir),
+        chat_dify_key_dir="",
         dify_chat_base_url="http://dify.local",
         environment_registry_file="",
         operator_profiles_file="",
         consumer_chatflow_enabled=True,
     )
 
-    # 1) 三引擎共存加载校验全部通过
-    b_dify = chat_execution.select_binding(
-        settings, _consumer_scope("T1", "u1"), scenario=chat_execution.SCENARIO_CONSUMER_SERVICE
-    )
-    b_node = chat_execution.select_binding(
-        settings, _operator_scope("T2", "S2"), scenario=operator_cpms.SCENARIO, entry="operator"
-    )
     b_native = chat_execution.select_binding(
         settings, _consumer_scope("T3", "u3"), scenario=chat_execution.SCENARIO_CONSUMER_SERVICE
     )
-    assert b_dify is not None and b_dify.engine == ENGINE_DIFY
-    assert b_node is not None and b_node.engine == ENGINE_NODE
     assert b_native is not None and b_native.engine == ENGINE_NATIVE and b_native.agent_spec is not None
 
     # 2) settle_retracted_runs 覆盖 native：撤回路由立即撤销在飞 native run、触发中断并写 run_cancelled
@@ -1865,103 +1699,7 @@ def test_gateway_engine_coexistence_retraction_trial_and_instant_rollback(tmp_pa
     assert trial_result.report["agent_spec_sha256"] == c_spec.fingerprint()
     assert "试运行结论" in trial_result.report["summary"]
 
-    # 4) 灰度启用与秒级回滚：T1 从 dify -> 显式启用 native -> 1 次 CAS 秒级回滚回 dify
-    adv_ctx = SimpleNamespace(settings=settings, agent_manager=manager, store=gw_store)
-    advance_route_binding(
-        adv_ctx,
-        SyncOutcome(
-            tenant_id="T1",
-            business_entry="consumer",
-            app_id=app_dify_id,
-            agent_name="c-t1",
-            action="synced",
-            version_no=v1.version_no,
-            workflow_id=wf_uuid,
-            agent_id=a1.agent_id,
-            route_scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
-        ),
-        DifyAppBinding("T1", "consumer", app_dify_id, "c-t1"),
-        initiator=("admin-1", "", ""),
-        expected_revision=r_dify.revision,
-        engine=ENGINE_NATIVE,
-    )
-    promoted = routes.get("test", "T1", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
-    assert promoted is not None and promoted.engine == ENGINE_NATIVE
-    b_t1_native = chat_execution.binding_for_key(settings, promoted.key)
-    assert b_t1_native is not None and b_t1_native.engine == ENGINE_NATIVE
 
-    # 模拟该 native 版本产生一条已完成 QA
-    t1_caller = _consumer_scope("T1", "u1")
-    qa_t1 = gw_store.create_assistant_question(
-        t1_caller.scope_fingerprint,
-        "你好",
-        internal_run_id=chat_execution.NATIVE_RUN_PREFIX + "consumer",
-        tenant_id="T1",
-    )
-    run_t1 = run_store.issue_native(
-        scope=t1_caller,
-        order_no="",
-        environment="test",
-        app_id=app_dify_id,
-        agent_id=a1.agent_id,
-        gateway_version="0.9.0",
-        expected_agent_version=c_spec.fingerprint(),
-        chat_binding=promoted.key,
-        execution_manifest=c_spec.canonical_json(),
-        route_revision=promoted.revision,
-        publication_app_id=app_dify_id,
-        operation=OPERATION_CONSUMER_NATIVE,
-    )
-    run_store.bind_qa(run_t1.run_id, qa_t1["qa_id"])
-    rendered = {"blocks": [{"kind": "text", "text": "您好"}]}
-    run_store.complete(
-        run_t1.run_id,
-        snapshot={"answer": "您好", "calls": [], "rendered_result": rendered},
-        actual_node_id=NATIVE_NODE_ID,
-        node_build=NATIVE_NODE_BUILD,
-    )
-    run_store.complete_loop(
-        run_t1.run_id, observed_agent_version=c_spec.fingerprint(), actual_node_id=NATIVE_NODE_ID
-    )
-    gw_store.update_assistant_question(qa_t1["qa_id"], status="completed", result=rendered)
-
-    # 秒级回滚回 dify
-    advance_route_binding(
-        adv_ctx,
-        SyncOutcome(
-            tenant_id="T1",
-            business_entry="consumer",
-            app_id=app_dify_id,
-            agent_name="c-t1",
-            action="synced",
-            version_no=v1.version_no,
-            workflow_id=wf_uuid,
-            agent_id=a1.agent_id,
-            route_scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
-        ),
-        DifyAppBinding("T1", "consumer", app_dify_id, "c-t1"),
-        initiator=("admin-1", "", ""),
-        expected_revision=promoted.revision,
-        engine=ENGINE_DIFY,
-    )
-    rolled_back = routes.get("test", "T1", "consumer", chat_execution.SCENARIO_CONSUMER_SERVICE)
-    assert rolled_back is not None and rolled_back.engine == ENGINE_DIFY
-    b_t1_restored = chat_execution.binding_for_key(settings, rolled_back.key)
-    assert b_t1_restored is not None and b_t1_restored.engine == ENGINE_DIFY
-
-    # 回滚后旧 native 运行结果立即被回读守卫拒绝（410 CHATFLOW_BINDING_CHANGED）
-    with pytest.raises(ChatRunUnavailable) as rb_exc:
-        native_agent_runtime.native_run_readback_allowed(
-            fake_runtime,
-            t1_caller,
-            gw_store.get_assistant_question(qa_t1["qa_id"], t1_caller.scope_fingerprint),
-        )
-    assert rb_exc.value.code == "CHATFLOW_BINDING_CHANGED"
-    assert rb_exc.value.http_status == 410
-    assert r_node.engine == ENGINE_NODE
-
-
-# ============================================================================
 # 8. 审查加固回归锁：离线参数下划线对齐 & NativeAgentTrial 入口 fail-closed
 # ============================================================================
 
@@ -2535,10 +2273,8 @@ def test_node_publication_backfills_agent_spec_on_unchanged_pre_upgrade_version(
     assert outcome2.version_no == 2
 
 
-def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_back(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """经真实 HTTP POST /v1/dify/management/version 可在双格式版本上显式切至 native 并秒级回滚。"""
+def test_management_version_restores_native_and_refuses_retired_engines(tmp_path: Path, monkeypatch) -> None:
+    """经真实 HTTP POST /v1/dify/management/version 只恢复可执行的原生版本。"""
     from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
     from aiops_diagnostics.onboarding import self_service_identity as auth
     from aiops_diagnostics.publication.agent_lifecycle import AgentConfig
@@ -2611,7 +2347,7 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
             tenant_id="TENANT-A",
             entry="consumer",
             scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
-            engine="dify",
+            engine="native",
             agent_id=agent.agent_id,
             agent_version_no=v1.version_no,
             app_id=app_id,
@@ -2638,7 +2374,7 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
             headers=headers,
             json={"app_id": app_id, "revision": r1.revision, "version_no": v1.version_no, "engine": "node"},
         )
-        assert bad.status_code == 409 and bad.json()["error"]["code"] == "INVALID_ROUTE_ENGINE"
+        assert bad.status_code == 409 and bad.json()["error"]["code"] == "ROUTE_ENGINE_RETIRED"
 
         # 2. 双格式版本显式切至 native
         to_native = env["client"].post(
@@ -2700,10 +2436,7 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
             (v1.version_no, None, "native"),  # 双格式普通恢复保持原生
             (None, None, "native"),  # 撤回及明确恢复同一版
             (v1.version_no, None, "native"),
-            (legacy.version_no, None, "dify"),  # 纯旧格式仍可还原
-            (v1.version_no, None, "dify"),  # 未显式切换的旧路线不自动迁移
             (v1.version_no, "native", "native"),
-            (v1.version_no, "dify", "dify"),  # 显式回退仍恢复图片等旧格式能力
         ):
             payload = {"app_id": app_id, "revision": route.revision, "version_no": version}
             if engine is not None:
@@ -2714,13 +2447,20 @@ def test_management_version_http_endpoint_switches_dual_format_engine_and_rolls_
             assert (route.active, route.engine) == (version is not None, expected)
             if version is not None:
                 assert route.agent_version_no == version
-        dify_binding = chat_execution.binding_for_key(
-            settings, f"{chat_execution.SCENARIO_CONSUMER_SERVICE}:env-a:TENANT-A"
-        )
-        assert dify_binding is not None and dify_binding.photo_enabled is True
+        for version, engine, code in (
+            (legacy.version_no, "native", "NATIVE_AGENT_SPEC_MISSING"),
+            (v1.version_no, "dify", "ROUTE_ENGINE_RETIRED"),
+        ):
+            denied = env["client"].post(
+                "/v1/dify/management/version",
+                headers=headers,
+                json={"app_id": app_id, "revision": route.revision, "version_no": version, "engine": engine},
+            )
+            assert denied.status_code == 409 and denied.json()["error"]["code"] == code
+            assert routes.by_key(route.key) == route
 
 
-def test_operator_version_selection_preserves_engine_and_honors_explicit_rollback(tmp_path, monkeypatch):
+def test_operator_version_selection_preserves_native_through_retraction(tmp_path, monkeypatch):
     from operations.test_operator_cpms import APP, enable_operator_studio, environment
 
     from execution.test_node_capabilities import record_ready
@@ -2741,12 +2481,11 @@ def test_operator_version_selection_preserves_engine_and_honors_explicit_rollbac
         route = service.route("TENANT-A")
         version = route.agent_version_no
         for target_version, engine, expected in (
-            (version, None, "node"),
+            (version, None, "native"),
             (version, "native", "native"),
             (version, None, "native"),
             (None, None, "native"),
             (version, None, "native"),
-            (version, "node", "node"),
         ):
             payload = {"app_id": APP, "revision": route.revision, "version_no": target_version}
             if engine is not None:
@@ -2934,12 +2673,14 @@ def test_spec_only_backfill_never_reactivates_retracted_routes(tmp_path: Path) -
         tenant_id="T1",
         entry="operator",
         scenario=operator_cpms.SCENARIO,
-        engine="node",
+        engine="native",
         agent_id=op_agent.agent_id,
         agent_version_no=op_v1.version_no,
         app_id=op_app_id,
         node_config_file=str(cfg_file),
     )
+    with routes._connection(write=True) as conn:
+        conn.execute("UPDATE chat_route_bindings SET engine=? WHERE entry=?", ("node", "operator"))
     r_op_ret = routes.retract(
         environment="test",
         tenant_id="T1",
@@ -3013,13 +2754,15 @@ def test_spec_only_backfill_never_reactivates_retracted_routes(tmp_path: Path) -
         tenant_id="T1",
         entry="consumer",
         scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
-        engine="dify",
+        engine="native",
         agent_id=c_agent.agent_id,
         agent_version_no=c_v1.version_no,
         app_id=c_app_id,
         workflow_id="wf-1",
         workflow_key_ref=c_app_id,
     )
+    with routes._connection(write=True) as conn:
+        conn.execute("UPDATE chat_route_bindings SET engine=? WHERE entry=?", ("dify", "consumer"))
     r_c_ret = routes.retract(
         environment="test",
         tenant_id="T1",

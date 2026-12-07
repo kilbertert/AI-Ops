@@ -14,7 +14,6 @@ from fastapi import Depends, FastAPI, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from aiops_diagnostics.common.caller_location import extract_caller_location
-from aiops_diagnostics.common.platform_constants import MIN_SERVICEABLE_CALLBACK_VERSION
 from aiops_diagnostics.consumer import consumer_chat_service
 from aiops_diagnostics.consumer.presentation import (
     consumer_clarification_message,
@@ -26,7 +25,7 @@ from aiops_diagnostics.conversation.clarification import (
     CLARIFY_WRONG_ENTRY,
 )
 from aiops_diagnostics.data.sources import SourceError
-from aiops_diagnostics.execution import chat_execution, node_publication
+from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.gateway import request_observation
 from aiops_diagnostics.gateway.caller_auth_wiring import extract_bearer_token
 from aiops_diagnostics.gateway.dependencies import (
@@ -141,27 +140,11 @@ def _try_operator_cpms_route(
         context, caller, binding, conversation, trial=False, agent_id=resolved_agent_id
     )
     order = payload.order_no or ""
-    is_native = binding.engine == chat_execution.ENGINE_NATIVE
-    target = None
-    cpms_base_url = ""
-    if is_native:
-        from aiops_diagnostics.operator.cpms_task_store import _native_operator_cpms_base
+    if binding.engine != chat_execution.ENGINE_NATIVE:
+        raise StandardAPIError(409, "ROUTE_ENGINE_RETIRED", "only native routes are executable")
+    from aiops_diagnostics.operator.cpms_task_store import _native_operator_cpms_base
 
-        cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
-    else:
-        target = next(
-            (
-                r
-                for r in node_publication.all_targets(context.settings)
-                if r.entry == "operator"
-                and r.app_id == binding.app_id
-                and api._tenant_in_scope(r.tenant_id, caller.effective_tenant_id)
-                and r.environment == binding.environment
-            ),
-            None,
-        )
-        if target is None:
-            raise operator_cpms.OperatorRefused("OPERATOR_TARGET_MISSING")
+    cpms_base_url = _native_operator_cpms_base(context.settings, binding, caller.effective_tenant_id)
     authorization = request.headers.get("Authorization")
     source = request.headers.get(SOURCE_KEY_HEADER)
     bearer = extract_bearer_token(authorization)
@@ -195,40 +178,22 @@ def _try_operator_cpms_route(
         else None
     )
     try:
-        if is_native:
-            qa = context.runtime.start_native_agent_qa(
-                caller,
-                payload.question,
-                binding=binding,
-                language=language,
-                order_no=order,
-                conversation_turn=conv_turn,
-                operator_service=context.operator_cpms,
-                bearer=bearer,
-                authorize=authenticated_operator_task,
-                cpms_base_url=cpms_base_url,
-                attachments=resolved_attachments,
-                agent_id=resolved_agent_id,
-                claim_id=claim_id,
-                qa_events=context.qa_events,
-            )
-        else:
-            qa = context.runtime.start_operator_cpms(
-                context.operator_cpms,
-                caller,
-                binding,
-                order,
-                payload.question,
-                bearer=bearer,
-                authorize=authenticated_operator_task,
-                base=target.cpms_base_url,
-                proxy=target.proxy_base_url,
-                language=language,
-                agent_id=resolved_agent_id,
-                attachments=resolved_attachments,
-                conversation_turn=conv_turn,
-                claim_id=claim_id,
-            )
+        qa = context.runtime.start_native_agent_qa(
+            caller,
+            payload.question,
+            binding=binding,
+            language=language,
+            order_no=order,
+            conversation_turn=conv_turn,
+            operator_service=context.operator_cpms,
+            bearer=bearer,
+            authorize=authenticated_operator_task,
+            cpms_base_url=cpms_base_url,
+            attachments=resolved_attachments,
+            agent_id=resolved_agent_id,
+            claim_id=claim_id,
+            qa_events=context.qa_events,
+        )
     except Exception:
         api._release_conversation_turn(context, conversation, turn_no, claim_id=claim_id)
         raise
@@ -266,23 +231,15 @@ def _try_consumer_chatflow_route(
             return None
 
         caller_location = extract_caller_location(request.headers)
-        is_native = service_binding.engine == chat_execution.ENGINE_NATIVE
-        if payload.photo_id and is_native:
+        if service_binding.engine != chat_execution.ENGINE_NATIVE:
+            raise StandardAPIError(409, "ROUTE_ENGINE_RETIRED", "only native routes are executable")
+        if payload.photo_id:
             raise StandardAPIError(
                 400,
                 "NATIVE_PHOTO_UNSUPPORTED",
                 "photo input is not yet supported on native consumer runtime",
             )
-        if payload.photo_id and (not service_binding.photo_enabled or payload.order_no):
-            raise StandardAPIError(400, "PHOTO_NOT_ALLOWED", "photo input is unavailable for this request")
         api._require_consumer_self_order(caller, "consumer", "pending")
-        if not is_native and service_binding.callback_version != MIN_SERVICEABLE_CALLBACK_VERSION:
-            raise StandardAPIError(
-                409,
-                "CONSUMER_VERSION_UPGRADE_REQUIRED",
-                f"consumer callback_version < {MIN_SERVICEABLE_CALLBACK_VERSION} is retired; "
-                f"please upgrade to v{MIN_SERVICEABLE_CALLBACK_VERSION}",
-            )
         api.authenticated_chat_order_reader(context, caller, request)
         if payload.order_no:
             api._require_visible_order(context, caller, payload.order_no)
@@ -302,42 +259,28 @@ def _try_consumer_chatflow_route(
             )
         turn_no = api._begin_conversation_turn(context, caller, conversation, "qa", payload.question)
         try:
-            if is_native:
-                from aiops_diagnostics.gateway.native_agent_runtime import (
-                    native_consumer_conversation_context,
-                )
+            from aiops_diagnostics.gateway.native_agent_runtime import (
+                native_consumer_conversation_context,
+            )
 
-                conv_ctx = native_consumer_conversation_context(
-                    context.runtime, caller, conversation, turn_no, selected_order=live_order
-                )
-                qa = context.runtime.start_native_agent_qa(
-                    caller,
-                    payload.question,
-                    binding=service_binding,
-                    caller_location=caller_location,
-                    language=language,
-                    order_no=live_order,
-                    conversation_turn=(
-                        (conversation["conversation_id"], caller.scope_fingerprint, turn_no)
-                        if turn_no is not None
-                        else None
-                    ),
-                    conversation_context=conv_ctx,
-                    qa_events=context.qa_events,
-                )
-            else:
-                qa = context.runtime.start_consumer_chatflow(
-                    caller,
-                    payload.question,
-                    binding=service_binding,
-                    caller_location=caller_location,
-                    conversation=conversation,
-                    conversation_turn_no=turn_no,
-                    language=language,
-                    order_no=live_order,
-                    data_kind="agent",
-                    photo_id=payload.photo_id or "",
-                )
+            conv_ctx = native_consumer_conversation_context(
+                context.runtime, caller, conversation, turn_no, selected_order=live_order
+            )
+            qa = context.runtime.start_native_agent_qa(
+                caller,
+                payload.question,
+                binding=service_binding,
+                caller_location=caller_location,
+                language=language,
+                order_no=live_order,
+                conversation_turn=(
+                    (conversation["conversation_id"], caller.scope_fingerprint, turn_no)
+                    if turn_no is not None
+                    else None
+                ),
+                conversation_context=conv_ctx,
+                qa_events=context.qa_events,
+            )
         except Exception:
             api._release_conversation_turn(context, conversation, turn_no)
             raise
@@ -532,6 +475,17 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     ) -> dict[str, Any]:
         """停止一条在飞的助手问答作业，保留终态记录用于刷新与审计。"""
         caller, _ = identity
+        try:
+            existing = context.runtime.get_assistant_qa(caller, qa_id)
+        except (ValueError, RuntimeError) as exc:
+            raise api._runtime_unavailable("QA_UNAVAILABLE", "general answer unavailable", exc) from exc
+        if existing is None:
+            raise StandardAPIError(
+                status.HTTP_404_NOT_FOUND,
+                "QA_NOT_FOUND",
+                "assistant question not found",
+            )
+        api._require_current_chat_order(context, caller, existing, request)
         try:
             qa = context.runtime.cancel_assistant_qa(caller, qa_id)
         except (ValueError, RuntimeError) as exc:

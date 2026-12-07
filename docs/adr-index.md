@@ -1,7 +1,7 @@
 # 现行架构决策索引（Active ADR Index）
 
 > **给新接手工程师的 1 分钟导读**：
-> - 本页列出主仓库 `docs/adr/` **当前保留的 161 份核心架构决策**（其中 160 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
+> - 本页列出主仓库 `docs/adr/` **当前保留的 162 份核心架构决策**（其中 161 份现行生效、1 份已标 `superseded` 处于墓碑冷静期，按领域归类）。想知道「系统为什么这样设计、哪些方案已被否决」，先看本页对应行再点进具体 ADR。
 > - 已被取代、反转、撤回、到期，以及单一 PR / 局部 bugfix / 一次性清理的 **231 份历史与战术 ADR**，已依据 [ADR-0370](adr/0370-archive-superseded-and-tactical-adrs.md) 完整性校验后迁出至私有归档仓库 [`kilbertert/AI-Ops-history-archive`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr)（归档提交 `4bed22cb`）。
 > - 运行现状请读 [当前交付状态](agents/current-delivery-state.md)；Dify 宿主现状请直接看唯一架构入口 [`deploy/dify-36/ARCHITECTURE.md`](../deploy/dify-36/ARCHITECTURE.md)。
 
@@ -23,7 +23,7 @@
 | **`dify/` 适配器接缝与深模块门面** | [ADR-0376](adr/0376-deepen-dify-package-into-unidirectional-adapter-ports.md)：`src/aiops_diagnostics/dify/` 收口为单向外部协议适配器，统一经 `DifyWorkspacePort` / `DifyStudioPort` / `DifyChatRuntimePort` 门面暴露并由 AST 锁守卫；平台控制面迁出至 `onboarding/`、`gateway/routers/`、`execution/`、`publication/` | 在 `dify/` 混放平台自助开通/路由代码、反向导入上层业务包，或包外越过门面直连 20+ 内部子模块 |
 | **保留 Dify 管理面与 C 端回调版本下限** | [ADR-0383](adr/0383-retain-dify-management-plane-and-retire-legacy-callbacks.md)：长期保留 Dify 受控管理/知识/客服画布面（保持现役 31 条暴露面与 Schema v4 不动），后端按 P1–P4 简化运行时；C 端强制 `MIN_SERVICEABLE_CALLBACK_VERSION = 6`，历史快照只读可查、恢复 `< 6` 显式返回 `409 CONSUMER_VERSION_UPGRADE_REQUIRED`（`> 6` 返回 `409 CONSUMER_VERSION_UNSUPPORTED`） | 重造完整可视化编排后台，或继续保留 `legacy_callbacks.py`、`consumer_intent.py`、`GatewayRuntime.classify_consumer` 与 v1–5 旧回调分支 |
 | **`TurnGuard` 接缝与 10 核心包领域隔离** | [ADR-0384](adr/0384-turn-guard-capability-seam-and-domain-layer-isolation.md)：`execution/turn_guard.py` 收口三点守卫协议（`LiveTurnGuard`/`StudioTrialTurnGuard` + `onboarding` 注入 `CandidateTurnGuard`）；只读环境登记与 profile 下沉至 `common/` 与 `execution/`，媒体与内部回调改为协议注册，10 核心包对 `onboarding`/`admin`/`gateway.{routers,gateway_api}` 依赖严格归零并加永久 AST 锁；补齐 `get_async_job` 语义查询与 `/v1/internal/runs/{run_id}/*` 双兼容正名路由 | 在 `consumer/` 内散落 `trial.candidate` 特判、核心领域包反向依赖 `onboarding/`、生产代码继续调用 `get_standard_diagnosis` 或仅存历史寄生回调路径 |
-| **双端统一 `AgentSpec` 与原生 `ScopedAgentRunner`** | [ADR-0385](adr/0385-unified-declarative-agent-spec-and-scoped-agent-runner.md)：保留 31 条 Dify 管理/知识面与 Schema v4 零改动，新增 `publication/agent_spec.py`（`aiops-agent-spec/1`）与 Dify DSL 编译器、`common/model_request.py` `chat_tool_step` 双协议工具循环、`execution/tool_catalog.py` 与 `execution/scoped_agent_runner.py` 中心原生引擎；`engine="native"` 按租户显式启用并与 `dify`/`node` 共存、支持秒级回滚，本地直调消 5 跳代理、远端经签名只读 `RemoteToolExecutor` 保守凭据边界 | 强引重型第三方 Agent 框架、删除 Dify 管理面重造画布、改 DDL 升 Schema 版本，或让模型 API Key 离开中心面 / 客户 DB 凭据上交中心面 |
+| **双端统一 `AgentSpec` 与原生 `ScopedAgentRunner`** | [ADR-0385](adr/0385-unified-declarative-agent-spec-and-scoped-agent-runner.md)：保留 Dify 管理/知识面与 Schema v4，新增 `publication/agent_spec.py`（`aiops-agent-spec/1`）与 Dify DSL 编译器、`common/model_request.py` `chat_tool_step` 双协议工具循环、`execution/tool_catalog.py` 与 `execution/scoped_agent_runner.py` 中心原生引擎；`engine="native"` 为唯一活动引擎（旧引擎退役见 ADR-0410），本地直调消 5 跳代理、远端经签名只读 `RemoteToolExecutor` 保守凭据边界 | 强引重型第三方 Agent 框架、删除 Dify 管理面重造画布、改 DDL 升 Schema 版本，或让模型 API Key 离开中心面 / 客户 DB 凭据上交中心面 |
 | **Gateway 双角色配置 Profile（`AIOPS_GATEWAY_ROLE`）** | [ADR-0386](adr/0386-gateway-dual-role-configuration-profiles.md)、[ADR-0387](adr/0387-customer-edge-signed-remote-tool-endpoint-and-managed-role-units.md)：通过 `AIOPS_GATEWAY_ROLE`（`compat`/`control-plane`/`customer-edge`）与只读 `GatewayRoleProfile` 收敛启动期配置边界，并在受管 OCI/本机单元固化显式角色；同步上线客户边缘单跳签名只读工具端点 `POST /v1/internal/remote-tools/execute`（四道门禁 + 全载荷 HMAC-SHA256 + `aiops-tool-ingress.conf` 自动白名单） | 拆分双套 Gateway 制品镜像、仅靠文档约定防客户机误配管理密钥、跨主机透传用户 OAuth2 Bearer，或不设 `compat` 过渡档直接阻断现役部署升级 |
 
 ---
@@ -91,7 +91,7 @@
 | [ADR-0389](adr/0389-complete-console-host-inversion-and-unify-studio-entry.md) | 完成前端主入口彻底反转：登录与 `/aiops` 默认归流 `/aiops/studio`（每租户固定双槽位 + 跨租户下钻前置切工作区），拆分服务端 `platform_account` 与 `environments` 双能力门禁，精简 Dify 侧栏、封堵 `/app/<id>/configuration` 管家假发布并保留超管 `/apps?raw=1` 与 `:10009` 应急回环 | 已采纳 |
 | [ADR-0394](adr/0394-managed-publish-shortcuts-and-remote-sync.md) | 在 `aiops-console` Studio 与 Dify Web「受管发布」抽屉双端补齐快捷指令（选单/导航/预设提示词 + 11 语国际化 + 草稿/发布/停用/恢复）编辑，本机直调 `ShortcutManager`、远端客户节点经 ADR-0380 钉扎 SSH + `app-shortcuts` 单点写入并 Fail-Closed 拦截旧节点 | 已采纳 |
 
-## 三、Gateway、Schema、执行节点与电池健康（23 份）
+## 三、Gateway、Schema、执行节点与电池健康（24 份）
 
 | ADR | 生效核心规则 | 状态备注 |
 |---|---|---|
@@ -114,10 +114,11 @@
 | [ADR-0360](adr/0360-health-report-tsdata-fallback-and-user-ingress.md) | 健康报告增加通用 tsdata 时序回退、放行环境用户入口与修正图例命名 | 已采纳 |
 | [ADR-0362](adr/0362-public-openapi-single-source-user-ingress.md) | 客户环境用户入口直接以公开 OpenAPI 为单一真源自动生成并做门禁对齐 | 已采纳 |
 | [ADR-0384](adr/0384-turn-guard-capability-seam-and-domain-layer-isolation.md) | 引入 `TurnGuard` 统一轮次能力守卫接缝，斩断 10 核心包对 `onboarding`/`admin`/控制面全部反向依赖至 0 并加永久 AST 锁，补齐 `GatewayStore` 语义查询方法与 `/v1/internal/runs/{run_id}/*` 双兼容正名路由 | 已采纳 |
-| [ADR-0385](adr/0385-unified-declarative-agent-spec-and-scoped-agent-runner.md) | 保留 31 条 Dify 管理/知识面与 Schema v4 零改动，引入双端统一声明式 `AgentSpec`、`model_request.chat_tool_step` 工具循环原语与中心受控原生 `ScopedAgentRunner`（`engine="native"` 按租户显式启用、秒级回滚与跨主机签名只读边界） | 已采纳 |
+| [ADR-0385](adr/0385-unified-declarative-agent-spec-and-scoped-agent-runner.md) | 保留 Dify 管理/知识面与 Schema v4，引入双端统一声明式 `AgentSpec`、`model_request.chat_tool_step` 工具循环原语与中心受控原生 `ScopedAgentRunner`（`engine="native"` 按租户显式启用、秒级回滚与跨主机签名只读边界） | 已采纳 |
 | [ADR-0386](adr/0386-gateway-dual-role-configuration-profiles.md) | 引入 Gateway 双角色配置 Profile（`AIOPS_GATEWAY_ROLE`：`compat`/`control-plane`/`customer-edge`）与只读 `GatewayRoleProfile` 启动期 fail-closed 边界（默认 `compat` 100% 兼容现役，`customer-edge` 强制零中心管理凭据与零模型 API Key），完成四阶段运行时简化与全仓文档/规格树终态收口 | 已采纳 |
 | [ADR-0387](adr/0387-customer-edge-signed-remote-tool-endpoint-and-managed-role-units.md) | 上线客户边缘单跳签名只读工具服务端点 `POST /v1/internal/remote-tools/execute`（四道门禁、全载荷 HMAC-SHA256、`ScopeContext` 信封、出口脱敏与 `aiops-tool-ingress.conf` 自动白名单），并在受管 OCI/本机 `systemd` 单元显式固化 `AIOPS_GATEWAY_ROLE`（`customer-edge` / `control-plane`） | 已采纳 |
 | [ADR-0405](adr/0405-native-tenant-concurrency-quota-and-fair-queueing.md) | 原生问答与草稿预览共用独立推理池：按租户限并发、轮转排队，满队列返回 429，等待超时释放名额 | 已采纳 |
+| [ADR-0410](adr/0410-retire-legacy-dify-and-java-node-chat-runtimes.md) | 聊天派发、发布与恢复仅允许原生引擎；保留历史绑定与 Dify 管理、编排和知识面 | 已采纳 |
 
 ## 四、C 端客服 (WF01) 与知识库（19 份）
 
@@ -229,7 +230,7 @@
 
 ## 归档检索与编号规则
 
-- **历史 ADR 水位线**：目前最大已分配编号为 **`0409`**。新增 ADR **必须从 `0410` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
+- **历史 ADR 水位线**：目前最大已分配编号为 **`0410`**。新增 ADR **必须从 `0411` 起顺延递增**，禁止复用已归档的旧编号（见 [决定记录约定](agents/architecture-decisions.md#writing-one) 与 [策略配置](doc-lifecycle.json)）。
 - **检索已归档的历史 231 份 ADR**：
   - 所有已归档 ADR 均保留在私有仓库 [`kilbertert/AI-Ops-history-archive@4bed22cb`](https://github.com/kilbertert/AI-Ops-history-archive/tree/4bed22cbabbcbe80f242c83275a46d3f550f996d/docs/adr) 下的 `docs/adr/NNNN-*.md`；
   - 克隆归档仓库后可在本地通过 `sha256sum -c MANIFEST.sha256` 校验完整性，并通过 `ARCHIVE_LIST.json` 按源修订、标题或编号检索。

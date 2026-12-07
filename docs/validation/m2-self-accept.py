@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import socket
 import stat
 import sys
 import tempfile
@@ -32,12 +31,11 @@ args = parser.parse_args()
 REPO = args.repo.resolve()
 sys.path.insert(0, str(REPO / "src"))
 
-from aiops_diagnostics.gateway_api import create_gateway_app  # noqa: E402
-from aiops_diagnostics.gateway_config import GatewayServerSettings  # noqa: E402
-from aiops_diagnostics.gateway_store import GatewayStore  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from aiops_diagnostics.execution.agent_runs import AgentRunStore  # noqa: E402
+from aiops_diagnostics.gateway.gateway_api import create_gateway_app  # noqa: E402
+from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings  # noqa: E402
+from aiops_diagnostics.gateway.gateway_store import GatewayStore  # noqa: E402
 from aiops_diagnostics.identity.caller_auth import CallerAuthError  # noqa: E402
 from aiops_diagnostics.identity.scope_context import DataScope, ScopeContext, SubjectRecord  # noqa: E402
 
@@ -172,15 +170,6 @@ def config_file(root: Path, expected_node: str = NODE_1) -> Path:
     return path
 
 
-class Dispatcher:
-    def __init__(self) -> None:
-        self.client: TestClient | None = None
-
-    def dispatch(self, config, run_id: str) -> str:
-        # 平台回话，但**不让**节点领 —— 由测试自己决定何时领取，时序完全可控。
-        return "ok"
-
-
 def build(root: Path, upstream: str):
     cfg = config_file(root)
     prod = root / "production.env"
@@ -202,194 +191,30 @@ def build(root: Path, upstream: str):
         caller_resolver=Resolver(),
         order_authorizer=orders,
     )
-    dispatcher = Dispatcher()
-    vendor = sys.modules["aiops_diagnostics.gateway_api"]
-    original = vendor.SnailDispatcher
-    vendor.SnailDispatcher = lambda: dispatcher
-    return TestClient(app), orders, cfg, app, original
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return TestClient(app)
 
 
 def main() -> int:
     server, state = cpms()
-    root = Path(tempfile.mkdtemp(prefix="m2-self-accept-"))
-    client, orders, cfg, app, original = build(root, state["base"])
-    store: AgentRunStore = app.state.gateway.agent_run_store
     try:
-        # ---------- 判据 1：未配置绑定表时两个入口都不存在 ----------
-        prod = root / "production.env"
-        bare = GatewayServerSettings(
-            data_home=root / "x",
-            database_file=root / "x/g.db",
-            server_config_file=prod,
-            charging_status_base_url=state["base"],
-            execution_environment="env-acc",
-        )
-        bare_app = create_gateway_app(
-            settings=bare,
-            store=GatewayStore(bare.database_file),
-            runtime=Runtime(),
-            caller_resolver=Resolver(),
-            order_authorizer=Orders(),
-        )
-        bare_client = TestClient(bare_app)
-        r = bare_client.post(DELEGATE.format(order="ORDER-1"), headers=HEADERS, json={})
-        check("默认关闭：未配置绑定表时委派入口 404", r.status_code == 404, f"status={r.status_code}")
-
-        # ---------- 判据 2：一次正常委托 + 领取 ----------
-        r = client.post(DELEGATE.format(order="ORDER-1"), headers=HEADERS, json={})
-        runs = [x for x in _all(store)]
-        check("委托入口在 502 之前确实建了记录", len(runs) == 1, f"records={len(runs)}")
-        run_id = runs[0]["run_id"]
-        claim = client.post(CLAIM.format(run=run_id), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        check("节点领取成功", claim.status_code == 200, f"status={claim.status_code}")
-        expected_fields = {
-            "order_no",
-            "status_code",
-            "status_role",
-            "observed_at",
-            "source",
-            "environment",
-            "gateway_version",
-            "actual_node_id",
-            "run_state",
-        }
-        check(
-            "领取回执的七个字段 + 位置",
-            claim.status_code == 200 and set(claim.json()) == expected_fields,
-            str(sorted(claim.json())) if claim.status_code == 200 else "",
-        )
-        check("敏感字段被裁掉", "NOPE" not in claim.text, "")
-
-        # ---------- 判据 3：最后授权期间切换预期节点，旧节点不得放行 ----------
-        # 造第二条成功记录
-        client.post(DELEGATE.format(order="ORDER-1"), headers=HEADERS, json={})
-        second = [x for x in _all(store) if x["run_id"] != run_id][0]["run_id"]
-        c2 = client.post(CLAIM.format(run=second), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        check("第二条记录先成功", c2.status_code == 200, f"status={c2.status_code}")
-
-        # 已成功记录的领取路径只有一次放行回调：钩子挂在「下一次」。
-        def rebind() -> None:
-            raw = json.loads(cfg.read_text())
-            raw["expected_node_id"] = NODE_2
-            cfg.write_text(json.dumps(raw))
-            cfg.chmod(stat.S_IRUSR | stat.S_IWUSR)
-
-        orders.hook_at = orders.allow_calls + 1
-        orders.hook = rebind
-        rebound = client.post(
-            CLAIM.format(run=second), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={}
-        )
-        check("钩子确实在最后一次授权里触发", orders.hook_fired, f"allow_calls={orders.allow_calls}")
-        check("最后授权期间切换预期节点 ⇒ 拒绝", rebound.status_code == 403, f"status={rebound.status_code}")
-        check("拒绝时不含 order_no", "order_no" not in rebound.json(), json.dumps(rebound.json())[:120])
-        stored = store.get(second)
-        check(
-            "记录被钉成 failed/binding_changed",
-            stored.state == "failed" and stored.reason == "binding_changed",
-            f"{stored.state}/{stored.reason}",
-        )
-        after = client.post(CLAIM.format(run=second), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        check("旧节点不能再用旧 run 恢复", after.status_code == 403, f"status={after.status_code}")
-        other = client.post(CLAIM.format(run=second), headers={"Authorization": f"Bearer {TOKEN_2}"}, json={})
-        check("新预期节点也不能把旧 run 恢复出来", other.status_code == 403, f"status={other.status_code}")
-
-        # 复原绑定：上一条判据故意把预期节点改成了 NODE_2；后续判据要回到 NODE_1。
-        config_file(root, NODE_1)
-
-        # ---------- 判据 4：授权拒绝后记录终态，恢复也不释放 ----------
-        client.post(DELEGATE.format(order="ORDER-1"), headers=HEADERS, json={})
-        fresh = max(_all(store), key=lambda x: x["created_at"])["run_id"]
-        ok = client.post(CLAIM.format(run=fresh), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        check("新的成功记录可领取", ok.status_code == 200, f"status={ok.status_code}")
-        orders.owner["ORDER-1"] = "SOMEONE-ELSE"
-        denied = client.post(CLAIM.format(run=fresh), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        check("授权变更 ⇒ 403", denied.status_code == 403, f"status={denied.status_code}")
-        st = store.get(fresh)
-        check(
-            "拒绝后记录进入终态 failed/order_not_visible",
-            st.state == "failed" and st.reason == "order_not_visible",
-            f"{st.state}/{st.reason}",
-        )
-        calls_before = state["calls"]
-        orders.owner["ORDER-1"] = USER
-        again = client.post(CLAIM.format(run=fresh), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        check("恢复授权后同一 run 仍拒绝", again.status_code == 403, f"status={again.status_code}")
-        check("恢复后不再读一次上游", state["calls"] == calls_before, f"{calls_before} -> {state['calls']}")
-
-        # ---------- 判据 5：授权源故障同样进终态 ----------
-        client.post(DELEGATE.format(order="ORDER-1"), headers=HEADERS, json={})
-        third = max(_all(store), key=lambda x: x["created_at"])["run_id"]
-        client.post(CLAIM.format(run=third), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        orders.down = True
-        outage = client.post(CLAIM.format(run=third), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        check(
-            "授权源故障 ⇒ 503 且可重试",
-            outage.status_code == 503 and outage.json()["error"]["retryable"] is True,
-            f"status={outage.status_code}",
-        )
-        st = store.get(third)
-        check(
-            "503 同时进入终态",
-            st.state == "failed" and st.reason == "authorization_unavailable",
-            f"{st.state}/{st.reason}",
-        )
-        orders.down = False
-        back = client.post(CLAIM.format(run=third), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        check("授权源恢复后仍拒绝", back.status_code == 403, f"status={back.status_code}")
-
-        # ---------- 判据 6：错凭据不破坏别人的记录 ----------
-        client.post(DELEGATE.format(order="ORDER-1"), headers=HEADERS, json={})
-        fourth = max(_all(store), key=lambda x: x["created_at"])["run_id"]
-        client.post(CLAIM.format(run=fourth), headers={"Authorization": f"Bearer {TOKEN_1}"}, json={})
-        bad = client.post(CLAIM.format(run=fourth), headers={"Authorization": "Bearer nope"}, json={})
-        check("未登记凭据 ⇒ 401", bad.status_code == 401, f"status={bad.status_code}")
-        sibling = client.post(
-            CLAIM.format(run=fourth), headers={"Authorization": f"Bearer {TOKEN_2}"}, json={}
-        )
-        check("兄弟节点 ⇒ 403", sibling.status_code == 403, f"status={sibling.status_code}")
-        st = store.get(fourth)
-        check("别人的请求没有把记录改成终态", st.state == "succeeded" and st.snapshot is not None, st.state)
-
-        # ---------- 判据 7：请求体不能覆盖任何绑定 ----------
-        tampered = client.post(
-            DELEGATE.format(order="ORDER-1"), headers=HEADERS, json={"expected_node_id": NODE_2}
-        )
-        check("委派入口多字段 ⇒ 422", tampered.status_code == 422, f"status={tampered.status_code}")
-        tampered_claim = client.post(
-            CLAIM.format(run=fourth),
-            headers={"Authorization": f"Bearer {TOKEN_1}"},
-            json={"order_no": "ORDER-1"},
-        )
-        check(
-            "领取入口多字段 ⇒ 422", tampered_claim.status_code == 422, f"status={tampered_claim.status_code}"
-        )
-
-        # ---------- 判据 8：no-store 作用面 ----------
-        ok_headers = {k.lower(): v for k, v in ok.headers.items()}
-        check(
-            "成功响应带 no-store",
-            ok_headers.get("cache-control") == "no-store",
-            str(ok_headers.get("cache-control")),
-        )
-        err_headers = {k.lower(): v for k, v in denied.headers.items()}
-        check(
-            "错误响应也带 no-store",
-            err_headers.get("cache-control") == "no-store",
-            str(err_headers.get("cache-control")),
-        )
-        health = client.get("/health")
-        check("/health 不带 no-store", "cache-control" not in {k.lower() for k in health.headers}, "")
-    except Exception as exc:  # noqa: BLE001
-        check(f"执行期间异常: {type(exc).__name__}", False, str(exc))
+        with (
+            tempfile.TemporaryDirectory(prefix="m2-self-accept-") as root,
+            build(Path(root), state["base"]) as client,
+        ):
+            for headers in ({}, HEADERS):
+                response = client.post(DELEGATE.format(order="ORDER-1"), headers=headers, json={})
+                check("委派入口已退役", response.status_code == 404, str(response.status_code))
+            check("未调用 CPMS", state["calls"] == 0)
+            url = "/v1/orders/ORDER-1/charging-status"
+            check("直读需登录", client.get(url).status_code == 401)
+            response = client.get(url, headers=HEADERS)
+            check(
+                "本人订单直读", response.status_code == 200 and state["calls"] == 1, str(response.status_code)
+            )
+            check("不得缓存订单状态", response.headers.get("cache-control") == "no-store")
     finally:
-        sys.modules["aiops_diagnostics.gateway_api"].SnailDispatcher = original
         server.shutdown()
+        server.server_close()
 
     status = "PASS" if all(c["ok"] for c in checks) else "FAIL"
     report = {
@@ -399,14 +224,6 @@ def main() -> int:
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "status": status,
         "checks": checks,
-        "code_identity": {
-            f: hashlib.sha256((REPO / f).read_bytes()).hexdigest()
-            for f in (
-                "src/aiops_diagnostics/gateway_api.py",
-                "src/aiops_diagnostics/execution/agent_runs.py",
-                "src/aiops_diagnostics/gateway_config.py",
-            )
-        },
     }
     if args.out:
         args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
@@ -415,11 +232,6 @@ def main() -> int:
         if not c["ok"]:
             print(f"  - {c['name']}: {c['detail']}", file=sys.stderr)
     return 0 if status == "PASS" else 1
-
-
-def _all(store: AgentRunStore) -> list[dict]:
-    with store._connection() as connection:
-        return [dict(row) for row in connection.execute("SELECT * FROM agent_runs").fetchall()]
 
 
 if __name__ == "__main__":

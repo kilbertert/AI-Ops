@@ -334,7 +334,7 @@ def dual(operator, monkeypatch, tmp_path):  # noqa: F811
         tenant_id=TENANT,
         entry="consumer",
         scenario="consumer_service",
-        engine="dify",
+        engine="native",
         agent_id=agent.agent_id,
         agent_version_no=version.version_no,
         app_id=CONSUMER_APP,

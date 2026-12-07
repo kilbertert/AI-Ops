@@ -771,12 +771,13 @@ def cmd_cold_install(payload: dict[str, Any]) -> dict[str, Any]:
     if _existing_seed_state(env):
         raise RuntimeError("ENVIRONMENT_EXISTING_RUNTIME_REQUIRES_MANAGED_UPGRADE")
     version_check = "import aiops_diagnostics; print(aiops_diagnostics.__version__)"
-    if seed_contract == 1:
-        version_check = (
-            "from aiops_diagnostics.onboarding.wizard_target_seed import NATIVE_SEED_CONTRACT; "
-            "import sys; NATIVE_SEED_CONTRACT == 1 or "
-            "sys.exit('ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED'); "
-        ) + version_check
+    if type(seed_contract) is not int or seed_contract != 2:
+        raise RuntimeError("ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED")
+    version_check = (
+        "from aiops_diagnostics.onboarding.wizard_target_seed import NATIVE_SEED_CONTRACT; "
+        "import sys; NATIVE_SEED_CONTRACT == 2 or "
+        "sys.exit('ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED'); "
+    ) + version_check
 
     svc_user = f"aiops-access-{env}"
     if subprocess.run(["id", "-u", svc_user], capture_output=True).returncode != 0:

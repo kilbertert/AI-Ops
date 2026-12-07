@@ -22,7 +22,6 @@ from fastapi.responses import JSONResponse
 
 from aiops_diagnostics import __version__
 from aiops_diagnostics.common.config import Settings
-from aiops_diagnostics.common.i18n import DEFAULT_LANGUAGE
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file, write_private_text
 from aiops_diagnostics.consumer import consumer_knowledge
 from aiops_diagnostics.consumer import knowledge_access as consumer_knowledge_selection
@@ -40,7 +39,6 @@ from aiops_diagnostics.execution.run_deliverability import deliverable
 from aiops_diagnostics.gateway import metrics_store as metrics_dims
 from aiops_diagnostics.gateway import request_observation
 from aiops_diagnostics.gateway.dependencies import STANDARD_ORDER_READ_SCOPE
-from aiops_diagnostics.gateway.dify_publish_ops import _tenant_in_scope
 from aiops_diagnostics.gateway.errors import StandardAPIError
 from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
 from aiops_diagnostics.identity.caller_auth import SOURCE_KEY_HEADER
@@ -141,65 +139,6 @@ def _require_visible_order(
         raise StandardAPIError(404, "ORDER_NOT_FOUND", "order not found")
 
 
-def _consumer_order_chat_via_node(
-    context,
-    caller,
-    decision,
-    payload,
-    conversation,
-    language,
-    order_no,
-    binding,
-    *,
-    hooks: ChatDispatchHooks,
-):
-    """聊天入口的节点路线：**只做授权与建 QA，然后把等待搬到后台**。"""
-    if order_no is None:
-        request_observation.mark_stage(None, request_observation.STAGE_ORDER_CHAT_LOOKUP)
-        try:
-            scope = resolve_query_scope(caller)
-            with hooks.scoped_mysql_source_fn(
-                Settings.from_config(context.settings.server_config_file), scope
-            ) as source:
-                rows = source.list_orders(page=1, page_size=1)
-        except (SourceError, ScopeError, ValueError) as exc:
-            raise StandardAPIError(
-                503, "ORDER_AUTHORIZATION_UNAVAILABLE", "order lookup unavailable", retryable=True
-            ) from exc
-        if not rows:
-            raise StandardAPIError(404, "ORDER_NOT_FOUND", "order not found")
-        order_no = str(rows[0]["order_no"])
-    _require_consumer_self_order(caller, str(decision.platform), order_no)
-    _require_visible_order(context, caller, order_no, order_authorization_fn=hooks.order_authorization)
-
-    turn_no = hooks.begin_conversation_turn(context, caller, conversation, "qa", payload.question)
-    try:
-        qa = context.runtime.start_chat_order_qa(
-            caller,
-            payload.question,
-            order_no=order_no,
-            language=language,
-            conversation=conversation,
-            conversation_turn_no=turn_no,
-            binding=binding,
-        )
-    except Exception:
-        hooks.release_conversation_turn(context, conversation, turn_no)
-        raise
-    return JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        headers={"Cache-Control": "no-store"},
-        content={
-            **hooks.assistant_question_response(qa, language),
-            **(
-                {"conversation_id": conversation["conversation_id"], "turn_no": turn_no}
-                if conversation
-                else {}
-            ),
-        },
-    )
-
-
 def authenticated_chat_order_reader(
     context,
     caller,
@@ -245,14 +184,9 @@ def _consumer_order_chat(
             language=language,
         )
     try:
-        binding = chat_execution.select_binding(context.settings, caller)
+        chat_execution.select_binding(context.settings, caller)
     except chat_execution.ChatRunUnavailable as exc:
         raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
-    if binding is not None:
-        return _consumer_order_chat_via_node(
-            context, caller, decision, payload, conversation, language, order_no, binding, hooks=hooks
-        )
-
     charging_snapshot_fn = hooks.authorized_charging_snapshot_fn or (
         lambda s, c, o: _authorized_charging_snapshot(
             s, c, o, read_charging_status_fn=hooks.read_charging_status_fn
@@ -446,149 +380,63 @@ def _require_workflow_trial_result(
     """管理 Workflow 试用的缓存正文与执行时采用同一授权/路由/有效期边界。"""
     result = trial.get("result") or {}
     report = result.get("report") or {}
-    if trial.get("internal_run_id") == "node-sop-trial":
-        run = context.agent_run_store.by_qa(trial["diagnosis_id"])
-        if run is None or run.order_no != trial["order_no"]:
-            raise StandardAPIError(503, "TRIAL_EVIDENCE_UNAVAILABLE", "node trial evidence unavailable")
-        _require_visible_order(context, caller, run.order_no, order_authorization_fn=order_authorization_fn)
-        try:
-            released = chat_execution.final_release(
-                store=context.agent_run_store, settings=context.settings, caller=caller, run_id=run.run_id
-            )
-        except chat_execution.ChatRunUnavailable as exc:
-            raise StandardAPIError(exc.http_status, exc.code, str(exc)) from exc
-        expected = chat_execution.answer_from_run(released, language=result.get("language", "zh"))
-        if (
-            report.get("summary") != expected["blocks"][0]["text"]
-            or report.get("node_run_id") != released.run_id
-            or report.get("manifest_sha256") != released.observed_agent_version
-        ):
-            raise StandardAPIError(503, "TRIAL_EVIDENCE_UNAVAILABLE", "node trial evidence differs")
-        return
-    if report.get("engine") == chat_execution.ENGINE_NATIVE or report.get("native_run_id"):
-        run = context.agent_run_store.by_qa(trial["diagnosis_id"]) if context.agent_run_store else None
-        if run is None or run.scope_fingerprint != caller.scope_fingerprint:
-            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
-        latest = context.agent_run_store.get(run.run_id)
-        if latest is None or not deliverable(latest) or not isinstance(latest.snapshot, dict):
-            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
-        snap = latest.snapshot
-        if trial.get("order_no"):
-            _require_visible_order(
-                context, caller, trial["order_no"], order_authorization_fn=order_authorization_fn
-            )
-        for call in snap.get("calls") or ():
-            for oid in ((call or {}).get("result") or {}).get("order_ids") or ():
-                if oid:
-                    _require_visible_order(
-                        context, caller, str(oid), order_authorization_fn=order_authorization_fn
-                    )
-        if not latest.order_no and report.get("knowledge_base_ids"):
-            try:
-                consumer_knowledge_selection.require_owned(
-                    report.get("knowledge_base_ids", []),
-                    consumer_knowledge.owned_libraries(
-                        context.runtime,
-                        caller.effective_tenant_id,
-                        latest.publication_app_id or latest.app_id,
-                    ),
-                )
-            except ValueError as exc:
-                raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "所选知识库授权已变化") from exc
-        rendered = snap.get("rendered_result") or {}
-        expected_summary = "\n\n".join(
-            str(b.get("text") or "")
-            for b in (rendered.get("blocks") or ())
-            if isinstance(b, dict) and b.get("kind") == "text"
-        )
-        if (
-            report.get("summary") != expected_summary
-            or report.get("native_run_id") != latest.run_id
-            or report.get("agent_spec_sha256") != latest.expected_agent_version
-        ):
-            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
-        return
-    located = context.dify_run_store.by_qa(trial["diagnosis_id"])
-    if (
-        trial.get("internal_run_id") != "dify-workflow-trial"
-        and not (located is not None and located.kind == "trial")
-        and not report.get("workflow_run_id")
-    ):
-        return
-    if located is not None and located.kind == "service_trial":
-        if located.data_kind == "agent":
-            from aiops_diagnostics.consumer.consumer_agent import order_ids
-
-            for order in order_ids(context.dify_run_store.context(located.run_id)):
-                _require_visible_order(context, caller, order, order_authorization_fn=order_authorization_fn)
-        if trial["order_no"]:
-            _require_visible_order(
-                context, caller, trial["order_no"], order_authorization_fn=order_authorization_fn
-            )
-        if not located.order_no:
-            try:
-                consumer_knowledge_selection.require_owned(
-                    report.get("knowledge_base_ids", []),
-                    consumer_knowledge.owned_libraries(
-                        context.runtime, caller.effective_tenant_id, located.app_id
-                    ),
-                )
-            except ValueError as exc:
-                raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "所选知识库授权已变化") from exc
-        if trial.get("trial_managed_draft"):
-            from aiops_diagnostics.dify import SelfServiceStore
-
-            source = SelfServiceStore(context.settings.database_file).app(
-                trial.get("trial_source_app_id", "")
-            )
-            if (
-                not source
-                or not _tenant_in_scope(source["tenant_id"], located.tenant_id)
-                or source["entry"] != "consumer"
-                or source["environment"] != located.environment
-                or trial.get("trial_source_app_id") != source["app_id"]
-            ):
-                raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial source unavailable")
-        else:
-            _require_trial_source_route(context, located)
-        latest = context.dify_run_store.get(located.run_id)
-        snapshot = context.dify_run_store.snapshot(located.run_id)
-        if (
-            located.scope_fingerprint != caller.scope_fingerprint
-            or latest is None
-            or not deliverable(latest)
-            or not snapshot
-            or report.get("summary")
-            != (
-                "\n\n".join(b["text"] for b in snapshot["blocks"] if b.get("kind") == "text")
-                if located.data_kind == "agent"
-                else snapshot["blocks"][0]["text"]
-            )
-            or any(
-                report.get(k) != getattr(latest, k)
-                for k in ("workflow_run_id", "task_id", "workflow_id", "app_id")
-            )
-        ):
-            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
-        return
-    if located is None or located.kind != "trial" or located.scope_fingerprint != caller.scope_fingerprint:
-        raise StandardAPIError(503, "TRIAL_EVIDENCE_UNAVAILABLE", "trial evidence unavailable")
-    if located.order_no != trial.get("order_no"):
-        raise StandardAPIError(503, "TRIAL_EVIDENCE_UNAVAILABLE", "trial order evidence mismatch")
-    _require_visible_order(context, caller, located.order_no, order_authorization_fn=order_authorization_fn)
-    _require_trial_source_route(context, located)
-    latest = context.dify_run_store.get(located.run_id)
-    if latest is None or not deliverable(latest):
+    if report.get("engine") != chat_execution.ENGINE_NATIVE:
+        raise StandardAPIError(409, "ROUTE_ENGINE_RETIRED", "historical trial engine is retired")
+    run = context.agent_run_store.by_qa(trial["diagnosis_id"]) if context.agent_run_store else None
+    if run is None or run.scope_fingerprint != caller.scope_fingerprint:
         raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
-    snapshot = context.dify_run_store.snapshot(latest.run_id)
-    if not snapshot or snapshot.get("order_no") != latest.order_no:
-        raise StandardAPIError(503, "TRIAL_EVIDENCE_UNAVAILABLE", "trial snapshot unavailable")
-    expected = status_answer(snapshot, result.get("language", "zh"))["blocks"][0]["text"]
-    if report.get("summary") != expected or any(
-        report.get(field) != getattr(latest, field)
-        for field in ("workflow_run_id", "task_id", "workflow_id", "app_id")
+    latest = context.agent_run_store.get(run.run_id)
+    if latest is None or not deliverable(latest) or not isinstance(latest.snapshot, dict):
+        raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
+    snap = latest.snapshot
+    if trial.get("order_no"):
+        _require_visible_order(
+            context, caller, trial["order_no"], order_authorization_fn=order_authorization_fn
+        )
+    for call in snap.get("calls") or ():
+        for oid in ((call or {}).get("result") or {}).get("order_ids") or ():
+            if oid:
+                _require_visible_order(
+                    context, caller, str(oid), order_authorization_fn=order_authorization_fn
+                )
+    if report.get("knowledge_base_ids"):
+        try:
+            consumer_knowledge_selection.require_owned(
+                report.get("knowledge_base_ids", []),
+                consumer_knowledge.owned_libraries(
+                    context.runtime,
+                    caller.effective_tenant_id,
+                    latest.publication_app_id or latest.app_id,
+                ),
+            )
+        except ValueError as exc:
+            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "所选知识库授权已变化") from exc
+    rendered = snap.get("rendered_result") or {}
+    expected_summary = "\n\n".join(
+        str(b.get("text") or "")
+        for b in (rendered.get("blocks") or ())
+        if isinstance(b, dict) and b.get("kind") == "text"
+    )
+    if (
+        report.get("summary") != expected_summary
+        or report.get("native_run_id") != latest.run_id
+        or report.get("agent_spec_sha256") != latest.expected_agent_version
     ):
-        raise StandardAPIError(503, "TRIAL_EVIDENCE_UNAVAILABLE", "trial result evidence mismatch")
+        raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
+    if not trial.get("trial_managed_draft"):
+        from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+
+        source = ChatRouteBindingStore(context.settings.chat_route_bindings_file).by_key(run.chat_binding)
+        if (
+            not source
+            or not source.active
+            or source.engine != chat_execution.ENGINE_NATIVE
+            or (source.app_id, source.revision) != (latest.publication_app_id, latest.route_revision)
+        ):
+            raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial source route changed")
+    current = context.agent_run_store.get(run.run_id)
+    if current is None or not deliverable(current) or current.snapshot != snap:
+        raise StandardAPIError(410, "TRIAL_RESULT_UNAVAILABLE", "trial result unavailable")
 
 
 def _require_dify_grant_visible(
@@ -609,112 +457,6 @@ def _require_dify_grant_visible(
         )
     if verdict == NOT_OWNED:
         raise StandardAPIError(404, "ORDER_NOT_FOUND", "order not found")
-
-
-def _require_current_chat_node_order(context, caller, qa, request, *, hooks: ChatDispatchHooks):
-    """节点路线的读取守卫：**按存储关联**找回那条 run，再复用它自己的放行判据。"""
-    internal = str(qa.get("internal_run_id") or "")
-    authenticated_chat_order_reader(
-        context, caller, request, authenticate_caller_fn=hooks.authenticate_caller
-    )
-    order_no = internal.removeprefix(chat_execution.CHAT_RUN_PREFIX)
-    if not order_no:
-        raise StandardAPIError(404, "QA_NOT_FOUND", "assistant question not found")
-    _require_consumer_self_order(caller, "consumer", order_no)
-    if qa["status"] in {"queued", "running", "failed", "cancelled", "expired"}:
-        return
-    if qa["status"] != "completed":
-        raise StandardAPIError(404, "QA_NOT_FOUND", "assistant question not found")
-    store = context.agent_run_store
-    located = store.by_qa(qa["qa_id"]) if store is not None else None
-    if located is None:
-        raise StandardAPIError(503, "CHARGING_STATUS_EVIDENCE_UNAVAILABLE", "evidence unavailable")
-    if located.scope_fingerprint != caller.scope_fingerprint:
-        raise StandardAPIError(404, "QA_NOT_FOUND", "assistant question not found")
-    try:
-        binding = chat_execution.binding_for_key(context.settings, located.chat_binding)
-    except chat_execution.ChatRunUnavailable as exc:
-        raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
-    if binding is None:
-        if _route_binding_state(context, located.chat_binding) == "retracted":
-            raise StandardAPIError(410, "CHAT_ROUTE_RETRACTED", "this version was retracted")
-        raise StandardAPIError(404, "CHARGING_STATUS_DISABLED", "charging status disabled")
-
-    _require_visible_order(context, caller, order_no, order_authorization_fn=hooks.order_authorization)
-    try:
-        released = chat_execution.final_release(
-            store=store,
-            settings=context.settings,
-            caller=caller,
-            run_id=located.run_id,
-        )
-    except chat_execution.ChatRunUnavailable as exc:
-        raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
-    if not chat_execution.answer_matches_snapshot(
-        qa.get("result"),
-        released.snapshot or {},
-        language=released.language or DEFAULT_LANGUAGE,
-    ):
-        store.refuse(located.run_id, "qa_answer_mismatch")
-        raise StandardAPIError(503, "CHARGING_STATUS_EVIDENCE_UNAVAILABLE", "evidence differs")
-
-
-def _require_current_chat_dify_order(context, caller, qa, request, *, hooks: ChatDispatchHooks):
-    """Dify 路线的读取守卫。判据与节点路线同形，证据来源不同。"""
-    internal = str(qa.get("internal_run_id") or "")
-    authenticated_chat_order_reader(
-        context, caller, request, authenticate_caller_fn=hooks.authenticate_caller
-    )
-    order_no = internal.removeprefix(chat_execution.DIFY_RUN_PREFIX)
-    if not order_no:
-        raise StandardAPIError(404, "QA_NOT_FOUND", "assistant question not found")
-    _require_consumer_self_order(caller, "consumer", order_no)
-    if qa["status"] in {"queued", "running", "failed", "cancelled", "expired"}:
-        return
-    if qa["status"] != "completed":
-        raise StandardAPIError(404, "QA_NOT_FOUND", "assistant question not found")
-    runs = context.dify_run_store
-    located = runs.by_qa(qa["qa_id"])
-    if located is None:
-        raise StandardAPIError(503, "CHARGING_STATUS_EVIDENCE_UNAVAILABLE", "evidence unavailable")
-    if located.scope_fingerprint != caller.scope_fingerprint or located.order_no != order_no:
-        raise StandardAPIError(404, "QA_NOT_FOUND", "assistant question not found")
-    try:
-        binding = chat_execution.binding_for_key(context.settings, located.binding_key)
-    except chat_execution.ChatRunUnavailable as exc:
-        raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
-    if binding is None or binding.workflow_id != located.workflow_id or (_version_moved(binding, located)):
-        if _route_binding_state(context, located.binding_key) == "retracted":
-            raise StandardAPIError(410, "CHAT_ROUTE_RETRACTED", "this version was retracted")
-        raise StandardAPIError(404, "CHARGING_STATUS_DISABLED", "charging status disabled")
-    _require_visible_order(context, caller, order_no, order_authorization_fn=hooks.order_authorization)
-    try:
-        binding_after = chat_execution.binding_for_key(context.settings, located.binding_key)
-    except chat_execution.ChatRunUnavailable as exc:
-        raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
-    if (
-        binding_after is None
-        or binding_after.engine != chat_execution.ENGINE_DIFY
-        or binding_after.workflow_id != located.workflow_id
-        or _version_moved(binding_after, located)
-    ):
-        raise StandardAPIError(404, "CHARGING_STATUS_DISABLED", "charging status disabled")
-    latest = runs.get(located.run_id)
-    if latest is None or latest.state != "succeeded":
-        raise StandardAPIError(404, "AGENT_RUN_NO_RESULT", "dify run produced no result")
-    if not deliverable(latest):
-        raise StandardAPIError(410, "AGENT_RUN_EXPIRED", "dify run has expired")
-    snapshot = runs.snapshot(latest.run_id)
-    if snapshot is None or snapshot.get("order_no") != order_no:
-        raise StandardAPIError(503, "CHARGING_STATUS_EVIDENCE_UNAVAILABLE", "evidence unavailable")
-    if not chat_execution.answer_matches_snapshot(
-        qa.get("result"), snapshot, language=latest.language or DEFAULT_LANGUAGE
-    ):
-        raise StandardAPIError(503, "CHARGING_STATUS_EVIDENCE_UNAVAILABLE", "evidence differs")
-
-
-def _is_node_chat_qa(qa) -> bool:
-    return str(qa.get("internal_run_id") or "").startswith(chat_execution.CHAT_RUN_PREFIX)
 
 
 def _is_native_agent_qa(qa) -> bool:
@@ -766,38 +508,27 @@ def _is_consumer_run(context: Any, run_id: str) -> bool:
 
 
 def _require_current_chat_order(context, caller, qa, request, *, hooks: ChatDispatchHooks):
-    from aiops_diagnostics.operator import operator_cpms
-
-    if str(qa.get("internal_run_id") or "").startswith(operator_cpms.PREFIX):
-        if qa["status"] == "completed":
-            hooks.require_operator_company_token(request)
-            expected = context.operator_cpms.authorize_readback(
-                caller, qa["qa_id"], request.headers.get("Authorization", "").removeprefix("Bearer ")
-            )
-            if expected != qa.get("result"):
-                raise operator_cpms.OperatorRefused("OPERATOR_RESULT_MISMATCH")
-        return
     from aiops_diagnostics.consumer import consumer_chat_service
+    from aiops_diagnostics.operator import operator_cpms
+    from aiops_diagnostics.operator.cpms_task_store import CANDIDATE_PREFIX
 
-    if str(qa.get("internal_run_id") or "").startswith(consumer_chat_service.PREFIX):
-        run = context.dify_run_store.by_qa(qa["qa_id"])
-        if run and run.scope_fingerprint == caller.scope_fingerprint:
-            qa["language"] = run.language
-        if run and (run.order_no or run.data_kind == "agent"):
-            authenticated_chat_order_reader(
-                context, caller, request, authenticate_caller_fn=hooks.authenticate_caller
-            )
-        try:
-            return consumer_chat_service.require_result(context.runtime, caller, qa)
-        except chat_execution.ChatRunUnavailable as exc:
-            raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
     if _is_native_agent_qa(qa):
         return _require_current_native_agent_qa(context, caller, qa, request, hooks=hooks)
-    if _is_node_chat_qa(qa):
-        return _require_current_chat_node_order(context, caller, qa, request, hooks=hooks)
     internal = str(qa.get("internal_run_id") or "")
-    if internal.startswith(chat_execution.DIFY_RUN_PREFIX):
-        return _require_current_chat_dify_order(context, caller, qa, request, hooks=hooks)
+
+    if internal.startswith(CANDIDATE_PREFIX):
+        raise StandardAPIError(
+            403, "OPERATOR_TRIAL_SCOPE_MISMATCH", "candidate evidence requires its validation lease"
+        )
+    if internal.startswith(
+        (
+            operator_cpms.PREFIX,
+            consumer_chat_service.PREFIX,
+            chat_execution.CHAT_RUN_PREFIX,
+            chat_execution.DIFY_RUN_PREFIX,
+        )
+    ):
+        raise StandardAPIError(409, "ROUTE_ENGINE_RETIRED", "historical chat engine is retired")
     if internal.startswith("consumer-order-chat:"):
         authenticated_chat_order_reader(
             context, caller, request, authenticate_caller_fn=hooks.authenticate_caller
@@ -922,36 +653,6 @@ def _charged_snapshot_response(
         "environment": settings.execution_environment,
         "gateway_version": __version__,
     }
-
-
-def _consumer_charging_result(
-    settings: GatewayServerSettings,
-    context: Any,
-    caller: ScopeContext,
-    issued: AgentRun,
-    *,
-    order_authorization_fn: Callable[[Any, ScopeContext, str], str],
-) -> dict[str, Any]:
-    """委派入口的回执：**授权 → 复用共享放行判据 → 回执 + 同一快照**。"""
-    try:
-        _require_visible_order(
-            context, caller, issued.order_no, order_authorization_fn=order_authorization_fn
-        )
-    except StandardAPIError as exc:
-        context.agent_run_store.refuse(
-            issued.run_id, "order_not_visible" if exc.status_code == 404 else "authorization_unavailable"
-        )
-        raise
-    try:
-        released = chat_execution.final_release(
-            store=context.agent_run_store,
-            settings=settings,
-            caller=caller,
-            run_id=issued.run_id,
-        )
-    except chat_execution.ChatRunUnavailable as exc:
-        raise StandardAPIError(exc.http_status, exc.code, str(exc), retryable=exc.retryable) from exc
-    return {**released.receipt(), "charging_status": released.snapshot}
 
 
 def _claim_payload(run: AgentRun) -> dict[str, Any]:

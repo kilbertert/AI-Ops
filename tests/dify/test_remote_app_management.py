@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from aiops_diagnostics.common.private_files import write_private_text
-from aiops_diagnostics.dify import load_workflow_key
 from aiops_diagnostics.dify.dify_workspaces import DifyWorkspaces
 from aiops_diagnostics.dify.self_service_store import SelfServiceStore, SetupConflict
 from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
@@ -148,7 +147,7 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia", *, agent_manifes
         tenant_id=tenant_id,
         entry="operator",
         scenario="operator_order_diagnosis",
-        engine="node",
+        engine="native",
         agent_id=op_agt.agent_id,
         agent_version_no=op_v1.version_no,
         app_id=op_app_id,
@@ -182,7 +181,7 @@ def _seed_remote_host_dirs(tmp_path: Path, env: str = "jiejia", *, agent_manifes
         tenant_id=tenant_id,
         entry="consumer",
         scenario="consumer_service",
-        engine="dify",
+        engine="native",
         agent_id=con_agt.agent_id,
         agent_version_no=con_v1.version_no,
         app_id=con_app_id,
@@ -232,96 +231,56 @@ def test_app_bundle_lifecycle_commands(tmp_path: Path) -> None:
     assert st["route"]["revision"] == 1
     assert st["granted_knowledge_base_ids"] == [seeded["kb_id"]]
 
-    # 乐观锁冲突拒绝
+    from aiops_diagnostics.execution import node_publication
+
+    target = node_publication.NodeTarget(
+        app_id=seeded["op_app_id"],
+        tenant_id=seeded["tenant_id"],
+        environment=seeded["env"],
+        entry="operator",
+        config_file="",
+        manifest_file=str(
+            seeded["etc_root"] / ("aiops-access-" + seeded["env"]) / "runtime/operator-manifest.json"
+        ),
+    )
+    snapshot = node_publication.operator_snapshot(
+        node_publication.compile_native_operator_manifest(target, "新提示词", []), None
+    )
+    payload = dict(
+        environment=seeded["env"],
+        tenant_id=seeded["tenant_id"],
+        app_id=seeded["op_app_id"],
+        workspace_id=seeded["workspace_id"],
+        entry="operator",
+        agent_name="operator-" + seeded["env"],
+        actor="mgr",
+    )
     conflict = _exec_bundle(
-        seeded,
-        "app-publish",
-        {
-            "environment": seeded["env"],
-            "tenant_id": seeded["tenant_id"],
-            "app_id": seeded["op_app_id"],
-            "workspace_id": seeded["workspace_id"],
-            "entry": "operator",
-            "agent_name": "operator-jiejia",
-            "expected_revision": 99,
-            "actor": "admin-1",
-            "snapshot": {"node_manifest": json.dumps({"system_messages": ["新提示词"], "tools": []})},
-        },
+        seeded, "app-publish-native", {**payload, "expected_revision": 99, "snapshot": snapshot}
     )
-    assert conflict["ok"] is False
     assert conflict["conflict"] == "SETUP_ROUTE_CHANGED"
-
-    # 正常发布 V2
     pub = _exec_bundle(
-        seeded,
-        "app-publish",
-        {
-            "environment": seeded["env"],
-            "tenant_id": seeded["tenant_id"],
-            "app_id": seeded["op_app_id"],
-            "workspace_id": seeded["workspace_id"],
-            "entry": "operator",
-            "agent_name": "operator-jiejia",
-            "expected_revision": 1,
-            "actor": "admin-1",
-            "snapshot": {
-                "node_manifest": json.dumps({"system_messages": ["定制后的捷佳管家提示词"], "tools": []})
-            },
-        },
+        seeded, "app-publish-native", {**payload, "expected_revision": 1, "snapshot": snapshot}
     )
-    assert pub["ok"] is True
-    assert pub["version_no"] == 2
-    assert pub["revision"] == 2
-
-    vers = _exec_bundle(
-        seeded,
-        "app-versions",
-        {
-            "environment": seeded["env"],
-            "tenant_id": seeded["tenant_id"],
-            "app_id": seeded["op_app_id"],
-            "entry": "operator",
-        },
+    assert (pub["ok"], pub["revision"], pub["version_no"], pub["engine"]) == (True, 2, 2, "native")
+    assert _exec_bundle(seeded, "app-versions", payload)["versions"] == [2, 1]
+    assert (
+        _exec_bundle(seeded, "app-change-version", {**payload, "expected_revision": 2, "version_no": None})[
+            "state"
+        ]
+        == "retracted"
     )
-    assert vers["versions"] == [2, 1]
-
-    # 撤回 + 恢复 V1
-    retracted = _exec_bundle(
-        seeded,
-        "app-change-version",
-        {
-            "environment": seeded["env"],
-            "tenant_id": seeded["tenant_id"],
-            "app_id": seeded["op_app_id"],
-            "workspace_id": seeded["workspace_id"],
-            "entry": "operator",
-            "expected_revision": 2,
-            "version_no": None,
-            "actor": "admin-1",
-        },
-    )
-    assert retracted["ok"] is True
-    assert retracted["state"] == "retracted"
-    assert retracted["revision"] == 3
-
     restored = _exec_bundle(
         seeded,
-        "app-change-version",
+        "app-restore-native",
         {
-            "environment": seeded["env"],
-            "tenant_id": seeded["tenant_id"],
-            "app_id": seeded["op_app_id"],
-            "workspace_id": seeded["workspace_id"],
-            "entry": "operator",
+            **payload,
             "expected_revision": 3,
-            "version_no": 1,
-            "actor": "admin-1",
+            "version_no": 2,
+            "allowed_models": [snapshot["agent_spec"]["model"]],
         },
     )
-    assert restored["ok"] is True
-    assert restored["state"] == "active"
-    assert restored["version_no"] == 1
-    assert restored["revision"] == 4
+    assert (restored["ok"], restored["state"], restored["revision"]) == (True, "active", 4)
 
     # 知识库授权撤销与恢复
     revoked = _exec_bundle(
@@ -570,7 +529,7 @@ def test_cross_env_workspace_and_remote_publish_isolation(tmp_path: Path, monkey
     )
     spec = state["snapshot"]["agent_spec"]
     assert spec["system_prompt"].startswith(new_mc["pre_prompt"]) and spec["allowed_tools"] == []
-    assert state["route"]["engine"] == "node"
+    assert state["route"]["engine"] == "native"
     assert st2["published_prompt"] == "捷佳定制管家 SOP v2"
     assert svc.versions(jiejia_system, seeded["op_app_id"]) == [2, 1]
 
@@ -624,7 +583,7 @@ def test_explicit_remote_rollback_rejects_unchanged_native_engine_before_write()
 
     service = SimpleNamespace(context=SimpleNamespace(remote_app_runner=run))
     row = dict(environment="customer", tenant_id="t", entry="operator", app_id="op", workspace_id="ws")
-    with pytest.raises(SetupConflict, match="NATIVE_REMOTE_UNSUPPORTED"):
+    with pytest.raises(SetupConflict, match="ROUTE_ENGINE_RETIRED"):
         remote_app_management.remote_change_version(
             service, SimpleNamespace(user_id="actor"), row, 2, 1, engine="node"
         )
@@ -639,7 +598,12 @@ def test_remote_consumer_publish_old_wire_refuses_before_any_side_effect(capabil
     def state(_env, cmd, _payload):
         calls.append(cmd)
         assert cmd == "app-state"
-        return {"ok": True, "route": {"revision": 1}, **capabilities}
+        return {
+            "ok": True,
+            "route": {"revision": 1, "engine": "native", "app_id": "app"},
+            "native_route_maintenance_contract": 2,
+            **capabilities,
+        }
 
     service = SimpleNamespace(context=SimpleNamespace(remote_app_runner=state))
     row = {
@@ -656,7 +620,7 @@ def test_remote_consumer_publish_old_wire_refuses_before_any_side_effect(capabil
     assert calls == ["app-state"]
 
 
-def test_consumer_freeze_requires_edge_that_preserves_existing_key():
+def test_consumer_freeze_refuses_retired_edge_before_write():
     row = dict(environment="edge", tenant_id="tenant", workspace_id="ws", entry="consumer", app_id="app")
 
     def old_edge(env, cmd, payload):
@@ -668,9 +632,7 @@ def test_consumer_freeze_requires_edge_that_preserves_existing_key():
         }
 
     service = SimpleNamespace(context=SimpleNamespace(remote_app_runner=old_edge))
-    with pytest.raises(
-        self_service_identity.SetupRefused, match="ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"
-    ):
+    with pytest.raises(SetupConflict, match="ROUTE_ENGINE_RETIRED"):
         remote_app_management.remote_publish(service, None, row, 1, from_published=True)
 
 
@@ -713,7 +675,7 @@ def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monk
     monkeypatch.setattr(remote_app_management, "DifyDslClient", lambda _: SimpleNamespace(export_dsl=export))
 
     def send(_env, cmd, payload):
-        if case == "revoked" and cmd == "app-publish":
+        if case == "revoked" and cmd == "app-publish-native":
             from aiops_diagnostics.consumer.knowledge_access import KnowledgeGrants
 
             assert KnowledgeGrants(d["db_path"]).revoke(d["tenant_id"], d["env"], d["kb_id"])
@@ -746,6 +708,9 @@ def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monk
     elif case == "revoked":
         with pytest.raises(self_service_identity.SetupRefused, match="CONSUMER_FLOW_INVALID"):
             remote_app_management.remote_publish(*args)
+    elif case == "unapproved-model":
+        with pytest.raises(SetupConflict, match="AGENT_SPEC_INVALID"):
+            remote_app_management.remote_publish(*args)
     else:
         for revision in (1, 2):
             if case == "native" and revision == 2:
@@ -759,17 +724,18 @@ def test_remote_consumer_freezes_only_verified_published_workflow(tmp_path, monk
                 )
             flags = json.loads(edge.app(d["con_app_id"])["targets_json"])
             assert flags == registered
-    assert ids == [None, "wf-published"] * (1 if case in {"changed", "revoked"} else 2)
+    if case != "unapproved-model":
+        assert ids == [None, "wf-published"] * (1 if case in {"changed", "revoked"} else 2)
     state = _exec_bundle(
         d,
         "app-state",
         dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["con_app_id"], entry="consumer"),
     )
-    if case in {"changed", "revoked"}:
+    if case in {"changed", "revoked", "unapproved-model"}:
         assert state["route"]["revision"] == 1
         assert "agent_spec" not in state["snapshot"]
     else:
-        assert state["route"]["engine"] == ("native" if case == "native" else "dify")
+        assert state["route"]["engine"] == "native"
         assert (
             state["route"]["revision"] == (4 if case == "native" else 3)
             and state["route"]["workflow_id"] == "wf-published"
@@ -813,19 +779,8 @@ def test_publish_request_requires_exactly_one_source(fields, valid):
             PublishRequest(**data)
 
 
-@pytest.mark.parametrize(
-    ("entry", "native", "key_error"),
-    [
-        ("consumer", False, None),
-        ("consumer", True, None),
-        ("operator", False, None),
-        ("operator", True, None),
-        ("consumer", False, "missing"),
-        ("consumer", False, "malformed"),
-        ("consumer", False, "empty"),
-    ],
-)
-def test_freeze_from_published_never_uses_workspace_draft(tmp_path, monkeypatch, entry, native, key_error):
+@pytest.mark.parametrize("entry", ["consumer", "operator"])
+def test_freeze_from_published_never_uses_workspace_draft(tmp_path, monkeypatch, entry):
     from contextlib import nullcontext
 
     from consumer.test_consumer_agent_flow import candidate
@@ -835,8 +790,6 @@ def test_freeze_from_published_never_uses_workspace_draft(tmp_path, monkeypatch,
     d = _seed_remote_host_dirs(tmp_path, agent_manifest=True)
     app_id = d["op_app_id" if entry == "operator" else "con_app_id"]
     row = SelfServiceStore(d["db_path"]).app(app_id)
-    if native:
-        _activate_native_fixture(d, app_id, entry)
     before = _exec_bundle(d, "app-state", row)
     reads, commands, audits = [], [], []
 
@@ -884,42 +837,18 @@ def test_freeze_from_published_never_uses_workspace_draft(tmp_path, monkeypatch,
     commands.clear()
     reads.clear()
     service.context.agent_manager.allowed_models = {"test", "deepseek-v4-1-flash-261017"}
-    if key_error:
-        key_path = Path(before["route"]["workflow_key_ref"])
-        if key_error == "missing":
-            key_path.unlink()
-        elif key_error == "empty":
-            default_key = d["var_root"] / f"aiops-access-{d['env']}" / "keys" / f"{app_id}.key"
-            default_key.parent.mkdir(parents=True, exist_ok=True)
-            default_key.write_text("default-fallback-key\n", encoding="utf-8")
-            default_key.chmod(0o600)
-            with SelfServiceStore(d["db_path"]).connection(write=True) as conn:
-                conn.execute("UPDATE chat_route_bindings SET workflow_key_ref='' WHERE app_id=?", (app_id,))
-            before = _exec_bundle(d, "app-state", row)
-        else:
-            key_path.write_text("bad key")
-        with pytest.raises(self_service_identity.SetupRefused, match="SETUP_EXECUTOR_UNAVAILABLE"):
-            SelfService.publish(service, manager, app_id, before["route"]["revision"], from_published=True)
-        assert commands == ["app-state", "app-publish"] and not audits
-        assert _exec_bundle(d, "app-state", row) == before
-        assert _exec_bundle(d, "app-versions", row)["versions"] == [1]
-        return
     result = SelfService.publish(service, manager, app_id, before["route"]["revision"], from_published=True)
     after = _exec_bundle(d, "app-state", row)
     spec = AgentSpec.from_dict(after["snapshot"]["agent_spec"])
     assert reads == (["wf-v1"] if entry == "consumer" else [])
-    assert commands == (
-        ["app-state", "app-publish-native", "app-state"] if native else ["app-state", "app-publish"]
-    )
+    assert commands == ["app-state", "app-publish-native", "app-state"]
     assert after["route"]["engine"] == before["route"]["engine"]
     if entry == "operator":
         assert after["snapshot"]["node_manifest"] == before["snapshot"]["node_manifest"]
         assert spec.system_prompt == "旧管家提示词"
     else:
         assert after["snapshot"]["workflow_id"] == "wf-v1" and spec.knowledge_base_ids == (d["kb_id"],)
-        if not native:
-            assert after["route"]["workflow_key_ref"] == before["route"]["workflow_key_ref"]
-            assert load_workflow_key(after["route"]["workflow_key_ref"]) == "fixture-existing-key"
+        assert not after["route"]["workflow_key_ref"]
     assert re.fullmatch("[a-f0-9]{64}", result["spec_fingerprint"])
     assert result["spec_fingerprint"] == spec.fingerprint()
     assert result["version_no"] == after["route"]["agent_version_no"] == audits[0]["version_no"] == 2
@@ -1356,12 +1285,6 @@ def test_remote_publish_checks_environment_before_writing(monkeypatch):
         self_service_identity.SetupRefused, match="OPERATOR_TOOL_NOT_SUPPORTED_BY_ENVIRONMENT"
     ):
         remote_app_management.remote_publish_operator_studio(*args, ["cpms_order_settlement"])
-    assert (
-        remote_app_management.remote_publish_operator_studio(*args, selected)["published_tools"] == selected
-    )
-    template["tools"] = all_defs
-    with pytest.raises(self_service_identity.SetupRefused, match="SETUP_EXECUTOR_INCOMPATIBLE"):
+    with pytest.raises(SetupConflict, match="ROUTE_ENGINE_RETIRED"):
         remote_app_management.remote_publish_operator_studio(*args, selected)
-    assert len(writes) == 1
-    assert "agent_spec" not in writes[0]
-    assert [t["name"] for t in json.loads(writes[0]["node_manifest"])["tools"]] == selected
+    assert writes == []

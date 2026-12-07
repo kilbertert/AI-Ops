@@ -13,7 +13,6 @@ from operations.test_operator_cpms import operator  # noqa: F401
 from aiops_diagnostics.dify import SetupConflict
 from aiops_diagnostics.execution.agent_runs import AgentRunConfig
 from aiops_diagnostics.execution.node_capabilities import record
-from aiops_diagnostics.onboarding.self_service_identity import SetupRefused
 
 
 def record_ready(database, config_path):
@@ -36,7 +35,7 @@ def record_ready(database, config_path):
 
 
 @pytest.mark.parametrize("bad", ["schema", "tools", "expired", "object-contract"])
-def test_incompatible_executor_cannot_publish_or_restore(managed, bad):  # noqa: F811
+def test_java_capabilities_do_not_gate_native_publish_or_restore(managed, bad):  # noqa: F811
     f, service, caller, _, _ = managed
     before = service.route("TENANT-A")
     service.publish(caller, before.app_id, before.revision)
@@ -52,15 +51,11 @@ def test_incompatible_executor_cannot_publish_or_restore(managed, bad):  # noqa:
         db.execute("UPDATE execution_node_capabilities SET body=?", (json.dumps(payload),))
         if bad == "expired":
             db.execute("UPDATE execution_node_capabilities SET observed_at=0")
-    for action in [
-        lambda: service.publish(caller, before.app_id, before.revision),
-        lambda: service.change_version(caller, before.app_id, before.revision, before.agent_version_no),
-    ]:
-        with pytest.raises(SetupRefused, match="SETUP_EXECUTOR_"):
-            action()
-        assert service.route("TENANT-A") == before
-    record_ready(f["settings"].database_file, f["target"].config_file)
-    assert service.publish(caller, before.app_id, before.revision)["version_no"] >= 1
+    outcome = service.publish(caller, before.app_id, before.revision)
+    row = service.route("TENANT-A")
+    assert row.engine == "native" and row.agent_version_no == outcome["version_no"]
+    service.change_version(caller, row.app_id, row.revision, before.agent_version_no)
+    assert service.route("TENANT-A").engine == "native"
 
 
 @pytest.mark.parametrize("studio", [False, True], ids=["dify-editor", "operator-studio"])
@@ -88,7 +83,7 @@ def test_active_native_publish_without_java_heartbeat(managed, studio):  # noqa:
         route.revision + 1,
     )
     assert updated.agent_version_no == outcome["version_no"]
-    with pytest.raises(SetupRefused, match="SETUP_EXECUTOR_UNAVAILABLE"):
+    with pytest.raises(SetupConflict, match="ROUTE_ENGINE_RETIRED"):
         service.change_version(caller, route.app_id, updated.revision, route.agent_version_no, engine="node")
     assert service.route("TENANT-A") == updated
 

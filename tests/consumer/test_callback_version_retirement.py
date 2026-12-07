@@ -69,7 +69,7 @@ def test_chat_execution_rejects_non_v6_consumer_bindings_and_snapshots(tmp_path:
     }
     if bad_version is not None:
         row["callback_version"] = bad_version
-    with pytest.raises(chat_execution.ChatBindingError, match="callback"):
+    with pytest.raises(chat_execution.ChatBindingError, match="ROUTE_ENGINE_RETIRED"):
         chat_execution._parse_binding(row)
 
     snapshot = {
@@ -115,8 +115,8 @@ def test_chat_execution_accepts_v6_consumer_binding_and_snapshot(tmp_path: Path)
         "agent_version_no": 1,
         "callback_version": 6,
     }
-    binding = chat_execution._parse_binding(row)
-    assert binding.callback_version == 6
+    with pytest.raises(chat_execution.ChatBindingError, match="ROUTE_ENGINE_RETIRED"):
+        chat_execution._parse_binding(row)
     snapshot = {
         "app_id": "11111111-2222-3333-4444-555555555555",
         "workflow_id": "22222222-3333-4444-5555-666666666666",
@@ -236,7 +236,7 @@ def test_managed_apps_and_route_advancement_keep_versions_readable_but_reject_re
             tenant_id="TENANT-A",
             entry="consumer",
             scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
-            engine="dify",
+            engine="native",
             agent_id=agent.agent_id,
             agent_version_no=v_current.version_no,
             app_id=app_id,
@@ -258,8 +258,10 @@ def test_managed_apps_and_route_advancement_keep_versions_readable_but_reject_re
         assert v_other.version_no in listed and v_current.version_no in listed
 
         # 尝试经由 managed_apps.change_version 恢复非 v6 版本必须显式冲突拒绝（409）。
-        with pytest.raises(SetupConflict, match=expected_code):
+        with pytest.raises(StandardAPIError) as failure:
             context.self_service.change_version(caller, app_id, route.revision, v_other.version_no)
+
+        assert failure.value.code == expected_code
 
         # 经由 HTTP /v1/dify/management/version 必须返回对应 409 错误码。
         settings.operator_profiles_file = str(tmp_path / "profiles.json")
@@ -362,7 +364,7 @@ def test_remote_app_bundle_rejects_restoring_non_v6_consumer_version(
         tenant_id="TENANT-A",
         entry="consumer",
         scenario=chat_execution.SCENARIO_CONSUMER_SERVICE,
-        engine="dify",
+        engine="native",
         agent_id=agent.agent_id,
         agent_version_no=v_good.version_no,
         app_id=app_id,
@@ -381,7 +383,7 @@ def test_remote_app_bundle_rejects_restoring_non_v6_consumer_version(
         "min_callback_version": 6,
     }
     rejected = app_bundle.execute_app_bundle(
-        {"schema": app_bundle.APP_BUNDLE_SCHEMA, "subcmd": "app-change-version", "payload": payload},
+        {"schema": app_bundle.APP_BUNDLE_SCHEMA, "subcmd": "app-restore-native", "payload": payload},
         etc_root=etc_root,
         var_root=var_root,
     )
@@ -397,7 +399,9 @@ def test_remote_app_bundle_rejects_restoring_non_v6_consumer_version(
             var_root=var_root,
         ),
     )
-    fake_service = SimpleNamespace(context=SimpleNamespace())
+    fake_service = SimpleNamespace(
+        context=SimpleNamespace(agent_manager=SimpleNamespace(allowed_models={"aiops-api"}))
+    )
     caller = SimpleNamespace(user_id="manager")
     row = {
         "environment": "env-a",
@@ -431,7 +435,7 @@ def test_remote_app_bundle_rejects_restoring_non_v6_consumer_version(
             }
         ),
     )
-    with pytest.raises(SetupConflict, match=expected_code):
+    with pytest.raises(SetupConflict, match="ROUTE_ENGINE_RETIRED"):
         remote_app_management.remote_change_version(
             fake_service, caller, row, route.revision, v_bad.version_no
         )

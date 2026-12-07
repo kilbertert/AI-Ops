@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 
 from aiops_diagnostics.execution import chat_execution, node_publication
-from execution.test_app_runtime_dify_entry import _Resolver
 from execution.test_node_publication import APP, publication, publish  # noqa: F401 - fixture
 
 
@@ -29,29 +28,32 @@ def _preview(f):
 def test_a_draft_preview_does_not_change_the_published_prompt(publication):  # noqa: F811
     """LC-01：预览用草稿，正式仍用发布版。"""
     f = publication
-    published = publish(f, 0)
-    assert published is not None and "VERSION_ONE" in published.manifest_text
+    published = f["route"]
+    assert published is not None and "SOP_ONE" in published.agent_spec["system_prompt"]
 
     f["candidate"]["prompt"] = "VERSION_TWO"
     draft = _preview(f)
     assert draft["system_messages"][0].startswith("VERSION_TWO")
 
     # 预览之后，正式绑定指向的清单仍是 A —— 页面上的试跑不能顺带改版。
-    still = chat_execution.select_binding(f["settings"], _Resolver().resolve("token-a", required_scope="x"))
-    assert "VERSION_ONE" in still.manifest_text and "VERSION_TWO" not in still.manifest_text
+    still = chat_execution.binding_for_key(f["settings"], published.key)
+    assert (
+        "SOP_ONE" in still.agent_spec["system_prompt"]
+        and "VERSION_TWO" not in still.agent_spec["system_prompt"]
+    )
     assert still.agent_version_no == published.agent_version_no
 
 
 def test_publishing_the_edited_prompt_advances_the_version(publication):  # noqa: F811
     """LC-02：发布把编辑后的提示词冻结成新版本，绑定摘要跟着变。"""
     f = publication
-    first = publish(f, 0)
+    first = f["route"]
     f["candidate"]["prompt"] = "VERSION_TWO"
     second = publish(f, first.route_revision)
     assert first is not None and second is not None
     assert second.agent_version_no != first.agent_version_no
-    assert "VERSION_TWO" in second.manifest_text
-    assert second.manifest_text != first.manifest_text
+    assert "VERSION_TWO" in second.agent_spec["system_prompt"]
+    assert second.agent_spec["system_prompt"] != first.agent_spec["system_prompt"]
 
 
 def test_restoring_the_old_version_brings_the_old_prompt_back(publication):  # noqa: F811
@@ -59,30 +61,29 @@ def test_restoring_the_old_version_brings_the_old_prompt_back(publication):  # n
     from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 
     f = publication
-    first = publish(f, 0)
+    first = f["route"]
     assert first is not None
-    old_manifest = first.manifest_text
+    old_manifest = first.agent_spec["system_prompt"]
     f["candidate"]["prompt"] = "VERSION_TWO"
     second = publish(f, first.route_revision)
     assert second is not None
 
     store = ChatRouteBindingStore(f["settings"].chat_route_bindings_file)
-    current = store.get("env-a", "TENANT-A", "consumer", "consumer_own_order_status")
-    store.publish(
+    current = store.by_key(first.key)
+    store.restore(
         environment="env-a",
         tenant_id="TENANT-A",
-        entry="consumer",
-        scenario="consumer_own_order_status",
-        engine="node",
+        entry=first.entry,
+        scenario=first.scenario,
+        engine=first.engine,
         agent_id=second.agent_id,
         agent_version_no=first.agent_version_no,
-        app_id=APP,
-        node_config_file=f["target"].config_file,
+        app_id=first.app_id,
         expected_revision=current.revision,
     )
-    restored = store.get("env-a", "TENANT-A", "consumer", "consumer_own_order_status")
+    restored = store.by_key(first.key)
     assert restored.agent_version_no == first.agent_version_no
     # 旧版本的内容没有被重写：恢复用的是那份不可变快照本身。
     version = f["manager"].store.version(first.agent_id, "TENANT-A", first.agent_version_no)
-    assert version.snapshot["node_manifest"] == old_manifest
-    assert "VERSION_ONE" in old_manifest
+    assert version.snapshot["agent_spec"]["system_prompt"] == old_manifest
+    assert "SOP_ONE" in old_manifest

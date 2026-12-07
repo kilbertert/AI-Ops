@@ -599,14 +599,12 @@ def test_oci_upgrade_rollback_and_guards_via_host_agent(
 def test_oci_cold_install_and_onboard_calls_host_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, existing: bool, requested_tenant: str
 ) -> None:
-    from operations.test_onboarding_v21_wizard_worker import _operator_seed
+    from operations.test_onboarding_v21_wizard_worker import _native_seed, _operator_seed
 
     _, seed, _ = _operator_seed(tmp_path)
-    seed.update(environment="jiejia", tenant_id="tenant", native_seed_contract=int(native))
+    seed = _native_seed({**seed, "environment": "jiejia", "tenant_id": "tenant"})
     seed_buffer = io.BytesIO()
     with tarfile.open(fileobj=seed_buffer, mode="w") as archive:
-        if native:
-            seed.update(native_operator_model=None, consumer_agent_spec=None)
         raw = json.dumps(seed).encode()
         item = tarfile.TarInfo("runtime/gateway-seed.json")
         item.size = len(raw)
@@ -688,7 +686,7 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
 
     def prepare(payload):
         assert payload["wizard_job"] == "prepare_checked_bundle"
-        assert payload["native_seed_contract"] == int(native)
+        assert payload["native_seed_contract"] == 2
         return {
             "ok": True,
             "environment": "jiejia",
@@ -712,6 +710,11 @@ def test_oci_cold_install_and_onboard_calls_host_agent(
             "local_port": 8788,
         },
     )
+    if not native:
+        with pytest.raises(ValueError, match="ENVIRONMENT_UPGRADE_REQUIRED_FOR_NATIVE_SEED"):
+            wizard_worker._step_cold_install_and_onboard(*args, pinned_host=_Pin())
+        assert subcmds == ["probe"]
+        return
     if requested_tenant == "other":
         with pytest.raises(ValueError, match="ENVIRONMENT_SEED_BUNDLE_MISMATCH"):
             wizard_worker._step_cold_install_and_onboard(*args, pinned_host=_Pin())
@@ -758,11 +761,11 @@ def test_cold_install_refuses_existing_state_before_host_mutation(tmp_path, monk
     "seed",
     [
         {"environment": "jiejia", "tenant_id": "tenant"},
-        {"environment": "jiejia", "tenant_id": "tenant", "native_seed_contract": 1},
+        {"environment": "jiejia", "tenant_id": "tenant", "native_seed_contract": 2},
         {
             "environment": "other",
             "tenant_id": "tenant",
-            "native_seed_contract": 1,
+            "native_seed_contract": 2,
             "consumer_agent_spec": None,
             "native_operator_model": None,
         },
@@ -776,7 +779,7 @@ def test_native_cold_prepare_requires_contract_in_actual_seed_bytes(tmp_path, se
         entry.size = len(raw)
         archive.addfile(entry, io.BytesIO(raw))
     with pytest.raises(ValueError, match="ENVIRONMENT_SEED_BUNDLE_MISMATCH"):
-        release_worker._check_seed_archive(path, "jiejia", "tenant", 1)
+        release_worker._check_seed_archive(path, "jiejia", "tenant", 2)
 
 
 def test_host_release_agent_remains_readonly_sqlite_and_no_app_commands() -> None:

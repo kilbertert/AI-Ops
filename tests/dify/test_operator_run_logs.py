@@ -5,13 +5,11 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 from operations.test_operator_cpms import APP, operator, scope  # noqa: F401
 
 from aiops_diagnostics.execution import operator_run_logs as logs
-from aiops_diagnostics.execution.agent_runs import AgentRunConfig
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.identity.scope_context import DataScope
 from aiops_diagnostics.onboarding import self_service_identity as auth
@@ -59,10 +57,13 @@ def logged(operator, monkeypatch):  # noqa: F811
     )
 
     def issue(*, caller=None, app=APP, state="succeeded", expired=False, qa=None, binding=None):
-        run = ctx.agent_run_store.issue(
+        run = ctx.agent_run_store.issue_native(
             scope=caller or scope(),
             order_no="ORDER-FIXTURE-1",
-            config=AgentRunConfig.load(Path(f["route"].config_file)),
+            environment=f["route"].environment,
+            app_id=app,
+            agent_id=f["route"].agent_id,
+            expected_agent_version="a" * 64,
             gateway_version="fixture-v1",
             publication_app_id=app,
             operation="operator_agent",
@@ -119,7 +120,7 @@ def test_list_is_bounded_scoped_and_metadata_only(logged):
     items = first.json()["items"] + second.json()["items"]
     assert {r["run_id"] for r in items} == own
     assert {r["state"] for r in items} == {"succeeded", "failed", "expired"}
-    assert all(r["result_expired"] and r["trace"] == [] and r["source"] == "java" for r in items)
+    assert all(r["result_expired"] and r["trace"] == [] and r["source"] == "native" for r in items)
     assert "PRIVATE" not in first.text + second.text
     assert set(items[0]) == {
         "run_id",

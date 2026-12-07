@@ -23,7 +23,7 @@ from aiops_diagnostics.dify import (
     SelfServiceStore,
 )
 from aiops_diagnostics.execution import node_publication
-from aiops_diagnostics.execution.chat_route_bindings import ENGINE_DIFY, ENGINE_NODE, ChatRouteBindingStore
+from aiops_diagnostics.execution.chat_route_bindings import ENGINE_NATIVE, ChatRouteBindingStore
 from aiops_diagnostics.gateway import gateway_schema
 from aiops_diagnostics.onboarding import (
     consumer_prep,
@@ -36,7 +36,7 @@ from aiops_diagnostics.operator import operator_agent
 from aiops_diagnostics.publication.agent_lifecycle import AgentConfig, AgentStore
 from aiops_diagnostics.publication.agent_spec import AgentSpec, default_consumer_tools
 
-NATIVE_SEED_CONTRACT = 1
+NATIVE_SEED_CONTRACT = 2
 
 
 class WizardProvisionError(RuntimeError):
@@ -264,9 +264,10 @@ def checked_consumer_seed(seed_doc):
     consumer_kb_id = seed_doc["consumer_kb_id"]
     settings = consumer_seed_settings(seed_doc)
     consumer_snapshot = {"app_id": con_app_id, "workflow_id": con_workflow_id, "consumer_service": settings}
-    if (
-        seed_doc.get("native_seed_contract") == NATIVE_SEED_CONTRACT
-        and not {"consumer_agent_spec", "native_operator_model"} <= seed_doc.keys()
+    if seed_doc.get("native_seed_contract") == NATIVE_SEED_CONTRACT and (
+        not isinstance(seed_doc.get("consumer_agent_spec"), dict)
+        or not isinstance(seed_doc.get("native_operator_model"), str)
+        or not seed_doc["native_operator_model"].strip()
     ):
         raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
     if seed_doc.get("consumer_agent_spec") is not None:
@@ -306,8 +307,10 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
     con_app_id = str(seed_doc["consumer_app_id"])
     con_workflow_id = str(seed_doc.get("consumer_workflow_id") or "")
     consumer_kb_id = str(seed_doc["consumer_kb_id"])
-    agent_runs_path = str(seed_doc["agent_runs_path"])
-    key_dir = str(seed_doc["key_dir"])
+    if seed_doc.get("engine", ENGINE_NATIVE) != ENGINE_NATIVE:
+        raise WizardProvisionError("ROUTE_ENGINE_RETIRED")
+    if seed_doc.get("native_seed_contract") != NATIVE_SEED_CONTRACT:
+        raise WizardProvisionError("ENVIRONMENT_INCOMPLETE_NATIVE_SEED")
 
     consumer_snapshot = checked_consumer_seed(seed_doc)
     settings = consumer_snapshot["consumer_service"]
@@ -356,14 +359,13 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
         for entry in ("operator", "consumer"):
             operator = entry == "operator"
             scenario = "operator_order_diagnosis" if operator else "consumer_service"
-            engine = ENGINE_NODE if operator else ENGINE_DIFY
+            engine = ENGINE_NATIVE
             app_id = op_app_id if operator else con_app_id
             old = bindings.get(env, tenant_id, entry, scenario, connection=conn)
             if old and (not old.active or old.app_id != app_id):
                 raise WizardProvisionError("ENVIRONMENT_SEED_ROUTE_CHANGED")
             if old and old.engine != engine:
-                # 向导只修复自己的旧引擎版本，不接管已经迁移的原生路由。
-                continue
+                raise WizardProvisionError("ROUTE_ENGINE_RETIRED")
             snapshot = (
                 {
                     "app_id": op_app_id,
@@ -381,13 +383,6 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
                 ).snapshot
                 if old.updated_by not in ("wizard-worker", "") or previous == snapshot:
                     continue
-                if (
-                    previous.get("agent_spec") is not None
-                    and seed_doc.get("native_seed_contract") != NATIVE_SEED_CONTRACT
-                ):
-                    if {k: v for k, v in previous.items() if k != "agent_spec"} == snapshot:
-                        continue
-                    raise WizardProvisionError("ENVIRONMENT_WIZARD_WORKER_UPGRADE_REQUIRED")
                 agent = agents.get(old.agent_id, tenant_id, connection=conn)
                 if agent.status == "published":
                     agent = agents.fork_draft(agent.agent_id, tenant_id, agent.revision, connection=conn)
@@ -418,9 +413,7 @@ def seed_target_gateway_db(db_path: str | Path, seed_doc: dict[str, Any]) -> dic
                 agent_id=agent.agent_id,
                 agent_version_no=version.version_no,
                 app_id=app_id,
-                node_config_file=agent_runs_path if operator else "",
                 workflow_id="" if operator else con_workflow_id,
-                workflow_key_ref="" if operator else f"{key_dir}/{con_app_id}.key",
                 expected_revision=old.revision if old else 0,
                 updated_by="wizard-worker",
                 connection=conn,

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """用明确提供的会话驱动隔离栈 M3；不选择客户会话，不替换 Gateway 解析器。
 
-preflight 只检查私有输入文件，零 HTTP；run 才发送一次请求并核对回执与运行记录的配置身份。
+preflight 只检查私有输入文件，零 HTTP；run 核对本人订单直读与委派入口退役。
 输入文件不是登录来源证明：本人授权、正常登录和目标使用正式 gateway_server 入口
 须按 docs/agents/m3-user-entry-acceptance.md 核对，工具不能据此声称 App 已验收。
 服务令牌只读栈配置；会话、订单只读显式文件。复用 live_replay 的独占标记、
-回环限制、拒绝重定向、私有证据写入和记录采集。默认不访问任何模型或业务接口。
+回环限制、拒绝重定向、私有证据写入。默认不访问任何模型或业务接口。
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ Refused = live_replay.Refused
 Incomplete = live_replay.Incomplete
 SERVICE_TOKEN_KEY = "AIOPS_GATEWAY_THIRD_SESSION_SERVICE_TOKEN"
 DEFAULT_STACK_CONFIG = Path(os.environ.get("M2LIVE_CONFIG", "/etc/aiops-m2-live"))
-ROUTE = "/v1/orders/{order_no}/charging-status/delegated"
+ROUTE = "/v1/orders/{order_no}/charging-status"
 
 
 def read_session(path: Path) -> str:
@@ -74,28 +74,18 @@ def preflight(*, session_file: Path, order_file: Path, stack_config: Path, base_
     }
 
 
-def _post_delegated(*, base_url: str, order_no: str, service_token: str, session: str, timeout: float):
-    base = live_replay.validate_base_url(base_url)
+def _request(url, *, method, headers, timeout):
     request = urllib.request.Request(
-        base + ROUTE.format(order_no=urllib.parse.quote(order_no, safe="")),
-        data=b"{}",
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {service_token}",
-            "X-Third-Session": session,
-            "X-Business-Entry": "consumer",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
+        url, method=method, headers=headers, data=b"{}" if method == "POST" else None
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), live_replay._NoRedirect)
     try:
         with opener.open(request, timeout=timeout) as response:
-            return response.status, live_replay._load(response.read())
+            return response.status, live_replay._load(response.read()), response.headers.get("Cache-Control")
     except urllib.error.HTTPError as error:
-        return error.code, live_replay._load(error.read())
-    except (OSError, http.client.HTTPException) as error:
-        return None, {"failure": type(error).__name__}
+        return error.code, None, None
+    except (OSError, http.client.HTTPException):
+        return None, None, None
 
 
 def _write(out: Path, name: str, payload: dict[str, Any], *, secrets: tuple[str, ...]) -> Path:
@@ -117,7 +107,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         "sent_requests": 0,
         "login_provenance_verified": False,
         "preflight": {
-            "method": "POST",
+            "method": "GET",
             "path": ROUTE,
             "headers": ["Authorization", "X-Third-Session", "X-Business-Entry: consumer"],
         },
@@ -134,53 +124,48 @@ def cmd_run(args: argparse.Namespace) -> int:
         stack_config=Path(args.stack_config),
         base_url=args.base_url,
     )
-    state = Path(args.state)
-    if not (state / "gateway/gateway.db").is_file():
-        raise Incomplete("没有可采证的隔离栈数据库，不发送请求")
     out = Path(args.out)
     secrets = (checked["session"], checked["service_token"], checked["order_no"])
     live_replay._claim_send_slot(out)
-    status, body = _post_delegated(**checked, timeout=args.timeout)
+    url = checked["base_url"] + ROUTE.format(order_no=urllib.parse.quote(checked["order_no"], safe=""))
+    status, body, cache = _request(
+        url,
+        method="GET",
+        timeout=args.timeout,
+        headers={
+            "Authorization": "Bearer " + checked["service_token"],
+            "X-Third-Session": checked["session"],
+            "X-Business-Entry": "consumer",
+        },
+    )
+    snapshot_ok = bool(
+        status == 200
+        and isinstance(body, dict)
+        and body.get("order_no") == checked["order_no"]
+        and body.get("source") == "cpms.chargingInfo"
+        and isinstance(body.get("status_code"), str)
+        and body["status_code"]
+        and cache == "no-store"
+    )
+    retired = None
+    trusted_entry = False
+    if snapshot_ok:
+        # 未升级的 Gateway 也不能因这次探测而派发订单。
+        retired, _, _ = _request(url + "/delegated", method="POST", headers={}, timeout=args.timeout)
+        log, rc = live_replay.docker_logs(args.gateway_container)
+        trusted_entry = rc == 0 and '"substituted"' not in log
+    confirmed = snapshot_ok and retired == 404 and trusted_entry
     receipt = {
         "received_at": live_replay._now(),
         "http_status": status,
-        "caller_input": "explicit session file",
+        "snapshot_matches": snapshot_ok,
+        "delegated_http_status": retired,
+        "gateway_identity_check": trusted_entry,
+        "confirmed": confirmed,
         "login_provenance_verified": False,
-        "body": live_replay._receipt_summary(body),
-        "failure": body.get("failure") if isinstance(body, dict) else None,
     }
     _write(out, "sent.json", receipt, secrets=secrets)
-    if status != 200 or not isinstance(body, dict):
-        print(json.dumps({"http_status": status, "confirmed": False}))
-        return 1
-    run_id = body.get("run_id")
-    if not isinstance(run_id, str) or not live_replay.SAFE_RUN_ID.fullmatch(run_id):
-        print("回执缺少合法 run_id，不据此采证", file=sys.stderr)
-        return 1
-    collected = live_replay.collect(
-        state,
-        run_id,
-        gateway_container=args.gateway_container,
-        node_container=args.node_container,
-    )
-    record = collected["record"] or {}
-    confirmed = bool(
-        collected["log_observations_ok"]
-        and not collected["identity_substitution_banner"]
-        and record.get("run_id") == run_id
-        and body.get("state") == record.get("state") == "succeeded"
-        and record.get("has_snapshot") is True
-        and record.get("exec_config_state") == "matched"
-        and record.get("expected_agent_version")
-        and record.get("expected_agent_version")
-        == record.get("observed_agent_version")
-        == body.get("agent_version")
-        == body.get("agent_version_observed")
-        and body.get("agent_version_gap") is None
-    )
-    collected.update({"confirmed": confirmed, "login_provenance_verified": False})
-    _write(out, f"{run_id}.collect.json", collected, secrets=secrets)
-    print(json.dumps({"run_id": run_id, "confirmed": confirmed, "login_provenance_verified": False}))
+    print(json.dumps(receipt))
     return 0 if confirmed else 1
 
 
@@ -195,9 +180,7 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--base-url", default="http://127.0.0.1:8794")
         command.add_argument("--out", required=True)
         if name == "run":
-            command.add_argument("--state", required=True, help="隔离栈状态根；必须核对运行记录")
             command.add_argument("--gateway-container", default="m2live03-gateway")
-            command.add_argument("--node-container", default="m2live03-node")
             command.add_argument("--timeout", type=float, default=90.0)
         command.set_defaults(func=function)
     return parser

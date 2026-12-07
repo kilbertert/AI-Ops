@@ -1,16 +1,14 @@
 """新资料、正文更新和视频不再依赖冻结审核副本（v6 Agent 动态知识交付）。"""
 
 import json
-import uuid
 
 import pytest
 from execution.test_app_runtime_dify_entry import dify_chat
 
 from aiops_diagnostics.consumer.consumer_agent import final_answer as agent_final_answer
 from aiops_diagnostics.consumer.consumer_documents import SCHEMA, answer_selection
-from aiops_diagnostics.dify.dify_chatflow import ChatflowReply
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
-from consumer.test_consumer_chat_service import Client, done
+from consumer.test_consumer_chat_service import done
 from consumer.test_consumer_knowledge_flow import ask, setup
 
 
@@ -32,24 +30,25 @@ def document_fixture(env, monkeypatch, tmp_path):
     monkeypatch.setattr(kb, "search", lambda *args: rows.copy())
     received = []
 
-    class Flow(Client):
-        def run(self, **kwargs):
-            assert kwargs["conversation_id"] == ""
-            ids = [str(uuid.uuid4()) for _ in range(4)]
-            kwargs["on_started"](*ids)
-            response = env["client"].post(
-                "/v1/internal/consumer-data/agent",
-                headers={"Authorization": "Bearer " + kwargs["inputs"]["data_grant"]},
-                json={"resource": "knowledge", "query": kwargs["query"], "knowledge_base_ids": ["kb-own"]},
-            )
-            assert response.status_code == 200, response.text
-            context = response.json()
-            received.append(context)
-            source = next(iter(context.get("sources", [])), None)
-            text = source["content"].split("\n")[0] if source else "暂无适用资料。"
-            return ChatflowReply(*ids, text, {})
+    from aiops_diagnostics.common.model_request import ModelTurnResult, ToolCall
 
-    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Flow)
+    def model(*, messages, **kwargs):
+        message = messages[-1]
+        if message["role"] == "user":
+            q = message["content"].splitlines()[0].split("：", 1)[-1]
+            return ModelTurnResult(
+                content="",
+                tool_calls=(ToolCall("kb", "knowledge", json.dumps({"query": q})),),
+                finish_reason="tool_calls",
+            )
+        context = json.loads(message["content"])
+        received.append(context)
+        source = next(iter(context.get("sources", [])), None)
+        return ModelTurnResult(
+            content=source["content"].split("\n")[0] if source else "暂无适用资料。", finish_reason="stop"
+        )
+
+    runtime._native_model_step = model
     return runtime, kb, rows, content, received
 
 

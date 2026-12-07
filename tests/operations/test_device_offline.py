@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from aiops_diagnostics.operator.device_offline import analyze, instant, window
+from operations.test_operator_cpms import drive_native
 
 START, END, NOW = "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z", datetime(2026, 11, 3, tzinfo=UTC)
 
@@ -95,8 +96,7 @@ def test_offsets_and_dst_are_not_guessed():
 
 def test_agent_offline_followup_and_revoked_readback(tmp_path, monkeypatch):
     from aiops_diagnostics.data.sources import SourceError
-    from aiops_diagnostics.operator import offline_tool, operator_cpms
-    from operations.test_operator_agent import call_tool, finish
+    from aiops_diagnostics.operator import offline_tool
     from operations.test_operator_cpms import HEADERS, ORDER, environment, terminal
 
     data = run([event("2026-10-30T00:00:00Z")], [order(ORDER)])
@@ -120,24 +120,17 @@ def test_agent_offline_followup_and_revoked_readback(tmp_path, monkeypatch):
         f["publish"](f["route"].route_revision)
         seen = []
 
-        def dispatch(self, config, run_id):
+        def model(messages):
             if not seen:
-                evidence, headers, _ = call_tool(f, run_id, offline_tool.NAME)
+                seen.append(messages)
+                evidence = yield (offline_tool.NAME, {})
                 assert evidence["data"]["summary"]["offline_seconds"] == 86400
-                finish(
-                    f,
-                    run_id,
-                    headers,
-                    "设备PILE的离线记录与订单" + ORDER + "重叠，不能证明原因。",
-                    [offline_tool.NAME],
-                )
+                return "设备PILE的离线记录与订单" + ORDER + "重叠，不能证明原因。"
             else:
-                # 用户只说“这笔”，单号来自上轮实际工具返回且仍重新走CPMS权限门。
-                _, headers, _ = call_tool(f, run_id, "cpms_order_detail", {"order_no": ORDER})
-                finish(f, run_id, headers, "这笔订单需要补充原始数据。", ["cpms_order_detail"])
-            seen.append(run_id)
+                _ = yield ("cpms_order_detail", {"order_no": ORDER})
+                return "这笔订单需要补充原始数据。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post("/v1/assistant/questions", headers=HEADERS, json={"question": "最近哪些设备离线？"})

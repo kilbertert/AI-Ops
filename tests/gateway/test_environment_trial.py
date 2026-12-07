@@ -187,13 +187,15 @@ def test_candidate_tool_roundtrip_and_completed_readback_keep_normal_admission_c
             raise RegistryError("TENANT_ENVIRONMENT_NOT_ENABLED")
 
         context.runtime.environment_registry = SimpleNamespace(require=disabled)
-        binding = trial.chat_execution.trial_binding(settings, APP)
+        binding = trial.InstalledCandidate.from_target(f["target"], 1)
         current = {
             "scope": f["resolver"].current,
             "snapshot": (
                 f["target"],
                 binding,
-                f["route"].manifest_text,
+                context.agent_manager.store.version(
+                    f["route"].agent_id, "TENANT-A", f["route"].agent_version_no
+                ).snapshot["node_manifest"],
                 {"tenant_id": "TENANT-A"},
                 ("config", "registry"),
             ),
@@ -246,7 +248,10 @@ def test_candidate_tool_roundtrip_and_completed_readback_keep_normal_admission_c
             assert response.status_code == 200, response.text
             assert response.json()["status"] == "completed", response.text
             assert "通信中断" in response.json()["result"]["blocks"][0]["text"]
-            assert f["client"].get("/v1/assistant/questions/" + qa_id, headers=HEADERS).status_code == 403
+            for suffix in ("", "/events"):
+                public = f["client"].get(f"/v1/assistant/questions/{qa_id}{suffix}", headers=HEADERS)
+                assert public.status_code == 403
+                assert public.json()["error"]["code"] == "OPERATOR_TRIAL_SCOPE_MISMATCH"
             with pytest.raises(operator_cpms.OperatorRefused):
                 context.operator_cpms.authorize_readback(
                     current["scope"], qa_id, "operator-private", candidate_authorize=lambda: current["scope"]
@@ -260,8 +265,8 @@ def test_candidate_tool_roundtrip_and_completed_readback_keep_normal_admission_c
             elif changed == "upstream":
                 current["unavailable"] = True
             else:
-                authorize, bearer, _ = context.operator_cpms.candidate_authorizations[run.run_id]
-                context.operator_cpms.candidate_authorizations[run.run_id] = (authorize, bearer, -1)
+                authorize, bearer, _, target = context.operator_cpms.candidate_authorizations[run.run_id]
+                context.operator_cpms.candidate_authorizations[run.run_id] = (authorize, bearer, -1, target)
             refused = client.post(
                 "/v1/internal/environment-trial",
                 headers=headers,
@@ -275,3 +280,115 @@ def test_candidate_tool_roundtrip_and_completed_readback_keep_normal_admission_c
         with gateway_db.connection(f["db"]) as db:
             assert db.execute("SELECT count(*) FROM chat_route_bindings").fetchone()[0] == 0
             assert db.execute("SELECT count(*) FROM dify_app_registry").fetchone()[0] == 0
+
+
+def test_ordinary_chat_cancel_refuses_live_candidate_without_mutating_state(tmp_path, monkeypatch):
+    import threading
+
+    from operations.test_operator_agent import call_tool, finish
+    from operations.test_operator_cpms import APP, HEADERS, ORDER
+    from operations.test_operator_cpms import environment as operator_environment
+
+    from aiops_diagnostics.dify.self_service_store import SelfServiceStore
+    from aiops_diagnostics.execution import operator_profiles
+    from aiops_diagnostics.gateway import gateway_db
+    from aiops_diagnostics.onboarding.registry import RegistryError
+    from aiops_diagnostics.operator import operator_cpms
+
+    with operator_environment(tmp_path, monkeypatch) as f:
+        settings, context = f["settings"], f["ctx"]
+        settings.environment_task_key = "synthetic-candidate-management"
+        settings.environment_registry_file = "synthetic-disabled-directory"
+        settings.operator_profiles_file = "synthetic-profile"
+        profile = "operator-env-a"
+        monkeypatch.setattr(
+            operator_profiles,
+            "profiles",
+            lambda _: {
+                profile: {
+                    "target": {
+                        k: v for k, v in f["target"].__dict__.items() if k not in {"app_id", "tenant_id"}
+                    }
+                }
+            },
+        )
+        SelfServiceStore(f["db"]).register(
+            app_id=APP,
+            tenant_id="TENANT-A",
+            workspace_id="workspace",
+            agent_name="candidate",
+            profile_id=profile,
+            actor="environment-runtime",
+            environment="env-a",
+        )
+        with gateway_db.connection(f["db"], write=True) as db:
+            db.execute("DELETE FROM chat_route_bindings")
+            db.execute("DELETE FROM dify_app_registry")
+
+        def disabled(_):
+            raise RegistryError("TENANT_ENVIRONMENT_NOT_ENABLED")
+
+        context.runtime.environment_registry = SimpleNamespace(require=disabled)
+        binding = trial.InstalledCandidate.from_target(f["target"], 1)
+        snapshot = (
+            f["target"],
+            binding,
+            context.agent_manager.store.version(
+                f["route"].agent_id, "TENANT-A", f["route"].agent_version_no
+            ).snapshot["node_manifest"],
+            {"tenant_id": "TENANT-A"},
+            ("config", "registry"),
+        )
+        monkeypatch.setattr(trial, "target", lambda *a: snapshot)
+        monkeypatch.setattr(trial, "identity", lambda *_: f["resolver"].current)
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def dispatch(_, config, run):
+            entered.set()
+            assert release.wait(timeout=10)
+            detail, hdrs, _ = call_tool(f, run, "cpms_order_detail", {"order_no": ORDER})
+            assert detail["data"]["orderNo"] == ORDER
+            finish(f, run, hdrs, "候选验证在普通取消拒绝后仍正常完成。", ["cpms_order_detail"])
+
+        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        headers = build_internal_token_headers(settings.environment_task_key, 300, int(time.time()))
+        with TestClient(f["app"], client=("127.0.0.1", 1234)) as client:
+            start_resp = client.post(
+                "/v1/internal/environment-trial",
+                headers=headers,
+                json={
+                    "action": "start",
+                    "app_id": APP,
+                    "runtime_sha256": "a" * 64,
+                    "company_token": "operator-private",
+                    "question": "查一下订单" + ORDER + "为何停止",
+                },
+            )
+            assert start_resp.status_code == 200, start_resp.text
+            qa_id = start_resp.json()["trial_id"]
+            assert entered.wait(timeout=5)
+
+            # Ordinary chat cancel MUST return 403 WITHOUT cancelling the QA or revoking its run!
+            cancel_resp = f["client"].post(f"/v1/assistant/questions/{qa_id}/cancel", headers=HEADERS)
+            assert cancel_resp.status_code == 403, cancel_resp.text
+            assert cancel_resp.json()["error"]["code"] == "OPERATOR_TRIAL_SCOPE_MISMATCH"
+            qa_row = context.runtime.store.get_assistant_question(
+                qa_id, f["resolver"].current.scope_fingerprint
+            )
+            assert qa_row is not None and qa_row["status"] != "cancelled"
+            run_row = context.agent_run_store.by_qa(qa_id)
+            assert run_row is not None and run_row.state != "revoked"
+
+            release.set()
+            future = context.runtime._futures.get(qa_id)
+            if future:
+                future.result(timeout=10)
+            read_resp = client.post(
+                "/v1/internal/environment-trial",
+                headers=headers,
+                json={"action": "read", "app_id": APP, "trial_id": qa_id},
+            )
+            assert read_resp.status_code == 200, read_resp.text
+            assert read_resp.json()["status"] == "completed", read_resp.text

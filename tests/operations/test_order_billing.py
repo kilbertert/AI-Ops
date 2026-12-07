@@ -181,40 +181,21 @@ def test_non_chinese_report_does_not_leak_chinese_labels():
 
 
 def test_billing_requires_prior_tariff_before_get(tmp_path, monkeypatch):
-    from aiops_diagnostics.operator import operator_cpms
-    from operations.test_operator_cpms import CONTRACT, NODE_A_TOKEN, environment, request, terminal
+    from operations.test_operator_cpms import environment, request, terminal
 
     observed = []
+    from operations.test_operator_cpms import drive_native
+
     with environment(tmp_path, monkeypatch) as f:
 
-        def dispatch(_, config, run_id):
-            head = {"Authorization": "Bearer " + NODE_A_TOKEN, **CONTRACT}
-            config = f["client"].post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-            head.update(
-                {
-                    "X-AI-Ops-Exec-Config": config.json()["sha256"],
-                    "X-AI-Ops-Tool-Contract": operator_cpms.OBJECT_CONTRACT,
-                }
-            )
-            f["ctx"].operator_cpms.tasks[run_id].delivered.add("cpms_order_detail")
-            grant = (
-                f["client"]
-                .post(
-                    f"/v1/internal/operator-runs/{run_id}/tools/cpms_order_billing/authorization",
-                    headers=head,
-                    json={},
-                )
-                .json()
-            )
-            result = f["client"].get(
-                grant["base_url"] + grant["request"]["path"],
-                headers={"Authorization": "Bearer " + grant["bearer"]},
-            )
-            observed.append(result.status_code)
-            assert "OPERATOR_TARIFF_REQUIRED" in result.text
+        def model(messages):
+            yield "cpms_order_detail", {}
+            r = yield "cpms_order_billing", {}
+            observed.append(r.get("code"))
+            return "计费规则尚未读取。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         qa = request(f["client"]).json()["qa_id"]
         terminal(f, qa)
-        assert observed and all(code == 403 for code in observed)
+        assert observed and all(code == "OPERATOR_TARIFF_REQUIRED" for code in observed)
         assert not any(path.startswith("/chOrderInfo/ORDER") for path, _ in f["state"]["calls"])

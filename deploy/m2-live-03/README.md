@@ -206,10 +206,10 @@ bash deploy/m2-live-03/checks.sh up
 
 已有明确授权的测试账号和本人订单时，按
 [用户入口验收手册](../../docs/agents/m3-user-entry-acceptance.md) 执行
-`user_entry.py preflight/run`。正式身份路径使用原始 compose，不加载构造身份覆盖层；
+`user_entry.py preflight/run`，以本人会话 GET 充电状态并验证旧委派 POST 为 404，不再要求 Java 节点回执。正式身份路径使用原始 compose，不加载构造身份覆盖层；
 生产开关、App 接线与业务验收仍分别决定。
 
-## 复跑一次真实只读链路（构造身份）
+## 旧版本回放（仅适用于 ADR-0410 前的委派入口）
 
 上一节把**开关**打开；这一节是**真的发一次**。两件事分开：预检证明「这份配置是对的」，
 复跑工具负责「只发一次、按 run 采证、down 后归零」。调用者身份是构造的（ADR-0058），

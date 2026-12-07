@@ -233,11 +233,26 @@ class EdgeTurn:
                 or list(result.tool_records) != checked["context"]["calls"]
             ):
                 raise refused("NATIVE_TURN_UNVERIFIED", 409)
+            effective_orders = {str(o) for o in (checked.get("orders") or ()) if o}
+            effective_knowledge = bool(checked.get("knowledge"))
+            conv_ctx = self.inputs.get("conversation_context")
+            if isinstance(conv_ctx, dict):
+                sel = conv_ctx.get("selected_order")
+                if isinstance(sel, str) and sel:
+                    effective_orders.add(sel)
+                for turn in conv_ctx.get("history") or ():
+                    if isinstance(turn, dict):
+                        for oid in turn.get("order_ids") or ():
+                            if isinstance(oid, str) and oid:
+                                effective_orders.add(oid)
+                        if turn.get("used_knowledge"):
+                            effective_knowledge = True
+            sorted_orders = sorted(effective_orders)
             self.guard.authorize_evidence(
                 self.runtime,
                 checked["context"],
-                referenced_orders=checked["orders"],
-                used_knowledge=checked["knowledge"],
+                referenced_orders=sorted_orders,
+                used_knowledge=effective_knowledge,
             )
             if self.verifier:
                 self.verifier(
@@ -263,6 +278,8 @@ class EdgeTurn:
                 "evidence_index": [{"tool": k} for k in result.evidence],
                 "attachments": self.inputs.get("attachments", []),
                 "calls": list(result.tool_records),
+                "referenced_orders": sorted_orders,
+                "used_knowledge": effective_knowledge,
                 "language": self.inputs["language"],
                 "delivery_mode": result.delivery_mode,
                 "budget_exhausted": result.budget_exhausted,

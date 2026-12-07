@@ -6,7 +6,7 @@ import pytest
 
 from aiops_diagnostics.operator import operator_tools
 from aiops_diagnostics.operator.operator_conversation import OperatorRefused
-from operations.test_operator_cpms import scope
+from operations.test_operator_cpms import drive_native, scope
 
 
 def snapshot():
@@ -96,10 +96,9 @@ def test_historical_arithmetic_does_not_call_derived_energy_independent():
 
 
 def test_live_gateway_tariff_lifecycle(tmp_path, monkeypatch):
-    from datetime import UTC, datetime
 
     from aiops_diagnostics.operator import operator_cpms
-    from operations.test_operator_cpms import CONTRACT, NODE_A_TOKEN, environment, request, terminal
+    from operations.test_operator_cpms import environment, request, terminal
 
     with environment(tmp_path, monkeypatch) as f:
         original = operator_cpms.cpms_get
@@ -129,58 +128,14 @@ def test_live_gateway_tariff_lifecycle(tmp_path, monkeypatch):
 
         monkeypatch.setattr(operator_cpms, "cpms_get", upstream)
 
-        def dispatch(_, config, run_id):
-            client = f["client"]
-            head = {"Authorization": "Bearer " + NODE_A_TOKEN, **CONTRACT}
-            publication = client.post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-            head["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-            for tool in ("cpms_order_detail", "cpms_order_tariff", "cpms_order_billing"):
-                head["X-AI-Ops-Tool-Contract"] = (
-                    operator_cpms.OBJECT_CONTRACT
-                    if tool in ("cpms_order_tariff", "cpms_order_billing")
-                    else operator_cpms.TOOL_CONTRACT
-                )
-                path = f"/v1/internal/operator-runs/{run_id}/tools/{tool}"
-                grant = client.post(path + "/authorization", headers=head, json={}).json()
-                result = client.get(
-                    grant["base_url"] + grant["request"]["path"],
-                    headers={"Authorization": "Bearer " + grant["bearer"]},
-                )
-                assert result.status_code == 200, result.text
-                if tool in ("cpms_order_tariff", "cpms_order_billing"):
-                    assert "PRIVATE" not in result.text
-                    evidence = {
-                        "tool": tool,
-                        "inputs": grant["inputs"],
-                        "source": operator_tools.tool(tool).source,
-                        "observed_at": datetime.now(UTC).isoformat(),
-                        "data": result.json()["data"]["value"],
-                    }
-                else:
-                    evidence = operator_cpms.project_evidence(result.json(), "ORDER-1001", tool)
-                    evidence.pop("order_no")
-                    evidence["inputs"] = grant["inputs"]
-                recorded = client.post(
-                    path + "/evidence",
-                    headers=head,
-                    json={"authorization_id": grant["authorization_id"], "evidence": evidence},
-                )
-                assert recorded.status_code == 200, recorded.text
-            from operations.test_operator_agent import call_tool
+        def model(messages):
+            for name in ("cpms_order_detail", "cpms_order_tariff", "cpms_order_billing"):
+                ev = yield name, {"order_no": "ORDER-1001"}
+                assert ev["status"] == "found" and "PRIVATE" not in str(ev)
+            calc = yield "cpms_order_amount_check", {}
+            return "历史规则：" + "\n".join(calc["data"]["tariff_notes"])
 
-            analysis, head, _ = call_tool(f, run_id, "cpms_order_amount_check")
-            value = {
-                "reply": ("历史规则：" + "\n".join(analysis["data"]["tariff_notes"])),
-                "evidence_tools": ["cpms_order_amount_check"],
-            }
-            done = client.post(
-                f"/v1/internal/operator-runs/{run_id}/completions",
-                headers=head,
-                json={"status": "completed", "answer": value["reply"]},
-            )
-            assert done.status_code == 200, done.text
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         created = request(f["client"])
         final = terminal(f, created.json()["qa_id"])
         assert final.json()["status"] == "completed", final.text
@@ -192,51 +147,32 @@ def test_live_gateway_tariff_lifecycle(tmp_path, monkeypatch):
         assert len(reads) == 1
 
 
-@pytest.mark.parametrize("failure", ["old-node", "transfer", "revoked"])
+@pytest.mark.parametrize("failure", ["transfer", "revoked"])
 @pytest.mark.parametrize("tool_name", ["cpms_order_tariff", "cpms_order_billing"])
 def test_tariff_refusal_precedes_business_read(tmp_path, monkeypatch, failure, tool_name):
     from threading import Event
 
-    from aiops_diagnostics.operator import operator_cpms
-    from operations.test_operator_cpms import CONTRACT, NODE_A_TOKEN, environment, request, terminal
+    from operations.test_operator_cpms import environment, request, terminal
 
     with environment(tmp_path, monkeypatch) as f:
         verified = Event()
 
-        def dispatch(_, config, run_id):
-            client = f["client"]
-            head = {"Authorization": "Bearer " + NODE_A_TOKEN, **CONTRACT}
-            publication = client.post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-            head["X-AI-Ops-Exec-Config"] = publication.json()["sha256"]
-            f["ctx"].operator_cpms.tasks[run_id].delivered.add("cpms_order_detail")
-            if tool_name == "cpms_order_billing":
-                f["ctx"].operator_cpms.tasks[run_id].delivered.add("cpms_order_tariff")
-            if failure != "old-node":
-                head["X-AI-Ops-Tool-Contract"] = operator_cpms.OBJECT_CONTRACT
+        def model(messages):
+            yield "cpms_order_detail", {}
             if failure == "revoked":
                 f["resolver"].current = scope(site="SITE-OTHER")
-            path = f"/v1/internal/operator-runs/{run_id}/tools/{tool_name}/authorization"
-            response = client.post(path, headers=head, json={})
-            if failure in {"old-node", "revoked"}:
-                assert response.status_code == 403, response.text
             else:
-                assert response.status_code == 200, response.text
-                grant = response.json()
                 f["state"]["site"] = "SITE-OTHER"
-                response = client.get(
-                    grant["base_url"] + grant["request"]["path"],
-                    headers={"Authorization": "Bearer " + grant["bearer"]},
-                )
-                assert response.status_code == 403, response.text
-            assert not any("chFeeTemplateRecord" in path for path, _ in f["state"]["calls"])
             verified.set()
-            raise RuntimeError("intentional refusal")
+            yield tool_name, {"order_no": "ORDER-1001"}
+            return "不应交付。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         created = request(f["client"])
         final = terminal(f, created.json()["qa_id"])
         assert not final.json().get("result")
-        assert verified.wait(5), "node callback did not reach the expected refusal"
+        assert verified.is_set()
+        assert not any("chFeeTemplateRecord" in path for path, _ in f["state"]["calls"])
 
 
 def test_independent_order_period_energy_detects_rate_mismatch():

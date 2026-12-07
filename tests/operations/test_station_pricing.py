@@ -64,7 +64,7 @@ def test_original_chat_clarifies_then_returns_scoped_frozen_plan(tmp_path, monke
     from datetime import UTC, datetime, timedelta
 
     from aiops_diagnostics.operator import operator_cpms
-    from operations.test_operator_cpms import HEADERS, NODE_A_TOKEN, environment, terminal
+    from operations.test_operator_cpms import HEADERS, drive_native, environment, terminal
     from operations.test_station_tariff import responses
 
     with environment(tmp_path, monkeypatch) as f:
@@ -108,50 +108,13 @@ def test_original_chat_clarifies_then_returns_scoped_frozen_plan(tmp_path, monke
         arguments = [first_arguments, second_arguments]
         checked = []
 
-        def dispatch(_, config, run_id):
-            head = {
-                "Authorization": "Bearer " + NODE_A_TOKEN,
-                "X-AI-Ops-Tool-Contract": operator_cpms.OBJECT_CONTRACT,
-            }
-            pub = (
-                f["client"]
-                .post("/v1/internal/charging-status/execution-config/" + run_id, headers=head)
-                .json()
-            )
-            head["X-AI-Ops-Exec-Config"] = pub["sha256"]
-            args = arguments.pop(0)
-            path = f"/v1/internal/operator-runs/{run_id}/tools/cpms_station_plan"
-            response = f["client"].post(path + "/authorization", headers=head, json={"arguments": args})
-            assert response.status_code == 200, response.text
-            grant = response.json()
-            req = grant["request"]
-            url = grant["base_url"] + req["path"] + "?" + req["query"]
-            response = f["client"].get(url, headers={"Authorization": "Bearer " + grant["bearer"]})
-            assert response.status_code == 200, response.text
-            value = response.json()["data"]["value"]
-            evidence = {
-                "tool": "cpms_station_plan",
-                "inputs": grant["inputs"],
-                "source": "cpms.stationPlan",
-                "observed_at": datetime.now(UTC).isoformat(),
-                "data": value,
-            }
-            ack = f["client"].post(
-                path + "/evidence",
-                headers=head,
-                json={"authorization_id": grant["authorization_id"], "evidence": evidence},
-            )
-            assert ack.status_code == 200, ack.text
-            answer = {"reply": value["text"], "evidence_tools": ["cpms_station_plan"]}
-            ack = f["client"].post(
-                f"/v1/internal/operator-runs/{run_id}/completions",
-                headers=head,
-                json={"status": "completed", "answer": answer["reply"]},
-            )
-            assert ack.status_code == 200, ack.text
+        def model(messages):
+            r = yield "cpms_station_plan", arguments.pop(0)
+            value = r["data"]
             checked.append(value)
+            return value["text"]
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = f["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,

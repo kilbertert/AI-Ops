@@ -225,7 +225,7 @@ _ALLOWED_ALPHABET_LITERALS = {
     "gateway/routers/operator_run_logs.py": 1,  # run_id；app_id 沿用十六进制 UUID 形状，不匹配本字母表
     "onboarding/management.py": 2,  # 环境与公司租户编号，无订单匹配
     "onboarding/self_service_identity.py": 1,  # 租户编号（原 dify/self_service_identity.py）
-    "execution/chat_execution.py": 3,  # 智能体 id / libraries 键 ×2
+    "execution/chat_execution.py": 1,  # 冻结快照中的知识库键
     "gateway/routers/files.py": 1,  # 附件上传表单中的 conversation_id 格式白名单，非订单号
     "gateway/schemas.py": 11,  # 拒绝码 / conv_ / code / agent_id / knowledge / tenant ×2 /
     #                          kb_ids / agt_ ×2 / code（ADR-0375/0377 退役旧发布与试运行模型）

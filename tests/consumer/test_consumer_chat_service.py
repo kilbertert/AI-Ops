@@ -35,18 +35,42 @@ def configure(env, monkeypatch):
     Client.calls = []
     Client.stops = []
     Client.before = None
-    monkeypatch.setattr("aiops_diagnostics.consumer.consumer_chat_service.DifyChatflowClient", Client)
+    from execution.test_scoped_agent_runner import _consumer_spec, _provider
+
+    from aiops_diagnostics.common.model_request import ModelTurnResult
+
     env["settings"].consumer_chatflow_enabled = True
-    document = json.loads(env["bindings"].read_text())
-    row = document["bindings"][0]
-    row.update(
-        scenario="consumer_service",
-        agent_id="agt_12345678",
-        agent_version_no=1,
-        app_id="11111111-2222-3333-4444-555555555555",
-        callback_version=6,
+    env["settings"].chat_execution_bindings_file = str(env["bindings"])
+    spec = _consumer_spec(
+        tenant_id="TENANT-A", environment="env-a", kb_ids=(), live_status=False, live_billing=False
     )
+    document = {
+        "schema": "aiops-chat-execution/1",
+        "bindings": [
+            {
+                "environment": "env-a",
+                "tenant_id": "TENANT-A",
+                "entry": "consumer",
+                "scenario": "consumer_service",
+                "agent_id": "agt_12345678",
+                "agent_version_no": 1,
+                "app_id": "11111111-2222-3333-4444-555555555555",
+                "engine": "native",
+                "agent_spec": spec.to_dict(),
+            }
+        ],
+    }
     env["bindings"].write_text(json.dumps(document))
+    runtime = env["app"].state.gateway.runtime
+    runtime._native_model_transport = lambda _spec: (_provider(), "fixture")
+
+    def step(*, messages, **kwargs):
+        Client.calls.append(messages.copy())
+        if Client.before:
+            Client.before()
+        return ModelTurnResult(content="请先核对设备提示。", finish_reason="stop")
+
+    runtime._native_model_step = step
 
 
 def ask(env, *, conversation=None, headers=HEADERS):
@@ -77,14 +101,9 @@ def test_original_api_creates_and_reuses_a_scope_bound_conversation(tmp_path, mo
         second = ask(env, conversation=a["conversation_id"])
         assert second.status_code == 202, second.text
         assert done(env, second.json()["qa_id"]).json()["status"] == "completed"
-        assert Client.calls[0]["conversation_id"] == ""
-        assert Client.calls[1]["conversation_id"] == ""
-        history_ctx = json.loads(Client.calls[1]["inputs"]["conversation_context"])["history"]
-        assert len(history_ctx) == 1 and history_ctx[0]["question"] == "怎么开始充电？"
-        assert Client.calls[0]["user"] == Client.calls[1]["user"]
-        assert not any(
-            "token-a" in json.dumps({k: v for k, v in c.items() if k != "on_started"}) for c in Client.calls
-        )
+        assert '"history": []' in Client.calls[0][-1]["content"]
+        assert '"question": "怎么开始充电？"' in Client.calls[1][-1]["content"]
+        assert "token-a" not in json.dumps(Client.calls)
         other = {**HEADERS, "Authorization": "Bearer token-b"}
         response = ask(env, conversation=a["conversation_id"], headers=other)
         assert response.status_code == 404
@@ -134,7 +153,7 @@ def test_cancel_during_generation_stays_terminal_and_stops_its_task(tmp_path, mo
         result = env["client"].post("/v1/assistant/questions/" + a["qa_id"] + "/cancel", headers=HEADERS)
         release.set()
         assert result.status_code == 200 and result.json()["status"] == "cancelled"
-        assert len(Client.stops) == 1
+        assert env["app"].state.gateway.agent_run_store.by_qa(a["qa_id"]).state == "revoked"
         assert done(env, a["qa_id"]).json()["status"] == "cancelled"
 
 
@@ -150,19 +169,19 @@ def test_corrupted_answer_is_not_returned(tmp_path, monkeypatch):
         assert done(env, a["qa_id"]).status_code == 503
 
 
-def test_same_version_changed_credential_reference_refuses_old_results(tmp_path, monkeypatch):
+def test_same_version_rebound_to_different_app_refuses_old_results(tmp_path, monkeypatch):
     with dify_chat(tmp_path, monkeypatch, stub_base="http://127.0.0.1:1") as env:
         configure(env, monkeypatch)
         first = ask(env).json()
         assert done(env, first["qa_id"]).json()["status"] == "completed"
-        another = tmp_path / "replacement.key"
-        another.write_text("replacement-app-key")
-        another.chmod(0o600)
         data = json.loads(env["bindings"].read_text())
-        data["bindings"][0]["workflow_key_file"] = str(another)
+        data["bindings"][0]["app_id"] = "another-app"
         env["bindings"].write_text(json.dumps(data))
         assert done(env, first["qa_id"]).status_code == 410
-        assert ask(env, conversation=first["conversation_id"]).status_code == 410
+        next_turn = ask(env, conversation=first["conversation_id"])
+        assert next_turn.status_code == 202
+        assert done(env, next_turn.json()["qa_id"]).json()["status"] == "completed"
+        assert '"history": []' in Client.calls[-1][-1]["content"]
 
 
 def test_expired_result_is_not_delivered_from_qa_or_conversation(tmp_path, monkeypatch):
@@ -173,13 +192,13 @@ def test_expired_result_is_not_delivered_from_qa_or_conversation(tmp_path, monke
         import sqlite3
 
         with sqlite3.connect(env["db"]) as connection:
-            connection.execute("UPDATE chat_dify_runs SET expires_at='2000-01-01T00:00:00+00:00'")
+            connection.execute("UPDATE agent_runs SET expires_at='2000-01-01T00:00:00+00:00'")
         assert done(env, first["qa_id"]).status_code == 410
         # 快照过期仍拒绝回读；独立新问题在同一会话重新执行，不传递失效记忆。
         next_turn = ask(env, conversation=first["conversation_id"])
         assert next_turn.status_code == 202
         assert done(env, next_turn.json()["qa_id"]).json()["status"] == "completed"
-        assert len(Client.calls) == 2 and Client.calls[-1]["conversation_id"] == ""
+        assert len(Client.calls) == 2
         assert (
             env["client"].get("/v1/conversations/" + first["conversation_id"], headers=HEADERS).status_code
             == 410
@@ -202,8 +221,7 @@ def test_failed_upstream_never_falls_back_or_reuses_failed_conversation(tmp_path
         second = ask(env, conversation=first["conversation_id"])
         assert second.status_code == 202
         assert done(env, second.json()["qa_id"]).json()["status"] == "completed"
-        assert Client.calls[-1]["conversation_id"] == ""
-        assert json.loads(Client.calls[-1]["inputs"]["conversation_context"])["history"] == []
+        assert '"history": []' in Client.calls[-1][-1]["content"]
         assert len(Client.calls) == 2 and env["upstream"].calls == 0
 
 
@@ -218,7 +236,7 @@ def test_thai_and_khmer_start_a_chatflow(tmp_path, monkeypatch):
         assert env["app"].state.gateway.store.count_assistant_questions() == 2
 
 
-def test_failure_reason_records_the_specific_judgement_not_only_the_code(tmp_path, monkeypatch):
+def test_native_failure_records_stable_reason(tmp_path, monkeypatch):
     """失败行的 `reason` 要能事后分辨成因，而不只是一个稳定错误码。
 
     2026-11-01 排查订单链路时踩到：`CHATFLOW_ANSWER_INVALID` 同时覆盖
@@ -240,10 +258,7 @@ def test_failure_reason_records_the_specific_judgement_not_only_the_code(tmp_pat
         import sqlite3
 
         with sqlite3.connect(env["db"]) as db:
-            reason, detail = db.execute(
-                "SELECT reason, reject_detail FROM chat_dify_runs WHERE qa_id=?", (first["qa_id"],)
+            reason, state = db.execute(
+                "SELECT reason,state FROM agent_runs WHERE qa_id=?", (first["qa_id"],)
             ).fetchone()
-        # `reason` 仍是稳定错误码——调用方按它分支，语义不变。
-        assert reason == "CHATFLOW_ANSWER_INVALID"
-        # 具体判据单独存，才能事后区分"提示词不明确"还是"守卫过严"。
-        assert detail == "required evidence segment missing"
+        assert state == "failed" and reason == "CHATFLOW_ANSWER_INVALID"

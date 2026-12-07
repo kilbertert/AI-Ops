@@ -53,6 +53,7 @@ def test_unpublished_managed_copy_can_be_previewed(draft_env):
 
     context = draft_env["context"]
     binding, route, workspace = gateway_api._managed_app_draft(context, APP)
+    assert route.engine == "native"
     assert route.state == "draft" and route.revision == 0 and route.app_id == APP
     assert route.agent_version_no == 0 and route.agent_id == ""
     assert binding.tenant_id == "TENANT-A" and workspace == "workspace-a"
@@ -60,6 +61,88 @@ def test_unpublished_managed_copy_can_be_previewed(draft_env):
     from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 
     assert ChatRouteBindingStore(draft_env["settings"].chat_route_bindings_file).all() == ()
+
+
+def test_managed_consumer_draft_compiles_to_native(draft_env, monkeypatch):
+    from types import SimpleNamespace
+
+    import yaml
+
+    from aiops_diagnostics.gateway import dify_publish_ops as ops
+    from aiops_diagnostics.gateway.native_agent_runtime import NativeAgentTrial
+
+    monkeypatch.setattr(
+        ops.DifyDslClient,
+        "export_dsl",
+        lambda self: yaml.safe_dump(
+            {"version": "0.7.0", "app": {"mode": "advanced-chat"}, "workflow": draft_env["flow"]}
+        ),
+    )
+    monkeypatch.setattr(
+        ops.consumer_knowledge,
+        "owned_libraries",
+        lambda *a: [{"knowledge_base_id": "kb-own", "audience": "customer"}],
+    )
+    trial = ops._workflow_trial_draft(
+        draft_env["context"], APP, SimpleNamespace(effective_tenant_id="TENANT-A")
+    )
+    assert isinstance(trial, NativeAgentTrial) and trial.draft
+    assert trial.route.engine == "native" and trial.spec.entry == "consumer"
+
+
+@pytest.mark.parametrize("engine", ["node", "dify"])
+def test_management_publish_and_switch_reject_retired_engine(draft_env, monkeypatch, engine):
+    from aiops_diagnostics.onboarding import self_service_identity as auth
+
+    draft_env["settings"].operator_profiles_file = "test-profiles.json"
+    draft_env["settings"].dify_publish_api_key = "test-publish-key"
+    monkeypatch.setattr(
+        auth, "identity", lambda *_: auth.ManagerIdentity("manager", "TENANT-A", False, "token")
+    )
+    headers = {"Authorization": "Bearer test-publish-key", "X-AIOps-Console-Session": "test-session"}
+    for action, parameters in (("publish", {"draft": "a" * 64}), ("version", {"version_no": 1})):
+        response = draft_env["client"].post(
+            "/v1/dify/management/" + action,
+            headers=headers,
+            json={"app_id": APP, "revision": 0, "engine": engine, **parameters},
+        )
+        assert (response.status_code, response.json()["error"]["code"]) == (409, "ROUTE_ENGINE_RETIRED")
+
+
+@pytest.mark.parametrize("engine", ["node", "dify"])
+def test_management_cannot_restore_a_retracted_legacy_row_as_native(draft_env, monkeypatch, engine):
+    import sqlite3
+
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
+    from aiops_diagnostics.onboarding import self_service_identity as auth
+
+    settings = draft_env["settings"]
+    settings.operator_profiles_file = "test-profiles.json"
+    settings.dify_publish_api_key = "test-key"
+    monkeypatch.setattr(
+        auth, "identity", lambda *_: auth.ManagerIdentity("manager", "TENANT-A", False, "token")
+    )
+    store = ChatRouteBindingStore(settings.chat_route_bindings_file)
+    row = store.publish(
+        environment="env-a",
+        tenant_id="TENANT-A",
+        entry="consumer",
+        scenario="consumer_service",
+        agent_id="fixture",
+        agent_version_no=1,
+        app_id=APP,
+        engine="native",
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE chat_route_bindings SET state='retracted',engine=?", (engine,))
+    response = draft_env["client"].post(
+        "/v1/dify/management/version",
+        headers={"Authorization": "Bearer test-key", "X-AIOps-Console-Session": "session"},
+        json={"app_id": APP, "revision": row.revision, "version_no": 1, "engine": "native"},
+    )
+    assert (response.status_code, response.json()["error"]["code"]) == (409, "ROUTE_ENGINE_RETIRED")
+    old = store.by_key(row.key)
+    assert not old.active and old.engine == engine and old.revision == row.revision
 
 
 def test_draft_preview_requires_the_copy_to_still_be_managed(draft_env):

@@ -28,7 +28,6 @@ from typing import Any
 
 from aiops_diagnostics.common.private_files import PrivatePathError, validate_private_file
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
-from aiops_diagnostics.dify import WORKFLOW_ID_PATTERN
 from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.gateway.deployment_environment import canonical_environment
@@ -246,17 +245,13 @@ def _plan_migration(
     planned_routes: list[dict[str, Any]] = []
 
     for route in route_rows:
+        if route["engine"] != chat_execution.ENGINE_NATIVE:
+            raise AdoptionError("ROUTE_ENGINE_RETIRED")
         snapshot = _load_snapshot(
             conn, str(route["agent_id"]), str(route["tenant_id"]), int(route["agent_version_no"])
         )
 
         target_version_no = int(route["agent_version_no"])
-        if (
-            route["engine"] == chat_execution.ENGINE_DIFY
-            and WORKFLOW_ID_PATTERN.fullmatch(str(route["workflow_id"])) is None
-        ):
-            raise AdoptionError("ADOPTION_ROUTE_INVALID")
-
         if route["scenario"] == chat_execution.SCENARIO_CONSUMER_SERVICE:
             if route["agent_id"] in seen_consumer_agents:
                 raise AdoptionError("ADOPTION_DUPLICATE_CONSUMER_AGENT")
@@ -290,6 +285,11 @@ def _plan_migration(
             target_version_no = int(max_ver["max_ver"]) + 1
             new_snapshot = copy.deepcopy(snapshot)
             new_snapshot["consumer_service"]["content"]["environment"] = target
+            spec = new_snapshot.get("agent_spec") or {}
+            if isinstance(spec.get("content_snapshot"), dict):
+                if spec["content_snapshot"].get("environment") != source:
+                    raise AdoptionError("ADOPTION_ROUTE_INVALID")
+                spec["content_snapshot"]["environment"] = target
             consumer_snapshots[str(route["agent_id"])] = new_snapshot
             consumer_plans.append(
                 {
@@ -303,8 +303,6 @@ def _plan_migration(
                     "to_revision": int(agent_row["revision"]) + 2,
                 }
             )
-        if route["engine"] == chat_execution.ENGINE_NODE:
-            _validate_node_snapshot(snapshot)
 
         planned_routes.append(
             {

@@ -1,120 +1,45 @@
-"""已执行试用的最终放行，以及撤回与新发布交错时的代次隔离。"""
-
-import time
-from types import SimpleNamespace
+"""已完成试用的最终放行，以及旧代次撤回与新发布交错时的隔离。"""
 
 import pytest
+from consumer.test_consumer_publication import APP, publish
+from consumer.test_managed_trial import HEADERS as TRIAL_HEADERS
+from consumer.test_managed_trial import PATH, finish
+from consumer.test_managed_trial import managed_trial as managed_trial
 
-from aiops_diagnostics.dify import DifyDslSource
-from aiops_diagnostics.dify.dify_app_registry import DifyAppBinding
-from aiops_diagnostics.execution import chat_execution
 from aiops_diagnostics.execution.agent_runs import scope_to_json
-from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
-from aiops_diagnostics.execution.dify_workflow_trial import WorkflowTrial
 from aiops_diagnostics.gateway.gateway_runtime import JobRegistration
-from execution.test_app_runtime_dify_entry import ORDER_A, WORKFLOW_ID, _DifyStub, _Resolver, dify_chat
+from execution.test_app_runtime_node_entry import ORDER_A
 
-APP = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-FORMAL = "22222222-2222-3333-4444-555555555555"
-DSL = "app:\n  mode: workflow\nworkflow:\n  graph:\n    nodes: []\n    edges: []\n"
-TRIAL_HEADERS = {"Authorization": "Bearer synthetic-trial-key", "X-AIOps-Console-Session": "company-session"}
-PUBLISH_HEADERS = {"Authorization": "Bearer synthetic-publish-key"}
+WORKFLOW_ID = "11111111-2222-3333-4444-555555555555"
 
 
 @pytest.fixture
-def live_trial(tmp_path, monkeypatch):
-    stub = _DifyStub()
-    base = stub.start()
-    try:
-        with dify_chat(tmp_path, monkeypatch, stub_base=base) as f:
-            runtime = f["app"].state.gateway.runtime
-            scope = _Resolver().resolve("token-a", required_scope="x")
-            settings = f["settings"]
-            settings.chat_execution_bindings_file = ""
-            settings.chat_route_bindings_file = str(f["db"])
-            settings.dify_trial_api_key = "synthetic-trial-key"
-            settings.dify_publish_api_key = "synthetic-publish-key"
-            routes = ChatRouteBindingStore(f["db"])
-            route = routes.publish(
-                environment="env-a",
-                tenant_id="TENANT-A",
-                entry="consumer",
-                scenario=chat_execution.SCENARIO_OWN_ORDER_STATUS,
-                engine="dify",
-                agent_id="agt_synthetic",
-                agent_version_no=1,
-                app_id=APP,
-                workflow_id=FORMAL,
-                workflow_key_ref=str(f["key_file"]),
-            )
-            runtime.dify_app_registry.put(DifyAppBinding("TENANT-A", "consumer", APP, "synthetic"))
-            f["app"].state.gateway.self_service.store.register(
-                app_id=APP,
-                tenant_id="TENANT-A",
-                workspace_id="workspace",
-                agent_name="synthetic",
-                profile_id="",
-                actor="manager",
-                entry="consumer",
-                environment="env-a",
-            )
-            from aiops_diagnostics.gateway import gateway_api as api
-            from aiops_diagnostics.onboarding import self_service_identity as auth
-
-            monkeypatch.setattr(
-                auth,
-                "identity",
-                lambda *a: auth.ManagerIdentity("manager", "TENANT-A", False, "tok"),
-            )
-            monkeypatch.setattr(api, "authenticated_operator_console", lambda *a: (scope, "tok"))
-            stub.gateway_base = f["gateway_base"]
-            monkeypatch.setattr(runtime, "trial_run_context", lambda: scope)
-            admin = SimpleNamespace(
-                import_app_dsl=lambda *a, **kw: APP,
-                app_service_key=lambda *a: "synthetic-key",
-                delete_app=lambda *a: None,
-            )
-            console = SimpleNamespace(
-                publish_workflow=lambda: True,
-                published_workflow_id=lambda: WORKFLOW_ID,
-                export_dsl=lambda **kw: DSL,
-            )
-            monkeypatch.setattr(
-                "aiops_diagnostics.execution.dify_workflow_trial.DifyConsoleAdmin", lambda _: admin
-            )
-            monkeypatch.setattr(
-                "aiops_diagnostics.execution.dify_workflow_trial.DifyDslClient", lambda _: console
-            )
-            trial = WorkflowTrial(DSL, DifyDslSource(base, APP, "synthetic", "workspace"), route)
-            row = runtime.start_trial("operator", ORDER_A, trial, "zh", run_context=scope)
-            trial_id = row["diagnosis_id"]
-            with runtime.store._connection(write=True) as conn:
-                conn.execute(
-                    "UPDATE async_jobs SET trial_source_app_id=? WHERE diagnosis_id=?",
-                    (APP, trial_id),
-                )
-            url = "/v1/dify/management/trial/result"
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                response = f["client"].post(
-                    url, headers=TRIAL_HEADERS, json={"app_id": APP, "trial_id": trial_id}
-                )
-                if response.json().get("status") in {"completed", "failed"}:
-                    break
-                time.sleep(0.02)
-            assert response.status_code == 200 and response.json()["status"] == "completed", response.text
-            assert f["upstream"]["calls"] == 1
-            yield {
-                **f,
-                "runtime": runtime,
-                "scope": scope,
-                "routes": routes,
-                "route": route,
-                "trial_id": trial_id,
-                "url": url,
-            }
-    finally:
-        stub.stop()
+def live_trial(managed_trial):
+    f = managed_trial
+    assert publish(f.env).status_code == 200
+    (route,) = f.routes.all()
+    response = f.env["client"].post(
+        PATH, headers=TRIAL_HEADERS, json={"app_id": APP, "question": "查询状态", "order_no": ORDER_A}
+    )
+    assert response.status_code == 202, response.text
+    trial_id = response.json()["trial_id"]
+    assert finish(f, trial_id)["status"] == "completed"
+    result = {
+        **f.env,
+        "trial_id": trial_id,
+        "url": PATH + "/result",
+        "routes": f.routes,
+        "route": route,
+        "runtime": f.runtime,
+        "scope": f.caller,
+    }
+    assert (
+        f.env["client"]
+        .post(result["url"], headers=TRIAL_HEADERS, json={"app_id": APP, "trial_id": trial_id})
+        .status_code
+        == 200
+    )
+    return result
 
 
 def retract(f):
@@ -134,13 +59,14 @@ def retract(f):
 )
 def test_successful_trial_readback_rechecks_release(live_trial, monkeypatch, change):
     f = live_trial
-    run = f["runtime"].dify_run_store.by_qa(f["trial_id"])
+    route = f["route"]
+    store = f["runtime"].agent_run_store
+    run = store.by_qa(f["trial_id"])
     if change == "ownership":
         f["orders"].ownership[ORDER_A] = "OTHER"
     elif change == "retract":
         retract(f)
     elif change == "republish":
-        route = f["route"]
         f["routes"].publish(
             environment=route.environment,
             tenant_id=route.tenant_id,
@@ -148,40 +74,31 @@ def test_successful_trial_readback_rechecks_release(live_trial, monkeypatch, cha
             scenario=route.scenario,
             engine=route.engine,
             agent_id=route.agent_id,
-            agent_version_no=1,
-            app_id=APP,
-            workflow_id=route.workflow_id,
-            workflow_key_ref=route.workflow_key_ref,
+            agent_version_no=route.agent_version_no,
+            app_id=route.app_id,
             expected_revision=route.revision,
         )
     elif change == "during_auth":
         original = f["orders"].can_access
 
-        def changed_during_auth(*args):
+        def change_after_check(*args):
             result = original(*args)
             retract(f)
             return result
 
-        monkeypatch.setattr(f["orders"], "can_access", changed_during_auth)
+        monkeypatch.setattr(f["orders"], "can_access", change_after_check)
     else:
-        with f["runtime"].dify_run_store._connection(write=True) as connection:
-            if change == "expiry":
-                connection.execute(
-                    "UPDATE chat_dify_runs SET expires_at='2000-01-01T00:00:00+00:00' WHERE run_id=?",
-                    (run.run_id,),
-                )
-            elif change == "snapshot":
-                connection.execute(
-                    "UPDATE chat_dify_runs SET snapshot_json=NULL WHERE run_id=?", (run.run_id,)
-                )
-            else:
-                connection.execute("DELETE FROM chat_dify_runs WHERE run_id=?", (run.run_id,))
+        sql = {
+            "expiry": "UPDATE agent_runs SET expires_at='2000-01-01T00:00:00+00:00' WHERE run_id=?",
+            "missing_run": "DELETE FROM agent_runs WHERE run_id=?",
+            "snapshot": "UPDATE agent_runs SET snapshot_json=NULL WHERE run_id=?",
+        }
+        with store._connection(write=True) as db:
+            db.execute(sql[change], (run.run_id,))
     result = f["client"].post(
         f["url"], headers=TRIAL_HEADERS, json={"app_id": APP, "trial_id": f["trial_id"]}
     )
-    assert result.status_code in {403, 404, 410, 503}, result.text
-    assert "result" not in result.json()
-    assert f["upstream"]["calls"] == 1
+    assert result.status_code in {403, 404, 410, 503} and "result" not in result.json()
 
 
 @pytest.mark.parametrize("new_version", [1, 2])

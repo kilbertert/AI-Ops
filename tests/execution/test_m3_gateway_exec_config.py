@@ -19,6 +19,7 @@ import pytest
 
 from aiops_diagnostics.execution import agent_runs, execution_manifest
 from aiops_diagnostics.execution.agent_runs import AgentRun, AgentRunStore
+from execution.test_m2_close_contract import _historical_run
 
 NODE_TOKEN = "node-token-alpha-0123456789"
 DELEGATED = "/v1/orders/{order}/charging-status/delegated"
@@ -326,10 +327,6 @@ def _fixture(tmp_path, monkeypatch, *, manifest: Path | None):
     return fixture
 
 
-def _delegate(fixture):
-    return fixture["client"].post(DELEGATED.format(order="ORDER-A"), headers=HEADERS, json={})
-
-
 def _claim(fixture, run_id: str, **headers):
     return fixture["client"].post(
         f"/v1/internal/charging-status/claims/{run_id}",
@@ -366,7 +363,7 @@ def test_matching_identity_is_recorded_and_reported(tmp_path, monkeypatch):
     manifest = _write_manifest(tmp_path)
     identity = _identity(manifest)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502  # 派发期不领取，由测试扮演节点
+    _historical_run(fixture)
     run_id = _run_id(fixture)
 
     claimed = _claim(fixture, run_id, **{"X-AI-Ops-Exec-Config": identity})
@@ -390,7 +387,7 @@ def test_drifted_identity_is_refused_before_any_snapshot(tmp_path, monkeypatch):
     """
     manifest = _write_manifest(tmp_path)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
 
     claimed = _claim(fixture, run_id, **{"X-AI-Ops-Exec-Config": "0" * 64})
@@ -411,7 +408,7 @@ def test_missing_identity_header_is_treated_as_drift(tmp_path, monkeypatch):
     """GW-03：缺省不等于一致。"""
     manifest = _write_manifest(tmp_path)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
 
     claimed = _claim(fixture, run_id)
@@ -423,7 +420,7 @@ def test_missing_identity_header_is_treated_as_drift(tmp_path, monkeypatch):
 def test_without_manifest_behaviour_is_unchanged(tmp_path, monkeypatch):
     """GW-04：未启用清单 ⇒ 与今天逐字一致（无期望、回执 not_wired）。"""
     fixture = _fixture(tmp_path, monkeypatch, manifest=None)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
 
     claimed = _claim(fixture, run_id)
@@ -483,7 +480,7 @@ def test_retry_release_path_also_checks_identity(tmp_path, monkeypatch):
     manifest = _write_manifest(tmp_path)
     identity = _identity(manifest)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
     assert _claim(fixture, run_id, **{"X-AI-Ops-Exec-Config": identity}).status_code == 200
 
@@ -502,7 +499,7 @@ def test_wrong_credential_and_sibling_node_are_unaffected(tmp_path, monkeypatch)
     manifest = _write_manifest(tmp_path)
     identity = _identity(manifest)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
 
     # 错凭据：401，且记录不被本片的新对照改写。
@@ -542,7 +539,7 @@ def test_drift_is_terminal_from_every_live_state(tmp_path, monkeypatch, start_st
     manifest = _write_manifest(tmp_path)
     identity = _identity(manifest)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _run_id(fixture)
 
     if start_state in {"running", "succeeded"}:
@@ -584,7 +581,7 @@ def test_drift_does_not_resurrect_an_already_terminal_record(tmp_path, monkeypat
         case_dir = tmp_path / terminal
         case_dir.mkdir()
         fixture = _fixture(case_dir, monkeypatch, manifest=manifest)
-        assert _delegate(fixture).status_code == 502
+        _historical_run(fixture)
         run_id = _run_id(fixture)
         assert fixture["store"].claim(run_id) is True
         if terminal == "failed":
@@ -698,7 +695,7 @@ def test_final_gate_blocks_refused_or_expired_records(tmp_path, monkeypatch, rel
     manifest = _write_manifest(tmp_path)
     identity = _identity(manifest)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _drive_to_release_path(fixture, release_path)
 
     store = fixture["app"].state.gateway.agent_run_store
@@ -760,7 +757,7 @@ def test_live_record_releases_the_snapshot_at_the_final_gate(tmp_path, monkeypat
     manifest = _write_manifest(tmp_path)
     identity = _identity(manifest)
     fixture = _fixture(tmp_path, monkeypatch, manifest=manifest)
-    assert _delegate(fixture).status_code == 502
+    _historical_run(fixture)
     run_id = _drive_to_release_path(fixture, release_path)
 
     store = fixture["app"].state.gateway.agent_run_store
@@ -794,7 +791,7 @@ def test_expiry_boundary_uses_the_existing_semantics(tmp_path, monkeypatch):
         case_dir = tmp_path / label
         case_dir.mkdir()
         fixture = _fixture(case_dir, monkeypatch, manifest=manifest)
-        assert _delegate(fixture).status_code == 502
+        _historical_run(fixture)
         run_id = _prepare_succeeded(fixture)
         expires = fixture["store"].get(run_id).expires_at
         monkeypatch.setattr(agent_runs, "now_utc", lambda e=expires, o=offset: e + timedelta(seconds=o))

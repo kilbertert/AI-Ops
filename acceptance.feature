@@ -2760,29 +2760,20 @@ Feature: 委托执行的授权记录（尚未接入 HTTP 入口）
       When 打开或重新打开记录存储
       Then 其他表与记录原样保留，既有记录不被改写
 
-Feature: 委托执行——授权留在 Gateway（默认关闭）
-  M2 的直读接口证明「Gateway 能读」；这一条证明「交给可信执行节点读」时授权仍然只在 Gateway。
-  订单、租户、用户从来不是模型参数：节点拿到的只有一个不授予权限的关联编号。
+Feature: 充电状态只保留本人订单直读（ADR-0410）
 
-  Rule: 授权留在 Gateway，节点只凭自己的凭据领取
+  Scenario: 已退役的委派入口不建单
+    Given Gateway 配置了订单读取且存在历史执行节点配置
+    When 匿名或已认证消费者 POST /v1/orders/{order_no}/charging-status/delegated
+    Then 返回 404，不创建运行记录，也不调用业务系统
 
-    Scenario: MC-01 一次委托落到绑定的执行位置
-      Given 已认证消费者、本人订单与一份服务端绑定表
-      When POST /v1/orders/{order_no}/charging-status/delegated
-      Then 记录走到 succeeded，领取回执里的 actual_node_id 与预期节点一致
-      And 回执含 gateway_version，且 agent_version 为 null 并标注 not_wired
-      And 绑定表、环境、appId、agentId 全部来自服务端配置，请求体无法影响
+  Scenario: 本人订单仍可直读
+    Given 已认证消费者拥有一笔订单
+    When GET /v1/orders/{order_no}/charging-status
+    Then 校验本人范围和订单归属后返回该订单的充电状态
+    And 缺少登录凭据返回 401
 
-    Scenario: MC-02 不成立的前置不建授权
-      Given 无凭据、非 consumer、代查、他人或不存在的订单
-      When 请求委托入口
-      Then 401 / 403 / 404，且授权记录与业务调用次数都不增加
-
-    Scenario: MC-03 篡改与错凭据都拿不到数据
-      Given 请求体里带 appId、agentId、环境、sid 或订单号
-      When 请求委托入口
-      Then 422（严格模型拒绝而不是忽略）
-      And 只持 run_id 或无节点凭据领取时 401
+Feature: 历史已签发记录的领取语义
 
   Rule: 一次执行，确定性的重试
 

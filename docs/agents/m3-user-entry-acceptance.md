@@ -11,24 +11,9 @@
 
 ## 1. 业务目标与当前边界
 
-公司身份体系负责身份和权限，平台负责编排，指定环境的受控节点读取业务数据。
-公司租户、平台工作区、执行环境分别处理；一次请求只有一个编排主体。
-M3 已证明构造身份下的真实模型工具循环；本片补正常登录身份的验收准备，
-不把现有统一助手替换成 M3。
-
-| 链路 | 已有证据 | 仍缺什么 |
-|---|---|---|
-| H5 登录 → thirdSession | 授权测试账号的登录接口成功；会话与登录主体一致 | 未操作完整 H5 页面 |
-| 公网入口 → Gateway | third-session 转 X-Third-Session，服务端注入 Bearer；快捷动作 200 | 本轮走原 HTTPS 源在宿主回环解析，不证明开发机公网可达 |
-| 正式解析器 → consumer/self | 正式 RedisThirdSessionResolver 解析一致 | 该账号当天新注册，`user_id` 与 `consumer_id` 两列都 0 单（见下） |
-| 本人订单 → M3 委派 | 本地真 HTTP 与正式解析器正负用例 | 真实登录身份下的完整模型链路待样本 |
-| 平台 → 节点 → 领取与完成 | 既有构造身份成功 run 的 succeeded/matched | 不冒充正常登录来源 |
-| App 页面 → M3 | 已观测 App 调用助手/诊断；指定日志窗口 delegated 零命中 | 当前没有已证明的 M3 页面接线；生产四开关仍关闭 |
-
-服务端 M3 路由是 `POST /v1/orders/{order_no}/charging-status/delegated`，请求体 `{}`。
-成功需同一个 run 的回执、快照、记录和执行配置身份全部对上。
-工具输出 `confirmed=true` 仅表示回执与记录/日志观测的判据通过，
-`login_provenance_verified=false` 始终保留：文件内容不能证明其来自正常登录。
+[ADR-0410](../adr/0410-retire-legacy-dify-and-java-node-chat-runtimes.md) 后，充电状态通过
+`GET /v1/orders/{order_no}/charging-status` 直读；授权通过后 Gateway 向 CPMS 取数。
+旧委派 POST 必须返回 404，不再产生 Java 节点回执。以往的节点验收记录仅适用于原版本。
 
 ## 2. 先取得明确授权的登录样本
 
@@ -91,7 +76,7 @@ python3 tools/experiments/m2_close/m3live/user_entry.py preflight \
 ## 4. 有样本后执行一次真实链路
 
 前提：部署件来自合并修订；隔离配置和状态根已批准；按
-[隔离栈 README](../../deploy/m2-live-03/README.md) 完成制品、TLS、两侧清单预检。
+[隔离栈 README](../../deploy/m2-live-03/README.md) 完成制品、TLS 与正式身份配置预检。
 **正式 `compose.yaml` 已使用 gateway_server；清空 M2LIVE_COMPOSE_EXTRA，不能加载
 compose.identity.yaml 或 synthetic 覆盖层。** 从 `compose config` 核对最终入口、挂载及
 配置根，确认服务令牌与 Redis 指向已批准的环境。不要靠“日志没有 substituted”代替这一步。
@@ -122,33 +107,10 @@ trap finish EXIT
 bash deploy/m2-live-03/checks.sh up
 python3 tools/experiments/m2_close/m3live/user_entry.py run \
   --session-file "$M3_SESSION_FILE" --order-file "$M3_ORDER_FILE" \
-  --stack-config "$M2LIVE_CONFIG" --state "$M2LIVE_STATE" --out "$M3_EVID"
+  --stack-config "$M2LIVE_CONFIG" --out "$M3_EVID"
 )
 ```
 
-`run` 在网络前原子占位，同目录最多一条 POST。失败、超时或连接中断均不自动重发。
-失败回执可能没有 run_id；按隔离栈 README 的唯一归属核对方法找记录，不能取“最新一条”。
-工具校验 HTTP 200、同 run 的 succeeded、快照存在、expected/observed/回执身份逐字相同、
-matched、日志读取成功且无构造身份声明。它不证明快照业务正确性或精确模型调用数。
-快照须再按同订单的只读业务查询核对；真实拒绝用例须留零派发/领取证据。
-完成后保存制品身份、时间、网络位置、判据与清理结果；公开材料只写脱敏结论。
+`run` 独占证据目录，先使用本人会话 GET。只有响应为 200、订单和 CPMS 来源匹配、含状态码且禁止缓存时，才匿名 POST 到退役路径核对 404。匿名可防止误连旧版时触发委派；失败或超时不自动重试。
 
-## 5. App 接线的最小待办
-
-| 归属 | 工作 | 完成判据 |
-|---|---|---|
-| 业务验收方 | 指定授权测试账号及本人订单 | 正常登录后 access 200；不借他人会话 |
-| AI-Ops / 部署负责人 | 正式身份的隔离链路验收，随后单独决定生产启用 | 同 run 成功、身份一致、快照正确、清理完成 |
-| App / BFF | 为本人充电状态增加明确入口，转发现有登录态与 consumer 入口 | 页面实际请求 M3，显示结构化状态；401/404/失败可辨认 |
-| 平台负责人 | 后续编辑隔离、发布恢复与多环境交付 | 分别验收；现有单次成功不替代它们 |
-
-**当前完成状态（2026-10-21）**：
-
-- 真实用户 M3 整轮：**未验收** —— 尚无“有效正常登录会话 + 同主体本人订单”的完整样本。
-  登录与会话解析已有单独成功证据（见 §2），按用户决定不继续重试登录。
-- 构造身份链路：**已跑通**（`succeeded` / `matched` / 快照存在 / 两轮真实模型调用）。
-  **它不替代上一条**：构造身份证明该样本链路走通，不证明真实用户整轮。
-- App/BFF 页面接线、生产 M3 启用：**均未验收**。
-
-App 仍走 `/v1/assistant/*` 时，不宣称它已经调用 M3。本片不改统一助手默认路由，
-也不把后台运营商权限借给 consumer 场景。浏览器点击、App 展示与公网启用各自留证。
+`sent.json` 记录两个 HTTP 状态和判据，不保存订单或业务正文。工具还检查 Gateway 日志可读且没有身份替换声明，不再读取 Java 节点日志或 `agent_runs`。正常登录来源须独立核对，状态准确性须与同一订单的业务只读结果核对。App 页面接线与生产启用仍需各自验收。

@@ -32,8 +32,7 @@ from aiops_diagnostics.identity.third_session_auth import (
     ThirdSessionSettings,
     UpmsOperatorSiteScope,
 )
-from aiops_diagnostics.operator import operator_cpms
-from operations.test_operator_cpms import environment, node, request, terminal
+from operations.test_operator_cpms import environment, request, terminal
 
 UPMS_BASE = "https://upms.example.test"
 SERVICE_TOKEN = "svc"
@@ -186,7 +185,6 @@ def test_mixed_upms_scope_starts_and_reads_published_qa(operator, monkeypatch):
         monkeypatch,
         data_scope={"type": 1, "organIds": ["ORG-1"], "shopIds": ["SHOP-9"], "siteIds": ["SITE-1"]},
     )
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     assert response.status_code == 202, response.text
     final = terminal(f, response.json()["qa_id"])
@@ -207,7 +205,6 @@ def test_shop_only_upms_scope_maps_through_sites(operator, monkeypatch):
         monkeypatch,
         data_scope={"type": 1, "organIds": [], "shopIds": ["SHOP-9"], "siteIds": []},
     )
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     assert response.status_code == 202, response.text
     final = terminal(f, response.json()["qa_id"])
@@ -227,7 +224,6 @@ def test_unnormalized_upms_scope_falsely_reports_scope_change(operator, monkeypa
         data_scope={"type": 1, "organIds": ["ORG-1"], "shopIds": ["SHOP-9"], "siteIds": ["SITE-1"]},
         normalize=False,
     )
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     assert response.status_code != 202, response.text
     assert "OPERATOR_SCOPE_CHANGED" in response.text or "OPERATOR_SITE_SCOPE" in response.text
@@ -248,7 +244,6 @@ def test_direct_site_grant_without_shop_mapping_is_refused(operator, monkeypatch
         data_scope={"type": 1, "organIds": [], "shopIds": [], "siteIds": ["SITE-DIRECT"]},
         site_rows=[],  # 直授站点没有任何店铺归属映射
     )
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     assert response.status_code != 202, response.text
     assert "OPERATOR_SITE_SCOPE" in response.text or "OPERATOR_SCOPE_CHANGED" in response.text
@@ -263,11 +258,13 @@ def test_live_sites_shrink_still_refuses(operator, monkeypatch):
         data_scope={"type": 1, "organIds": ["ORG-1"], "shopIds": ["SHOP-9"], "siteIds": ["SITE-1"]},
     )
 
-    def shrink_during_run(_, cfg, run):
-        state["site_rows"] = [{"shop": "SHOP-9", "site": "SITE-OTHER", "tenant": "TENANT-A"}]
-        return node(f, run)
+    step = f["ctx"].runtime._native_model_step
 
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", shrink_during_run)
+    def shrink_during_run(**kwargs):
+        state["site_rows"] = [{"shop": "SHOP-9", "site": "SITE-OTHER", "tenant": "TENANT-A"}]
+        return step(**kwargs)
+
+    monkeypatch.setattr(f["ctx"].runtime, "_native_model_step", shrink_during_run)
     response = request(f["client"])
     assert response.status_code == 202, response.text
     final = terminal(f, response.json()["qa_id"])
@@ -329,7 +326,6 @@ def test_tenant_level_operator_with_upms_ds_fallback_succeeds_without_site_scope
         "permissions": ["order:diag:view"],
     }
     state["role_list"] = [{"id": "ROLE-ID-1", "dsType": "2", "dsScope": ""}]
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     assert response.status_code == 202, response.text
     final = terminal(f, response.json()["qa_id"])
@@ -356,7 +352,6 @@ def test_regular_operator_with_upms_ds_fallback_empty_shops_still_refused(operat
         "permissions": ["order:diag:view"],
     }
     state["role_list"] = [{"id": "ROLE-ID-1", "dsType": "2", "dsScope": ""}]
-    monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", lambda _, cfg, run: node(f, run))
     response = request(f["client"])
     assert response.status_code == 403, response.text
     assert "OPERATOR_SITE_SCOPE_REQUIRED" in response.text

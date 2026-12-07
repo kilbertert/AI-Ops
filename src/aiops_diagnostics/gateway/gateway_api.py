@@ -30,7 +30,6 @@ from aiops_diagnostics.data.charging_status import read_charging_status
 from aiops_diagnostics.data.sources import scoped_mysql_source
 from aiops_diagnostics.dify import DifyRunStore, DifyWorkspaces, KeyOperations
 from aiops_diagnostics.execution.agent_runs import (
-    AgentRun,
     AgentRunStore,
 )
 from aiops_diagnostics.execution.agent_runs import (
@@ -580,22 +579,6 @@ def _chat_dispatch_hooks() -> ChatDispatchHooks:
     )
 
 
-def _consumer_order_chat_via_node(
-    context, caller, decision, payload, conversation, language, order_no, binding
-):
-    return _chat_dispatch._consumer_order_chat_via_node(
-        context,
-        caller,
-        decision,
-        payload,
-        conversation,
-        language,
-        order_no,
-        binding,
-        hooks=_chat_dispatch_hooks(),
-    )
-
-
 def _consumer_order_chat(context, caller, decision, payload, conversation, language, request):
     return _chat_dispatch._consumer_order_chat(
         context,
@@ -643,12 +626,6 @@ def _require_current_chat_order(context, caller, qa, request):
     )
 
 
-def _require_current_chat_node_order(context, caller, qa, request):
-    return _chat_dispatch._require_current_chat_node_order(
-        context, caller, qa, request, hooks=_chat_dispatch_hooks()
-    )
-
-
 def _require_workflow_trial_result(context: Any, caller: ScopeContext, trial: dict) -> None:
     _chat_dispatch._require_workflow_trial_result(
         context, caller, trial, order_authorization_fn=_order_authorization
@@ -657,12 +634,6 @@ def _require_workflow_trial_result(context: Any, caller: ScopeContext, trial: di
 
 def _require_dify_grant_visible(context: Any, run) -> None:
     _chat_dispatch._require_dify_grant_visible(context, run, order_authorization_fn=_order_authorization)
-
-
-def _require_current_chat_dify_order(context, caller, qa, request):
-    return _chat_dispatch._require_current_chat_dify_order(
-        context, caller, qa, request, hooks=_chat_dispatch_hooks()
-    )
 
 
 def _authorized_consumer_snapshot(settings, caller, order_no, data_kind, *, include_composition=False):
@@ -700,15 +671,4 @@ def _charged_snapshot_response(
         caller,
         order_no,
         authorized_charging_snapshot_fn=_authorized_charging_snapshot,
-    )
-
-
-def _consumer_charging_result(
-    settings: GatewayServerSettings,
-    context: Any,
-    caller: ScopeContext,
-    issued: AgentRun,
-) -> dict[str, Any]:
-    return _chat_dispatch._consumer_charging_result(
-        settings, context, caller, issued, order_authorization_fn=_order_authorization
     )

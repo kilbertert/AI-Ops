@@ -16,7 +16,6 @@ from aiops_diagnostics.execution import chat_execution, node_publication
 from aiops_diagnostics.onboarding import (
     app_bundle,
     operator_prep,
-    remote_app_management,
     wizard_provision,
 )
 from aiops_diagnostics.onboarding import self_service_identity as auth
@@ -362,37 +361,18 @@ def test_remote_native_operator_studio_publish_and_rollback_zero_dify(tmp_path: 
     caller = auth.ManagerIdentity("sys-1", "-1", True, "tok", environment="jiejia", username="system")
     monkeypatch.setattr(auth, "tenants", lambda *_: [{"id": seeded["tenant_id"], "name": "捷佳"}])
 
-    # 读取远端当前路由 revision=1（存量 UUID 路由在位），直接以 native-operator-* 发版切入
-    pub = service.publish_operator_studio(
-        caller,
-        native_id,
-        revision=1,
-        prompt="远端零 Dify 原生管家 SOP",
-        tools=["cpms_order_detail", "cpms_order_settlement"],
-    )
-    assert pub["app_id"] == native_id
-    assert pub["published"] is True
-    assert pub["route_revision"] == 2
-    assert pub["published_tools"] == ["cpms_order_detail", "cpms_order_settlement"]
-    assert audits and audits[-1]["dify_account_id"] == ""
-
-    # 乐观锁冲突检测
+    # 别的应用拥有正式槽位，工作台不能仅凭 revision 接管另一应用的原生路由。
     with pytest.raises(SetupConflict, match="SETUP_ROUTE_CHANGED"):
         service.publish_operator_studio(
-            caller, native_id, revision=1, prompt="stale", tools=["cpms_order_detail"]
+            caller, native_id, revision=1, prompt="新的管家提示", tools=["cpms_order_detail"]
         )
+    assert not audits
+    from aiops_diagnostics.execution.chat_route_bindings import ChatRouteBindingStore
 
-    view = service.operator_studio(caller, app_id=native_id)
-    assert view["default_sop"] == operator_agent.sop()
-    assert view["published_prompt"] == "远端零 Dify 原生管家 SOP"
-
-    # 远端版本查询与回读
-    versions = service.versions(caller, native_id)
-    assert versions == [pub["version_no"]]
-    summary = remote_app_management.remote_app_summary(service, service.store.app(native_id))
-    assert (
-        summary["app_id"] == native_id and summary["published"] is True and summary["native_managed"] is True
+    original = ChatRouteBindingStore(seeded["db_path"]).get(
+        "jiejia", seeded["tenant_id"], "operator", "operator_order_diagnosis"
     )
+    assert original.app_id == seeded["op_app_id"] and original.revision == 1
 
 
 def test_operator_prep_and_wizard_prepare_native_operator_zero_dify(tmp_path: Path):

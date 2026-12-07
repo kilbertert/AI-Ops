@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shlex
 import subprocess
 from datetime import UTC, datetime
@@ -119,7 +118,12 @@ def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_sp
         },
         "targets_json": {**flags, "knowledge_base_ids": [d["kb_id"]]},
     }
-    assert _call(d, "app-publish", {**payload, "key_content": "fixture-app-key"})["version_no"] == 1
+    first = _call(d, "app-publish", {**payload, "key_content": "fixture-app-key"})
+    if not include_spec:
+        assert first == {"ok": False, "conflict": "AGENT_SPEC_INVALID"}
+        assert _call(d, "app-state", ids)["route"] is None
+        return
+    assert first["version_no"] == 1
     before = _call(d, "app-state", ids)
     assert before["checks_native_consumer_publish"] is True
     expected_targets = targets
@@ -135,7 +139,7 @@ def test_publish_refuses_capability_removed_after_app_state(tmp_path, include_sp
         else:
             expected_targets = {**targets, "live_order_status": False}
         store.set_targets(d["con_uuid"], expected_targets)
-    result = _call(d, "app-publish", {**payload, "expected_revision": before["route"]["revision"]})
+    result = _call(d, "app-publish-native", {**payload, "expected_revision": before["route"]["revision"]})
     after = _call(d, "app-state", ids)
     assert json.loads(after["app"]["targets_json"]) == expected_targets
     if revocation in ("app-kb", "missing-app-kbs", "invalid-app-kbs"):
@@ -180,7 +184,7 @@ def test_legacy_publish_preserves_existing_registration_twice(tmp_path):
                 "targets_json": {"live_order_status": False, "live_billing_record": False},
             },
         )
-        assert result["ok"] and result["revision"] == revision + 1
+        assert result == {"ok": False, "conflict": "AGENT_SPEC_INVALID"}
         assert json.loads(store.app(d["con_uuid"])["targets_json"]) == targets
 
 
@@ -251,9 +255,9 @@ def test_operator_target_checks_actual_manifest_and_route_on_publish(tmp_path, c
             routes.retract(**key, expected_revision=route.revision)
         payload["snapshot"] = {"node_manifest": text}  # 旧控制面只会发送此字段
     before = _call(d, "app-state", ids)
-    result = _call(d, "app-publish", dict(payload, expected_revision=before["route"]["revision"]))
+    result = _call(d, "app-publish-native", dict(payload, expected_revision=before["route"]["revision"]))
     if case in ("native-route", "retracted"):
-        assert result == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
+        assert result == {"ok": False, "conflict": "AGENT_SPEC_INVALID"}
     else:
         assert result == {"ok": False, "refused": "SETUP_EXECUTOR_INCOMPATIBLE"}
     assert _call(d, "app-state", ids) == before
@@ -410,9 +414,18 @@ def migrated_route(tmp_path, request, monkeypatch):
         "workflow_id": workflow_id,
         "targets_json": targets,
     }
-    assert _call(d, "app-publish", {**payload, "expected_revision": 0, "snapshot": snapshot})["ok"]
+    agents = AgentStore(d["db_path"])
+    cfg = app_bundle._build_agent_config(entry, None)
+    a = agents.create(ids["tenant_id"], "trial", "fixture", cfg, "fixture")
+    agents.publish(
+        a.agent_id,
+        a.tenant_id,
+        a.revision,
+        {**snapshot, "app_id": ids["app_id"], "workspace_id": d["workspace_id"]},
+        "pre-upgrade",
+    )
     dual = {**snapshot, "agent_spec": spec}
-    assert _call(d, "app-publish", {**payload, "expected_revision": 1, "snapshot": dual})["ok"]
+    assert _call(d, "app-publish", {**payload, "expected_revision": 0, "snapshot": dual})["version_no"] == 2
     routes = ChatRouteBindingStore(d["db_path"])
     route_key = (d["env"], d["tenant_id"], entry, scenario)
     old = routes.get(*route_key)
@@ -430,8 +443,24 @@ def migrated_route(tmp_path, request, monkeypatch):
             )
         },
         engine="native",
-        expected_revision=2,
+        expected_revision=1,
         updated_by="fixture",
+    )
+    routes.restore(
+        **{
+            k: getattr(old, k)
+            for k in (
+                "environment",
+                "entry",
+                "scenario",
+                "tenant_id",
+                "agent_id",
+                "agent_version_no",
+                "app_id",
+                "engine",
+            )
+        },
+        expected_revision=2,
     )
     return SimpleNamespace(
         d=d,
@@ -448,230 +477,16 @@ def migrated_route(tmp_path, request, monkeypatch):
     )
 
 
-@pytest.fixture
-def pilot_route(migrated_route, tmp_path, monkeypatch):
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
-    from aiops_diagnostics.common.private_files import write_private_text
-
+@pytest.mark.parametrize("cmd", ["app-rollback-engine", "app-promote-native", "app-change-version"])
+def test_retired_engine_command_never_changes_version(migrated_route, cmd):
     f = migrated_route
-    assert _call(
-        f.d, "app-rollback-engine", dict(f.payload, expected_revision=3, version_no=1, engine=f.engine)
-    )["ok"]
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    key_file = write_private_text(
-        tmp_path / "relay.pem",
-        private_key.private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-        ).decode(),
-    )
-    cfg = dict(
-        environment=f.d["env"],
-        tenant_id=f.d["tenant_id"],
-        issuer="pilot",
-        kid="test",
-        control_url="https://localhost:9443",
-        private_key_file=str(key_file),
-        callback_secret="c" * 40,
-    )
-    cfg_file = write_private_text(tmp_path / "relay.json", json.dumps(cfg))
-    monkeypatch.setenv("AIOPS_GATEWAY_NATIVE_RELAY_FILE", str(cfg_file))
-    monkeypatch.setenv("AIOPS_GATEWAY_ROLE", "customer-edge")
-    monkeypatch.setenv("AIOPS_GATEWAY_INTERNAL_TOKEN_SECRET", "i" * 40)
-    return f, cfg_file, cfg
-
-
-@pytest.fixture
-def managed_pilot(pilot_route, tmp_path):
-    from contextlib import nullcontext
-
-    from aiops_diagnostics.common.private_files import write_private_text
-
-    f, _, edge = pilot_route
-    cfg = {
-        "environment": f.d["env"],
-        "tenant_id": f.d["tenant_id"],
-        "trust_file": "pilot-trust",
-        "callback_secret": edge["callback_secret"],
-        "operator_spec": "0" * 64,
-        "consumer_spec": "0" * 64,
-        f.entry + "_spec": AgentSpec.from_dict(f.dual["agent_spec"]).fingerprint(),
-    }
-    config = write_private_text(tmp_path / "control.json", json.dumps(cfg))
-    commands, audits = [], []
-
-    def send(env, cmd, payload):
-        commands.append(cmd)
-        result = _call(f.d, cmd, payload)
-        # 维护旧端没有前向提升合同，仍可回退和恢复。
-        if cmd == "app-state" and result["route"]["engine"] == "native":
-            result.pop("native_route_promotion_contract")
-        return result
-
-    svc = SimpleNamespace(
-        settings=SimpleNamespace(role="control-plane", native_relay_file=str(config)),
-        lock=nullcontext(),
-        authorize_app=lambda *a: f.payload,
-        is_remote_app=lambda row: True,
-        context=SimpleNamespace(
-            remote_app_runner=send,
-            agent_manager=SimpleNamespace(allowed_models={f.dual["agent_spec"]["model"]}),
-            store=SimpleNamespace(record_publish_audit=lambda **kw: audits.append(kw)),
-        ),
-    )
-    return f, svc, commands, audits
-
-
-def test_remote_promote_rollback_and_repromote(managed_pilot):
-    from aiops_diagnostics.onboarding.managed_apps import SelfService
-
-    f, svc, commands, audits = managed_pilot
-    for rev, engine, version, command in [
-        (4, "native", 2, "app-promote-native"),
-        (5, f.engine, 1, "app-rollback-engine"),
-        (6, "native", 2, "app-promote-native"),
-        (7, "native", 2, "app-restore-native"),
-    ]:
-        commands.clear()
-        result = SelfService.change_version(
-            svc, SimpleNamespace(user_id="tester"), f.ids["app_id"], rev, version, engine=engine
-        )
-        route = f.routes.get(*f.route_key)
-        assert commands == ["app-state", command, "app-state"]
-        assert audits[-1]["action"] == ("promoted" if command == "app-promote-native" else "restored")
-        assert result["engine"] == route.engine == engine
-        assert result["version_no"] == route.agent_version_no == audits[-1]["version_no"] == version
-        assert result["revision"] == route.revision == rev + 1 and route.active
-        if engine == "native":
-            assert (route.node_config_file, route.workflow_key_ref) == ("", "")
-    assert len(audits) == 4
-    assert _call(f.d, "app-versions", f.ids)["versions"] == [2, 1]
-
-
-@pytest.mark.parametrize("migrated_route", ["consumer"], indirect=True)
-def test_promotion_matches_approved_spec_not_just_approved_model(managed_pilot):
-    f, svc, commands, audits = managed_pilot
-    changed = {**f.dual["agent_spec"], "system_prompt": "另一份合法提示词"}
-    assert (
-        _call(
-            f.d,
-            "app-publish",
-            dict(f.payload, snapshot={**f.dual, "agent_spec": changed}, expected_revision=4),
-        )["version_no"]
-        == 3
-    )
     before = _call(f.d, "app-state", f.ids)
-    args = svc, SimpleNamespace(user_id="tester"), f.payload, before["route"]["revision"]
-    with pytest.raises(self_service_identity.SetupRefused, match="AGENT_SPEC_INVALID"):
-        remote_app_management.remote_change_version(*args, 3, engine="native")
-    assert commands == ["app-state", "app-promote-native"] and not audits
-    assert _call(f.d, "app-state", f.ids) == before
-    outcome = remote_app_management.remote_change_version(*args, 2, engine="native")
-    assert outcome["engine"] == "native" and audits[0]["version_no"] == 2
-
-
-@pytest.mark.parametrize("migrated_route", ["operator"], indirect=True)
-@pytest.mark.parametrize("bad", ["role", "missing", "tenant", "environment", "old-edge", "boolean-contract"])
-def test_promotion_preflight_refusal_before_edge_write(managed_pilot, bad):
-    f, svc, commands, audits = managed_pilot
-    cfg_file = Path(svc.settings.native_relay_file)
-    before = _call(f.d, "app-state", f.ids)
-    if bad in ("old-edge", "boolean-contract"):
-
-        def old_edge(env, cmd, payload):
-            commands.append(cmd)
-            assert cmd == "app-state" and before["native_route_maintenance_contract"] == 2
-            state = dict(before)
-            state.pop("native_route_promotion_contract")
-            if bad == "boolean-contract":
-                state["native_route_promotion_contract"] = True
-            return state
-
-        svc.context.remote_app_runner = old_edge
-        code = "ENVIRONMENT_UPGRADE_REQUIRED_FOR_APP_BUNDLE"
-    else:
-        code = "NATIVE_RELAY_NOT_IN_PILOT"
-        if bad == "role":
-            svc.settings.role = "customer-edge"
-        elif bad == "missing":
-            svc.settings.native_relay_file = ""
-        else:
-            cfg = json.loads(cfg_file.read_text())
-            cfg["tenant_id" if bad == "tenant" else "environment"] = "other"
-            cfg_file.write_text(json.dumps(cfg))
-    with pytest.raises(self_service_identity.SetupRefused, match=code):
-        remote_app_management.remote_change_version(
-            svc, SimpleNamespace(user_id="tester"), f.payload, 4, 2, engine="native"
-        )
-    assert commands == ["app-state"] and not audits
-    assert _call(f.d, "app-state", f.ids) == before
-
-
-@pytest.mark.parametrize("migrated_route", ["consumer"], indirect=True)
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "missing-file",
-        "tenant",
-        "environment",
-        "role",
-        "key",
-        "shared-secret",
-        "no-fingerprint",
-        "bad-fingerprint",
-        "no-spec",
-        "model",
-        "missing-rollback-key",
-        "wrong-engine",
-        "no-version",
-    ],
-)
-def test_promotion_refuses_without_changing_legacy_route(pilot_route, monkeypatch, bad):
-    f, cfg_file, cfg = pilot_route
-    before = _call(f.d, "app-state", f.ids)
-    payload = dict(
-        f.payload,
-        expected_revision=4,
-        engine="native",
-        version_no=2,
-        allowed_models=[f.dual["agent_spec"]["model"]],
-        approved_spec_fingerprint=AgentSpec.from_dict(f.dual["agent_spec"]).fingerprint(),
+    result = _call(
+        f.d,
+        cmd,
+        {**f.payload, "expected_revision": before["route"]["revision"], "version_no": 1, "engine": f.engine},
     )
-    expected = {"refused": "NATIVE_RELAY_NOT_IN_PILOT"}
-    if bad == "missing-file":
-        cfg_file.unlink()
-    elif bad in ("tenant", "environment"):
-        cfg["tenant_id" if bad == "tenant" else "environment"] = "different"
-        cfg_file.write_text(json.dumps(cfg))
-    elif bad == "role":
-        monkeypatch.setenv("AIOPS_GATEWAY_ROLE", "control-plane")
-    elif bad == "key":
-        Path(cfg["private_key_file"]).write_text("not a signing key")
-    elif bad == "shared-secret":
-        monkeypatch.setenv("AIOPS_GATEWAY_INTERNAL_TOKEN_SECRET", cfg["callback_secret"])
-    elif bad in ("no-fingerprint", "bad-fingerprint"):
-        if bad == "no-fingerprint":
-            payload.pop("approved_spec_fingerprint")
-        else:
-            payload["approved_spec_fingerprint"] = "Z" * 64
-        expected = {"refused": "AGENT_SPEC_INVALID"}
-    elif bad in ("no-spec", "model"):
-        if bad == "no-spec":
-            payload["version_no"] = 1
-        else:
-            payload["allowed_models"] = ["other"]
-        expected = {"refused": "AGENT_SPEC_INVALID"}
-    elif bad == "missing-rollback-key":
-        (Path(os.environ["AIOPS_GATEWAY_CHAT_DIFY_KEY_DIR"]) / f"{f.ids['app_id']}.key").unlink()
-        expected = {"refused": "SETUP_EXECUTOR_UNAVAILABLE"}
-    else:
-        if bad == "wrong-engine":
-            payload["engine"] = f.engine
-        else:
-            payload["version_no"] = None
-        expected = {"conflict": "INVALID_ROUTE_ENGINE"}
-    assert _call(f.d, "app-promote-native", payload) == {"ok": False, **expected}
+    assert result == {"ok": False, "conflict": "ROUTE_ENGINE_RETIRED"}
     assert _call(f.d, "app-state", f.ids) == before
 
 
@@ -703,19 +518,13 @@ def test_native_republish_and_explicit_rollback_managed_roundtrip(migrated_route
     first = _call(f.d, "app-state", f.ids)
     assert first["route"]["engine"] == "native" and first["route"]["agent_version_no"] == 3
     assert not first["route"]["workflow_key_ref"] and not first["route"]["node_config_file"]
-    result = SelfService.change_version(
-        service, SimpleNamespace(user_id="user"), row["app_id"], 4, 1, engine=f.engine
-    )
-    assert (result["engine"], result["revision"], result["version_no"]) == (f.engine, 5, 1)
-    r = f.routes.get(*f.route_key)
-    assert (r.active, r.engine, r.agent_version_no, r.revision) == (True, f.engine, 1, 5)
-    assert (r.workflow_key_ref, r.node_config_file) == (
-        (str(f.key), "") if f.entry == "consumer" else ("", str(f.config))
-    )
-    assert calls == ["app-publish-native", "app-state", "app-state", "app-rollback-engine", "app-state"]
-    assert audits[0]["action"] == "restored" and audits[0]["version_no"] == 1
+    with pytest.raises(remote_app_management.SetupConflict, match="ROUTE_ENGINE_RETIRED"):
+        SelfService.change_version(
+            service, SimpleNamespace(user_id="user"), row["app_id"], 4, 1, engine=f.engine
+        )
+    assert _call(f.d, "app-state", f.ids) == first
+    assert calls == ["app-publish-native", "app-state"] and not audits
     assert _call(f.d, "app-versions", f.ids)["versions"] == [3, 2, 1]
-    assert "agent_spec" not in _call(f.d, "app-state", f.ids)["snapshot"]
 
 
 @pytest.mark.parametrize(
@@ -752,160 +561,6 @@ def test_remote_transition_refusal_preserves_state(migrated_route, bad):
     assert _call(f.d, cmd, payload)["ok"] is False
     assert f.routes.get(*f.route_key) == before
     assert _call(f.d, "app-versions", f.ids)["versions"] == [2, 1]
-
-
-def test_emergency_rollback_fences_only_matching_active_native_run(migrated_route):
-
-    f = migrated_route
-    current = f.routes.get(*f.route_key)
-    runs = AgentRunStore(f.d["db_path"])
-    identity = AgentSpec.from_dict(f.dual["agent_spec"]).fingerprint()
-    tenant = f.d["tenant_id"]
-    subject = SubjectRecord(b_user_id="test-user", c_user_id="test-user", tenant_id=tenant)
-    scope = ScopeContext.build(
-        caller=subject,
-        subject=subject,
-        delegated=False,
-        effective_tenant_id=tenant,
-        data_scope=DataScope(type="self"),
-        roles=frozenset(),
-        permissions=frozenset(),
-        resolved_at=datetime.now(UTC),
-    )
-    args = dict(
-        scope=scope,
-        order_no="",
-        environment=current.environment,
-        app_id=current.app_id,
-        agent_id=current.agent_id,
-        gateway_version="test",
-        expected_agent_version=identity,
-        chat_binding=current.key,
-        route_revision=current.revision,
-        publication_app_id=current.app_id,
-    )
-    live = runs.issue_native(**args)
-    runs.bind_qa(live.run_id, "qa-rollback")
-    foreign = runs.issue_native(**{**args, "publication_app_id": "another-app"})
-    old_rev = runs.issue_native(**{**args, "route_revision": current.revision - 1})
-    wrong_spec = runs.issue_native(**{**args, "expected_agent_version": "unrelated"})
-    expired = runs.issue_native(**args, ttl_seconds=-1)
-    finished = runs.issue_native(**args)
-    assert runs.complete(
-        finished.run_id, snapshot={"kept": True}, actual_node_id="native-inproc", node_build="native"
-    )
-    runs.complete_loop(finished.run_id, observed_agent_version=identity, actual_node_id="native-inproc")
-    success = runs.get(finished.run_id)
-    assert success.state == "succeeded"
-    result = _call(
-        f.d, "app-rollback-engine", {**f.payload, "engine": f.engine, "version_no": 1, "expected_revision": 3}
-    )
-    assert result["ok"]
-    assert runs.get(live.run_id).state == "revoked"
-    assert not runs.complete(
-        live.run_id, snapshot={"late": True}, actual_node_id="native-inproc", node_build="native"
-    )
-    assert runs.get(expired.run_id).state == "expired" and runs.get(finished.run_id) == success
-    assert all(runs.get(r.run_id).state == "running" for r in (foreign, old_rev, wrong_spec))
-    if f.entry == "consumer":
-        from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
-        from aiops_diagnostics.gateway.native_agent_runtime import native_run_readback_allowed
-
-        runtime = SimpleNamespace(
-            agent_run_store=runs, gateway_settings=SimpleNamespace(chat_route_bindings_file=f.d["db_path"])
-        )
-        with pytest.raises(ChatRunUnavailable) as rejected:
-            native_run_readback_allowed(runtime, scope, {"qa_id": "qa-rollback"})
-        assert rejected.value.http_status == 410
-
-
-@pytest.mark.parametrize("fail", ["receipt", "readback", "lost"])
-def test_native_rollback_uncertain_without_blind_replay(migrated_route, fail):
-    f = migrated_route
-    commands = []
-    audits = []
-
-    def transport(_env, cmd, payload):
-        commands.append(cmd)
-        result = _call(f.d, cmd, payload)
-        if cmd == "app-rollback-engine":
-            if fail == "lost":
-                raise OSError("closed after commit")
-            if fail == "receipt":
-                result["engine"] = "native"
-        if cmd == "app-state" and commands.count("app-state") == 2 and fail == "readback":
-            result["route"]["revision"] += 1
-        return result
-
-    service = SimpleNamespace(
-        context=SimpleNamespace(
-            remote_app_runner=transport,
-            store=SimpleNamespace(record_publish_audit=lambda **k: audits.append(k)),
-        )
-    )
-    with pytest.raises(remote_app_management.SetupConflict, match="REMOTE_CHANGE_UNCONFIRMED"):
-        remote_app_management.remote_change_version(
-            service,
-            SimpleNamespace(user_id="operator"),
-            {**f.ids, "workspace_id": f.d["workspace_id"], "agent_name": "trial"},
-            3,
-            1,
-            engine=f.engine,
-        )
-    assert commands.count("app-rollback-engine") == 1 and not audits
-    assert f.routes.get(*f.route_key).engine == f.engine and f.routes.get(*f.route_key).revision == 4
-
-
-@pytest.mark.parametrize("migrated_route", ["photo"], indirect=True)
-@pytest.mark.parametrize("deny", ["none", "app-photo", "installed-photo", "configured-status"])
-def test_dify_historical_capabilities_are_intersection(migrated_route, monkeypatch, deny):
-    from aiops_diagnostics.common.private_files import write_private_text
-
-    f = migrated_route
-    store = SelfServiceStore(f.d["db_path"])
-    if deny == "app-photo":
-        store.set_targets(f.ids["app_id"], dict(f.payload["targets_json"], photo_enabled=False))
-    runtime = f.d["etc_root"] / f"aiops-access-{f.d['env']}" / "runtime"
-    write_private_text(
-        runtime / "consumer-targets.json",
-        json.dumps({"live_order_status": True, "photo_enabled": deny != "installed-photo"}),
-    )
-    if deny == "configured-status":
-        secondary = runtime / "configured-targets.json"
-        write_private_text(
-            secondary,
-            json.dumps(
-                dict(
-                    schema="aiops-consumer-targets/1",
-                    targets=[
-                        {
-                            "app_id": f.ids["app_id"],
-                            "tenant_id": f.ids["tenant_id"],
-                            "environment": f.ids["environment"],
-                            "live_order_status": False,
-                            "live_billing_record": False,
-                            "photo_enabled": True,
-                            "knowledge_base_ids": ["library"],
-                        }
-                    ],
-                )
-            ),
-        )
-        monkeypatch.setenv("AIOPS_GATEWAY_CONSUMER_PUBLICATION_TARGETS_FILE", str(secondary))
-    before = f.routes.get(*f.route_key)
-    result = _call(
-        f.d, "app-rollback-engine", {**f.payload, "expected_revision": 3, "engine": "dify", "version_no": 1}
-    )
-    if deny == "none":
-        from aiops_diagnostics.execution import chat_execution
-        from aiops_diagnostics.gateway.gateway_config import GatewayServerSettings
-
-        assert (
-            result["ok"]
-            and chat_execution.binding_for_key(GatewayServerSettings.from_env(), before.key).photo_enabled
-        )
-    else:
-        assert not result["ok"] and f.routes.get(*f.route_key) == before
 
 
 @pytest.mark.parametrize("case", ["ok", "retired-model", "no-spec", "old-edge", "retracted-old-edge"])
@@ -980,220 +635,15 @@ def test_native_implicit_version_uses_checked_restore(migrated_route, case):
             assert cmd == ["app-state"]
 
 
-def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_path: Path) -> None:
-    """5 条子命令全链路：UUID 与 native-* app_id、消费端 0600 密钥、撤回/恢复、知识授权与渠道观测。"""
+def test_app_bundle_channel_evidence_and_knowledge_grants(tmp_path: Path):
+    """历史执行记录继续可观测，知识授权不依赖聊天引擎。"""
     d = _prepare_target_host(tmp_path)
-
-    # 1. 初始读态：未发布路由，模板与目标清单正确返回
-    st0 = _call(
+    state = _call(
         d,
         "app-state",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "entry": "operator",
-        },
+        dict(environment=d["env"], tenant_id=d["tenant_id"], app_id=d["op_uuid"], entry="operator"),
     )
-    assert st0["ok"] is True
-    assert st0["route"] is None
-    assert st0["snapshot"] is None
-    assert st0["granted_knowledge_base_ids"] == []
-    assert st0["operator_manifest_template"]["model"]["model_key"] == "deepseek-v4-1-flash-261017"
-    assert st0["channel_observed"] is False
-    assert "native_consumer_publish_contract" not in st0
-
-    # 2. UUID 管家首次发布 V1 + 迭代 V2
-    pub1 = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "agent_name": "operator-jiejia",
-            "expected_revision": 0,
-            "actor": "mgr-1",
-            "snapshot": {"node_manifest": json.dumps({"system_messages": ["v1"], "tools": []})},
-            "agent_config": {
-                "agent_type": "operations",
-                "prompt": "v1",
-                "knowledge_base_ids": [],
-                "model": "deepseek-v4-1-flash-261017",
-                "output_contract": "diagnosis-v1",
-            },
-        },
-    )
-    assert pub1["ok"] is True
-    assert pub1["version_no"] == 1
-    assert pub1["revision"] == 1
-    assert pub1["action"] == "published"
-
-    pub2 = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "agent_name": "operator-jiejia",
-            "expected_revision": 1,
-            "actor": "mgr-1",
-            "snapshot": {"node_manifest": json.dumps({"system_messages": ["v2"], "tools": []})},
-        },
-    )
-    assert pub2["ok"] is True
-    assert pub2["version_no"] == 2
-    assert pub2["revision"] == 2
-    assert pub2["agent_id"] == pub1["agent_id"]
-
-    # 核对通过标准 Store 写入的数据可被标准 Store 完整读回
-    agent_rec = AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"])
-    assert agent_rec.status == "published"
-    assert agent_rec.published_version == 2
-    route_rec = ChatRouteBindingStore(d["db_path"]).get(
-        d["env"], d["tenant_id"], "operator", "operator_order_diagnosis"
-    )
-    assert route_rec is not None and route_rec.revision == 2 and route_rec.agent_version_no == 2
-    assert SelfServiceStore(d["db_path"]).app(d["op_uuid"]) is not None
-
-    vers = _call(
-        d,
-        "app-versions",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "entry": "operator",
-        },
-    )
-    assert vers == {"ok": True, "versions": [2, 1]}
-
-    # 3. 撤回 + 恢复 V1
-    retracted = _call(
-        d,
-        "app-change-version",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "expected_revision": 2,
-            "version_no": None,
-            "actor": "mgr-1",
-        },
-    )
-    assert retracted == {
-        "ok": True,
-        "app_id": d["op_uuid"],
-        "entry": "operator",
-        "revision": 3,
-        "state": "retracted",
-        "action": "retracted",
-        "version_no": 2,
-    }
-
-    restored = _call(
-        d,
-        "app-change-version",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "expected_revision": 3,
-            "version_no": 1,
-            "actor": "mgr-1",
-        },
-    )
-    assert restored == {
-        "ok": True,
-        "app_id": d["op_uuid"],
-        "entry": "operator",
-        "revision": 4,
-        "state": "active",
-        "action": "restored",
-        "version_no": 1,
-    }
-
-    # 4. 零 Dify native-operator-* 接管同一环境管家路由（ADR-0377 兼容）
-    pub_native = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["native_op"],
-            "workspace_id": "",
-            "entry": "operator",
-            "agent_name": f"operator-{d['native_op']}",
-            "expected_revision": 4,
-            "actor": "sys-1",
-            "snapshot": {"node_manifest": json.dumps({"system_messages": ["native-v1"], "tools": []})},
-        },
-    )
-    assert pub_native["ok"] is True
-    assert pub_native["version_no"] == 1
-    assert pub_native["revision"] == 5
-    assert pub_native["agent_id"] != pub1["agent_id"]
-    native_vers = _call(
-        d,
-        "app-versions",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["native_op"],
-            "entry": "operator",
-        },
-    )
-    assert native_vers == {"ok": True, "versions": [1]}
-
-    # 5. 消费端 UUID 与 native-consumer-* 发布 + 0600 密钥原子写入
-    con_pub = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["con_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "consumer",
-            "agent_name": f"consumer-{d['con_uuid']}",
-            "expected_revision": 0,
-            "actor": "mgr-1",
-            "snapshot": {"consumer_service": {"callback_version": 6}},
-            "workflow_id": "wf-100",
-            "key_content": "  app-secret-key-xyz  ",
-            "targets_json": json.dumps({"knowledge_base_ids": [d["kb_id"]], "live_order_status": True}),
-        },
-    )
-    assert con_pub["ok"] is True and con_pub["revision"] == 1
-    key_file = d["var_root"] / f"aiops-access-{d['env']}" / "keys" / f"{d['con_uuid']}.key"
-    assert key_file.is_file()
-    assert key_file.read_text(encoding="utf-8") == "app-secret-key-xyz\n"
-    assert (os.stat(key_file).st_mode & 0o777) == 0o600
-
-    replacement = {
-        "environment": d["env"],
-        "tenant_id": d["tenant_id"],
-        "app_id": d["native_con"],
-        "workspace_id": "",
-        "entry": "consumer",
-        "agent_name": f"consumer-{d['native_con']}",
-        "expected_revision": 1,
-        "actor": "mgr-1",
-        "snapshot": {"consumer_service": {"callback_version": 6}},
-        "workflow_id": "wf-101",
-    }
-    assert _call(d, "app-publish", replacement) == {"ok": False, "refused": "SETUP_EXECUTOR_UNAVAILABLE"}
-    con_native_pub = _call(d, "app-publish", {**replacement, "key_content": "replacement-app-key"})
-    assert con_native_pub["ok"] is True and con_native_pub["revision"] == 2
+    assert state["route"] is None and state["channel_observed"] is False
 
     # 6. 知识库授权与撤销
     g1 = _call(
@@ -1333,122 +783,28 @@ def test_app_bundle_full_lifecycle_uuid_native_keys_and_channel_evidence(tmp_pat
     assert st_con_obs["channel_observed"] is True
 
 
-def test_app_bundle_cas_conflict_and_version_mismatch_refusal(tmp_path: Path) -> None:
-    """CAS 冲突（SETUP_ROUTE_CHANGED）与版本不匹配拒绝（SETUP_VERSION_MISMATCH）保持 fail-closed。"""
-    d = _prepare_target_host(tmp_path)
-    pub = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "agent_name": "operator-jiejia",
-            "expected_revision": 0,
-            "actor": "mgr-1",
-            "snapshot": {"node_manifest": json.dumps({"system_messages": ["v1"], "tools": []})},
-        },
-    )
-    assert pub["ok"] is True
-
-    # 过期 revision 发布被 CAS 拒绝且不产生多余版本
+def test_app_bundle_cas_conflict_and_version_mismatch_refusal(migrated_route):
+    f = migrated_route
+    before = _call(f.d, "app-state", f.ids)
+    revision = before["route"]["revision"]
     stale = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "agent_name": "operator-jiejia",
-            "expected_revision": 0,
-            "actor": "mgr-1",
-            "snapshot": {"node_manifest": json.dumps({"system_messages": ["stale"], "tools": []})},
-        },
+        f.d, "app-publish-native", {**f.payload, "snapshot": f.dual, "expected_revision": revision - 1}
     )
-    assert stale == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": 1}
-    assert _call(
-        d,
-        "app-versions",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "entry": "operator",
-        },
-    ) == {"ok": True, "versions": [1]}
-
-    # 跨租户/跨端占用同一 app_id 返回 SETUP_APP_CONFLICT
-    app_conflict = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": "other-tenant",
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "agent_name": "operator-other",
-            "expected_revision": 0,
-            "actor": "mgr-1",
-            "snapshot": {"node_manifest": "{}"},
-        },
-    )
-    assert app_conflict == {"ok": False, "conflict": "SETUP_APP_CONFLICT"}
-
-    # 撤回/恢复时 revision 过期返回 SETUP_ROUTE_CHANGED
-    stale_change = _call(
-        d,
-        "app-change-version",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "expected_revision": 99,
-            "version_no": None,
-            "actor": "mgr-1",
-        },
-    )
-    assert stale_change == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED"}
-
-    # 恢复不存在的版本号返回 SETUP_VERSION_MISMATCH
-    missing_ver = _call(
-        d,
-        "app-change-version",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "expected_revision": 1,
-            "version_no": 42,
-            "actor": "mgr-1",
-        },
-    )
-    assert missing_ver == {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
-
-    # workspace_id 不匹配拒绝恢复
-    wrong_ws = _call(
-        d,
-        "app-change-version",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["op_uuid"],
-            "workspace_id": "00000000-0000-0000-0000-000000000000",
-            "entry": "operator",
-            "expected_revision": 1,
-            "version_no": 1,
-            "actor": "mgr-1",
-        },
-    )
-    assert wrong_ws == {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+    assert stale == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": revision}
+    for extra in ({"version_no": 42}, {"version_no": 2, "workspace_id": "foreign"}):
+        result = _call(
+            f.d,
+            "app-restore-native",
+            {
+                **f.payload,
+                "expected_revision": revision,
+                "allowed_models": [f.dual["agent_spec"]["model"]],
+                **extra,
+            },
+        )
+        assert result == {"ok": False, "refused": "SETUP_VERSION_MISMATCH"}
+    assert _call(f.d, "app-state", f.ids) == before
+    assert _call(f.d, "app-versions", f.ids)["versions"] == [2, 1]
 
 
 def test_app_bundle_rejects_invalid_schema_subcmd_env_app_id_and_missing_db(tmp_path: Path) -> None:
@@ -1498,9 +854,10 @@ def test_app_bundle_rejects_invalid_schema_subcmd_env_app_id_and_missing_db(tmp_
     assert not missing_env_db.exists()
 
 
-def test_admin_cli_environment_app_bundle_roundtrip_and_guards(tmp_path: Path) -> None:
+def test_admin_cli_environment_app_bundle_roundtrip_and_guards(migrated_route) -> None:
     """aiops-admin environment-app-bundle Typer CLI 往返：合法执行、非法 schema 与超限 stdin 拒绝。"""
-    d = _prepare_target_host(tmp_path)
+    f = migrated_route
+    d = f.d
     runner = CliRunner()
     base_args = [
         "environment-app-bundle",
@@ -1513,25 +870,15 @@ def test_admin_cli_environment_app_bundle_roundtrip_and_guards(tmp_path: Path) -
     # 正常 app-publish 往返
     pub_bundle = {
         "schema": app_bundle.APP_BUNDLE_SCHEMA,
-        "subcmd": "app-publish",
-        "payload": {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["native_op"],
-            "workspace_id": "",
-            "entry": "operator",
-            "agent_name": f"operator-{d['native_op']}",
-            "expected_revision": 0,
-            "actor": "cli-test",
-            "snapshot": {"node_manifest": json.dumps({"system_messages": ["CLI 发版"], "tools": []})},
-        },
+        "subcmd": "app-publish-native",
+        "payload": {**f.payload, "expected_revision": 3, "snapshot": f.dual},
     }
     ok_res = runner.invoke(admin_app, base_args, input=json.dumps(pub_bundle, ensure_ascii=False))
     assert ok_res.exit_code == 0, ok_res.output
     parsed = json.loads(ok_res.stdout)
     assert parsed["ok"] is True
-    assert parsed["version_no"] == 1
-    assert parsed["revision"] == 1
+    assert parsed["version_no"] == 3
+    assert parsed["revision"] == 4
 
     # 非法 schema 返回非零并在 stderr/output 输出 UNSUPPORTED_BUNDLE_SCHEMA
     bad_schema = runner.invoke(
@@ -1641,159 +988,20 @@ def test_remote_app_command_docker_exec_stdin_and_upgrade_required_errors(
         remote_app_management.run_remote_app_command(ctx, "jiejia", "app-state", payload)
 
 
-def test_app_publish_rolls_back_agent_version_on_route_or_register_conflict(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """当路由 CAS 或应用登记失败时，单事务回滚不得遗留孤儿 agent_versions、已推进版本号或覆盖密钥文件。"""
-    from aiops_diagnostics.dify import SetupConflict
+def test_app_publish_rolls_back_agent_version_on_route_conflict(migrated_route, monkeypatch):
     from aiops_diagnostics.execution.chat_route_bindings import RouteBindingError
 
-    d = _prepare_target_host(tmp_path)
-    # 1. 先正常发布 v1（消费端，含初始密钥）
-    pub1 = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["con_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "consumer",
-            "agent_name": f"consumer-{d['con_uuid']}",
-            "expected_revision": 0,
-            "actor": "mgr-1",
-            "snapshot": {"consumer_service": {"callback_version": 6}},
-            "workflow_id": "wf-v1",
-            "key_content": "secret-v1",
-        },
-    )
-    assert pub1["ok"] is True and pub1["version_no"] == 1 and pub1["revision"] == 1
-    key_file = d["var_root"] / f"aiops-access-{d['env']}" / "keys" / f"{d['con_uuid']}.key"
-    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
+    f = migrated_route
+    before = _call(f.d, "app-state", f.ids)
 
-    # 2. 模拟 agents.publish() 之后 routes.publish() 发生 ROUTE_BINDING_CONFLICT
-    orig_route_publish = app_bundle.ChatRouteBindingStore.publish
-
-    def _boom_route_conflict(self, *args, **kwargs):
+    def conflict(*args, **kwargs):
         raise RouteBindingError("ROUTE_BINDING_CONFLICT", "concurrently moved")
 
-    monkeypatch.setattr(app_bundle.ChatRouteBindingStore, "publish", _boom_route_conflict)
-    res_conflict = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["con_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "consumer",
-            "agent_name": f"consumer-{d['con_uuid']}",
-            "expected_revision": 1,
-            "actor": "mgr-2",
-            "snapshot": {"consumer_service": {"callback_version": 7}},
-            "workflow_id": "wf-v2-rejected",
-            "key_content": "secret-v2-must-not-write",
-        },
-    )
-    assert res_conflict == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": 1}
-
-    # 断言：没有残留孤儿 v2，published_version 仍为 1，密钥文件未被覆盖
-    versions_after_route = _call(
-        d,
-        "app-versions",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["con_uuid"],
-            "entry": "consumer",
-        },
-    )
-    assert versions_after_route == {"ok": True, "versions": [1]}
-    agent_after_route = AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"])
-    assert agent_after_route.published_version == 1
-    assert agent_after_route.status == "published"
-    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
-
-    # 3. 恢复 routes.publish，模拟 self_service.register() 抛 SetupConflict -> 同样整事务回滚
-    monkeypatch.setattr(app_bundle.ChatRouteBindingStore, "publish", orig_route_publish)
-
-    def _boom_register(self, *args, **kwargs):
-        raise SetupConflict("SETUP_APP_CONFLICT")
-
-    monkeypatch.setattr(app_bundle.SelfServiceStore, "register", _boom_register)
-    res_reg = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["con_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "consumer",
-            "agent_name": f"consumer-{d['con_uuid']}",
-            "expected_revision": 1,
-            "actor": "mgr-3",
-            "snapshot": {"consumer_service": {"callback_version": 8}},
-            "workflow_id": "wf-v3-rejected",
-            "key_content": "secret-v3-must-not-write",
-        },
-    )
-    assert res_reg == {"ok": False, "conflict": "SETUP_APP_CONFLICT"}
-    assert _call(
-        d,
-        "app-versions",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["con_uuid"],
-            "entry": "consumer",
-        },
-    ) == {"ok": True, "versions": [1]}
-    assert AgentStore(d["db_path"]).get(pub1["agent_id"], d["tenant_id"]).published_version == 1
-    assert key_file.read_text(encoding="utf-8") == "secret-v1\n"
-
-    # 4. 首次发布消费端应用时若 write_private_text 抛 OSError -> DB 整事务回滚，不暴露缺密钥路由
-    d_disk = _prepare_target_host(tmp_path / "disk_fail", env="diskfail")
-
-    def _boom_disk(*_args, **_kwargs):
-        raise OSError("ENOSPC")
-
-    monkeypatch.undo()
-    monkeypatch.setattr(app_bundle, "write_private_text", _boom_disk)
-    with pytest.raises(OSError, match="ENOSPC"):
-        _call(
-            d_disk,
-            "app-publish",
-            {
-                "environment": d_disk["env"],
-                "tenant_id": d_disk["tenant_id"],
-                "app_id": d_disk["con_uuid"],
-                "workspace_id": d_disk["workspace_id"],
-                "entry": "consumer",
-                "agent_name": f"consumer-{d_disk['con_uuid']}",
-                "expected_revision": 0,
-                "actor": "mgr-disk",
-                "snapshot": {"consumer_service": {"callback_version": 6}},
-                "workflow_id": "wf-disk-fail",
-                "key_content": "secret-disk-fail",
-            },
-        )
-    assert (
-        ChatRouteBindingStore(d_disk["db_path"]).get(
-            d_disk["env"], d_disk["tenant_id"], "consumer", "consumer_order_diagnosis"
-        )
-        is None
-    )
-    assert _call(
-        d_disk,
-        "app-versions",
-        {
-            "environment": d_disk["env"],
-            "tenant_id": d_disk["tenant_id"],
-            "app_id": d_disk["con_uuid"],
-            "entry": "consumer",
-        },
-    ) == {"ok": True, "versions": []}
+    monkeypatch.setattr(ChatRouteBindingStore, "publish", conflict)
+    result = _call(f.d, "app-publish-native", {**f.payload, "expected_revision": 3, "snapshot": f.dual})
+    assert result == {"ok": False, "conflict": "SETUP_ROUTE_CHANGED", "current_revision": 3}
+    assert _call(f.d, "app-state", f.ids) == before
+    assert _call(f.d, "app-versions", f.ids)["versions"] == [2, 1]
 
 
 def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
@@ -1811,41 +1019,17 @@ def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
     from aiops_diagnostics.onboarding import self_service_identity as auth
 
     d = _prepare_target_host(tmp_path, env="jiejia")
-    # 发布一个 operator 应用和一个 consumer 应用，用于检验归属拒绝
-    pub_op = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["native_op"],
-            "workspace_id": d["workspace_id"],
-            "entry": "operator",
-            "agent_name": "operator-jiejia",
-            "expected_revision": 0,
-            "actor": "mgr-1",
-            "snapshot": {"node_manifest": "{}"},
-        },
-    )
-    assert pub_op["ok"] is True
-    pub_con = _call(
-        d,
-        "app-publish",
-        {
-            "environment": d["env"],
-            "tenant_id": d["tenant_id"],
-            "app_id": d["con_uuid"],
-            "workspace_id": d["workspace_id"],
-            "entry": "consumer",
-            "agent_name": f"consumer-{d['con_uuid']}",
-            "expected_revision": 0,
-            "actor": "mgr-1",
-            "snapshot": {"consumer_service": {"callback_version": 6}},
-            "workflow_id": "wf-con-1",
-            "key_content": "secret-con-key",
-        },
-    )
-    assert pub_con["ok"] is True
+    for entry, app_id in (("operator", d["native_op"]), ("consumer", d["con_uuid"])):
+        SelfServiceStore(d["db_path"]).register(
+            entry=entry,
+            app_id=app_id,
+            environment=d["env"],
+            tenant_id=d["tenant_id"],
+            workspace_id=d["workspace_id"],
+            actor="fixture",
+            agent_name=app_id,
+            profile_id="fixture" if entry == "operator" else "",
+        )
 
     gw_store = GatewayStore(d["db_path"])
     run_store = AgentRunStore(d["db_path"])

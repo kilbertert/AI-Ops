@@ -1,12 +1,13 @@
 """从原HTTP入口验证连续问答，不以拼入一句文本代替会话闭环。"""
 
+import json
 import time
 
 import pytest
 
 from aiops_diagnostics.conversation.conversation_store import ConversationError
 from aiops_diagnostics.operator import operator_cpms
-from operations.test_operator_cpms import APP, HEADERS, ORDER, environment, node, terminal
+from operations.test_operator_cpms import APP, HEADERS, ORDER, drive_native, environment, node, terminal
 
 
 @pytest.mark.parametrize(
@@ -17,13 +18,15 @@ def test_formal_followup_keeps_order_and_gets_fresh_evidence(tmp_path, monkeypat
     with environment(tmp_path, monkeypatch) as f:
         seen = []
 
-        def dispatch(self, config, run_id):
-            result = node(f, run_id)
-            run = f["ctx"].agent_run_store.get(run_id)
-            seen.append((run.order_no, f["ctx"].operator_cpms.tasks[run_id].messages))
-            return result
+        def model(messages):
+            payload = json.loads(messages[-1]["content"])
+            order = payload["page_selected_order"] or payload["conversation_order"]
+            seen.append((order, messages))
+            result = yield "cpms_order_detail", {"order_no": order}
+            assert result["status"] == "found"
+            return "已核对本轮订单记录。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = f["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,
@@ -95,11 +98,15 @@ def test_revoked_order_is_not_replayed_and_new_topic_does_not_inherit(tmp_path, 
     with environment(tmp_path, monkeypatch) as f:
         calls = []
 
-        def dispatch(self, config, run_id):
-            calls.append(f["ctx"].agent_run_store.get(run_id).order_no)
-            return node(f, run_id)
+        def model(messages):
+            payload = json.loads(messages[-1]["content"])
+            order = payload["page_selected_order"] or payload["conversation_order"]
+            calls.append(order)
+            if order:
+                yield "cpms_order_detail", {"order_no": order}
+            return "请确认当前可见的订单。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post("/v1/assistant/questions", headers=HEADERS, json={"question": "电费", "order_no": ORDER})
@@ -113,8 +120,12 @@ def test_revoked_order_is_not_replayed_and_new_topic_does_not_inherit(tmp_path, 
             json={"question": question, "conversation_id": first["conversation_id"]},
         )
         assert refused.status_code == 202
-        assert terminal(f, refused.json()["qa_id"]).json()["status"] == "failed"
-        assert calls == ["", ""]
+        assert (
+            terminal(f, refused.json()["qa_id"])
+            .json()["result"]["blocks"][0]["text"]
+            .startswith("请确认当前可见的订单")
+        )
+        assert calls == [ORDER, ""]
         assert not f["ctx"].conversation_store.get(
             first["conversation_id"], f["resolver"].current.scope_fingerprint
         )["is_generating"]
@@ -148,6 +159,9 @@ def test_failed_followup_releases_the_slot_before_terminal_status_is_visible(tmp
 
         monkeypatch.setattr(runtime, "_release_conversation_turn", slowed_release)
         f["state"]["site"] = "OTHER-SITE"
+        f["ctx"].runtime._native_model_step = lambda **kw: (_ for _ in ()).throw(
+            ValueError("fixture model failure")
+        )
         refused = f["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,
@@ -168,13 +182,15 @@ def test_native_trial_returns_and_reuses_conversation(tmp_path, monkeypatch, que
         headers = enable_operator_studio(f, monkeypatch, tmp_path)
         seen = []
 
-        def dispatch(self, config, run_id):
-            result = node(f, run_id)
-            seen.append(f["ctx"].agent_run_store.get(run_id).order_no)
-            return result
+        def model(messages):
+            payload = json.loads(messages[-1]["content"])
+            order = payload["page_selected_order"] or payload["conversation_order"]
+            seen.append(order)
+            yield "cpms_order_detail", {"order_no": order}
+            return "已核对本轮订单记录。"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
-        base_draft = {"app_id": APP, "prompt": "NATIVE_FOLLOWUP", "tools": list(operator_cpms.TOOL_NAMES)}
+        drive_native(f, model)
+        base_draft = {"app_id": APP, "prompt": "NATIVE_FOLLOWUP", "tools": ["cpms_order_detail"]}
         first = f["client"].post(
             "/v1/dify/management/operator/preview",
             headers=headers,
@@ -245,35 +261,24 @@ def test_late_completion_cannot_change_a_newer_turn_active_order(tmp_path):
 def test_explicit_order_disagreement_does_not_use_stale_order(tmp_path, monkeypatch):
     with environment(tmp_path, monkeypatch) as f:
 
-        def dispatch(_, cfg, run):
-            from execution.test_m2_close_contract import NODE_A_TOKEN
+        def model(messages):
+            denied = yield "cpms_order_detail", {"order_no": "OTHER"}
+            assert denied["code"] in {"OPERATOR_ORDER_CONFLICT", "OPERATOR_ORDER_NOT_REFERENCED"}
+            return "请先确认所需订单。"
 
-            headers = {
-                "Authorization": "Bearer " + NODE_A_TOKEN,
-                "X-AI-Ops-Tool-Contract": operator_cpms.TOOL_CONTRACT,
-            }
-            pub = (
-                f["client"]
-                .post("/v1/internal/charging-status/execution-config/" + run, headers=headers)
-                .json()
-            )
-            headers["X-AI-Ops-Exec-Config"] = pub["sha256"]
-            denied = f["client"].post(
-                f"/v1/internal/operator-runs/{run}/tools/cpms_order_detail/authorization",
-                headers=headers,
-                json={"arguments": {"order_no": "ORDER-1002"}},
-            )
-            assert denied.status_code == 403 and denied.json()["error"]["code"] == "OPERATOR_ORDER_CONFLICT"
-
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         response = f["client"].post(
             "/v1/assistant/questions",
             headers=HEADERS,
             json={"question": "分析订单 ORDER-1002 的电费", "order_no": ORDER},
         )
         assert response.status_code == 202
-        assert terminal(f, response.json()["qa_id"]).json()["status"] == "failed"
-        assert not f["state"]["calls"]
+        assert (
+            not f["ctx"].agent_run_store.by_qa(response.json()["qa_id"]).snapshot
+            if terminal(f, response.json()["qa_id"]).status_code != 200
+            else "请先确认" in terminal(f, response.json()["qa_id"]).text
+        )
+        assert not any("OTHER" in p for p, _ in f["state"]["calls"])
 
 
 def test_preview_is_not_listed_or_read_as_a_formal_conversation(tmp_path, monkeypatch):
@@ -296,17 +301,13 @@ def test_new_charger_question_after_order_dispatches_without_order(tmp_path, mon
     with environment(tmp_path, monkeypatch) as f:
         seen = []
 
-        def dispatch(self, cfg, run_id):
+        def model(messages):
             if not seen:
-                result = node(f, run_id)
-            else:
-                result = node(
-                    f, run_id, tools=(), answer={"reply": "您希望查询哪个站点？", "evidence_tools": []}
-                )
-            seen.append(f["ctx"].agent_run_store.get(run_id).order_no)
-            return result
+                yield "cpms_order_detail", {"order_no": ORDER}
+            seen.append(f["ctx"].agent_run_store.get(next(iter(f["ctx"].operator_cpms.tasks))).order_no)
+            return "您希望查询哪个站点？"
 
-        monkeypatch.setattr(operator_cpms.SnailDispatcher, "dispatch", dispatch)
+        drive_native(f, model)
         first = (
             f["client"]
             .post("/v1/assistant/questions", headers=HEADERS, json={"question": "电费", "order_no": ORDER})
