@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { manage } from '../lib/manage'
 import { LiquidGlassSurface } from './liquid-glass'
 import { Button } from './ui/button'
@@ -350,7 +350,7 @@ const formatSummaryChips = (
     let tone: Tone = 'neutral'
     let wide = LONG_PROSE_KEYS.has(key) || val.length > 26
 
-    if (tool === 'cpms_order_detail' && key === '状态' && ORDER_DETAIL_STATUS_LABELS[val]) {
+    if (tool === 'cpms_order_detail' && key === '状态' && Object.hasOwn(ORDER_DETAIL_STATUS_LABELS, val)) {
       label = '订单状态'
       value = ORDER_DETAIL_STATUS_LABELS[val]
       tone = val === '2' || val === '5' ? 'warning' : val === '1' ? 'success' : 'accent'
@@ -453,6 +453,7 @@ const buildTimelineItems = (
   const items: TimelineItem[] = []
   let callNo = 0
   let lastToolElapsedMs: number | null = null
+  let reviewAfterLastTool = false
 
   rawTrace.forEach((event, index) => {
     if (skipIndices.has(index)) return
@@ -513,6 +514,7 @@ const buildTimelineItems = (
       }
       callNo += 1
       lastToolElapsedMs = event.elapsed_ms
+      reviewAfterLastTool = false
       const isRefused = event.status === 'refused'
       const isFailed = event.status === 'failed'
       const badgeText = isRefused
@@ -541,6 +543,7 @@ const buildTimelineItems = (
     }
 
     if (event.phase === 'review') {
+      if (lastToolElapsedMs !== null) reviewAfterLastTool = true
       if (event.status === 'running') {
         items.push({
           id,
@@ -591,7 +594,9 @@ const buildTimelineItems = (
           : null
       const subtitleParts: string[] = []
       if (postToolGapMs !== null) {
-        subtitleParts.push(`末次工具后模型分析与生成耗时 ${formatDuration(postToolGapMs)}`)
+        subtitleParts.push(
+          `${reviewAfterLastTool ? '末次工具后分析、复核与生成耗时' : '末次工具后模型分析与生成耗时'} ${formatDuration(postToolGapMs)}`,
+        )
       }
       if (event.detail && event.detail !== 'native-edge-relay') {
         subtitleParts.push(detailText(event.detail))
@@ -734,12 +739,24 @@ const buildDurationBreakdown = (run: OperatorRunRecord): BreakdownModel | null =
 
 function CopyButton({ value, label }: { value: string; label: string }) {
   const [copied, setCopied] = useState(false)
+  const timerRef = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+    },
+    [],
+  )
   const handleCopy = () => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(value).catch(() => {})
-    }
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1600)
+    const writer = typeof navigator !== 'undefined' ? navigator.clipboard?.writeText : undefined
+    if (!writer) return
+    writer
+      .call(navigator.clipboard, value)
+      .then(() => {
+        setCopied(true)
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => setCopied(false), 1600)
+      })
+      .catch(() => {})
   }
   return (
     <button
@@ -912,7 +929,8 @@ function RunDetailView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="system-xs-semibold text-text-primary">耗时构成</h4>
             <span className="system-xs-regular text-text-tertiary tabular-nums">
-              总计 {formatDuration(breakdown.totalMs)}
+              {breakdown.kind === 'periodic' ? '端到端总计（含排队）' : '总计'}{' '}
+              {formatDuration(breakdown.totalMs)}
             </span>
           </div>
           <div
@@ -923,12 +941,13 @@ function RunDetailView({
             className="flex h-2.5 w-full overflow-hidden rounded-full bg-background-section-burn"
           >
             {breakdown.segments.map((seg) => {
-              const pct = Math.max(2, Math.round((seg.ms / breakdown.totalMs) * 100))
+              const rawPct = Math.round((seg.ms / breakdown.totalMs) * 100)
+              const widthPct = Math.max(2, rawPct)
               return (
                 <div
                   key={seg.label}
-                  style={{ width: `${pct}%` }}
-                  title={`${seg.label}：${formatDuration(seg.ms)}（${pct}%）`}
+                  style={{ width: `${widthPct}%` }}
+                  title={`${seg.label}：${formatDuration(seg.ms)}（${rawPct}%）`}
                   className={`${seg.colorClass} h-full transition-all first:rounded-l-full last:rounded-r-full`}
                 />
               )
@@ -1009,7 +1028,9 @@ function RunDetailView({
                         <span className="font-mono text-[11px] text-text-tertiary tabular-nums">
                           {item.durationMs !== null
                             ? `耗时 ${formatDuration(item.durationMs)}`
-                            : '单步耗时未采集'}
+                            : item.badgeText.endsWith('…')
+                              ? '进行中'
+                              : '单步耗时未采集'}
                         </span>
                       ) : item.at ? (
                         <span
@@ -1331,8 +1352,8 @@ export function OperatorRunLogs({
             </div>
             <p className="mt-0.5 system-xs-regular text-text-secondary">
               {isTenantAdminView
-                ? `平台排障视图：${tenantDisplay ? `仅只读展示 ${tenantDisplay} ` : '只读展示当前授权租户'}在此智能体下的脱敏运行轨迹（不含模型答复原文与业务证据明文）。时间默认按本地时区显示。`
-                : '仅显示本人在当前应用、当前权限范围内的运行记录。时间默认按本地时区显示。'}
+                ? `平台排障视图：${tenantDisplay ? `仅只读展示 ${tenantDisplay} ` : '只读展示当前授权租户'}在此智能体下的脱敏运行轨迹（不含模型答复原文与业务证据明文）。耗时截至最后已采集阶段，时间默认按本地时区显示。`
+                : '仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段，时间默认按本地时区显示。'}
             </p>
           </div>
         </div>

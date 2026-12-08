@@ -1276,7 +1276,7 @@ describe('AI-Ops Standalone Console', () => {
       const tenantCell = cells.getByRole('cell', { name: '捷佳 1990990768688599040' })
       expect(tenantCell.title).toBe('捷佳（1990990768688599040）')
     } else {
-      expect(logs.getByText('仅显示本人在当前应用、当前权限范围内的运行记录。时间默认按本地时区显示。')).toBeTruthy()
+      expect(logs.getByText('仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段，时间默认按本地时区显示。')).toBeTruthy()
       expect(logs.queryByText(/^归属租户：/)).toBeNull()
       expect(logs.queryByRole('columnheader', { name: '所属租户' })).toBeNull()
       expect(cells.queryByText(tenantId)).toBeNull()
