@@ -1337,8 +1337,14 @@ def test_relay_records_measured_steps_and_terminal_trace(tmp_path, ending, trace
         secrets=(),
     )
     turn.claimed = True
-    events = [("run_started", {"elapsed_ms": -1, "duration_ms": 10})]
-    for timing in ({"duration_ms": 13.8}, {}, {"duration_ms": True}, {"duration_ms": -1}):
+    events = [("run_started", {"elapsed_ms": None, "duration_ms": 10})]
+    for timing in (
+        {"duration_ms": 13.8},
+        {},
+        {"duration_ms": True},
+        {"duration_ms": -1},
+        {"duration_ms": float("nan"), "elapsed_ms": float("inf")},
+    ):
         events.append(
             ("step_finished", {"node_code": "support", "status": "succeeded", "elapsed_ms": 50, **timing})
         )
@@ -1353,7 +1359,7 @@ def test_relay_records_measured_steps_and_terminal_trace(tmp_path, ending, trace
             "result": dict(
                 status=ending,
                 error_code=code,
-                elapsed_ms=52,
+                elapsed_ms=-5 if trace_locked else 52,
                 answer=None,
                 raw_answer="",
                 iterations=1,
@@ -1370,19 +1376,76 @@ def test_relay_records_measured_steps_and_terminal_trace(tmp_path, ending, trace
         store.record_trace.assert_called_once()
         assert len(saved.trace) == len(events)
         return
-    issued, measured, missing, boolean, negative, terminal = saved.trace
+    issued, measured, missing, boolean, negative, nonfinite, terminal = saved.trace
     for event in saved.trace:
         _assert_utc_at(event)
         assert set(event) <= {"phase", "status", "at", "elapsed_ms", "duration_ms", "tool", "detail"}
     assert (issued["phase"], issued["elapsed_ms"]) == ("issued", 0)
-    assert all("duration_ms" not in event for event in (issued, missing, boolean, terminal))
+    assert all("duration_ms" not in event for event in (issued, missing, boolean, nonfinite, terminal))
     assert (measured["phase"], measured["elapsed_ms"], measured["duration_ms"]) == ("tool", 50, 13)
     assert negative["duration_ms"] == 0
+    assert nonfinite["elapsed_ms"] == 0
     assert (terminal["phase"], terminal["status"], terminal["elapsed_ms"]) == (ending, ending, 52)
     if ending == "failed":
         assert terminal["detail"] == code[:64]
     else:
         assert "detail" not in terminal
+
+
+def test_relay_completed_settlement_clamps_elapsed_and_survives_trace_lock(tmp_path, monkeypatch):
+    from aiops_diagnostics.execution.agent_runs import AgentRunStore
+    from aiops_diagnostics.gateway.native_turn_relay import EdgeTurn
+
+    caller = _consumer_scope()
+    store = AgentRunStore(tmp_path / "runs-complete.db")
+    run = store.issue_native(
+        scope=caller,
+        order_no="",
+        environment="env-a",
+        app_id="app",
+        agent_id="agent",
+        expected_agent_version="a" * 64,
+        gateway_version="1",
+    )
+    events = Mock()
+    turn = EdgeTurn(
+        SimpleNamespace(agent_run_store=store),
+        run,
+        SimpleNamespace(entry="consumer", fingerprint=lambda: run.expected_agent_version),
+        caller,
+        Mock(task=None, authorize_evidence=lambda *a, **k: None),
+        {"qa_id": "qa_relay_ok", "language": "zh"},
+        events=events,
+        cancelled=None,
+        verifier=None,
+        secrets=(),
+    )
+    turn.check = lambda: None
+    turn.claimed = True
+    turn.evidence_check = {"context": {"evidence": {}, "calls": []}, "orders": [], "knowledge": False}
+    monkeypatch.setattr(store, "record_trace", Mock(side_effect=sqlite3.OperationalError("locked")))
+    turn.callback("events", {"events": [("run_started", {"elapsed_ms": -3})]})
+    answer = {"blocks": [{"kind": "text", "text": "ok"}]}
+    turn.settle(
+        {
+            "ref": turn.ref.model_dump(),
+            "result": dict(
+                status="completed",
+                answer=answer,
+                raw_answer="ok",
+                elapsed_ms=-9,
+                iterations=1,
+                tool_calls_made=0,
+            ),
+            "closing": [("message_done", {"result": answer})],
+        }
+    )
+    assert store.get(run.run_id).state == "succeeded"
+    events.append_many.assert_called_once()
+    completed_event = store.record_trace.call_args_list[-1].args[1]
+    assert completed_event["phase"] == "completed"
+    assert completed_event["elapsed_ms"] == 0
+    _assert_utc_at(completed_event)
 
 
 def test_relay_settle_persists_inherited_conversation_dependencies():

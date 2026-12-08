@@ -171,7 +171,8 @@ def extract_tool_summary_fields(tool: str, data: Any) -> dict[str, Any]:
             value = data[key]
             if tool == "cpms_order_tariff" and key == "feeTemplate":
                 value = _fee_template_summary(value)
-            fields[label] = value
+            if value is not None:
+                fields[label] = value
     return fields
 
 

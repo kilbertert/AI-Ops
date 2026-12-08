@@ -118,20 +118,25 @@ def test_failed_readback_is_not_recorded_as_completed(operator, monkeypatch):  #
 @pytest.mark.parametrize(
     "template, expected",
     [
-        (json.dumps([{"name": "峰谷费率", "items": [1, 2]}]), "峰谷费率"),
-        ({"name": "标准费率"}, "标准费率"),
-        ('[{"name":"截断', None),
-        ("独立模板名", "独立模板名"),
-        ([{}, {"name": " "}, {"name": "夜间费率"}], "夜间费率"),
-        ('[{"type":1}]', [{"type": 1}]),
+        (json.dumps([{"name": "峰谷费率", "items": [1, 2]}]), {"费率模板": "峰谷费率", "分时": [1, 2]}),
+        ({"name": "标准费率"}, {"费率模板": "标准费率", "分时": [1, 2]}),
+        ('[{"name":"截断', {"分时": [1, 2]}),
+        ("独立模板名", {"费率模板": "独立模板名", "分时": [1, 2]}),
+        ([{}, {"name": " "}, {"name": "夜间费率"}], {"费率模板": "夜间费率", "分时": [1, 2]}),
+        ('[{"type":1}]', {"费率模板": [{"type": 1}], "分时": [1, 2]}),
     ],
 )
 def test_tariff_summary_fields(template, expected):
     from aiops_diagnostics.operator.cpms_evidence import extract_tool_summary_fields
 
-    assert extract_tool_summary_fields(
-        "cpms_order_tariff", {"feeTemplate": template, "periodFeeDetail": [1, 2], "unlisted": "hidden"}
-    ) == {"费率模板": expected, "分时": [1, 2]}
+    assert (
+        extract_tool_summary_fields(
+            "cpms_order_tariff", {"feeTemplate": template, "periodFeeDetail": [1, 2], "unlisted": "hidden"}
+        )
+        == expected
+    )
+    assert extract_tool_summary_fields("cpms_order_tariff", {"feeTemplate": '[{"name":"截断'}) == {}
+    assert extract_tool_summary_fields("cpms_charging_samples", {"total": 5, "count": None}) == {"样本数": 5}
 
 
 def test_tariff_summary_stores_name_or_count(operator):  # noqa: F811

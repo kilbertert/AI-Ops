@@ -6,10 +6,12 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import secrets as secure_random
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -30,6 +32,12 @@ from aiops_diagnostics.identity.native_edge_admission import HEADER, PATH, Nativ
 CALLBACK = PATH + "/callback"
 PEER_HEADER = "X-AIOps-Native-Peer"
 LIMIT = 1024 * 1024
+
+
+def _non_negative_ms(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return max(0, int(value))
+    return None
 
 
 def claim_credential(peer: str, assertion: str) -> str:
@@ -208,14 +216,15 @@ class EdgeTurn:
                                 if kind == "run_started"
                                 else data.get("status", "finished"),
                                 "at": format_stored_time(now_utc()),
-                                "elapsed_ms": max(0, int(data.get("elapsed_ms", 0))),
+                                "elapsed_ms": _non_negative_ms(data.get("elapsed_ms")) or 0,
                             }
                             if kind == "step_finished":
                                 event["tool"] = data["node_code"]
-                                duration = data.get("duration_ms")
-                                if isinstance(duration, (int, float)) and not isinstance(duration, bool):
-                                    event["duration_ms"] = max(0, int(duration))
-                            self.runtime.agent_run_store.record_trace(self.run.run_id, event)
+                                duration = _non_negative_ms(data.get("duration_ms"))
+                                if duration is not None:
+                                    event["duration_ms"] = duration
+                            with contextlib.suppress(Exception):
+                                self.runtime.agent_run_store.record_trace(self.run.run_id, event)
             else:
                 raise refused("NATIVE_RELAY_OPERATION_INVALID")
             return {}
@@ -302,16 +311,17 @@ class EdgeTurn:
             )
             if verdict not in {"completed", "already_completed"}:
                 raise refused("AGENT_RUN_NOT_ACTIVE", 410)
-            store.record_trace(
-                self.run.run_id,
-                {
-                    "phase": "completed",
-                    "status": "succeeded",
-                    "at": format_stored_time(now_utc()),
-                    "elapsed_ms": result.elapsed_ms,
-                    "detail": "native-edge-relay",
-                },
-            )
+            with contextlib.suppress(Exception):
+                store.record_trace(
+                    self.run.run_id,
+                    {
+                        "phase": "completed",
+                        "status": "succeeded",
+                        "at": format_stored_time(now_utc()),
+                        "elapsed_ms": _non_negative_ms(result.elapsed_ms) or 0,
+                        "detail": "native-edge-relay",
+                    },
+                )
             if self.events is not None:
                 self.events.append_many(qa_id, closing)
         else:
@@ -329,7 +339,7 @@ class EdgeTurn:
                         "phase": phase,
                         "status": phase,
                         "at": format_stored_time(now_utc()),
-                        "elapsed_ms": max(0, int(result.elapsed_ms)),
+                        "elapsed_ms": _non_negative_ms(result.elapsed_ms) or 0,
                         **({"detail": code[:64]} if phase == "failed" else {}),
                     },
                 )
