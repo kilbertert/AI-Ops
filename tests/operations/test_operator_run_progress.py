@@ -137,6 +137,43 @@ def test_tariff_summary_fields(template, expected):
     )
     assert extract_tool_summary_fields("cpms_order_tariff", {"feeTemplate": '[{"name":"截断'}) == {}
     assert extract_tool_summary_fields("cpms_charging_samples", {"total": 5, "count": None}) == {"样本数": 5}
+    assert extract_tool_summary_fields(
+        "cpms_order_settlement",
+        {
+            "settlement_state": "ready",
+            "settlement_mode": {"effective_mode": 0, "label": "电费单独结算"},
+            "settlement": {"mallOrderStatus": "3", "settlementAmount": "3.12", "actualCommission": "0.34"},
+        },
+    ) == {"状态": "ready", "模式": "电费单独结算", "结算单": "结算 3.12 / 抽成 0.34"}
+    assert extract_tool_summary_fields(
+        "cpms_order_settlement",
+        {"settlement_state": "ready", "settlement": {"mallOrderStatus": "3"}},
+    ) == {"状态": "ready", "结算单": "商城状态 3"}
+    offline_fields = extract_tool_summary_fields(
+        "cpms_device_offline",
+        {
+            "window": {"start": "2026-12-01T00:00:00+00:00", "end": "2026-12-07T00:00:00+00:00"},
+            "summary": {
+                "new_events": 12,
+                "devices": 3,
+                "offline_seconds": None,
+                "known_offline_seconds": 3600,
+                "unknown_duration_devices": 1,
+            },
+        },
+    )
+    assert offline_fields == {"窗口": "2026-12-01~2026-12-07", "摘要": "设备3 事件12 时长未知1"}
+    assert all(len(str(v)) <= 32 for v in offline_fields.values())
+    same_day_offline = extract_tool_summary_fields(
+        "cpms_device_offline",
+        {"window": {"start": "2026-12-07T08:00:00+00:00", "end": "2026-12-07T18:30:00+00:00"}},
+    )
+    assert same_day_offline == {"窗口": "12-07 08:00~18:30"}
+    assert len(same_day_offline["窗口"]) <= 32
+    assert extract_tool_summary_fields(
+        "cpms_order_communications",
+        {"association": "device_window_candidate", "sources": [{"name": "a"}, {"name": "b"}]},
+    ) == {"关联": "device_window_candidate", "来源": "2个来源"}
 
 
 def test_tariff_summary_stores_name_or_count(operator):  # noqa: F811

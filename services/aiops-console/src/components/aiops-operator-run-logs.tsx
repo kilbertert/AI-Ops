@@ -13,6 +13,16 @@ export type OperatorRunEvent = {
   detail?: string
 }
 
+export type OperatorRunStepDetail = {
+  index: number
+  tool: string
+  status: string
+  arguments?: Record<string, unknown>
+  refusal?: { code: string; message?: string } | null
+  data?: unknown
+  truncated?: boolean
+}
+
 export type OperatorRunRecord = {
   run_id: string
   qa_id: string | null
@@ -36,6 +46,7 @@ export type OperatorRunRecord = {
   expected_node_id?: string | null
   actual_node_id?: string | null
   tool_summaries?: Record<string, Record<string, string>> | null
+  step_details?: OperatorRunStepDetail[] | null
   agent_version_observed?: string | null
   agent_version_gap?: string | null
   claimed_at?: string | null
@@ -184,6 +195,22 @@ const ORDER_DETAIL_STATUS_LABELS: Record<string, string> = {
   '5': '设备上报异常结束',
 }
 
+const SETTLEMENT_STATE_LABELS: Record<string, string> = {
+  ready: '已就绪',
+  unpaid_mall_order: '商城未支付',
+  not_synced: '未同步商城',
+}
+
+const SETTLEMENT_EFFECTIVE_MODE_LABELS: Record<string, string> = {
+  '0': '电费单独结算',
+  '1': '整笔订单跟随',
+  '2': '电费跟随服务费结算',
+}
+
+const ASSOCIATION_LABELS: Record<string, string> = {
+  device_window_candidate: '设备时间窗候选',
+}
+
 const NUMERIC_RE = /^-?\d+(?:\.\d+)?$/
 const REDACTED_TOKEN_RE = /(\(REDACTED\)|\[REDACTED\])/g
 const LONG_PROSE_KEYS = new Set(['结论', '摘要', '限制', '检查', '入参'])
@@ -288,6 +315,41 @@ const briefQuestion = (text: string | null | undefined, limit = 24) => {
   return clean.length > limit ? `${clean.slice(0, limit)}…` : clean
 }
 
+function HighlightText({ text, query }: { text: string; query: string }) {
+  const needle = query.trim()
+  if (!needle) return <>{text}</>
+  const lowered = text.toLowerCase()
+  const needleLower = needle.toLowerCase()
+  const parts: { chunk: string; match: boolean }[] = []
+  let cursor = 0
+  while (cursor < text.length) {
+    const idx = lowered.indexOf(needleLower, cursor)
+    if (idx === -1) {
+      parts.push({ chunk: text.slice(cursor), match: false })
+      break
+    }
+    if (idx > cursor) parts.push({ chunk: text.slice(cursor, idx), match: false })
+    parts.push({ chunk: text.slice(idx, idx + needle.length), match: true })
+    cursor = idx + needle.length
+  }
+  return (
+    <>
+      {parts.map((part, idx) =>
+        part.match ? (
+          <mark
+            key={idx}
+            className="rounded bg-state-warning-hover px-0.5 text-text-primary ring-1 ring-state-warning-border"
+          >
+            {part.chunk}
+          </mark>
+        ) : (
+          <span key={idx}>{part.chunk}</span>
+        ),
+      )}
+    </>
+  )
+}
+
 function QuestionText({ text }: { text?: string | null }) {
   if (!text) return <span className="text-text-tertiary">未关联问题</span>
   const parts = text.split(REDACTED_TOKEN_RE)
@@ -336,7 +398,59 @@ const cleanFeeTemplateValue = (raw: string) => {
     const match = trimmed.match(/"name"\s*:\s*"([^"]+)"/)
     if (match?.[1]?.trim()) return match[1].trim()
   }
-  return '已获取（详情见原始配置）'
+  return '已获取（展开查看完整明细）'
+}
+
+// 兼容历史已落库的残缺 JSON 结算模式（如 {"effective_mode":0,"label":"电费单）
+const cleanSettlementModeValue = (raw: string) => {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('{')) return trimmed
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object') {
+      if (typeof parsed.label === 'string' && parsed.label.trim()) return parsed.label.trim()
+      const modeKey = parsed.effective_mode !== undefined ? String(parsed.effective_mode) : ''
+      if (Object.hasOwn(SETTLEMENT_EFFECTIVE_MODE_LABELS, modeKey)) {
+        return SETTLEMENT_EFFECTIVE_MODE_LABELS[modeKey]
+      }
+    }
+  } catch {
+    const modeMatch = trimmed.match(/"effective_mode"\s*:\s*(\d+)/)
+    if (modeMatch?.[1] && Object.hasOwn(SETTLEMENT_EFFECTIVE_MODE_LABELS, modeMatch[1])) {
+      return SETTLEMENT_EFFECTIVE_MODE_LABELS[modeMatch[1]]
+    }
+    const labelMatch = trimmed.match(/"label"\s*:\s*"([^"]*)/)
+    if (labelMatch?.[1]?.trim()) return labelMatch[1].trim()
+  }
+  return '已获取（展开查看完整明细）'
+}
+
+// 兼容历史已落库的残缺 JSON 结算单（如 {"mallOrderStatus":"3","settleme）
+const cleanSettlementViewValue = (raw: string) => {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('{')) return trimmed
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object') {
+      const parts: string[] = []
+      if (parsed.settlementAmount !== undefined && parsed.settlementAmount !== null) {
+        parts.push(`结算 ${parsed.settlementAmount}`)
+      }
+      if (parsed.actualCommission !== undefined && parsed.actualCommission !== null) {
+        parts.push(`抽成 ${parsed.actualCommission}`)
+      }
+      if (!parts.length && parsed.mallOrderStatus !== undefined && parsed.mallOrderStatus !== null) {
+        parts.push(`商城状态 ${parsed.mallOrderStatus}`)
+      }
+      if (parts.length) return parts.join(' / ')
+    }
+  } catch {
+    const amtMatch = trimmed.match(/"settlementAmount"\s*:\s*"([^"]+)"/)
+    if (amtMatch?.[1]) return `结算 ${amtMatch[1]}`
+    const stMatch = trimmed.match(/"mallOrderStatus"\s*:\s*"([^"]+)"/)
+    if (stMatch?.[1]) return `商城状态 ${stMatch[1]}`
+  }
+  return '已获取（展开查看完整明细）'
 }
 
 const formatSummaryChips = (
@@ -354,6 +468,25 @@ const formatSummaryChips = (
       label = '订单状态'
       value = ORDER_DETAIL_STATUS_LABELS[val]
       tone = val === '2' || val === '5' ? 'warning' : val === '1' ? 'success' : 'accent'
+      wide = false
+    } else if (
+      tool === 'cpms_order_settlement' &&
+      key === '状态' &&
+      Object.hasOwn(SETTLEMENT_STATE_LABELS, val)
+    ) {
+      label = '结算状态'
+      value = SETTLEMENT_STATE_LABELS[val]
+      tone = val === 'ready' ? 'success' : 'warning'
+      wide = false
+    } else if (tool === 'cpms_order_settlement' && key === '模式') {
+      label = '清分模式'
+      value = cleanSettlementModeValue(val)
+      wide = value.length > 26
+    } else if (tool === 'cpms_order_settlement' && key === '结算单') {
+      value = cleanSettlementViewValue(val)
+      wide = value.length > 26
+    } else if (key === '关联' && Object.hasOwn(ASSOCIATION_LABELS, val)) {
+      value = ASSOCIATION_LABELS[val]
       wide = false
     } else if (key === '费率模板') {
       value = cleanFeeTemplateValue(val)
@@ -402,7 +535,7 @@ type TimelineItem = {
   id: string
   phase: string
   at?: string | null
-  elapsedMs: number
+  elapsedMs: number | null
   durationMs: number | null
   title: string
   badgeText: string
@@ -410,6 +543,7 @@ type TimelineItem = {
   subtitle?: string
   tool?: string
   summary?: Record<string, string> | null
+  stepDetail?: OperatorRunStepDetail | null
 }
 
 const buildTimelineItems = (
@@ -417,7 +551,63 @@ const buildTimelineItems = (
   toolTitles?: Record<string, string>,
 ): TimelineItem[] => {
   const rawTrace = Array.isArray(run.trace) ? run.trace : []
-  if (!rawTrace.length) return []
+  const stepDetails = Array.isArray(run.step_details) ? run.step_details : []
+  if (!rawTrace.length) {
+    if (!stepDetails.length) return []
+    return stepDetails.map((detail) => {
+      const name = operatorToolName(detail.tool, toolTitles)
+      const isRefused = detail.status === 'refused'
+      const isFailed = detail.status === 'failed'
+      const badgeText = isRefused
+        ? detail.refusal?.code
+          ? operatorReasonLabel(detail.refusal.code)
+          : '被拒绝'
+        : labels[detail.status] || detail.status || '成功'
+      return {
+        id: `detail:${detail.tool}:${detail.index}`,
+        phase: 'tool',
+        at: null,
+        elapsedMs: null,
+        durationMs: null,
+        title: `第 ${detail.index} 步 · ${name}`,
+        badgeText,
+        tone: isRefused ? 'warning' : isFailed ? 'danger' : 'success',
+        tool: detail.tool,
+        summary: run.tool_summaries?.[detail.tool] || null,
+        stepDetail: detail,
+      }
+    })
+  }
+
+  const usedDetailIndices = new Set<number>()
+
+  const pickStepDetail = (
+    callNo: number,
+    toolName?: string,
+    isRefused = false,
+  ): OperatorRunStepDetail | null => {
+    if (!toolName || !stepDetails.length) return null
+    const statusMatches = (d: OperatorRunStepDetail) => (d.status === 'refused') === isRefused
+    const exactIdx = stepDetails.findIndex(
+      (d, idx) =>
+        !usedDetailIndices.has(idx) &&
+        d.index === callNo &&
+        d.tool === toolName &&
+        statusMatches(d),
+    )
+    if (exactIdx !== -1) {
+      usedDetailIndices.add(exactIdx)
+      return stepDetails[exactIdx]
+    }
+    const byToolIdx = stepDetails.findIndex(
+      (d, idx) => !usedDetailIndices.has(idx) && d.tool === toolName && statusMatches(d),
+    )
+    if (byToolIdx !== -1) {
+      usedDetailIndices.add(byToolIdx)
+      return stepDetails[byToolIdx]
+    }
+    return null
+  }
 
   // ADR-0251：tool_summaries 按工具名覆盖保存，只挂到该工具最后一次完成事件下。
   const lastToolCompletedIndex = new Map<string, number>()
@@ -527,6 +717,7 @@ const buildTimelineItems = (
         lastToolCompletedIndex.get(event.tool || '') === index
           ? run.tool_summaries?.[event.tool || ''] || null
           : null
+      const stepDetail = pickStepDetail(callNo, event.tool, isRefused)
       items.push({
         id,
         phase: event.phase,
@@ -538,6 +729,7 @@ const buildTimelineItems = (
         tone,
         tool: event.tool,
         summary,
+        stepDetail,
       })
       return
     }
@@ -653,6 +845,39 @@ const buildTimelineItems = (
       tone: 'neutral',
     })
   })
+
+  // 保留仅写入 snapshot.calls（如参数格式非法被拒）而未写 trace 的拒绝记录，防止从时间线与搜索中消失。
+  const unpairedRefusals: TimelineItem[] = stepDetails
+    .map((detail, idx) => ({ detail, idx }))
+    .filter(({ detail, idx }) => !usedDetailIndices.has(idx) && detail.status === 'refused')
+    .map(({ detail }) => {
+      const name = operatorToolName(detail.tool, toolTitles)
+      const badgeText = detail.refusal?.code ? operatorReasonLabel(detail.refusal.code) : '被拒绝'
+      return {
+        id: `unpaired-refusal:${detail.tool}:${detail.index}`,
+        phase: 'tool',
+        at: null,
+        elapsedMs: null,
+        durationMs: null,
+        title: `调用被拒 · ${name}`,
+        badgeText,
+        tone: 'warning' as Tone,
+        subtitle: detail.refusal?.message || '调用参数未通过安全校验（未进入工具执行耗时统计）',
+        tool: detail.tool,
+        stepDetail: detail,
+      }
+    })
+
+  if (unpairedRefusals.length > 0) {
+    const terminalIdx = items.findIndex((it) =>
+      it.phase === 'completed' || it.phase === 'failed' || it.phase === 'cancelled' || it.phase === 'expired',
+    )
+    if (terminalIdx >= 0) {
+      items.splice(terminalIdx, 0, ...unpairedRefusals)
+    } else {
+      items.push(...unpairedRefusals)
+    }
+  }
 
   return items
 }
@@ -777,6 +1002,359 @@ function CopyButton({ value, label }: { value: string; label: string }) {
   )
 }
 
+type CheckRow = {
+  label?: unknown
+  formula?: unknown
+  calculated?: unknown
+  recorded?: unknown
+  difference?: unknown
+  status?: unknown
+  reason?: unknown
+}
+
+const isCheckRowList = (value: unknown): value is CheckRow[] =>
+  Array.isArray(value) &&
+  value.length > 0 &&
+  value.every(
+    (item) =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      ('label' in item || 'status' in item),
+  )
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+
+const formatScalarValue = (value: unknown): string => {
+  if (value === null || value === undefined || value === '') return '—'
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  if (typeof value === 'string' || typeof value === 'number') return String(value)
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+const checkStatusTone = (status: string): Tone => {
+  if (status === '不一致' || status === '失败' || status === 'mismatch' || status === 'failed') {
+    return 'danger'
+  }
+  if (status === '通过' || status === '一致' || status === 'passed' || status === 'matched') {
+    return 'success'
+  }
+  return 'warning'
+}
+
+function StructuredValueTree({
+  value,
+  query,
+  depth = 0,
+}: {
+  value: unknown
+  query: string
+  depth?: number
+}) {
+  if (value === null || value === undefined) {
+    return <span className="text-text-tertiary">—</span>
+  }
+  if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+    return (
+      <span className="font-mono text-[11px] break-words text-text-primary">
+        <HighlightText text={formatScalarValue(value)} query={query} />
+      </span>
+    )
+  }
+  if (Array.isArray(value)) {
+    if (!value.length) return <span className="text-text-tertiary">空列表</span>
+    const allPrimitives = value.every(
+      (v) => v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean',
+    )
+    if (allPrimitives) {
+      return (
+        <ul className="list-disc space-y-0.5 pl-4 text-xs text-text-secondary">
+          {value.map((item, idx) => (
+            <li key={idx} className="leading-relaxed break-words">
+              <HighlightText text={formatScalarValue(item)} query={query} />
+            </li>
+          ))}
+        </ul>
+      )
+    }
+    return (
+      <div className="space-y-1.5">
+        {value.map((item, idx) => (
+          <div
+            key={idx}
+            className="rounded-md border border-divider-subtle/70 bg-components-panel-bg/65 p-2"
+          >
+            <div className="mb-1 text-[10px] font-medium text-text-tertiary">#{idx + 1}</div>
+            <StructuredValueTree value={item} query={query} depth={depth + 1} />
+          </div>
+        ))}
+      </div>
+    )
+  }
+  if (isPlainObject(value)) {
+    const entries = Object.entries(value)
+    if (!entries.length) return <span className="text-text-tertiary">空对象</span>
+    const scalarEntries = entries.filter(([, v]) => !isPlainObject(v) && !Array.isArray(v))
+    const nestedEntries = entries.filter(([, v]) => isPlainObject(v) || Array.isArray(v))
+    return (
+      <div className="space-y-2">
+        {scalarEntries.length > 0 && (
+          <div className="grid gap-x-4 gap-y-1 sm:grid-cols-2 lg:grid-cols-3">
+            {scalarEntries.map(([k, v]) => (
+              <div key={k} className="flex flex-wrap items-baseline gap-1 text-xs">
+                <span className="font-mono text-[11px] text-text-tertiary">
+                  <HighlightText text={k} query={query} />:
+                </span>
+                <StructuredValueTree value={v} query={query} depth={depth + 1} />
+              </div>
+            ))}
+          </div>
+        )}
+        {nestedEntries.map(([k, v]) => (
+          <div
+            key={k}
+            className={depth > 0 ? 'border-l border-divider-subtle pl-2.5' : 'space-y-1'}
+          >
+            <div className="font-mono text-[11px] font-semibold text-text-secondary">
+              <HighlightText text={k} query={query} />
+              {Array.isArray(v) && (
+                <span className="ml-1 font-normal text-text-tertiary">({v.length} 项)</span>
+              )}
+            </div>
+            <div className="mt-1">
+              <StructuredValueTree value={v} query={query} depth={depth + 1} />
+            </div>
+          </div>
+        ))}
+      </div>
+    )
+  }
+  return <span className="text-xs text-text-primary">{String(value)}</span>
+}
+
+function StepDetailPanel({
+  detail,
+  query,
+}: {
+  detail: OperatorRunStepDetail
+  query: string
+}) {
+  const [viewMode, setViewMode] = useState<'structured' | 'json'>('structured')
+  const rawJson = useMemo(() => JSON.stringify(detail, null, 2), [detail])
+  const argEntries = isPlainObject(detail.arguments) ? Object.entries(detail.arguments) : []
+  const dataObj = isPlainObject(detail.data) ? detail.data : null
+  const checks = dataObj && isCheckRowList(dataObj.checks) ? dataObj.checks : null
+  const conclusion = dataObj && typeof dataObj.conclusion === 'string' ? dataObj.conclusion : null
+  const limitations = dataObj
+    ? Array.isArray(dataObj.limitations)
+      ? dataObj.limitations.map((v) => String(v)).filter(Boolean)
+      : typeof dataObj.limitations === 'string' && dataObj.limitations.trim()
+        ? [dataObj.limitations.trim()]
+        : null
+    : null
+  const restData = useMemo(() => {
+    if (!dataObj) return detail.data
+    const rest: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(dataObj)) {
+      if (k === 'checks' && checks) continue
+      if (k === 'conclusion' && conclusion) continue
+      if (k === 'limitations' && limitations) continue
+      rest[k] = v
+    }
+    return Object.keys(rest).length ? rest : null
+  }, [dataObj, detail.data, checks, conclusion, limitations])
+
+  return (
+    <div
+      data-aiops-step-detail-panel="true"
+      className="mt-2.5 space-y-3 rounded-xl border border-divider-subtle bg-components-panel-bg/85 p-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-divider-subtle/70 pb-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setViewMode('structured')}
+            className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+              viewMode === 'structured'
+                ? 'bg-state-accent-hover text-text-accent'
+                : 'text-text-tertiary hover:text-text-primary'
+            }`}
+          >
+            结构化视图
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('json')}
+            className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+              viewMode === 'json'
+                ? 'bg-state-accent-hover text-text-accent'
+                : 'text-text-tertiary hover:text-text-primary'
+            }`}
+          >
+            原始 JSON
+          </button>
+          {detail.truncated && (
+            <span className="rounded bg-state-warning-hover px-1.5 py-0.5 text-[10px] font-medium text-text-warning">
+              已按安全上限裁剪部分长数组/长文本
+            </span>
+          )}
+        </div>
+        <CopyButton value={rawJson} label={`复制第 ${detail.index} 步 JSON`} />
+      </div>
+
+      {viewMode === 'json' ? (
+        <pre className="max-h-96 overflow-auto rounded-lg bg-background-section-burn/80 p-3 font-mono text-[11px] leading-relaxed text-text-primary">
+          <HighlightText text={rawJson} query={query} />
+        </pre>
+      ) : (
+        <div className="space-y-3">
+          {/* 调用入参 */}
+          <div>
+            <div className="mb-1 text-[11px] font-semibold text-text-secondary">调用入参</div>
+            {argEntries.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {argEntries.map(([k, v]) => (
+                  <span
+                    key={k}
+                    className="inline-flex items-center gap-1 rounded-md bg-background-section-burn px-2 py-0.5 font-mono text-[11px] text-text-primary"
+                  >
+                    <span className="text-text-tertiary">
+                      <HighlightText text={k} query={query} />=
+                    </span>
+                    <HighlightText text={formatScalarValue(v)} query={query} />
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-text-tertiary">无额外入参（沿用绑定订单上下文）</p>
+            )}
+          </div>
+
+          {/* 拒绝详情 */}
+          {detail.refusal && (
+            <div className="rounded-lg border border-state-destructive-border bg-state-destructive-hover/65 p-2.5 text-xs text-text-destructive">
+              <div className="font-semibold">
+                拒绝码：{operatorReasonLabel(detail.refusal.code)}（{detail.refusal.code}）
+              </div>
+              {detail.refusal.message && (
+                <p className="mt-1">
+                  <HighlightText text={detail.refusal.message} query={query} />
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* 核验结论 */}
+          {conclusion && (
+            <div className="rounded-lg bg-background-section-burn/70 p-2.5 text-xs text-text-primary">
+              <span className="font-semibold text-text-secondary">核验结论：</span>
+              <HighlightText text={conclusion} query={query} />
+            </div>
+          )}
+
+          {/* 核验项明细表（金额核算 / 商城结算核算） */}
+          {checks && (
+            <div>
+              <div className="mb-1.5 text-[11px] font-semibold text-text-secondary">
+                核验项明细（共 {checks.length} 项）
+              </div>
+              <div className="overflow-x-auto rounded-lg border border-divider-subtle">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-divider-subtle bg-background-section-burn/65 text-[11px] text-text-tertiary">
+                    <tr>
+                      <th className="px-2.5 py-1.5 whitespace-nowrap">核验项</th>
+                      <th className="px-2.5 py-1.5 whitespace-nowrap">状态</th>
+                      <th className="px-2.5 py-1.5 whitespace-nowrap">计算值</th>
+                      <th className="px-2.5 py-1.5 whitespace-nowrap">实记值</th>
+                      <th className="px-2.5 py-1.5 whitespace-nowrap">差额</th>
+                      <th className="px-2.5 py-1.5">公式与说明</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-divider-subtle/70">
+                    {checks.map((row, idx) => {
+                      const statusText = formatScalarValue(row.status)
+                      const tone = checkStatusTone(statusText)
+                      const isMismatch = tone === 'danger'
+                      const noteParts = [
+                        row.formula ? `公式：${formatScalarValue(row.formula)}` : '',
+                        row.reason ? formatScalarValue(row.reason) : '',
+                      ].filter(Boolean)
+                      return (
+                        <tr
+                          key={idx}
+                          className={isMismatch ? 'bg-state-destructive-hover/40' : undefined}
+                        >
+                          <td className="px-2.5 py-1.5 font-medium text-text-primary">
+                            <HighlightText text={formatScalarValue(row.label)} query={query} />
+                          </td>
+                          <td className="px-2.5 py-1.5 whitespace-nowrap">
+                            <span
+                              className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${toneClasses[tone].badge}`}
+                            >
+                              <HighlightText text={statusText} query={query} />
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-1.5 font-mono text-[11px] whitespace-nowrap tabular-nums">
+                            <HighlightText text={formatScalarValue(row.calculated)} query={query} />
+                          </td>
+                          <td className="px-2.5 py-1.5 font-mono text-[11px] whitespace-nowrap tabular-nums">
+                            <HighlightText text={formatScalarValue(row.recorded)} query={query} />
+                          </td>
+                          <td className="px-2.5 py-1.5 font-mono text-[11px] whitespace-nowrap tabular-nums">
+                            <HighlightText text={formatScalarValue(row.difference)} query={query} />
+                          </td>
+                          <td className="px-2.5 py-1.5 text-[11px] text-text-secondary">
+                            <HighlightText text={noteParts.join(' · ') || '—'} query={query} />
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* 完整限制说明 */}
+          {limitations && limitations.length > 0 && (
+            <div className="rounded-lg border border-state-warning-border/60 bg-state-warning-hover/35 p-2.5 text-xs text-text-secondary">
+              <div className="mb-1 text-[11px] font-semibold text-text-warning">核验口径与限制</div>
+              <ul className="list-disc space-y-0.5 pl-4">
+                {limitations.map((lim, idx) => (
+                  <li key={idx} className="leading-relaxed">
+                    <HighlightText text={lim} query={query} />
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* 其余结构化返回字段 */}
+          {restData !== null && restData !== undefined && (
+            <div>
+              <div className="mb-1.5 text-[11px] font-semibold text-text-secondary">
+                结构化返回数据
+              </div>
+              <div className="rounded-lg bg-background-section-burn/55 p-2.5">
+                <StructuredValueTree value={restData} query={query} />
+              </div>
+            </div>
+          )}
+
+          {!detail.refusal && detail.data == null && (
+            <p className="text-xs text-text-tertiary">该步骤未落盘结构化返回明细。</p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function RunDetailView({
   run,
   toolTitles,
@@ -792,6 +1370,143 @@ function RunDetailView({
   ).length
   const timeline = useMemo(() => buildTimelineItems(run, toolTitles), [run, toolTitles])
   const breakdown = useMemo(() => buildDurationBreakdown(run), [run])
+
+  const [stepQuery, setStepQuery] = useState('')
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
+  const [suppressedAutoExpandIds, setSuppressedAutoExpandIds] = useState<Set<string>>(
+    () => new Set(),
+  )
+
+  useEffect(() => {
+    setStepQuery('')
+    setExpandedIds(new Set())
+    setSuppressedAutoExpandIds(new Set())
+  }, [run.run_id])
+
+  const expandableIds = useMemo(
+    () => timeline.filter((item) => Boolean(item.stepDetail)).map((item) => item.id),
+    [timeline],
+  )
+
+  const indexedTimeline = useMemo(
+    () =>
+      timeline.map((item) => {
+        const chips = item.summary ? formatSummaryChips(item.tool, item.summary) : []
+        const headText = [
+          item.title,
+          item.badgeText,
+          item.subtitle || '',
+          item.tool || '',
+          ...chips.map((c) => `${c.label} ${c.value} ${c.rawValue}`),
+        ]
+          .join(' ')
+          .toLowerCase()
+        const detailTextBlob = item.stepDetail
+          ? JSON.stringify({
+              arguments: item.stepDetail.arguments,
+              refusal: item.stepDetail.refusal
+                ? {
+                    ...item.stepDetail.refusal,
+                    label: operatorReasonLabel(item.stepDetail.refusal.code),
+                  }
+                : undefined,
+              data: item.stepDetail.data,
+            }).toLowerCase()
+          : ''
+        return { item, chips, headText, detailTextBlob }
+      }),
+    [timeline],
+  )
+
+  const trimmedQuery = stepQuery.trim()
+  const loweredQuery = trimmedQuery.toLowerCase()
+
+  useEffect(() => {
+    setSuppressedAutoExpandIds(new Set())
+  }, [loweredQuery])
+
+  const visibleEntries = useMemo(() => {
+    if (!loweredQuery) return indexedTimeline.map((entry) => ({ ...entry, detailHit: false }))
+    return indexedTimeline
+      .filter(
+        (entry) =>
+          entry.headText.includes(loweredQuery) || entry.detailTextBlob.includes(loweredQuery),
+      )
+      .map((entry) => ({
+        ...entry,
+        detailHit: Boolean(entry.item.stepDetail && entry.detailTextBlob.includes(loweredQuery)),
+      }))
+  }, [indexedTimeline, loweredQuery])
+
+  const visibleExpandableEntries = useMemo(
+    () => visibleEntries.filter((entry) => Boolean(entry.item.stepDetail)),
+    [visibleEntries],
+  )
+
+  const isEntryExpanded = (id: string, detailHit: boolean) =>
+    expandedIds.has(id) || (detailHit && !suppressedAutoExpandIds.has(id))
+
+  const allExpanded =
+    visibleExpandableEntries.length > 0 &&
+    visibleExpandableEntries.every((entry) => isEntryExpanded(entry.item.id, entry.detailHit))
+
+  const toggleStep = (id: string, currentlyExpanded: boolean, detailHit: boolean) => {
+    if (currentlyExpanded) {
+      setExpandedIds((prev) => {
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      })
+      if (detailHit) {
+        setSuppressedAutoExpandIds((prev) => {
+          const next = new Set(prev)
+          next.add(id)
+          return next
+        })
+      }
+      return
+    }
+    setExpandedIds((prev) => {
+      const next = new Set(prev)
+      next.add(id)
+      return next
+    })
+    setSuppressedAutoExpandIds((prev) => {
+      if (!prev.has(id)) return prev
+      const next = new Set(prev)
+      next.delete(id)
+      return next
+    })
+  }
+
+  const toggleAllSteps = () => {
+    if (allExpanded) {
+      const visibleIds = new Set(visibleExpandableEntries.map((e) => e.item.id))
+      setExpandedIds((prev) => {
+        const next = new Set(prev)
+        visibleIds.forEach((id) => next.delete(id))
+        return next
+      })
+      setSuppressedAutoExpandIds((prev) => {
+        const next = new Set(prev)
+        visibleExpandableEntries.forEach((e) => {
+          if (e.detailHit) next.add(e.item.id)
+        })
+        return next
+      })
+    } else {
+      setExpandedIds((prev) => {
+        const next = new Set(prev)
+        visibleExpandableEntries.forEach((e) => next.add(e.item.id))
+        return next
+      })
+      setSuppressedAutoExpandIds((prev) => {
+        const next = new Set(prev)
+        visibleExpandableEntries.forEach((e) => next.delete(e.item.id))
+        return next
+      })
+    }
+  }
 
   const tone = runTone(run)
   const toneStyle = toneClasses[tone]
@@ -981,7 +1696,7 @@ function RunDetailView({
         </div>
       )}
 
-      {/* ③ 核心区：可读步骤时间线 */}
+      {/* ③ 核心区：可搜索、可展开的步骤时间线 */}
       <div className="aiops-glass-card flex flex-col gap-3 rounded-xl p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className="system-sm-semibold text-text-primary">
@@ -994,15 +1709,81 @@ function RunDetailView({
           )}
         </div>
 
+        {/* 步内搜索与批量展开工具栏 */}
+        {timeline.length > 0 && !isPeriodic && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-background-section-burn/55 px-2.5 py-2">
+            <div className="relative flex min-w-[220px] flex-1 items-center">
+              <span
+                aria-hidden="true"
+                className="i-ri-search-line pointer-events-none absolute left-2.5 size-3.5 text-text-tertiary"
+              />
+              <input
+                type="search"
+                value={stepQuery}
+                onChange={(e) => setStepQuery(e.target.value)}
+                aria-label="搜索执行步骤与详情"
+                placeholder="搜索步骤名、核验项、字段名或数值（如：不一致、电费单结、3.53）…"
+                className="w-full rounded-lg border border-divider-subtle bg-components-panel-bg/90 py-1.5 pr-8 pl-8 text-xs text-text-primary placeholder:text-text-tertiary focus:border-state-accent-solid focus:outline-none"
+              />
+              {trimmedQuery && (
+                <button
+                  type="button"
+                  onClick={() => setStepQuery('')}
+                  aria-label="清空步骤搜索"
+                  className="absolute right-2 cursor-pointer text-text-tertiary hover:text-text-primary"
+                >
+                  <span aria-hidden="true" className="i-ri-close-line size-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {trimmedQuery && (
+                <span className="system-xs-medium text-text-secondary tabular-nums">
+                  命中 {visibleEntries.length} / {timeline.length} 步
+                </span>
+              )}
+              {visibleExpandableEntries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleAllSteps}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-subtle bg-components-panel-bg/90 px-2.5 py-1 text-xs font-medium text-text-secondary transition-colors hover:border-divider-deep hover:text-text-primary"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={
+                      allExpanded ? 'i-ri-contract-up-down-line size-3.5' : 'i-ri-expand-up-down-line size-3.5'
+                    }
+                  />
+                  <span>{allExpanded ? '全部收起' : '全部展开'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {!timeline.length ? (
           <p className="system-xs-regular text-text-tertiary">阶段耗时未采集</p>
+        ) : !visibleEntries.length ? (
+          <div className="flex flex-col items-center gap-2 py-6 text-center">
+            <p className="system-xs-regular text-text-tertiary">
+              未找到包含「{trimmedQuery}」的步骤或执行明细
+            </p>
+            <button
+              type="button"
+              onClick={() => setStepQuery('')}
+              className="cursor-pointer rounded-full border border-divider-subtle px-3 py-1 text-xs font-medium text-text-accent hover:bg-state-base-hover"
+            >
+              清除搜索条件
+            </button>
+          </div>
         ) : (
           <ol className="space-y-3">
-            {timeline.map((item) => {
+            {visibleEntries.map(({ item, chips, detailHit }) => {
               const itemTone = toneClasses[item.tone]
-              const chips = item.summary ? formatSummaryChips(item.tool, item.summary) : []
               const compactChips = chips.filter((c) => !c.wide)
               const wideChips = chips.filter((c) => c.wide)
+              const hasDetail = Boolean(item.stepDetail)
+              const isExpanded = hasDetail && isEntryExpanded(item.id, detailHit)
               return (
                 <li
                   key={item.id}
@@ -1012,7 +1793,9 @@ function RunDetailView({
                     title={
                       item.at
                         ? `本地时间：${formatLocalDateTime(item.at)}｜UTC：${item.at}`
-                        : `累计耗时：${formatDuration(item.elapsedMs)}`
+                        : item.elapsedMs !== null
+                          ? `累计耗时：${formatDuration(item.elapsedMs)}`
+                          : '未记入耗时轨迹'
                     }
                     className="pt-1 text-right font-mono text-[11px] text-text-tertiary tabular-nums"
                   >
@@ -1026,12 +1809,30 @@ function RunDetailView({
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="system-xs-semibold text-text-primary">{item.title}</span>
+                        <span className="system-xs-semibold text-text-primary">
+                          <HighlightText text={item.title} query={trimmedQuery} />
+                        </span>
                         <span
                           className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${itemTone.badge}`}
                         >
-                          {item.badgeText}
+                          <HighlightText text={item.badgeText} query={trimmedQuery} />
                         </span>
+                        {hasDetail && (
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            onClick={() => toggleStep(item.id, isExpanded, detailHit)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-divider-subtle bg-components-panel-bg/85 px-2 py-0.5 text-[11px] font-medium text-text-accent transition-colors hover:border-state-accent-solid/50 hover:bg-state-accent-hover/50"
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={
+                                isExpanded ? 'i-ri-arrow-up-s-line size-3' : 'i-ri-arrow-down-s-line size-3'
+                              }
+                            />
+                            <span>{isExpanded ? '收起详情' : '展开详情'}</span>
+                          </button>
+                        )}
                       </div>
                       {item.phase === 'tool' || item.phase === 'review' ? (
                         <span className="font-mono text-[11px] text-text-tertiary tabular-nums">
@@ -1052,7 +1853,9 @@ function RunDetailView({
                     </div>
 
                     {item.subtitle && (
-                      <p className="mt-1 system-xs-regular text-text-secondary">{item.subtitle}</p>
+                      <p className="mt-1 system-xs-regular text-text-secondary">
+                        <HighlightText text={item.subtitle} query={trimmedQuery} />
+                      </p>
                     )}
 
                     {chips.length > 0 && (
@@ -1069,8 +1872,12 @@ function RunDetailView({
                                     : toneClasses[chip.tone].badge
                                 }`}
                               >
-                                <span className="text-[11px] opacity-75">{chip.label}</span>
-                                <span className="font-medium tabular-nums">{chip.value}</span>
+                                <span className="text-[11px] opacity-75">
+                                  <HighlightText text={chip.label} query={trimmedQuery} />
+                                </span>
+                                <span className="font-medium tabular-nums">
+                                  <HighlightText text={chip.value} query={trimmedQuery} />
+                                </span>
                               </span>
                             ))}
                           </div>
@@ -1083,7 +1890,9 @@ function RunDetailView({
                                 title={`${chip.key}=${chip.rawValue}`}
                                 className="leading-relaxed break-words"
                               >
-                                <span className="font-medium text-text-primary">{chip.label}：</span>
+                                <span className="font-medium text-text-primary">
+                                  <HighlightText text={chip.label} query={trimmedQuery} />：
+                                </span>
                                 <span
                                   className={
                                     chip.tone === 'danger'
@@ -1093,7 +1902,7 @@ function RunDetailView({
                                         : undefined
                                   }
                                 >
-                                  {chip.value}
+                                  <HighlightText text={chip.value} query={trimmedQuery} />
                                 </span>
                               </p>
                             ))}
@@ -1101,11 +1910,21 @@ function RunDetailView({
                         )}
                       </div>
                     )}
+
+                    {isExpanded && item.stepDetail && (
+                      <StepDetailPanel detail={item.stepDetail} query={trimmedQuery} />
+                    )}
                   </div>
                 </li>
               )
             })}
           </ol>
+        )}
+
+        {!isPeriodic && toolCallCount > 0 && expandableIds.length === 0 && (
+          <p className="text-[11px] text-text-tertiary">
+            当前记录未附带完整步骤执行明细（可能为早期记录或目标边缘节点尚未升级至 v1.58.3+），仅展示已采集摘要。
+          </p>
         )}
       </div>
 
@@ -1361,7 +2180,7 @@ export function OperatorRunLogs({
             </div>
             <p className="mt-0.5 system-xs-regular text-text-secondary">
               {isTenantAdminView
-                ? `平台排障视图：${tenantDisplay ? `仅只读展示 ${tenantDisplay} ` : '只读展示当前授权租户'}在此智能体下的脱敏运行轨迹（不含模型答复原文与业务证据明文）。耗时截至最后已采集阶段，时间默认按本地时区显示。`
+                ? `平台排障视图：${tenantDisplay ? `仅只读展示 ${tenantDisplay} ` : '只读展示当前授权租户'}在此智能体下的脱敏运行轨迹与受控步骤明细（不含模型答复原文）。耗时截至最后已采集阶段，时间默认按本地时区显示。`
                 : '仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段，时间默认按本地时区显示。'}
             </p>
           </div>

@@ -584,7 +584,7 @@ def test_operator_relay_settles_authorized_tool_evidence(pair, asset_tables, mon
     assert received[offline_tool.NAME].station_ids == (_SITE, _SITE2)
     assert received["cpms_order_detail"].order_ids == (_ORDER,)
     assert received["cpms_site_search"].station_ids == received["cpms_order_detail"].station_ids == (_SITE,)
-    assert received[offline_tool.NAME].summary_fields == {"摘要": {"devices": 2}}
+    assert received[offline_tool.NAME].summary_fields == {"摘要": "设备2"}
     assert received["cpms_site_search"].summary_fields == {"站点数": 1}
     assert received["cpms_order_detail"].summary_fields == {"状态": 2}
     wire_refs = json.loads(json.dumps(refs))

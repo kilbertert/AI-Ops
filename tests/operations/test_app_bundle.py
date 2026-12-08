@@ -1159,7 +1159,11 @@ def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
             "app_id": d["native_op"],
             "run_id": periodic,
         }
-        assert _call(d, "app-run-logs", query) == {"ok": True, "item": periodic_item}
+        assert "step_details" not in periodic_item
+        assert _call(d, "app-run-logs", query) == {
+            "ok": True,
+            "item": {**periodic_item, "step_details": []},
+        }
         assert _call(d, "app-run-logs", dict(query, app_id="aaaaaaaa-1111-2222-3333-444444444444")) == {
             "ok": False,
             "refused": "OPERATOR_RUN_NOT_FOUND",
@@ -1180,7 +1184,8 @@ def test_app_run_logs_readonly_projection_isolation_and_upgrade_mapping(
             },
         )
         assert detail["ok"] is True
-        assert detail["item"] == agent_item
+        assert "step_details" not in agent_item
+        assert detail["item"] == {**agent_item, "step_details": []}
 
         # 2. 跨租户 run_id 不可查，返回 OPERATOR_RUN_NOT_FOUND
         missing = _call(

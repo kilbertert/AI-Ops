@@ -161,6 +161,66 @@ def _fee_template_summary(value: Any) -> Any:
     return value if isinstance(value, list) else None
 
 
+def _settlement_mode_summary(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        label = value.get("label")
+        if isinstance(label, str) and label.strip():
+            return label.strip()
+        mode = value.get("effective_mode")
+        if mode is not None:
+            return str(mode)
+        return None
+    return value
+
+
+def _settlement_view_summary(value: Any) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    parts: list[str] = []
+    if value.get("settlementAmount") not in (None, ""):
+        parts.append(f"结算 {value['settlementAmount']}")
+    if value.get("actualCommission") not in (None, ""):
+        parts.append(f"抽成 {value['actualCommission']}")
+    if not parts and value.get("mallOrderStatus") not in (None, ""):
+        parts.append(f"商城状态 {value['mallOrderStatus']}")
+    return " / ".join(parts) if parts else None
+
+
+def _offline_window_summary(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        start_raw = str(value.get("start") or "").strip()
+        end_raw = str(value.get("end") or "").strip()
+        if start_raw and end_raw:
+            start_day, end_day = start_raw[:10], end_raw[:10]
+            if start_day == end_day and len(start_raw) >= 16 and len(end_raw) >= 16:
+                return f"{start_raw[5:10]} {start_raw[11:16]}~{end_raw[11:16]}"
+            return f"{start_day}~{end_day}"
+        return (start_raw or end_raw)[:16] or None
+    return value
+
+
+def _offline_summary_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        parts: list[str] = []
+        if value.get("devices") is not None:
+            parts.append(f"设备{value['devices']}")
+        if value.get("new_events") is not None:
+            parts.append(f"事件{value['new_events']}")
+        unknown = value.get("unknown_duration_devices")
+        if isinstance(unknown, int) and unknown > 0:
+            parts.append(f"时长未知{unknown}")
+        return " ".join(parts) if parts else None
+    return value
+
+
+def _sources_summary(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return f"{len(value)}个来源"
+    if isinstance(value, list):
+        return f"{len(value)}个来源"
+    return value
+
+
 def extract_tool_summary_fields(tool: str, data: Any) -> dict[str, Any]:
     """按运行日志白名单提取显示字段，不改变原始证据。"""
     if not isinstance(data, Mapping):
@@ -171,6 +231,16 @@ def extract_tool_summary_fields(tool: str, data: Any) -> dict[str, Any]:
             value = data[key]
             if tool == "cpms_order_tariff" and key == "feeTemplate":
                 value = _fee_template_summary(value)
+            elif tool == "cpms_order_settlement" and key == "settlement_mode":
+                value = _settlement_mode_summary(value)
+            elif tool == "cpms_order_settlement" and key == "settlement":
+                value = _settlement_view_summary(value)
+            elif tool == "cpms_device_offline" and key == "window":
+                value = _offline_window_summary(value)
+            elif tool == "cpms_device_offline" and key == "summary":
+                value = _offline_summary_value(value)
+            elif tool == "cpms_order_communications" and key == "sources":
+                value = _sources_summary(value)
             if value is not None:
                 fields[label] = value
     return fields
