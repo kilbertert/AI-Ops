@@ -468,11 +468,7 @@ class OperatorNativeToolExecutor:
             raise ChatRunUnavailable(code, f"管家工具被拒绝: {code}", http_status=http_status) from exc
 
         data = evidence_entry.get("data")
-        summary_fields: dict[str, Any] = {}
-        if isinstance(data, dict):
-            for source_key, label in cpms_evidence.TOOL_SUMMARY_FIELDS.get(tool_name, ()):
-                if source_key in data:
-                    summary_fields[label] = data[source_key]
+        summary_fields = cpms_evidence.extract_tool_summary_fields(tool_name, data)
         station_ids: list[str] = []
         if isinstance(data, dict):
             for key in ("siteId", "site_id"):

@@ -678,11 +678,7 @@ def _execute_operator_remote_tool(
                 )
             if payload.tool_name == offline_tool.NAME:
                 station_ids.extend(_offline_station_ids(data))
-            summary = {
-                label: data[key]
-                for key, label in cpms_evidence.TOOL_SUMMARY_FIELDS.get(payload.tool_name, ())
-                if key in data
-            }
+            summary = cpms_evidence.extract_tool_summary_fields(payload.tool_name, data)
             return ToolExecutionResult(
                 tool_name=payload.tool_name,
                 status="found",

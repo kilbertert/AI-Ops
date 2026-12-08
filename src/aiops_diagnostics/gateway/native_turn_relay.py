@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
+import math
 import secrets as secure_random
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -18,7 +21,7 @@ from aiops_diagnostics.common.caller_location import STATUS_PERMISSION_NOT_GRANT
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.private_files import validate_private_file
 from aiops_diagnostics.common.redaction import contains_secret
-from aiops_diagnostics.common.scalar_rules import unique_json_object
+from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc, unique_json_object
 from aiops_diagnostics.execution.agent_runs import NATIVE_NODE_BUILD, NATIVE_NODE_ID
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.run_deliverability import expired
@@ -29,6 +32,12 @@ from aiops_diagnostics.identity.native_edge_admission import HEADER, PATH, Nativ
 CALLBACK = PATH + "/callback"
 PEER_HEADER = "X-AIOps-Native-Peer"
 LIMIT = 1024 * 1024
+
+
+def _non_negative_ms(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return max(0, int(value))
+    return None
 
 
 def claim_credential(peer: str, assertion: str) -> str:
@@ -201,17 +210,21 @@ class EdgeTurn:
                             self.delta_tail = joined[-max(1, longest) :]
                         self.events.append(self.inputs["qa_id"], kind, data)
                         if kind in {"run_started", "step_finished"}:
-                            self.runtime.agent_run_store.record_trace(
-                                self.run.run_id,
-                                {
-                                    "phase": "issued" if kind == "run_started" else "tool",
-                                    "status": "running"
-                                    if kind == "run_started"
-                                    else data.get("status", "finished"),
-                                    "elapsed_ms": data.get("elapsed_ms", 0),
-                                    **({"tool": data["node_code"]} if kind == "step_finished" else {}),
-                                },
-                            )
+                            event = {
+                                "phase": "issued" if kind == "run_started" else "tool",
+                                "status": "running"
+                                if kind == "run_started"
+                                else data.get("status", "finished"),
+                                "at": format_stored_time(now_utc()),
+                                "elapsed_ms": _non_negative_ms(data.get("elapsed_ms")) or 0,
+                            }
+                            if kind == "step_finished":
+                                event["tool"] = data["node_code"]
+                                duration = _non_negative_ms(data.get("duration_ms"))
+                                if duration is not None:
+                                    event["duration_ms"] = duration
+                            with contextlib.suppress(Exception):
+                                self.runtime.agent_run_store.record_trace(self.run.run_id, event)
             else:
                 raise refused("NATIVE_RELAY_OPERATION_INVALID")
             return {}
@@ -298,23 +311,46 @@ class EdgeTurn:
             )
             if verdict not in {"completed", "already_completed"}:
                 raise refused("AGENT_RUN_NOT_ACTIVE", 410)
-            store.record_trace(
-                self.run.run_id,
-                {
-                    "phase": "completed",
-                    "status": "succeeded",
-                    "elapsed_ms": result.elapsed_ms,
-                    "detail": "native-edge-relay",
-                },
-            )
+            with contextlib.suppress(Exception):
+                store.record_trace(
+                    self.run.run_id,
+                    {
+                        "phase": "completed",
+                        "status": "succeeded",
+                        "at": format_stored_time(now_utc()),
+                        "elapsed_ms": _non_negative_ms(result.elapsed_ms) or 0,
+                        "detail": "native-edge-relay",
+                    },
+                )
             if self.events is not None:
                 self.events.append_many(qa_id, closing)
         else:
             code = result.error_code or "NATIVE_RELAY_FAILED"
             if result.status == "cancelled":
-                store.revoke(self.run.run_id, code)
+                transitioned = store.revoke(self.run.run_id, code)
+                phase = "cancelled"
             else:
-                store.fail(self.run.run_id, code)
+                transitioned = store.fail(self.run.run_id, code)
+                phase = "failed"
+            should_record = transitioned
+            if not transitioned:
+                with contextlib.suppress(Exception):
+                    persisted = store.get(self.run.run_id)
+                    if persisted is not None and persisted.state == "revoked":
+                        phase = "cancelled"
+                        should_record = not any(e.get("phase") == "cancelled" for e in persisted.trace)
+            if should_record:
+                with contextlib.suppress(Exception):
+                    store.record_trace(
+                        self.run.run_id,
+                        {
+                            "phase": phase,
+                            "status": phase,
+                            "at": format_stored_time(now_utc()),
+                            "elapsed_ms": _non_negative_ms(result.elapsed_ms) or 0,
+                            **({"detail": code[:64]} if phase == "failed" else {}),
+                        },
+                    )
             if self.events is not None and not self.events.has_terminal_event(qa_id):
                 self.events.append(
                     qa_id,

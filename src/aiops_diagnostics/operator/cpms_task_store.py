@@ -35,11 +35,11 @@ from aiops_diagnostics.operator.cpms_evidence import (
     SITE_TOOL,
     TOOL_NAMES,
     TOOL_REFUSED_PREFIX,
-    TOOL_SUMMARY_FIELDS,
     _arg_summary,
     _declared,
     allowed_in,
     diagnoses_an_order,
+    extract_tool_summary_fields,
     operator_scope,
     run_values,
     still_authorized,
@@ -213,9 +213,7 @@ def summarize_tool(
             fields["拒绝"] = str(refusal)
         data = (task.evidence.get(tool) or {}).get("data")
         if isinstance(data, dict):
-            for source_key, label in TOOL_SUMMARY_FIELDS.get(tool, ()):
-                if source_key in data:
-                    fields[label] = data[source_key]
+            fields.update(extract_tool_summary_fields(tool, data))
         elif isinstance(data, list):
             fields["结果"] = f"{len(data)}项"
         if fields:
