@@ -929,21 +929,30 @@ const buildDurationBreakdown = (run: OperatorRunRecord): BreakdownModel | null =
       totalMs,
       completedTools.reduce((sum, e) => sum + (e.duration_ms || 0), 0),
     )
+    const reviewEvents = trace.filter((e) => e.phase === 'review')
+    const completedReviews = reviewEvents.filter((e) => e.status && e.status !== 'running')
+    const reviewFullyMeasured =
+      completedReviews.length > 0 &&
+      reviewEvents.at(-1)?.status !== 'running' &&
+      completedReviews.every((e) => typeof e.duration_ms === 'number')
     const reviewMs = Math.min(
       Math.max(0, totalMs - toolMs),
-      trace
-        .filter((e) => e.phase === 'review' && typeof e.duration_ms === 'number')
-        .reduce((sum, e) => sum + (e.duration_ms || 0), 0),
+      completedReviews.reduce((sum, e) => sum + (e.duration_ms || 0), 0),
     )
-    const modelAndScheduleMs = Math.max(0, totalMs - toolMs - reviewMs)
+    // 远程记录可能没有复核事件；缺失计时不代表复核未发生或耗时为零。
+    const remainderMs = Math.max(0, totalMs - toolMs - reviewMs)
     return {
       kind: 'exact',
       totalMs,
       segments: [
         ...(toolMs > 0 ? [{ label: '工具取证', ms: toolMs, colorClass: 'bg-state-accent-solid' }] : []),
         ...(reviewMs > 0 ? [{ label: '事实复核', ms: reviewMs, colorClass: 'bg-text-warning' }] : []),
-        ...(modelAndScheduleMs > 0
-          ? [{ label: '模型推理与调度', ms: modelAndScheduleMs, colorClass: 'bg-text-success/80' }]
+        ...(remainderMs > 0
+          ? [{
+              label: reviewFullyMeasured ? '模型推理与调度' : '其余耗时（未单独采集）',
+              ms: remainderMs,
+              colorClass: reviewFullyMeasured ? 'bg-text-success/80' : 'bg-text-tertiary/60',
+            }]
           : []),
       ],
     }

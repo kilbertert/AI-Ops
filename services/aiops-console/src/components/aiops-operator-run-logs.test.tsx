@@ -170,7 +170,7 @@ describe('OperatorRunLogs UX redesign', () => {
     expect(screen.queryByText(/证据工具/)).toBeNull()
   })
 
-  it('collapses paired running+succeeded tool events, shows exact duration breakdown, and promotes node/version anomalies to top alerts', async () => {
+  it.each(['measured', 'untimed', 'absent'] as const)('attributes a %s review trace', async (reviewTiming) => {
     const measuredRun: OperatorRunRecord = {
       run_id: 'run_2222222222222222222222222222222222222222222',
       qa_id: 'qa_measured_1',
@@ -200,6 +200,13 @@ describe('OperatorRunLogs UX redesign', () => {
       ],
     }
 
+    if (reviewTiming === 'absent') {
+      measuredRun.trace = measuredRun.trace?.filter((event) => event.phase !== 'review')
+    } else if (reviewTiming === 'untimed') {
+      const review = measuredRun.trace?.find((event) => event.phase === 'review' && event.status === 'succeeded')
+      if (review) delete review.duration_ms
+    }
+
     stubManageFetch([measuredRun], 'self')
     render(<OperatorRunLogs appId="11111111-1111-4111-8111-111111111111" />)
 
@@ -209,12 +216,12 @@ describe('OperatorRunLogs UX redesign', () => {
     // 成对 running + succeeded 折叠为 1 步
     expect(screen.getAllByText(/订单详情/)).toHaveLength(1)
     expect(screen.getByText('耗时 2.00 秒')).toBeTruthy()
-    expect(screen.getByText('耗时 1.00 秒')).toBeTruthy()
-
-    // 精确耗时构成条（工具 2s + 复核 1s + 模型与调度 7s）
-    expect(screen.getByText('工具取证')).toBeTruthy()
-    expect(screen.getByText('事实复核')).toBeTruthy()
-    expect(screen.getByText('模型推理与调度')).toBeTruthy()
+    const measured = reviewTiming === 'measured'
+    const breakdownLabel = measured
+      ? '耗时构成：工具取证 2.00 秒，事实复核 1.00 秒，模型推理与调度 7.00 秒'
+      : '耗时构成：工具取证 2.00 秒，其余耗时（未单独采集） 8.00 秒'
+    expect(screen.getByRole('img', { name: breakdownLabel })).toBeTruthy()
+    if (!measured) expect(screen.queryByText('模型推理与调度')).toBeNull()
 
     // 异常自动上提到顶部告警条（无需展开技术详情）
     expect(screen.getByText(/执行节点不一致：预期 node-a，实际 node-b/)).toBeTruthy()
