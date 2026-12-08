@@ -1263,7 +1263,12 @@ describe('AI-Ops Standalone Console', () => {
     const attribution = '捷佳四轮国内充电 · 捷佳（1990990768688599040）'
     const badge = `归属租户：${attribution}`
     const cells = within(logs.getByRole('row', { name: new RegExp(run.question) }))
-    expect(cells.getByRole('cell', { name: '2026-11-27 03:13:34' }).title).toBe(run.created_at)
+    const expectedLocalStart = (() => {
+      const d = new Date(run.created_at)
+      const p = (n: number) => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+    })()
+    expect(cells.getByRole('cell', { name: expectedLocalStart }).title).toBe(run.created_at)
     if (platform) {
       expect(logs.getByText(badge)).toBeTruthy()
       expect(logs.getByText(/平台排障视图：仅只读展示 捷佳（1990990768688599040） 在此智能体下/)).toBeTruthy()
@@ -1271,7 +1276,7 @@ describe('AI-Ops Standalone Console', () => {
       const tenantCell = cells.getByRole('cell', { name: '捷佳 1990990768688599040' })
       expect(tenantCell.title).toBe('捷佳（1990990768688599040）')
     } else {
-      expect(logs.getByText('仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段。')).toBeTruthy()
+      expect(logs.getByText('仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段，时间默认按本地时区显示。')).toBeTruthy()
       expect(logs.queryByText(/^归属租户：/)).toBeNull()
       expect(logs.queryByRole('columnheader', { name: '所属租户' })).toBeNull()
       expect(cells.queryByText(tenantId)).toBeNull()
@@ -1279,7 +1284,7 @@ describe('AI-Ops Standalone Console', () => {
 
     fireEvent.click(viewRun)
     await logs.findByRole('heading', { name: '运行详情' })
-    expect(logs.getByText(`开始时间（UTC）：${run.created_at}`)).toBeTruthy()
+    expect(logs.getByText(run.created_at)).toBeTruthy()
     if (!platform) {
       expect(logs.queryByText(/^归属租户：/)).toBeNull()
       expect(logs.queryByText(/^所属租户：/)).toBeNull()
@@ -1287,8 +1292,7 @@ describe('AI-Ops Standalone Console', () => {
     }
     expect(logs.getByText('来源：周期报告')).toBeTruthy()
     expect(logs.getByText(/终态原因：服务重启中断运行/)).toBeTruthy()
-    expect(logs.getAllByText(badge)).toHaveLength(2)
-    expect(logs.getByText(`所属租户：${attribution}`)).toBeTruthy()
+    expect(logs.getAllByText(badge)).toHaveLength(1)
     fireEvent.click(logs.getByRole('button', { name: '返回列表' }))
     await logs.findByRole('button', { name: '查看运行' })
 
