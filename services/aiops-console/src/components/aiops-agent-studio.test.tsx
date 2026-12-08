@@ -602,8 +602,9 @@ describe('AgentStudio', () => {
     fireEvent.click(screen.getByRole('button', { name: '查看运行' }))
     await waitFor(() => {
       expect(screen.getByText('运行详情')).toBeTruthy()
-      expect(screen.getByText(/第 1 次调用 订单详情：成功/)).toBeTruthy()
-      expect(screen.getByText(/status=stopped · reason=BMS_OVERTEMP/)).toBeTruthy()
+      expect(screen.getByText(/第 1 步 · 订单详情/)).toBeTruthy()
+      expect(screen.getByText('stopped')).toBeTruthy()
+      expect(screen.getByText('BMS_OVERTEMP')).toBeTruthy()
       expect(screen.getByText(/复核观察（答复已交付）：答复添加了来源未提供的币种/)).toBeTruthy()
     })
   })
