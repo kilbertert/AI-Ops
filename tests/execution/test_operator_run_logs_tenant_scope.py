@@ -186,7 +186,229 @@ def test_read_tenant_runs_aggregates_tenant_employees_and_sources_while_isolatin
 
     detail_items, detail_more = read_tenant_runs(run_store, TENANT_A, APP_A, run_id=r_native)
     assert detail_more is False
-    assert detail_items == [combined[r_native]]
+    assert len(detail_items) == 1
+    assert {k: v for k, v in detail_items[0].items() if k != "step_details"} == combined[r_native]
+    assert isinstance(detail_items[0]["step_details"], list)
+    assert "PRIVATE" not in json.dumps(detail_items, ensure_ascii=False)
+
+
+def test_detail_projects_scrubbed_bounded_step_details_only_on_detail(tmp_path: Path):
+    """ADR-0413：列表保持 31 字段轻量，详情投影脱敏有界 step_details 且严禁透出答复/凭据/未声明工具。"""
+    db_path = tmp_path / "gateway-steps.db"
+    gw_store = GatewayStore(db_path)
+    run_store = AgentRunStore(db_path)
+    cfg = _make_config()
+    scope = _make_scope(user="emp-1", tenant=TENANT_A, site="SITE-1")
+    run_id = _issue_operator_run(
+        run_store, gw_store, cfg, scope=scope, app_id=APP_A, question="核对商城结算清分", native=True
+    )
+    checks = [
+        {
+            "label": f"核验项{i}",
+            "formula": "a - b",
+            "calculated": "10.00",
+            "recorded": "10.00" if i != 3 else "9.50",
+            "difference": "0.00" if i != 3 else "-0.50",
+            "status": "通过" if i != 3 else "不一致",
+            "reason": "" if i != 3 else "电费清分差额 -0.50",
+        }
+        for i in range(10)
+    ]
+    snapshot = {
+        "answer": "PRIVATE-MODEL-ANSWER-NEVER-EXPOSE",
+        "rendered_result": {"blocks": [{"kind": "text", "text": "PRIVATE-RENDERED-ANSWER"}]},
+        "delivery_mode": "diagnosis",
+        "calls": [
+            {
+                "tool": "cpms_order_settlement",
+                "arguments": {
+                    "orderNo": "2130017878100213761",
+                    "siteId": "1990990768688599040",
+                    "deviceCode": "CP202612080001234",
+                    "access_token": "secret-tok-123",
+                    "bUserId": "PRIVATE-B-USER",
+                },
+                "result": {
+                    "status": "found",
+                    "data": {
+                        "settlement_state": "ready",
+                        "settlement_mode": {"effective_mode": 0, "label": "电费单独结算"},
+                        "settlement": {
+                            "orderNo": "2130017878100213761",
+                            "settlementAmount": "3.12",
+                            "actualCommission": "0.34",
+                            "mobile": "13800138000",
+                            "bankCard": "6222021234567890",
+                            "certNo": "310101199001011234",
+                            "privateKey": "PRIVATE-PEM-KEY",
+                            "accessKey": "AK-PRIVATE-999",
+                            "scopeFingerprint": "FP-PRIVATE",
+                            "chatBinding": "BIND-PRIVATE",
+                            "userId": "U-PRIVATE-1",
+                            "user_id": "U-PRIVATE-2",
+                            "vin": "LBV5S3108ESH00001",
+                            "plate": "沪A12345",
+                            "outTradeNo": "OUT-PRIVATE-9",
+                        },
+                        "note": "订单 2130017878100213761 核对 Authorization: Bearer super-secret-jwt-value",
+                    },
+                },
+            },
+            {
+                "tool": "cpms_order_settlement_check",
+                "arguments": {},
+                "result": {
+                    "status": "found",
+                    "data": {
+                        "conclusion": "发现商城结算单账面清分不一致，不能判整单结算通过",
+                        "checks": checks,
+                        "limitations": ["平台抽成比例取自当前店铺等级配置（shop_level），商城未保存历史快照"],
+                        "records": [{"seq": i} for i in range(45)],
+                    },
+                },
+            },
+            {
+                "tool": "UNDECLARED_INJECTED",
+                "arguments": {"evil": "yes"},
+                "result": {"status": "found", "data": {"leak": "PRIVATE-INJECTED"}},
+            },
+        ],
+        "evidence": {
+            "cpms_order_settlement": {"data": {"settlement_state": "ready"}},
+            "UNDECLARED_INJECTED": {"data": {"leak": "PRIVATE-INJECTED"}},
+        },
+    }
+    with run_store._connection(write=True) as conn:
+        conn.execute(
+            "UPDATE agent_runs SET snapshot_json=? WHERE run_id=?",
+            (json.dumps(snapshot, ensure_ascii=False), run_id),
+        )
+
+    listed, _ = read_tenant_runs(run_store, TENANT_A, APP_A, page=1, limit=10)
+    assert len(listed) == 1
+    assert "step_details" not in listed[0]
+
+    detailed, _ = read_tenant_runs(run_store, TENANT_A, APP_A, run_id=run_id)
+    assert len(detailed) == 1
+    steps = detailed[0]["step_details"]
+    assert [s["tool"] for s in steps] == ["cpms_order_settlement", "cpms_order_settlement_check"]
+    assert steps[0]["arguments"] == {
+        "orderNo": "2130017878100213761",
+        "siteId": "1990990768688599040",
+        "deviceCode": "CP202612080001234",
+    }
+    assert steps[0]["data"]["settlement"]["orderNo"] == "2130017878100213761"
+    assert "2130017878100213761" in steps[0]["data"]["note"]
+    assert "mobile" not in steps[0]["data"]["settlement"]
+    assert steps[0]["data"]["settlement"]["settlementAmount"] == "3.12"
+    assert "super-secret-jwt-value" not in steps[0]["data"]["note"]
+    assert len(steps[1]["data"]["checks"]) == 10
+    assert steps[1]["data"]["checks"][3]["status"] == "不一致"
+    assert len(steps[1]["data"]["records"]) == 30
+    assert steps[1]["truncated"] is True
+
+    serialized = json.dumps(detailed[0], ensure_ascii=False)
+    for forbidden in (
+        "PRIVATE-MODEL-ANSWER",
+        "PRIVATE-RENDERED-ANSWER",
+        "PRIVATE-INJECTED",
+        "PRIVATE-B-USER",
+        "PRIVATE-PEM-KEY",
+        "AK-PRIVATE-999",
+        "FP-PRIVATE",
+        "BIND-PRIVATE",
+        "U-PRIVATE-1",
+        "U-PRIVATE-2",
+        "OUT-PRIVATE-9",
+        "6222021234567890",
+        "310101199001011234",
+        "LBV5S3108ESH00001",
+        "沪A12345",
+        "UNDECLARED_INJECTED",
+        "secret-tok-123",
+        "13800138000",
+        "super-secret-jwt-value",
+    ):
+        assert forbidden not in serialized
+
+
+def test_step_details_enforces_hard_byte_caps_and_evidence_refusal_fallback(tmp_path: Path):
+    """ADR-0413：最坏 CJK 负载严守 16 KiB/128 KiB 上限，且 evidence 回退不污染 refused 步。"""
+    from aiops_diagnostics.execution.operator_run_logs import (
+        _STEP_DETAIL_MAX_STEP_BYTES,
+        _STEP_DETAIL_MAX_TOTAL_BYTES,
+        _json_bytes,
+        _project_step_details,
+    )
+
+    declared = {"cpms_order_detail", "cpms_order_settlement"}
+    huge_cjk_data = {f"field_{i}": "汉" * 1000 for i in range(20)}
+    huge_cjk_args = {f"arg_{i}": "字" * 1000 for i in range(20)}
+    projected = _project_step_details(
+        {
+            "calls": [
+                {
+                    "tool": "cpms_order_detail",
+                    "arguments": {"order_no": "13800138000"},
+                    "result": {"status": "found", "data": huge_cjk_data},
+                },
+                {
+                    "tool": "cpms_order_settlement",
+                    "arguments": huge_cjk_args,
+                    "result": {"status": "found", "data": huge_cjk_data},
+                },
+            ]
+        },
+        [],
+        declared,
+    )
+    assert len(projected) == 2
+    assert projected[0]["arguments"]["order_no"] == "REDACTED"
+    for step in projected:
+        assert step["truncated"] is True
+        assert _json_bytes(step) <= _STEP_DETAIL_MAX_STEP_BYTES
+    assert _json_bytes(projected) <= _STEP_DETAIL_MAX_TOTAL_BYTES
+
+    fallback = _project_step_details(
+        {
+            "evidence": {
+                "cpms_order_detail": {
+                    "inputs": {"order_no": "2130017878100213761", "access_token": "SECRET-INPUT-TOK"},
+                    "data": {"orderNo": "2130017878100213761", "id": "999999999999999999"},
+                },
+                "cpms_site_search": {
+                    "inputs": {"keyword": "江高百货"},
+                    "data": {"records": [{"id": "1950545576277942273", "name": "江高百货充电站"}]},
+                },
+            }
+        },
+        [
+            {"phase": "tool", "tool": "cpms_order_detail", "status": "succeeded", "elapsed_ms": 100},
+            {
+                "phase": "tool",
+                "tool": "cpms_order_detail",
+                "status": "refused",
+                "detail": "OPERATOR_SCOPE_CHANGED",
+                "elapsed_ms": 200,
+            },
+            {"phase": "tool", "tool": "cpms_site_search", "status": "succeeded", "elapsed_ms": 300},
+        ],
+        declared | {"cpms_site_search"},
+    )
+    assert len(fallback) == 3
+    assert fallback[0]["status"] == "succeeded"
+    assert fallback[0]["arguments"] == {"order_no": "2130017878100213761"}
+    assert fallback[0]["data"]["orderNo"] == "2130017878100213761"
+    # 非 cpms_site_search 工具的通用长数字 id 仍按账号脱敏，不放宽全局白名单
+    assert fallback[0]["data"]["id"] == "REDACTED"
+    assert fallback[1]["status"] == "refused"
+    assert fallback[1]["arguments"] == {}
+    assert fallback[1]["refusal"] == {"code": "OPERATOR_SCOPE_CHANGED", "message": ""}
+    assert fallback[1]["data"] is None
+    assert fallback[2]["tool"] == "cpms_site_search"
+    assert fallback[2]["arguments"] == {"keyword": "江高百货"}
+    assert fallback[2]["data"]["records"][0]["id"] == "1950545576277942273"
+    assert "SECRET-INPUT-TOK" not in json.dumps(fallback, ensure_ascii=False)
 
 
 def test_read_tenant_runs_blocks_mismatched_qa_scope_or_tenant(tmp_path: Path):

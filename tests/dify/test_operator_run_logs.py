@@ -177,7 +177,10 @@ def test_periodic_detail_requires_same_scope_and_tenant(logged):
     ]
     items = post(logged).json()["items"]
     assert [r["run_id"] for r in items] == [own]
-    assert post(logged, {"app_id": APP, "run_id": own}, PATH + "/detail").json() == items[0]
+    assert post(logged, {"app_id": APP, "run_id": own}, PATH + "/detail").json() == {
+        **items[0],
+        "step_details": [],
+    }
     for rid in hidden:
         result = post(logged, {"app_id": APP, "run_id": rid}, PATH + "/detail")
         assert result.json()["error"]["code"] == "OPERATOR_RUN_NOT_FOUND"
@@ -419,11 +422,14 @@ def test_persisted_run_trace_reaches_list_and_detail(logged, state):
     listing = post(f)
     detail = post(f, {"app_id": APP, "run_id": run_id}, PATH + "/detail")
     assert listing.status_code == detail.status_code == 200
-    assert listing.json()["items"] == [detail.json()]
-    assert detail.json()["trace"] == events
-    assert detail.json()["elapsed_ms"] == 1000
-    assert detail.json()["state"] == ("expired" if state == "running" else state)
-    assert detail.json()["result_expired"] is True
+    detail_body = detail.json()
+    assert "step_details" not in listing.json()["items"][0]
+    assert "step_details" in detail_body
+    assert listing.json()["items"] == [{k: v for k, v in detail_body.items() if k != "step_details"}]
+    assert detail_body["trace"] == events
+    assert detail_body["elapsed_ms"] == 1000
+    assert detail_body["state"] == ("expired" if state == "running" else state)
+    assert detail_body["result_expired"] is True
     assert "PRIVATE" not in detail.text
 
 
@@ -518,7 +524,9 @@ def test_platform_super_admin_reads_local_tenant_runs_without_site_scope_or_writ
     assert detail.status_code == 200
     assert detail.headers["cache-control"] == "no-store"
     assert detail.json()["run_id"] == r_emp2
-    assert set(detail.json()) == set(body["items"][0])
+    assert "step_details" not in body["items"][0]
+    assert set(detail.json()) == set(body["items"][0]) | {"step_details"}
+    assert "PRIVATE" not in detail.text
     assert forbidden == []
 
     # 未获目标租户授权 -> 403 SETUP_TENANT_FORBIDDEN

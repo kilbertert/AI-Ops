@@ -1,14 +1,410 @@
-"""现有运行账本的只读元数据投影，不恢复业务结果或推进过期状态。"""
+"""现有运行账本的只读元数据与受控步骤明细投影，不恢复业务结果或推进过期状态。"""
 
+import json
+import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import Any
 
 from aiops_diagnostics.common.async_job_lifecycle import DIAGNOSIS
+from aiops_diagnostics.common.redaction import OPENAI_STYLE_KEY, PHONE_NUMBER, redact_text
 from aiops_diagnostics.common.scalar_rules import as_datetime, format_stored_time
 from aiops_diagnostics.gateway import gateway_db
 from aiops_diagnostics.operator import operator_tools
 from aiops_diagnostics.operator.periodic_report_copy import _format_display_range
 
 from .agent_runs import _run_from_row
+
+_STEP_DETAIL_MAX_STEPS = 32
+_STEP_DETAIL_MAX_DEPTH = 6
+_STEP_DETAIL_MAX_KEYS = 40
+_STEP_DETAIL_MAX_ITEMS = 30
+_STEP_DETAIL_MAX_STR_CHARS = 1024
+_STEP_DETAIL_MAX_STEP_BYTES = 16 * 1024
+_STEP_DETAIL_MAX_TOTAL_BYTES = 128 * 1024
+
+_KEY_NORM_RE = re.compile(r"[^a-z0-9]")
+
+_SENSITIVE_KEY_SUBSTRINGS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "authorization",
+    "cookie",
+    "credential",
+    "apikey",
+    "privatekey",
+    "accesskey",
+    "signaturekey",
+    "scopefingerprint",
+    "chatbinding",
+    "buserid",
+    "userid",
+    "openid",
+    "mobile",
+    "phone",
+    "idcard",
+    "bankcard",
+    "certno",
+    "email",
+    "outtradeno",
+    "prepayid",
+    "balancecard",
+    "paycard",
+    "cardid",
+    "carno",
+    "carid",
+    "createdby",
+    "updatedby",
+)
+_SENSITIVE_KEY_EXACT = frozenset({"vin", "plate", "mac", "raw"})
+
+_SAFE_BUSINESS_ID_KEYS = frozenset(
+    {
+        "orderno",
+        "orderid",
+        "siteid",
+        "stationid",
+        "tenantid",
+        "device",
+        "deviceid",
+        "devicecode",
+        "childdeviceid",
+        "childdevicecode",
+        "txserialno",
+        "transactionid",
+        "mallorderno",
+        "mallorderid",
+        "settlementid",
+        "settlementno",
+        "shopid",
+        "gunno",
+        "gunid",
+    }
+)
+
+
+def _normalize_key(key: str) -> str:
+    return _KEY_NORM_RE.sub("", key.lower())
+
+
+def _is_sensitive_key(key: str) -> bool:
+    normalized = _normalize_key(key)
+    if normalized in _SENSITIVE_KEY_EXACT:
+        return True
+    return any(tok in normalized for tok in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _is_safe_business_id(key: str | None, value: Any, *, allow_station_id: bool = False) -> str | None:
+    if not key or not isinstance(value, str):
+        return None
+    normalized = _normalize_key(key)
+    if normalized not in _SAFE_BUSINESS_ID_KEYS and not (allow_station_id and normalized == "id"):
+        return None
+    candidate = value.strip()
+    if not (1 <= len(candidate) <= 64):
+        return None
+    if not all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in candidate):
+        return None
+    if PHONE_NUMBER.fullmatch(candidate) or OPENAI_STYLE_KEY.search(candidate):
+        return None
+    return candidate
+
+
+def _collect_safe_ids(
+    mapping: Mapping[str, Any] | None, *, allow_station_id: bool = False
+) -> tuple[str, ...]:
+    if not isinstance(mapping, Mapping):
+        return ()
+    collected: list[str] = []
+    for raw_key, item in mapping.items():
+        key = str(raw_key)
+        if _is_sensitive_key(key):
+            continue
+        safe = _is_safe_business_id(key, item, allow_station_id=allow_station_id)
+        if safe and safe not in collected:
+            collected.append(safe)
+    return tuple(collected)
+
+
+def _scrub_value(
+    value: Any,
+    *,
+    depth: int = 0,
+    key_hint: str | None = None,
+    preserve: tuple[str, ...] = (),
+    allow_station_id: bool = False,
+) -> tuple[Any, bool]:
+    """递归剥离敏感键、脱敏字符串并施加深度/长度/元素数上限（ADR-0413）。"""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value, False
+    if isinstance(value, str):
+        safe_id = _is_safe_business_id(key_hint, value, allow_station_id=allow_station_id)
+        if safe_id is not None:
+            return safe_id, False
+        cleaned = redact_text(value, preserve=preserve)
+        if len(cleaned) > _STEP_DETAIL_MAX_STR_CHARS:
+            return cleaned[: _STEP_DETAIL_MAX_STR_CHARS - 1] + "…", True
+        return cleaned, False
+    if depth >= _STEP_DETAIL_MAX_DEPTH:
+        return "[已折叠深层结构]", True
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        truncated = False
+        local_ids = _collect_safe_ids(value, allow_station_id=allow_station_id)
+        next_preserve = (*preserve, *(i for i in local_ids if i not in preserve))
+        for raw_key, item in value.items():
+            key = str(raw_key)
+            if _is_sensitive_key(key):
+                continue
+            if len(out) >= _STEP_DETAIL_MAX_KEYS:
+                truncated = True
+                break
+            scrubbed, child_trunc = _scrub_value(
+                item,
+                depth=depth + 1,
+                key_hint=key,
+                preserve=next_preserve,
+                allow_station_id=allow_station_id,
+            )
+            out[key] = scrubbed
+            truncated = truncated or child_trunc
+        return out, truncated
+    if isinstance(value, (list, tuple)):
+        out_list: list[Any] = []
+        truncated = len(value) > _STEP_DETAIL_MAX_ITEMS
+        for item in list(value)[:_STEP_DETAIL_MAX_ITEMS]:
+            scrubbed, child_trunc = _scrub_value(
+                item,
+                depth=depth + 1,
+                preserve=preserve,
+                allow_station_id=allow_station_id,
+            )
+            out_list.append(scrubbed)
+            truncated = truncated or child_trunc
+        return out_list, truncated
+    cleaned = redact_text(str(value), preserve=preserve)
+    if len(cleaned) > _STEP_DETAIL_MAX_STR_CHARS:
+        return cleaned[: _STEP_DETAIL_MAX_STR_CHARS - 1] + "…", True
+    return cleaned, False
+
+
+def _json_bytes(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+
+
+def _compact_scalar(value: Any, max_chars: int) -> Any:
+    if isinstance(value, list):
+        return f"[{len(value)}项]"
+    if isinstance(value, Mapping):
+        return "[对象已折叠]"
+    if isinstance(value, str) and len(value) > max_chars:
+        return value[: max_chars - 1] + "…"
+    return value
+
+
+def _fit_step_detail(item: dict[str, Any], max_bytes: int) -> dict[str, Any] | None:
+    """分级压缩单步明细，确保 UTF-8 JSON 体积严格不超过 max_bytes。"""
+    if _json_bytes(item) <= max_bytes:
+        return item
+
+    # 第 1 级：保留顶层标量概览（字符串截断到 128 字）。
+    compact_data: Any = None
+    if isinstance(item.get("data"), Mapping):
+        compact_data = {k: _compact_scalar(v, 128) for k, v in list(item["data"].items())[:20]}
+    stage1 = {**item, "data": compact_data, "truncated": True}
+    if _json_bytes(stage1) <= max_bytes:
+        return stage1
+
+    # 第 2 级：卸掉 data，仅保留入参与拒绝信息。
+    stage2 = {**stage1, "data": None}
+    if _json_bytes(stage2) <= max_bytes:
+        return stage2
+
+    # 第 3 级：压缩过长入参与拒绝消息。
+    raw_args = stage2.get("arguments")
+    compact_args = (
+        {k: _compact_scalar(v, 64) for k, v in list(raw_args.items())[:10]}
+        if isinstance(raw_args, Mapping)
+        else {}
+    )
+    raw_refusal = stage2.get("refusal")
+    compact_refusal = (
+        {
+            "code": str(raw_refusal.get("code") or "")[:64],
+            "message": str(raw_refusal.get("message") or "")[:256],
+        }
+        if isinstance(raw_refusal, Mapping)
+        else None
+    )
+    stage3 = {**stage2, "arguments": compact_args, "refusal": compact_refusal}
+    if _json_bytes(stage3) <= max_bytes:
+        return stage3
+
+    # 第 4 级：最小骨架（工具名、状态、拒绝码）。
+    min_refusal = {"code": compact_refusal["code"], "message": ""} if compact_refusal else None
+    stage4 = {**stage3, "arguments": {}, "refusal": min_refusal}
+    if _json_bytes(stage4) <= max_bytes:
+        return stage4
+    return None
+
+
+def _project_step_details(
+    snapshot: Mapping[str, Any],
+    trace: list[dict[str, Any]],
+    declared: set[str],
+) -> list[dict[str, Any]]:
+    """按 ADR-0413 仅在单条详情中投影声明内工具的脱敏有界执行明细。"""
+    raw_calls = snapshot.get("calls")
+    raw_evidence = snapshot.get("evidence")
+    evidence_map = raw_evidence if isinstance(raw_evidence, Mapping) else {}
+    root_preserve = _collect_safe_ids(snapshot)
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(raw_calls, list) and raw_calls:
+        last_non_refused_idx: dict[str, int] = {}
+        for idx, rec in enumerate(raw_calls):
+            if not isinstance(rec, Mapping):
+                continue
+            tool = str(rec.get("tool") or "").strip()
+            if tool not in declared:
+                continue
+            res = rec.get("result") if isinstance(rec.get("result"), Mapping) else {}
+            if str(res.get("status") or "") not in {"refused", "failed"}:
+                last_non_refused_idx[tool] = idx
+
+        step_index = 0
+        for idx, rec in enumerate(raw_calls):
+            if step_index >= _STEP_DETAIL_MAX_STEPS:
+                break
+            if not isinstance(rec, Mapping):
+                continue
+            tool = str(rec.get("tool") or "").strip()
+            if tool not in declared:
+                continue
+            step_index += 1
+            raw_args = rec.get("arguments")
+            arg_ids = _collect_safe_ids(raw_args if isinstance(raw_args, Mapping) else None)
+            step_preserve = (*root_preserve, *(i for i in arg_ids if i not in root_preserve))
+            args, args_trunc = _scrub_value(
+                raw_args if isinstance(raw_args, Mapping) else {},
+                preserve=step_preserve,
+            )
+            res = rec.get("result") if isinstance(rec.get("result"), Mapping) else {}
+            status = str(res.get("status") or "succeeded")
+            refusal: dict[str, str] | None = None
+            raw_data: Any = None
+            if status == "refused":
+                code = str(res.get("code") or "refused")[:64]
+                msg, msg_trunc = _scrub_value(str(res.get("message") or ""), preserve=step_preserve)
+                refusal = {"code": code, "message": str(msg)}
+                data_trunc = msg_trunc
+            else:
+                if "data" in res and res["data"] is not None:
+                    raw_data = res["data"]
+                elif last_non_refused_idx.get(tool) == idx:
+                    ev_entry = evidence_map.get(tool)
+                    if isinstance(ev_entry, Mapping) and ev_entry.get("data") is not None:
+                        raw_data = ev_entry["data"]
+                if raw_data is None:
+                    extra = {k: v for k, v in res.items() if k not in {"status", "tool", "response", "data"}}
+                    if extra:
+                        raw_data = extra
+                if isinstance(raw_data, (Mapping, list)):
+                    raw_data, data_trunc = _scrub_value(
+                        raw_data,
+                        preserve=step_preserve,
+                        allow_station_id=(tool == "cpms_site_search"),
+                    )
+                else:
+                    raw_data, data_trunc = None, False
+            candidates.append(
+                {
+                    "index": step_index,
+                    "tool": tool,
+                    "status": "succeeded" if status in {"found", "not_found", "limited"} else status,
+                    "arguments": args if isinstance(args, dict) else {},
+                    "refusal": refusal,
+                    "data": raw_data,
+                    "truncated": bool(args_trunc or data_trunc),
+                }
+            )
+    elif evidence_map:
+        # 兼容未写 snapshot.calls 的历史运行：按 trace 中已完成工具顺序关联声明内证据，保留拒绝/失败状态。
+        tool_events: list[tuple[str, str, str]] = []
+        for ev in trace:
+            if ev.get("phase") == "tool" and ev.get("status") not in (None, "running"):
+                tool = str(ev.get("tool") or "").strip()
+                if tool in declared:
+                    ev_status = str(ev.get("status") or "succeeded")
+                    ev_detail = str(ev.get("detail") or "")
+                    tool_events.append((tool, ev_status, ev_detail))
+        if not tool_events:
+            tool_events = [(k, "succeeded", "") for k in sorted(k for k in evidence_map if k in declared)]
+        last_ok_pos: dict[str, int] = {}
+        for pos, (tool, ev_status, _ev_detail) in enumerate(tool_events[:_STEP_DETAIL_MAX_STEPS]):
+            if ev_status not in {"refused", "failed"}:
+                last_ok_pos[tool] = pos
+        for pos, (tool, ev_status, ev_detail) in enumerate(tool_events[:_STEP_DETAIL_MAX_STEPS]):
+            raw_data: Any = None
+            args: dict[str, Any] = {}
+            args_trunc = False
+            data_trunc = False
+            refusal: dict[str, str] | None = None
+            if ev_status == "refused":
+                refusal = {"code": (ev_detail or "refused")[:64], "message": ""}
+            elif last_ok_pos.get(tool) == pos:
+                ev_entry = evidence_map.get(tool)
+                if isinstance(ev_entry, Mapping):
+                    raw_inputs = ev_entry.get("inputs")
+                    if not isinstance(raw_inputs, Mapping):
+                        raw_inputs = ev_entry.get("arguments")
+                    input_ids = _collect_safe_ids(raw_inputs if isinstance(raw_inputs, Mapping) else None)
+                    step_preserve = (*root_preserve, *(i for i in input_ids if i not in root_preserve))
+                    if isinstance(raw_inputs, Mapping):
+                        scrubbed_args, args_trunc = _scrub_value(raw_inputs, preserve=step_preserve)
+                        if isinstance(scrubbed_args, dict):
+                            args = scrubbed_args
+                    ev_data = ev_entry.get("data")
+                    if isinstance(ev_data, (Mapping, list)):
+                        raw_data, data_trunc = _scrub_value(
+                            ev_data,
+                            preserve=step_preserve,
+                            allow_station_id=(tool == "cpms_site_search"),
+                        )
+            candidates.append(
+                {
+                    "index": pos + 1,
+                    "tool": tool,
+                    "status": ev_status,
+                    "arguments": args,
+                    "refusal": refusal,
+                    "data": raw_data,
+                    "truncated": bool(args_trunc or data_trunc),
+                }
+            )
+
+    projected: list[dict[str, Any]] = []
+    total_bytes = 2
+    for item in candidates:
+        fitted = _fit_step_detail(item, _STEP_DETAIL_MAX_STEP_BYTES)
+        if fitted is None:
+            continue
+        item_bytes = _json_bytes(fitted)
+        remaining = _STEP_DETAIL_MAX_TOTAL_BYTES - total_bytes - 1
+        if item_bytes > remaining:
+            slim = _fit_step_detail(
+                {**fitted, "data": None, "truncated": True},
+                min(_STEP_DETAIL_MAX_STEP_BYTES, remaining),
+            )
+            if slim is not None:
+                projected.append(slim)
+                total_bytes += _json_bytes(slim) + 1
+            break
+        projected.append(fitted)
+        total_bytes += item_bytes + 1
+    return projected
 
 
 def read_runs(store, caller, app_id, *, page=1, limit=20, run_id=None):
@@ -90,7 +486,15 @@ def _read_page(conn, tenant, app, page, limit, run_id, *, caller=None, include_p
                 )
             }
         items.update(
-            (r.run_id, metadata(r, question=questions.get((r.qa_id, r.scope_fingerprint)))) for r in runs
+            (
+                r.run_id,
+                metadata(
+                    r,
+                    question=questions.get((r.qa_id, r.scope_fingerprint)),
+                    include_step_details=run_id is not None,
+                ),
+            )
+            for r in runs
         )
     if periodic_ids := [i for i in ids if i.startswith("par_")]:
         marks = ",".join("?" for _ in periodic_ids)
@@ -100,11 +504,11 @@ def _read_page(conn, tenant, app, page, limit, run_id, *, caller=None, include_p
             f"FROM async_jobs WHERE diagnosis_id IN ({marks})",
             periodic_ids,
         ):
-            items[row["diagnosis_id"]] = _periodic_metadata(row)
+            items[row["diagnosis_id"]] = _periodic_metadata(row, include_step_details=run_id is not None)
     return [items[i] for i in ids], len(rows) > limit
 
 
-def _periodic_metadata(row):
+def _periodic_metadata(row, *, include_step_details: bool = False):
     created, started, completed, expiry = (
         as_datetime(row[k]) for k in ("created_at", "started_at", "completed_at", "expires_at")
     )
@@ -175,10 +579,11 @@ def _periodic_metadata(row):
         "evidence_tools": [],
         "tool_summaries": None,
         "review_reason": None,
+        **({"step_details": []} if include_step_details else {}),
     }
 
 
-def metadata(run, *, question=None):
+def metadata(run, *, question=None, include_step_details: bool = False):
     # 投影运行事实与已批准的业务标识（问题、订单号）；答案、证据 data、工具
     # 参数、凭据与权限指纹仍不投影，过期记录不通过这里回读业务结果。
     trace = [
@@ -266,4 +671,7 @@ def metadata(run, *, question=None):
         "evidence_tools": sorted(key for key in evidence if key in declared)[:16]
         if isinstance(evidence, dict)
         else [],
+        **(
+            {"step_details": _project_step_details(snapshot, trace, declared)} if include_step_details else {}
+        ),
     }

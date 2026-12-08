@@ -283,4 +283,235 @@ describe('OperatorRunLogs UX redesign', () => {
     expect(screen.getAllByText('仅交付证据（诊断未完成）').length).toBeGreaterThanOrEqual(2)
     expect(screen.queryByText('诊断完成并交付')).toBeNull()
   })
+
+  it('expands real per-step execution details, renders checks table and JSON toggle, cleans legacy settlement JSON summaries, and searches across step details', async () => {
+    const settlementRun: OperatorRunRecord = {
+      run_id: 'run_4444444444444444444444444444444444444444444',
+      qa_id: 'qa_settlement_1',
+      created_at: '2026-12-07T10:04:26.000000+00:00',
+      completed_at: '2026-12-07T10:04:47.380000+00:00',
+      state: 'succeeded',
+      elapsed_ms: 21380,
+      elapsed_source: 'trace',
+      result_expired: false,
+      delivery_mode: 'diagnosis',
+      source: 'native',
+      agent_version: 'aaaa1111bbbb2222cccc3333dddd4444',
+      agent_version_observed: 'aaaa1111bbbb2222cccc3333dddd4444',
+      gateway_version: '1.58.3+abcdef123456',
+      node_build: 'native',
+      question: '检查订单结算差异',
+      order_no: 'ORD-SETTLE-9001',
+      evidence_tools: ['cpms_order_settlement', 'cpms_order_settlement_check'],
+      tool_summaries: {
+        cpms_order_settlement: {
+          状态: 'ready',
+          结算单: '{"mallOrderStatus":"3","settleme',
+          模式: '{"effective_mode":0,"label":"电费单',
+        },
+        cpms_order_settlement_check: {
+          结论: '发现商城结算单账面清分不一致，不能判整单结算通过',
+          检查: '10项',
+          限制: '平台抽成比例取自当前店铺等级配置（shop_level），商城未',
+        },
+      },
+      trace: [
+        { phase: 'issued', status: 'running', at: '2026-12-07T10:04:26+00:00', elapsed_ms: 0 },
+        {
+          phase: 'tool',
+          tool: 'cpms_order_settlement',
+          status: 'succeeded',
+          at: '2026-12-07T10:04:34+00:00',
+          elapsed_ms: 8590,
+          duration_ms: 799,
+        },
+        {
+          phase: 'tool',
+          tool: 'cpms_order_settlement_check',
+          status: 'succeeded',
+          at: '2026-12-07T10:04:37+00:00',
+          elapsed_ms: 11010,
+          duration_ms: 387,
+        },
+        {
+          phase: 'completed',
+          status: 'succeeded',
+          at: '2026-12-07T10:04:47+00:00',
+          elapsed_ms: 21380,
+        },
+      ],
+      step_details: [
+        {
+          index: 1,
+          tool: 'cpms_order_settlement',
+          status: 'succeeded',
+          arguments: { order_no: 'ORD-SETTLE-9001' },
+          data: {
+            settlement_state: 'ready',
+            settlement_mode: { effective_mode: 0, label: '电费单结' },
+            settlement: { mallOrderStatus: '3', settlementAmount: '2.64' },
+          },
+          refusal: null,
+          truncated: false,
+        },
+        {
+          index: 2,
+          tool: 'cpms_order_settlement_check',
+          status: 'succeeded',
+          arguments: { order_no: 'ORD-SETTLE-9001' },
+          data: {
+            conclusion: '发现商城结算单账面清分不一致，不能判整单结算通过',
+            limitations: ['平台抽成比例取自当前店铺等级配置（shop_level），商城未落盘历史比例快照'],
+            checks: [
+              {
+                label: '运营商实得电费核验',
+                formula: '电费 - 抽成',
+                calculated: '1.64',
+                recorded: '1.64',
+                difference: '0.00',
+                status: '通过',
+              },
+              {
+                label: '商城结算单账面清分',
+                formula: '结算金额 + 平台抽成 = 实付',
+                calculated: '3.53',
+                recorded: '3.46',
+                difference: '0.07',
+                status: '不一致',
+                reason: '税费 0.07 未计入清分基数',
+              },
+            ],
+          },
+          refusal: null,
+          truncated: false,
+        },
+      ],
+    }
+
+    stubManageFetch([settlementRun], 'tenant_admin')
+    const { container } = render(
+      <OperatorRunLogs
+        appId="11111111-1111-4111-8111-111111111111"
+        platformView
+        tenantId="1990990768688599040"
+        tenantName="捷佳"
+        environmentName="捷佳四轮国内充电"
+      />,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: '查看运行' }))
+    await screen.findByRole('heading', { name: '运行详情' })
+
+    // 1. 历史残缺 JSON 摘要清洗，绝不露出残缺大括号
+    expect(container.textContent).not.toContain('{"mallOrderStatus"')
+    expect(container.textContent).not.toContain('{"effective_mode"')
+    expect(screen.getByText('已就绪')).toBeTruthy()
+    expect(screen.getByText('电费单独结算')).toBeTruthy()
+    expect(screen.getByText('商城状态 3')).toBeTruthy()
+
+    // 2. 默认折叠，点击“展开详情”可查看核验项表格、完整限制与原始 JSON 切换
+    expect(container.querySelector('[data-aiops-step-detail-panel="true"]')).toBeNull()
+    const expandButtons = screen.getAllByRole('button', { name: '展开详情' })
+    expect(expandButtons).toHaveLength(2)
+    fireEvent.click(expandButtons[1])
+    expect(screen.getByText('核验项明细（共 2 项）')).toBeTruthy()
+    expect(screen.getByText('商城结算单账面清分')).toBeTruthy()
+    expect(screen.getByText(/税费 0\.07 未计入清分基数/)).toBeTruthy()
+    expect(screen.getByText('平台抽成比例取自当前店铺等级配置（shop_level），商城未落盘历史比例快照')).toBeTruthy()
+
+    // 切换到原始 JSON 视图
+    fireEvent.click(screen.getByRole('button', { name: '原始 JSON' }))
+    expect(screen.getByText(/"settlement_check"|"cpms_order_settlement_check"/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '结构化视图' }))
+    fireEvent.click(screen.getByRole('button', { name: '收起详情' }))
+    expect(container.querySelector('[data-aiops-step-detail-panel="true"]')).toBeNull()
+
+    // 3. 按步内详情关键词搜索：包装字段名如 "truncated"/"false" 不得误命中，真实内容词自动展开高亮
+    const searchInput = screen.getByRole('searchbox', { name: '搜索执行步骤与详情' })
+    fireEvent.change(searchInput, { target: { value: 'truncated' } })
+    expect(screen.getByText('未找到包含「truncated」的步骤或执行明细')).toBeTruthy()
+    fireEvent.change(searchInput, { target: { value: '清分基数' } })
+    expect(screen.getByText('命中 1 / 4 步')).toBeTruthy()
+    expect(container.querySelectorAll('[data-aiops-step-detail-panel="true"]')).toHaveLength(1)
+    expect(container.querySelectorAll('mark').length).toBeGreaterThanOrEqual(1)
+
+    // 搜索自动展开后仍允许用户手动收起
+    fireEvent.click(screen.getByRole('button', { name: '收起详情' }))
+    expect(container.querySelector('[data-aiops-step-detail-panel="true"]')).toBeNull()
+
+    // 无命中时给出空态并可一键清除
+    fireEvent.change(searchInput, { target: { value: '完全不存在的关键词XYZ' } })
+    expect(screen.getByText('未找到包含「完全不存在的关键词XYZ」的步骤或执行明细')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '清除搜索条件' }))
+    expect(screen.getAllByRole('button', { name: '展开详情' })).toHaveLength(2)
+
+    // 全部展开 / 全部收起
+    fireEvent.click(screen.getByRole('button', { name: '全部展开' }))
+    expect(container.querySelectorAll('[data-aiops-step-detail-panel="true"]')).toHaveLength(2)
+    fireEvent.click(screen.getByRole('button', { name: '全部收起' }))
+    expect(container.querySelectorAll('[data-aiops-step-detail-panel="true"]')).toHaveLength(0)
+  })
+
+  it('does not bind a refused step_detail onto a succeeded trace step', async () => {
+    const mismatchStatusRun: OperatorRunRecord = {
+      run_id: 'run_5555555555555555555555555555555555555555555',
+      qa_id: 'qa_status_pair',
+      created_at: '2026-12-08T03:00:00.000000+00:00',
+      state: 'succeeded',
+      elapsed_ms: 4000,
+      elapsed_source: 'trace',
+      result_expired: false,
+      delivery_mode: 'diagnosis',
+      source: 'native',
+      agent_version: 'aaaa1111bbbb2222cccc3333dddd4444',
+      gateway_version: '1.58.3',
+      node_build: 'native',
+      question: '检查订单详情',
+      order_no: '2130017878100213761',
+      trace: [
+        {
+          phase: 'tool',
+          tool: 'cpms_order_detail',
+          status: 'succeeded',
+          at: '2026-12-08T03:00:02+00:00',
+          elapsed_ms: 2000,
+          duration_ms: 500,
+        },
+      ],
+      step_details: [
+        {
+          index: 1,
+          tool: 'cpms_order_detail',
+          status: 'refused',
+          arguments: { orderNo: 'bad' },
+          refusal: { code: 'INVALID_TOOL_ARGUMENTS', message: '参数非法' },
+          data: null,
+        },
+        {
+          index: 2,
+          tool: 'cpms_order_detail',
+          status: 'succeeded',
+          arguments: { orderNo: '2130017878100213761' },
+          data: { orderNo: '2130017878100213761', totalAmount: '12.50' },
+          refusal: null,
+        },
+      ],
+    }
+
+    stubManageFetch([mismatchStatusRun], 'self')
+    render(<OperatorRunLogs appId="11111111-1111-4111-8111-111111111111" />)
+
+    fireEvent.click(await screen.findByRole('button', { name: '查看运行' }))
+    await screen.findByRole('heading', { name: '运行详情' })
+    const buttons = screen.getAllByRole('button', { name: '展开详情' })
+    // 1. 成功步骤绑定正确数据，不会被 refused 明细劫持；2. 未写 trace 的 refused 仍独立保留并可展开
+    expect(buttons).toHaveLength(2)
+    fireEvent.click(buttons[0])
+    expect(screen.getByText('12.50')).toBeTruthy()
+    expect(screen.queryByText(/拒绝码：/)).toBeNull()
+
+    fireEvent.click(buttons[1])
+    expect(screen.getByText(/调用被拒 · 订单详情/)).toBeTruthy()
+    expect(screen.getByText(/拒绝码：.*INVALID_TOOL_ARGUMENTS/)).toBeTruthy()
+  })
 })

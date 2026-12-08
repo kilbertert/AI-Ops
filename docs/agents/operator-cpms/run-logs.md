@@ -28,8 +28,12 @@ consumer 与普通应用沿用原生日志。失败运行也在列表中，不�
 再扩入 `tool_summaries`：按工具名索引的行级显示摘要——入参的 `k=v` 截断串、
 `TOOL_SUMMARY_FIELDS` 白名单内的结果字段或拒绝码；写入侧有界（≤8 字段、
 值 ≤32 字、≤16 工具、同名覆盖），因此内容属于该工具最近一次调用，
-页面只把它挂在该工具最后一个完成事件下。
-仍无答案、快照、证据 data 原文、完整工具参数、凭据、scope 指纹或自由文本失败原文。
+页面只把它挂在该工具最后一个完成事件下。[ADR-0413](../../adr/0413-operator-run-log-step-details-and-search.md)
+仅在单条详情端点（`/run-logs/detail`）增补受控脱敏的 `step_details`（来源于既有
+`snapshot.calls` 与声明内工具 `snapshot.evidence`，剥离凭据/PII 键、值级脱敏，单步
+≤16 KiB、全运行 ≤128 KiB），支持前端跨步搜索与展开查看每步入参、核验明细与结构化结果；
+列表端点仍维持 31 字段轻量白名单。
+仍无答案正文、未声明工具、凭据、scope 指纹或自由文本失败原文。
 问题经同一只读连接按 `qa_id + scope_fingerprint` 批量读，不走 `get_assistant_question`
 （它会做写入式过期收敛）。详情不是业务结果回读，不调用或绕过 `authorize_readback`；
 不修改账本状态。已到期的 `issued/running` 在响应中显示 `expired`，
