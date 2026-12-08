@@ -267,7 +267,7 @@ const toneClasses: Record<Tone, { badge: string; dot: string; panel: string }> =
   warning: {
     badge: 'bg-state-warning-hover text-text-warning',
     dot: 'bg-text-warning',
-    panel: 'border-state-warning-border bg-state-warning-hover/70 text-text-warning',
+    panel: 'border-state-warning-active bg-state-warning-hover/70 text-text-warning',
   },
   danger: {
     badge: 'bg-components-badge-bg-red-soft text-text-destructive',
@@ -338,7 +338,7 @@ function HighlightText({ text, query }: { text: string; query: string }) {
         part.match ? (
           <mark
             key={idx}
-            className="rounded bg-state-warning-hover px-0.5 text-text-primary ring-1 ring-state-warning-border"
+            className="rounded bg-state-warning-active/75 px-0.5 text-text-primary"
           >
             {part.chunk}
           </mark>
@@ -1289,7 +1289,7 @@ function StepDetailPanel({
                           key={idx}
                           className={isMismatch ? 'bg-state-destructive-hover/40' : undefined}
                         >
-                          <td className="px-2.5 py-1.5 font-medium text-text-primary">
+                          <td className="px-2.5 py-1.5 font-medium whitespace-nowrap text-text-primary">
                             <HighlightText text={formatScalarValue(row.label)} query={query} />
                           </td>
                           <td className="px-2.5 py-1.5 whitespace-nowrap">
@@ -1322,7 +1322,7 @@ function StepDetailPanel({
 
           {/* 完整限制说明 */}
           {limitations && limitations.length > 0 && (
-            <div className="rounded-lg border border-state-warning-border/60 bg-state-warning-hover/35 p-2.5 text-xs text-text-secondary">
+            <div className="rounded-lg border border-state-warning-active bg-state-warning-hover/65 p-2.5 text-xs text-text-secondary">
               <div className="mb-1 text-[11px] font-semibold text-text-warning">核验口径与限制</div>
               <ul className="list-disc space-y-0.5 pl-4">
                 {limitations.map((lim, idx) => (
@@ -1721,9 +1721,12 @@ function RunDetailView({
                 type="search"
                 value={stepQuery}
                 onChange={(e) => setStepQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && stepQuery) setStepQuery('')
+                }}
                 aria-label="搜索执行步骤与详情"
                 placeholder="搜索步骤名、核验项、字段名或数值（如：不一致、电费单结、3.53）…"
-                className="w-full rounded-lg border border-divider-subtle bg-components-panel-bg/90 py-1.5 pr-8 pl-8 text-xs text-text-primary placeholder:text-text-tertiary focus:border-state-accent-solid focus:outline-none"
+                className="w-full rounded-lg border border-divider-subtle bg-components-panel-bg/90 py-1.5 pr-8 pl-8 text-xs text-text-primary placeholder:text-text-tertiary focus:border-state-accent-solid focus:outline-none [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
               />
               {trimmedQuery && (
                 <button

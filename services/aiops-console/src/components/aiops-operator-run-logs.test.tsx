@@ -435,9 +435,11 @@ describe('OperatorRunLogs UX redesign', () => {
     expect(container.querySelectorAll('[data-aiops-step-detail-panel="true"]')).toHaveLength(1)
     expect(container.querySelectorAll('mark').length).toBeGreaterThanOrEqual(1)
 
-    // 搜索自动展开后仍允许用户手动收起
+    // 搜索自动展开后仍允许用户手动收起，并支持 Escape 一键清空搜索恢复全部步骤
     fireEvent.click(screen.getByRole('button', { name: '收起详情' }))
     expect(container.querySelector('[data-aiops-step-detail-panel="true"]')).toBeNull()
+    fireEvent.keyDown(searchInput, { key: 'Escape' })
+    expect(screen.getAllByRole('button', { name: '展开详情' })).toHaveLength(2)
 
     // 无命中时给出空态并可一键清除
     fireEvent.change(searchInput, { target: { value: '完全不存在的关键词XYZ' } })
