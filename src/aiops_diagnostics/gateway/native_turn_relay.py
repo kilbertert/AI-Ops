@@ -327,22 +327,30 @@ class EdgeTurn:
         else:
             code = result.error_code or "NATIVE_RELAY_FAILED"
             if result.status == "cancelled":
-                store.revoke(self.run.run_id, code)
+                transitioned = store.revoke(self.run.run_id, code)
                 phase = "cancelled"
             else:
-                store.fail(self.run.run_id, code)
+                transitioned = store.fail(self.run.run_id, code)
                 phase = "failed"
-            with contextlib.suppress(Exception):
-                store.record_trace(
-                    self.run.run_id,
-                    {
-                        "phase": phase,
-                        "status": phase,
-                        "at": format_stored_time(now_utc()),
-                        "elapsed_ms": _non_negative_ms(result.elapsed_ms) or 0,
-                        **({"detail": code[:64]} if phase == "failed" else {}),
-                    },
-                )
+            should_record = transitioned
+            if not transitioned:
+                with contextlib.suppress(Exception):
+                    persisted = store.get(self.run.run_id)
+                    if persisted is not None and persisted.state == "revoked":
+                        phase = "cancelled"
+                        should_record = not any(e.get("phase") == "cancelled" for e in persisted.trace)
+            if should_record:
+                with contextlib.suppress(Exception):
+                    store.record_trace(
+                        self.run.run_id,
+                        {
+                            "phase": phase,
+                            "status": phase,
+                            "at": format_stored_time(now_utc()),
+                            "elapsed_ms": _non_negative_ms(result.elapsed_ms) or 0,
+                            **({"detail": code[:64]} if phase == "failed" else {}),
+                        },
+                    )
             if self.events is not None and not self.events.has_terminal_event(qa_id):
                 self.events.append(
                     qa_id,

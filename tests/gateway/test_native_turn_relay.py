@@ -1448,6 +1448,56 @@ def test_relay_completed_settlement_clamps_elapsed_and_survives_trace_lock(tmp_p
     _assert_utc_at(completed_event)
 
 
+def test_relay_failed_settlement_does_not_mark_revoked_run_as_failed(tmp_path):
+    from aiops_diagnostics.execution.agent_runs import AgentRunStore
+    from aiops_diagnostics.gateway.native_turn_relay import EdgeTurn
+
+    caller = _consumer_scope()
+    store = AgentRunStore(tmp_path / "runs-revoked.db")
+    run = store.issue_native(
+        scope=caller,
+        order_no="",
+        environment="env-a",
+        app_id="app",
+        agent_id="agent",
+        expected_agent_version="a" * 64,
+        gateway_version="1",
+    )
+    assert store.revoke(run.run_id, "cancelled_by_caller")
+    turn = EdgeTurn(
+        SimpleNamespace(agent_run_store=store),
+        run,
+        SimpleNamespace(entry="consumer", fingerprint=lambda: run.expected_agent_version),
+        caller,
+        Mock(task=None),
+        {"qa_id": "qa_revoked"},
+        events=Mock(has_terminal_event=Mock(return_value=True)),
+        cancelled=None,
+        verifier=None,
+        secrets=(),
+    )
+    turn.claimed = True
+    turn.settle(
+        {
+            "ref": turn.ref.model_dump(),
+            "result": dict(
+                status="failed",
+                error_code="REMOTE_TOOL_UNAVAILABLE",
+                elapsed_ms=88,
+                answer=None,
+                raw_answer="",
+                iterations=1,
+                tool_calls_made=1,
+            ),
+        }
+    )
+    saved = store.get(run.run_id)
+    assert saved.state == "revoked"
+    assert saved.trace[-1]["phase"] == "cancelled"
+    assert "detail" not in saved.trace[-1]
+    assert not any(e.get("phase") == "failed" for e in saved.trace)
+
+
 def test_relay_settle_persists_inherited_conversation_dependencies():
     from aiops_diagnostics.execution.scoped_agent_runner import RunnerResult
     from aiops_diagnostics.gateway.native_turn_relay import EdgeTurn
