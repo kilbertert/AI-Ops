@@ -7,7 +7,9 @@ import threading
 import time
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import uvicorn
@@ -216,6 +218,8 @@ def test_native_consumer_turn_uses_center_and_commits_on_edge(pair):
     assert calls == ["user", "tool"]
     run = runtime.agent_run_store.by_qa(qa["qa_id"])
     assert run.state == "succeeded" and run.snapshot["calls"][0]["tool"] == "support"
+    assert run.trace[-1]["phase"] == "completed"
+    _assert_utc_at(run.trace[-1])
     assert not pair.center.runtime.store.get_assistant_question(qa["qa_id"], pair.caller.scope_fingerprint)
     events = QAEventStore(runtime.store.path)
     assert events.has_delta_events(qa["qa_id"]) and events.has_terminal_event(qa["qa_id"])
@@ -1297,6 +1301,88 @@ def test_redact_relay_text_preserves_authorized_ids_adjacent_to_colon_and_period
     assert result == (
         f"订单:{_ORDER}，另一处 {_ORDER}.，含标点单号:ORD-2026.10:01.，卡号=REDACTED，近似:REDACTED."
     )
+
+
+def _assert_utc_at(event):
+    at = event["at"]
+    assert "T" in at and at.endswith("+00:00") and datetime.fromisoformat(at).isoformat() == at
+
+
+@pytest.mark.parametrize("ending,trace_locked", [("failed", False), ("cancelled", False), ("failed", True)])
+def test_relay_records_measured_steps_and_terminal_trace(tmp_path, ending, trace_locked, monkeypatch):
+    from aiops_diagnostics.execution.agent_runs import AgentRunStore
+    from aiops_diagnostics.gateway.native_turn_relay import EdgeTurn
+
+    caller = _consumer_scope()
+    store = AgentRunStore(tmp_path / "runs.db")
+    run = store.issue_native(
+        scope=caller,
+        order_no="",
+        environment="env-a",
+        app_id="app",
+        agent_id="agent",
+        expected_agent_version="a" * 64,
+        gateway_version="1",
+    )
+    turn = EdgeTurn(
+        SimpleNamespace(agent_run_store=store),
+        run,
+        SimpleNamespace(entry="consumer", fingerprint=lambda: run.expected_agent_version),
+        caller,
+        Mock(task=None),
+        {"qa_id": "qa_relay"},
+        events=Mock(),
+        cancelled=None,
+        verifier=None,
+        secrets=(),
+    )
+    turn.claimed = True
+    events = [("run_started", {"elapsed_ms": -1, "duration_ms": 10})]
+    for timing in ({"duration_ms": 13.8}, {}, {"duration_ms": True}, {"duration_ms": -1}):
+        events.append(
+            ("step_finished", {"node_code": "support", "status": "succeeded", "elapsed_ms": 50, **timing})
+        )
+    turn.callback("events", {"events": events})
+    turn.events.has_terminal_event.return_value = False
+    if trace_locked:
+        monkeypatch.setattr(store, "record_trace", Mock(side_effect=sqlite3.OperationalError("locked")))
+    code = "RELAY_" + "X" * 64
+    turn.settle(
+        {
+            "ref": turn.ref.model_dump(),
+            "result": dict(
+                status=ending,
+                error_code=code,
+                elapsed_ms=52,
+                answer=None,
+                raw_answer="",
+                iterations=1,
+                tool_calls_made=0,
+            ),
+        }
+    )
+    saved = store.get(run.run_id)
+    assert saved.state == ("revoked" if ending == "cancelled" else "failed")
+    assert turn.events.append.call_args.args[1] == (
+        "run_cancelled" if ending == "cancelled" else "run_failed"
+    )
+    if trace_locked:
+        store.record_trace.assert_called_once()
+        assert len(saved.trace) == len(events)
+        return
+    issued, measured, missing, boolean, negative, terminal = saved.trace
+    for event in saved.trace:
+        _assert_utc_at(event)
+        assert set(event) <= {"phase", "status", "at", "elapsed_ms", "duration_ms", "tool", "detail"}
+    assert (issued["phase"], issued["elapsed_ms"]) == ("issued", 0)
+    assert all("duration_ms" not in event for event in (issued, missing, boolean, terminal))
+    assert (measured["phase"], measured["elapsed_ms"], measured["duration_ms"]) == ("tool", 50, 13)
+    assert negative["duration_ms"] == 0
+    assert (terminal["phase"], terminal["status"], terminal["elapsed_ms"]) == (ending, ending, 52)
+    if ending == "failed":
+        assert terminal["detail"] == code[:64]
+    else:
+        assert "detail" not in terminal
 
 
 def test_relay_settle_persists_inherited_conversation_dependencies():

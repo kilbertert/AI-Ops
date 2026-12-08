@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -18,7 +19,7 @@ from aiops_diagnostics.common.caller_location import STATUS_PERMISSION_NOT_GRANT
 from aiops_diagnostics.common.endpoint_policy import canonical_gateway_url
 from aiops_diagnostics.common.private_files import validate_private_file
 from aiops_diagnostics.common.redaction import contains_secret
-from aiops_diagnostics.common.scalar_rules import unique_json_object
+from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc, unique_json_object
 from aiops_diagnostics.execution.agent_runs import NATIVE_NODE_BUILD, NATIVE_NODE_ID
 from aiops_diagnostics.execution.chat_execution import ChatRunUnavailable
 from aiops_diagnostics.execution.run_deliverability import expired
@@ -201,17 +202,20 @@ class EdgeTurn:
                             self.delta_tail = joined[-max(1, longest) :]
                         self.events.append(self.inputs["qa_id"], kind, data)
                         if kind in {"run_started", "step_finished"}:
-                            self.runtime.agent_run_store.record_trace(
-                                self.run.run_id,
-                                {
-                                    "phase": "issued" if kind == "run_started" else "tool",
-                                    "status": "running"
-                                    if kind == "run_started"
-                                    else data.get("status", "finished"),
-                                    "elapsed_ms": data.get("elapsed_ms", 0),
-                                    **({"tool": data["node_code"]} if kind == "step_finished" else {}),
-                                },
-                            )
+                            event = {
+                                "phase": "issued" if kind == "run_started" else "tool",
+                                "status": "running"
+                                if kind == "run_started"
+                                else data.get("status", "finished"),
+                                "at": format_stored_time(now_utc()),
+                                "elapsed_ms": max(0, int(data.get("elapsed_ms", 0))),
+                            }
+                            if kind == "step_finished":
+                                event["tool"] = data["node_code"]
+                                duration = data.get("duration_ms")
+                                if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                                    event["duration_ms"] = max(0, int(duration))
+                            self.runtime.agent_run_store.record_trace(self.run.run_id, event)
             else:
                 raise refused("NATIVE_RELAY_OPERATION_INVALID")
             return {}
@@ -303,6 +307,7 @@ class EdgeTurn:
                 {
                     "phase": "completed",
                     "status": "succeeded",
+                    "at": format_stored_time(now_utc()),
                     "elapsed_ms": result.elapsed_ms,
                     "detail": "native-edge-relay",
                 },
@@ -313,8 +318,21 @@ class EdgeTurn:
             code = result.error_code or "NATIVE_RELAY_FAILED"
             if result.status == "cancelled":
                 store.revoke(self.run.run_id, code)
+                phase = "cancelled"
             else:
                 store.fail(self.run.run_id, code)
+                phase = "failed"
+            with contextlib.suppress(Exception):
+                store.record_trace(
+                    self.run.run_id,
+                    {
+                        "phase": phase,
+                        "status": phase,
+                        "at": format_stored_time(now_utc()),
+                        "elapsed_ms": max(0, int(result.elapsed_ms)),
+                        **({"detail": code[:64]} if phase == "failed" else {}),
+                    },
+                )
             if self.events is not None and not self.events.has_terminal_event(qa_id):
                 self.events.append(
                     qa_id,

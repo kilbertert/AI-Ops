@@ -1,8 +1,12 @@
 """用户等待时可见真实取证和复核阶段，阶段记录不交付答案。"""
 
+import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
 
 from operations.test_operator_cpms import HEADERS, operator, request, terminal  # noqa: F401
 
@@ -109,3 +113,36 @@ def test_failed_readback_is_not_recorded_as_completed(operator, monkeypatch):  #
     trace = operator["ctx"].agent_run_store.by_qa(qa).trace
     assert trace[-1]["phase"] == "failed"
     assert not any(event["phase"] == "completed" for event in trace)
+
+
+@pytest.mark.parametrize(
+    "template, expected",
+    [
+        (json.dumps([{"name": "峰谷费率", "items": [1, 2]}]), "峰谷费率"),
+        ({"name": "标准费率"}, "标准费率"),
+        ('[{"name":"截断', None),
+        ("独立模板名", "独立模板名"),
+        ([{}, {"name": " "}, {"name": "夜间费率"}], "夜间费率"),
+        ('[{"type":1}]', [{"type": 1}]),
+    ],
+)
+def test_tariff_summary_fields(template, expected):
+    from aiops_diagnostics.operator.cpms_evidence import extract_tool_summary_fields
+
+    assert extract_tool_summary_fields(
+        "cpms_order_tariff", {"feeTemplate": template, "periodFeeDetail": [1, 2], "unlisted": "hidden"}
+    ) == {"费率模板": expected, "分时": [1, 2]}
+
+
+def test_tariff_summary_stores_name_or_count(operator):  # noqa: F811
+    from aiops_diagnostics.operator.cpms_task_store import summarize_tool
+
+    qa = request(operator["client"]).json()["qa_id"]
+    assert terminal(operator, qa).json()["status"] == "completed"
+    ctx = operator["ctx"]
+    run_id = ctx.agent_run_store.by_qa(qa).run_id
+    tool = "cpms_order_tariff"
+    for template, expected in [('[{"name":"标准费率","items":[1,2,3,4]}]', "标准费率"), ("[{},{}]", "2项")]:
+        task = SimpleNamespace(arguments={}, evidence={tool: {"data": {"feeTemplate": template}}})
+        summarize_tool(ctx.operator_cpms, run_id, task, tool)
+        assert ctx.agent_run_store.get(run_id).tool_summaries[tool] == {"费率模板": expected}

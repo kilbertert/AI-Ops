@@ -10,6 +10,7 @@ import json
 import logging
 import re
 from collections.abc import Mapping
+from typing import Any
 
 from aiops_diagnostics.common.bounded_http import (
     ENVELOPE_SUCCESS_CODES,
@@ -142,6 +143,36 @@ _TIMELINE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d{1,3})
 
 DETAIL_FIELDS = list(operator_tools.tool("cpms_order_detail").evidence_fields)
 SAMPLE_FIELDS = list(operator_tools.tool("cpms_charging_samples").evidence_fields)
+
+
+def _fee_template_summary(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None if value.lstrip().startswith(("[", "{")) else value
+    if not isinstance(value, (dict, list)):
+        return value
+    items = value if isinstance(value, list) else [value]
+    for item in items:
+        name = item.get("name") if isinstance(item, dict) else None
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return value if isinstance(value, list) else None
+
+
+def extract_tool_summary_fields(tool: str, data: Any) -> dict[str, Any]:
+    """按运行日志白名单提取显示字段，不改变原始证据。"""
+    if not isinstance(data, Mapping):
+        return {}
+    fields = {}
+    for key, label in TOOL_SUMMARY_FIELDS.get(tool, ()):
+        if key in data:
+            value = data[key]
+            if tool == "cpms_order_tariff" and key == "feeTemplate":
+                value = _fee_template_summary(value)
+            fields[label] = value
+    return fields
 
 
 def _arg_summary(task, tool):
