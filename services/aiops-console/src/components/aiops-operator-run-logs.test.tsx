@@ -220,4 +220,67 @@ describe('OperatorRunLogs UX redesign', () => {
     expect(screen.getByText(/执行节点不一致：预期 node-a，实际 node-b/)).toBeTruthy()
     expect(screen.getByText(/智能体版本未核对一致：节点回报版本未核对一致/)).toBeTruthy()
   })
+
+  it('keeps question span flex-growing in list, aligns periodic end-to-end total, and preserves evidence_only completion tone', async () => {
+    const periodicQueued: OperatorRunRecord = {
+      run_id: 'par_11111111111111111111111111111111',
+      qa_id: null,
+      created_at: '2026-12-08T02:15:20.000000+00:00',
+      claimed_at: '2026-12-08T02:15:25.000000+00:00',
+      completed_at: '2026-12-08T02:15:27.000000+00:00',
+      state: 'succeeded',
+      elapsed_ms: 2000,
+      elapsed_source: 'recorded_timestamps',
+      result_expired: false,
+      delivery_mode: 'diagnosis',
+      source: 'periodic_report',
+      agent_version: null,
+      gateway_version: null,
+      node_build: null,
+      question: '运维周期可用报告（日报）',
+      trace: [
+        { phase: 'dispatch', detail: 'queued', at: '2026-12-08T02:15:20+00:00', elapsed_ms: 0 },
+        { phase: 'dispatch', detail: 'running', at: '2026-12-08T02:15:25+00:00', elapsed_ms: 5000 },
+        { phase: 'completed', at: '2026-12-08T02:15:27+00:00', elapsed_ms: 7000 },
+      ],
+    }
+    const evidenceOnlyRun: OperatorRunRecord = {
+      run_id: 'run_3333333333333333333333333333333333333333333',
+      qa_id: 'qa_evidence_only',
+      created_at: '2026-12-08T02:16:00.000000+00:00',
+      state: 'succeeded',
+      elapsed_ms: 5000,
+      elapsed_source: 'trace',
+      result_expired: false,
+      delivery_mode: 'evidence_only',
+      review_reason: 'model_failed',
+      source: 'native',
+      agent_version: 'aaaa1111bbbb2222cccc3333dddd4444',
+      gateway_version: '1.58.2',
+      node_build: 'native',
+      question: '核对异常订单',
+      order_no: 'ORD-EVID-1',
+      trace: [{ phase: 'completed', status: 'succeeded', at: '2026-12-08T02:16:05+00:00', elapsed_ms: 5000 }],
+    }
+
+    stubManageFetch([periodicQueued, evidenceOnlyRun], 'self')
+    render(<OperatorRunLogs appId="11111111-1111-4111-8111-111111111111" />)
+
+    const questionSpan = await screen.findByText('核对异常订单')
+    expect(questionSpan.className).toContain('flex-1')
+    expect(questionSpan.className).toContain('min-w-0')
+
+    const viewButtons = screen.getAllByRole('button', { name: '查看运行' })
+    fireEvent.click(viewButtons[0])
+    await screen.findByRole('heading', { name: '运行详情' })
+    expect(screen.getByText('总耗时 7.00 秒')).toBeTruthy()
+    expect(screen.getByText('端到端总计（含排队） 7.00 秒')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '返回列表' }))
+    const nextButtons = await screen.findAllByRole('button', { name: '查看运行' })
+    fireEvent.click(nextButtons[1])
+    await screen.findByRole('heading', { name: '运行详情' })
+    expect(screen.getAllByText('仅交付证据（诊断未完成）').length).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByText('诊断完成并交付')).toBeNull()
+  })
 })

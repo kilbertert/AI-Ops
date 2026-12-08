@@ -601,15 +601,21 @@ const buildTimelineItems = (
       if (event.detail && event.detail !== 'native-edge-relay') {
         subtitleParts.push(detailText(event.detail))
       }
+      const isEvidenceOnly = run.delivery_mode === 'evidence_only'
       items.push({
         id,
         phase: event.phase,
         at,
         elapsedMs: event.elapsed_ms,
         durationMs,
-        title: run.source === 'periodic_report' ? '周期报告生成完成' : '诊断完成并交付',
-        badgeText: '完成',
-        tone: 'success',
+        title:
+          run.source === 'periodic_report'
+            ? '周期报告生成完成'
+            : isEvidenceOnly
+              ? '仅交付证据（诊断未完成）'
+              : '诊断完成并交付',
+        badgeText: isEvidenceOnly ? '仅交付证据' : '完成',
+        tone: isEvidenceOnly ? 'warning' : 'success',
         subtitle: subtitleParts.join(' · ') || undefined,
       })
       return
@@ -864,7 +870,10 @@ function RunDetailView({
               {formatLocalDateTime(run.created_at)}
             </time>
             <span className="font-semibold text-text-primary">
-              总耗时 {formatDuration(run.elapsed_ms)}
+              总耗时{' '}
+              {formatDuration(
+                breakdown?.kind === 'periodic' ? breakdown.totalMs : run.elapsed_ms,
+              )}
             </span>
           </div>
         </div>
@@ -1456,7 +1465,7 @@ export function OperatorRunLogs({
                                 试用
                               </span>
                             )}
-                            <span className="block truncate [contain:inline-size]">
+                            <span className="block min-w-0 flex-1 truncate [contain:inline-size]">
                               {briefQuestion(run.question, showTenantAttribution ? 18 : 22)}
                             </span>
                           </div>
