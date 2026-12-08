@@ -14,7 +14,7 @@ from aiops_diagnostics.common.scalar_rules import (
     now_utc,
     resolve_display_timezone,
 )
-from aiops_diagnostics.operator.periodic_availability import clean_periodic_data
+from aiops_diagnostics.operator.periodic_availability import clean_periodic_data, clean_periodic_text
 from aiops_diagnostics.operator.periodic_availability_attribution import (
     ATTRIBUTION_CATEGORIES,
     _collect_preserved_ids,
@@ -42,6 +42,8 @@ from aiops_diagnostics.operator.periodic_report_copy import (
     report_copy,
     report_timezone,
 )
+
+MIN_IDLE_OBSERVATION_SECONDS = 86_400
 
 _UNKNOWN = "insufficient_evidence"
 _KPI = {
@@ -145,6 +147,7 @@ def assemble_periodic_report(
     attribution,
     *,
     language=DEFAULT_LANGUAGE,
+    requested_site_ids=None,
     generated_at=None,
     tenant_id=None,
     timezone=DEFAULT_DISPLAY_TIMEZONE,
@@ -155,9 +158,21 @@ def assemble_periodic_report(
     stamp = generated_at or now_utc()
     if isinstance(stamp, datetime):
         stamp = format_stored_time(stamp)
+    start_dt = as_datetime(baseline["window_start"])
+    end_dt = as_datetime(baseline["window_end"])
+    cutoff_dt = as_datetime(baseline["effective_end"])
+    observed_seconds = max(0.0, (cutoff_dt - start_dt).total_seconds()) if start_dt and cutoff_dt else None
+    is_partial_window = end_dt is not None and cutoff_dt is not None and cutoff_dt < end_dt
+    partial_note = ""
+    if is_partial_window:
+        partial_note = report_copy(language)["partial_window_note"].format(
+            time=_format_display_datetime(cutoff_dt, display_tz),
+            duration=_format_compact_duration(observed_seconds, language),
+        )
     meta = {
         **{k: baseline[k] for k in ("window_start", "window_end", "period_type", "rule_version")},
         "language": language,
+        "scope_mode": "selected" if requested_site_ids is not None else "all",
         "timezone": display_tz,
         "generated_at": stamp,
         "effective_end": baseline["effective_end"],
@@ -281,6 +296,7 @@ def assemble_periodic_report(
             warnings[sid],
             baseline["period_type"],
             baseline["effective_end"],
+            observed_seconds,
             language,
             display_tz,
         )
@@ -333,9 +349,9 @@ def assemble_periodic_report(
             rank, record = entry
             priorities[rank].append(record)
     overview.update(
-        _overview(baseline, priorities, attribution)
+        _overview(baseline, priorities, attribution, partial_note)
         if not copy
-        else _local_overview(baseline, priorities, attribution, language)
+        else _local_overview(baseline, priorities, attribution, language, partial_note)
     )
     total = baseline["effective_abnormal_events"]
     chains = {
@@ -410,9 +426,8 @@ def assemble_periodic_report(
         site_operations=stations,
         quality_insights=quality,
     )
-    sections = clean_periodic_data(
-        sections, preserve=_collect_preserved_ids(baseline), max_string_length=None
-    )
+    preserved = _collect_preserved_ids(baseline)
+    sections = clean_periodic_data(sections, preserve=preserved, max_string_length=None)
     return dict(
         baseline,
         phase="phase1_full_report",
@@ -424,10 +439,11 @@ def assemble_periodic_report(
             sections,
             clean_periodic_data(
                 baseline.get("abnormal_order_samples") or (),
-                preserve=_collect_preserved_ids(baseline),
+                preserve=preserved,
                 max_string_length=None,
             ),
             language=language,
+            preserve=preserved,
         ),
     )
 
@@ -617,6 +633,7 @@ def _dispatch_site(
     warnings,
     period,
     cutoff,
+    observed_seconds,
     language=DEFAULT_LANGUAGE,
     timezone=DEFAULT_DISPLAY_TIMEZONE,
 ):
@@ -630,7 +647,11 @@ def _dispatch_site(
         if (entry := DEFAULT_FAULT_DICTIONARY.lookup_order_stop(code))
     )
     idle = (
-        period in ("weekly", "monthly") and site["total_operational_guns"] > 0 and avail == 1 and not orders
+        period in ("weekly", "monthly")
+        and (observed_seconds is None or observed_seconds >= MIN_IDLE_OBSERVATION_SECONDS)
+        and site["total_operational_guns"] > 0
+        and avail == 1
+        and not orders
     )
     hard_to_charge = (
         orders
@@ -822,7 +843,7 @@ def _ledger(slices):
     ], ["巡检时补录缺失或误填的资产资料。"] if repair else []
 
 
-def _overview(b, priorities, attribution):
+def _overview(b, priorities, attribution, partial_note):
     avail, rate = b["device_time_availability"], b["true_fault_free_order_rate"]
     valid, abnormal = b["total_valid_orders"], b["effective_abnormal_orders"]
     if avail is None:
@@ -853,7 +874,7 @@ def _overview(b, priorities, attribution):
     lines = [
         f"{tone}。本期覆盖 {len(b['sites'])} 个场站、"
         f"{b['total_operational_devices']} 台运营桩和 "
-        f"{b['total_operational_guns']} 把运营枪，{availability}；{experience}"
+        f"{b['total_operational_guns']} 把运营枪，{availability}；{experience}{partial_note}"
     ]
     alarms = sum(c["trigger_count"] for s in b["sites"] for c in s["fault_clusters"])
     idle = sum(row["idle_only"] for row in priorities["P2"])
@@ -921,16 +942,39 @@ def _duration_detail(seconds):
     return f"约 {n / 86400:.1f} 天（{int(n) if n.is_integer() else n:,} 秒）"
 
 
-def _subtitle(meta, sites, kpi, language=DEFAULT_LANGUAGE, timezone=None):
+def _scope_label(meta, sites, language, site_ids=None, *, compact=False, preserve=()):
+    c = report_copy(language)
+    if site_ids is None and (meta or {}).get("scope_mode") != "selected":
+        return (
+            c["all_sites"] if compact or language == DEFAULT_LANGUAGE else f"{c['all_sites']} ({len(sites)})"
+        )
+    if not sites:
+        return c["selected_scope"]
+    label = (
+        c["selected"].format(n=len(sites)) if compact or language != DEFAULT_LANGUAGE else c["selected_scope"]
+    )
+    site = sites[0] if len(sites) == 1 else {}
+    if site.get("site_name"):
+        name = clean_periodic_text(str(site["site_name"]), preserve=preserve)
+        name = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f|]", " ", name).split())
+        if name:
+            return name if compact else label + ("：" if language == DEFAULT_LANGUAGE else ": ") + name
+    if compact and site.get("site_id") is not None:
+        return clean_periodic_text(str(site["site_id"]), key="site_id", preserve=preserve)
+    return label
+
+
+def _subtitle(meta, sites, kpi, language=DEFAULT_LANGUAGE, timezone=None, site_ids=None, preserve=()):
     tz = resolve_display_timezone(timezone or (meta or {}).get("timezone"))
     end = as_datetime(meta.get("window_end"))
     cutoff = as_datetime(meta.get("effective_end"))
     dates = _format_display_range(meta.get("window_start"), meta.get("window_end"), language, tz)
+    scope = _scope_label(meta, sites, language, site_ids, preserve=preserve)
     if language != DEFAULT_LANGUAGE:
         c = report_copy(language)
         parts = [
             dates,
-            c["selected"].format(n=len(sites)),
+            scope,
             f"{c['devices']}: {kpi.get('total_operational_devices', '—')}",
             f"{c['guns']}: {kpi.get('total_operational_guns', '—')}",
         ]
@@ -940,7 +984,7 @@ def _subtitle(meta, sites, kpi, language=DEFAULT_LANGUAGE, timezone=None):
     if end and cutoff and cutoff < end:
         dates += f"（统计截至 {_format_display_datetime(cutoff, tz)}）"
     return (
-        f"统计周期：{dates}｜ 运营范围：全部授权场站（共 {len(sites)} 个场站 / "
+        f"统计周期：{dates}｜ 运营范围：{scope}（共 {len(sites)} 个场站 / "
         f"{kpi.get('total_operational_devices', '—')} 台运营桩 / "
         f"{kpi.get('total_operational_guns', '—')} 把运营枪）"
     )
@@ -1373,12 +1417,14 @@ def _reader_note(text, language=DEFAULT_LANGUAGE):
     return re.sub(pattern, translate, text)
 
 
-def _markdown(sections, samples=(), language=DEFAULT_LANGUAGE):
+def _markdown(sections, samples=(), language=DEFAULT_LANGUAGE, preserve=()):
     o = sections["overview"]
     lines = [
         f"# {_TITLE if language == DEFAULT_LANGUAGE else report_copy(language)['title']}",
         "",
-        _subtitle(o["meta"], sections["site_operations"], o["kpi_board"], language),
+        escape(
+            _subtitle(o["meta"], sections["site_operations"], o["kpi_board"], language, preserve=preserve)
+        ),
         "",
     ]
     for title, headers, rows in _reading_blocks(sections, samples, language):
@@ -1419,7 +1465,7 @@ def _local_banner(status, copy):
     return copy[key]
 
 
-def _local_overview(b, priorities, attribution, language):
+def _local_overview(b, priorities, attribution, language, partial_note):
     c = report_copy(language)
     lines = [
         c["overview1"].format(
@@ -1442,6 +1488,8 @@ def _local_overview(b, priorities, attribution, language):
         clusters=b["folded_fault_clusters"],
         outages=b["in_window_offline_events"],
     )
+    if partial_note:
+        lines[0] += " " + partial_note
     lines[1] += " " + c["dispatch_counts"].format(
         p0=len(priorities["P0"]),
         p1=len(priorities["P1"]),

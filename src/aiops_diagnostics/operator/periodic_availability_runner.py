@@ -83,4 +83,5 @@ def compute_report(
         language=language,
         tenant_id=getattr(scope, "tenant_id", None),
         timezone=display_timezone,
+        requested_site_ids=site_ids,
     )

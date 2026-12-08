@@ -11,6 +11,7 @@ import pytest
 from aiops_diagnostics.common.model_request import ModelRequestError, ModelTurnResult, ToolCall
 from aiops_diagnostics.operator import periodic_availability_attribution as ai
 from aiops_diagnostics.operator import periodic_availability_runner as runner
+from aiops_diagnostics.operator.periodic_availability import build_report
 from aiops_diagnostics.operator.periodic_availability_report import (
     _format_compact_duration,
     _format_display_datetime,
@@ -178,6 +179,7 @@ def test_reloads_settings_only_for_attribution(monkeypatch, tmp_path, load_succe
     r = runner.compute_report(
         runtime, None, period_type="daily", site_ids=None, window_start=START, window_end=END
     )
+    assert r["sections"]["overview"]["meta"]["scope_mode"] == "all"
     assert r["sections"]["overview"]["global_summary"] == "复核"
 
 
@@ -463,13 +465,27 @@ def test_dictionary_evidence_and_conservation_without_model(status):
     assert "同型号整流模块" in guidance and "万用表" in guidance and "最长" not in guidance
 
 
+def period_report(*, period="weekly", observed_hours=24, assets=(), orders=(), faults=(), offline=()):
+    return build_report(
+        period_type=period,
+        window_start=START,
+        window_end=START + timedelta(days={"daily": 1, "weekly": 7, "monthly": 31}[period]),
+        as_of=START + timedelta(hours=observed_hours),
+        assets=assets,
+        orders=orders,
+        faults=faults,
+        offline=offline,
+    )
+
+
 @pytest.mark.parametrize(("period", "idle_flag"), [("daily", False), ("weekly", True), ("monthly", True)])
 def test_dispatch_zero_order_dead_site_first_and_idle_only_in_long_windows(period, idle_flag):
     sites = [
         dict(DEVICE, site_id=str(i), site_name=name, device_id=f"d{i}", child_device_id="a", type=1)
         for i, name in enumerate(("平稳站", "难充站", "全站失联", "抽风站"))
     ]
-    baseline = report(
+    baseline = period_report(
+        period=period,
         assets=[dict(d, pile_brand="oCpp1.6") for d in sites],
         orders=[
             dict(sites[1], status=2, stopped_reason_content="[187]"),
@@ -480,11 +496,10 @@ def test_dispatch_zero_order_dead_site_first_and_idle_only_in_long_windows(perio
             {**fault(i, i + 1), **sites[3], "error_code": "404" if i == 1 else "0x2000"} for i in range(50)
         ],
     )
-    baseline["period_type"] = period
     sections = assemble_periodic_report(baseline, ai.AttributionOutcome("skipped_customer_edge"))["sections"]
     ops = sections["site_operations"]
     assert len(ops) == 4 and [s["site_name"] for s in ops[:2]] == ["全站失联", "难充站"]
-    assert "0.00%" in ops[0]["site_summary"] and "3.0 小时" in ops[0]["site_summary"]
+    assert "0.00%" in ops[0]["site_summary"] and "1.1 天" in ops[0]["site_summary"]
     queue = sections["overview"]["dispatch_priorities"]
     assert [r["site_name"] for r in queue["P1"]] == ["难充站"] and "氧化" in queue["P1"][0]["action"]
     assert queue["P1"][0]["spare_parts_guidance"] == "枪头清洁工具、锁扣与针脚备件"

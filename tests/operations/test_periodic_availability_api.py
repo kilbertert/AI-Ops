@@ -94,7 +94,8 @@ def test_scoped_report_lifecycle(client, monkeypatch):
     assert polled["result"]["ai_diagnosis_status"] == "degraded_model_unavailable"
     assert "质量洞察" in polled["result"]["report_markdown"]
     assert polled["result"]["effective_abnormal_orders"] == 1
-    assert polled["summary_card"]["site_name"] == "已选 2 个场站"
+    assert polled["result"]["sections"]["overview"]["meta"]["scope_mode"] == "selected"
+    assert polled["summary_card"]["site_name"] == "S-1"
     assert polled["summary_card"]["report_file"]["format"] == "docx"
     for path, headers in (
         (f"{PATH}/{report_id}", {**_headers(), "Authorization": "Bearer other"}),
@@ -112,7 +113,10 @@ def test_empty_scope_never_opens_database(client, monkeypatch):
     monkeypatch.setattr(runner, "scoped_mysql_source", no_connection)
     created = client.post(PATH, json={**BODY, "site_ids": ["not-visible"]}, headers=_headers())
     assert created.status_code == 202
-    assert _poll(client, created.json()["report_id"])["result"]["reason_code"] == "SCOPE_EMPTY"
+    polled = _poll(client, created.json()["report_id"])
+    assert polled["result"]["reason_code"] == "SCOPE_EMPTY"
+    assert "选定场站（共 0 个场站" in polled["result"]["report_markdown"]
+    assert "not-visible" not in repr((polled["result"], polled["summary_card"]))
 
 
 def test_worker_failure_is_terminal(client, monkeypatch):
@@ -194,6 +198,8 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
     from unittest.mock import Mock
     from zipfile import ZipFile
 
+    from operations.test_periodic_report_i18n import file_text
+
     gateway = client.app.state.gateway
     center = Mock(download_export_type=10086)
     monkeypatch.setattr(gateway, "download_center", center)
@@ -213,7 +219,9 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
 
     monkeypatch.setattr(runner, "compute_report", compute)
     initial_format = "xlsx" if failure else "pdf"
-    created = client.post(PATH, headers=_headers(), json={**BODY, "export_format": initial_format})
+    created = client.post(
+        PATH, headers=_headers(), json={**BODY, "export_format": initial_format, "site_ids": ["S-1"]}
+    )
     assert created.status_code == 202, created.text
     rid = created.json()["report_id"]
     resource = f"{PATH}/{rid}"
@@ -238,6 +246,7 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
         assert (
             center.update_import_record.call_args.kwargs["result_detail"] == center.upload_file.return_value
         )
+        assert "选定场站" in file_text(upload["file_bytes"], "pdf")
         assert report["export"]["notify_file_center"] is True
     assert "storage_url" not in repr(report) and center.upload_file.return_value not in repr(report)
     for suffix, method in (("file", "get"), ("export", "post")):
@@ -253,7 +262,7 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
     if failure == "compute":
         return
     card = report["summary_card"]
-    assert card["site_name"] == "全部授权场站" and card["summary"] and card["priority_actions"] == []
+    assert card["site_name"] == "选定场站" and card["summary"] and card["priority_actions"] == []
     assert card["report_file"] == {
         "title": f"充电桩场地运维可用报告（{card['date_range']}）",
         "format": initial_format,
@@ -277,6 +286,7 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
         r = client.get(url, headers=_headers())
         assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
         assert "filename*=UTF-8''" in r.headers["Content-Disposition"]
+        assert "选定场站" in file_text(r.content, fmt)
         if fmt == "pdf":
             assert r.headers["Content-Type"] == "application/pdf" and r.content.startswith(b"%PDF-")
             continue
@@ -289,6 +299,7 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
     assert r.json()["file_download_url"] == resource + "/file?format=pdf"
     args = center.upload_and_register_export.call_args.kwargs
     assert args["content_type"] == "application/pdf" and args["file_bytes"].startswith(b"%PDF-")
+    assert "选定场站" in file_text(args["file_bytes"], "pdf")
     assert args["file_name"].endswith(".pdf")
     assert gateway.store.get_periodic_export_meta(rid)["download_center_record_id"] == "f-2"
     updated = client.get(resource, headers=_headers()).json()
@@ -541,3 +552,20 @@ def test_periodic_report_timezone_precedence_and_validation(client, monkeypatch)
     )
     assert bad_body.status_code == 422
     assert bad_body.json()["error"]["code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.parametrize("raw_json", ["{bad", "123", '"2080622942717681665"'])
+def test_corrupted_stored_site_ids_json_fails_closed(client, monkeypatch, raw_json):
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *args: nullcontext(None))
+    monkeypatch.setattr(
+        runner, "read_baseline", lambda *args: dict(assets=[], orders=[], faults=[], offline=[])
+    )
+    created = client.post(PATH, json={**BODY, "site_ids": ["1"]}, headers=_headers())
+    assert created.status_code == 202
+    rid = created.json()["report_id"]
+    _poll(client, rid)
+    store = client.app.state.gateway.store
+    with store._connection(write=True) as conn:
+        conn.execute("UPDATE async_jobs SET site_ids_json = ? WHERE diagnosis_id = ?", (raw_json, rid))
+    res = client.get(f"{PATH}/{rid}", headers=_headers())
+    assert res.status_code == 503 and res.json()["error"]["code"] == "PERIODIC_REPORT_UNAVAILABLE"

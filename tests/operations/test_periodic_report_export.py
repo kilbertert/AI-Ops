@@ -19,6 +19,7 @@ from aiops_diagnostics.operator.periodic_report_export import (
     render_periodic_availability_report,
 )
 from operations.test_periodic_availability import DEVICE, START, fault, outage, report
+from operations.test_periodic_availability_phase1b import period_report
 
 SNOWFLAKE = 1234567890123456789
 ORDER_NO = "ORD-2099999999999999999"
@@ -93,11 +94,11 @@ def test_summary_keeps_measured_values_and_cutoff(result):
     assert not any(s in repr(card) for s in ("13800138000", "token=bad", "https://", "storage_url"))
     site = result["sections"]["site_operations"][0]
     site["site_name"] = "北站 https://private.example"
-    for ids, expected in ((["1"], "北站 [URL_REDACTED]"), (["1", "2"], "已选 2 个场站")):
+    for ids, expected in ((["1"], "北站 [URL_REDACTED]"), (["1", "2"], "北站 [URL_REDACTED]")):
         selected = build_periodic_summary_card(result=result, site_ids=ids, export_format="pdf", **META)
         assert selected["site_name"] == expected and selected["report_file"]["url"].endswith("?format=pdf")
     site["site_name"] = None
-    assert build_periodic_summary_card(result=result, site_ids=["s1"], **META)["site_name"] == "s1"
+    assert build_periodic_summary_card(result=result, site_ids=["s1"], **META)["site_name"] == "1"
 
 
 @pytest.mark.parametrize(
@@ -463,7 +464,7 @@ def test_summary_card_handles_non_finite_nulls_whitespace_and_numeric_site_id():
     assert non_finite["metric_statuses"]["gun_time_availability"] == "unknown"
     assert non_finite["metrics"]["fault_free_order_rate"] == "—"
     assert non_finite["metric_statuses"]["fault_free_order_rate"] == "unknown"
-    assert non_finite["site_name"] == "1990990768688599040"
+    assert non_finite["site_name"] == "2081678153754288129"
 
     null_nested = build_periodic_summary_card(
         result={
@@ -627,14 +628,13 @@ def test_reader_versions_share_narrative_six_causes_and_merged_idle_dispatch():
         )
         for i, name in enumerate(("急修站", "第一空闲站", "第二空闲站", "反复保护站"))
     ]
-    baseline = report(
+    baseline = period_report(
         assets=assets,
         faults=[
             {**fault(1, None), **assets[0], "error_code": "0x02"},
             *[{**fault(t, t + 1), **assets[3], "error_code": "0x2000"} for t in (1, 3, 5)],
         ],
     )
-    baseline["period_type"] = "weekly"
     res = assemble_periodic_report(baseline, AttributionOutcome("skipped_customer_edge"))
     overview = res["sections"]["overview"]
     assert "P2 隐患与闲置跟踪有 3 站，其中 2 站" in overview["plain_summary_lines"][1]
@@ -740,7 +740,7 @@ def test_export_cache_is_single_flight_content_keyed_and_bounded(monkeypatch):
     calls = []
     rendering = False
 
-    def render(report_id, period, start, end, result, fmt, language, timezone):
+    def render(report_id, period, start, end, result, fmt, language, timezone, site_ids):
         nonlocal rendering
         assert not rendering
         rendering = True
@@ -773,11 +773,17 @@ def test_export_cache_is_single_flight_content_keyed_and_bounded(monkeypatch):
         get("b", fmt="pdf")
         get("b", language="en")
         get("b", timezone="UTC")
-        assert len(calls) == 10
+        get("b", site_ids=[])
+        get("b", site_ids=[1])
+        get("b", site_ids=["1"])
+        assert len(calls) == 12
         export._clear_export_cache()
         monkeypatch.setattr(export, "_EXPORT_CACHE_BYTES", 8)
         for key, size in (("a", 4), ("b", 4), ("a", 4), ("c", 4), ("b", 4), ("d", 9), ("d", 9)):
             get(key, result={"size": size})
-        assert len(calls) == 16
+        assert len(calls) == 18
+        for bad in ("abc", b"1", 123, {"1": True}):
+            with pytest.raises(ValueError, match="site_ids"):
+                get("b", site_ids=bad)
     finally:
         export._clear_export_cache()
