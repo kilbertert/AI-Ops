@@ -62,16 +62,27 @@ def _single(site, raw, warnings, name, c, ui, text):
     def device_key(row):
         return str(row.get("device_id") or _pile(row))
 
-    faults = {device_key(r): r for r in site.get("unrecovered_hardware_faults") or ()}
+    faults_by_dev: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in site.get("unrecovered_hardware_faults") or ():
+        faults_by_dev[device_key(r)].append(r)
     outages = {device_key(r): r for r in site.get("continuously_offline_devices") or ()}
     risks = {device_key(r): r for r in warnings}
-    known = {**risks, **outages, **faults}
+    abnormal_by_dev = {
+        str(dev): int(count)
+        for dev, count in (raw.get("abnormal_orders_by_device") or {}).items()
+        if isinstance(count, (int, float)) and not isinstance(count, bool) and count > 0
+    }
+    abnormal_rows = {dev: {"device_id": dev, "device_code": dev} for dev in abnormal_by_dev}
+    fault_head = {dev: rows[0] for dev, rows in faults_by_dev.items()}
+    known = {**abnormal_rows, **risks, **outages, **fault_head}
     roster = site.get("device_roster", raw.get("device_roster"))
     inventory = {**known, **{device_key(r): r for r in roster or ()}}
     piles = []
     for dev, row in sorted(inventory.items(), key=lambda item: _pile(item[1])):
-        fault, outage, risk = faults.get(dev, {}), outages.get(dev, {}), risks.get(dev, {})
-        hard = bool(fault or row.get("open_fault"))
+        dev_faults = faults_by_dev.get(dev, [])
+        outage, risk = outages.get(dev, {}), risks.get(dev, {})
+        abn_count = abnormal_by_dev.get(dev, 0)
+        hard = bool(dev_faults or row.get("open_fault"))
         off = bool(outage or row.get("open_offline"))
         label = (
             c["unrecovered"]
@@ -80,24 +91,46 @@ def _single(site, raw, warnings, name, c, ui, text):
             if off
             else ui["insights.subhealthyTitle"]
             if risk
+            else c["abnormal"]
+            if abn_count
             else ui["focus.singleHealthy"]
         )
-        action = c["act0" if hard or off else "act2" if risk else "act_ok"]
-        guns = row.get("child_device_codes") or (
-            [fault["child_device_code"]] if fault.get("child_device_code") else []
+        action = c["act0" if hard or off else "act2" if risk else "act1" if abn_count else "act_ok"]
+        guns = list(row.get("child_device_codes") or ()) or list(
+            dict.fromkeys(f["child_device_code"] for f in dev_faults if f.get("child_device_code"))
+        )
+        fault_displays = list(
+            dict.fromkeys(filter(None, (text(f.get("error_code_display")) for f in dev_faults)))
+        )
+        fault_codes = list(dict.fromkeys(filter(None, (text(f.get("error_code")) for f in dev_faults))))
+        fault_actions = list(dict.fromkeys(filter(None, (text(f.get("ops_action")) for f in dev_faults))))
+        if fault_displays:
+            fault_plain = "; ".join(fault_displays)
+        elif risk:
+            fault_plain = text(risk.get("risk_pattern_label"), label)
+        elif abn_count:
+            fault_plain = f"{c['abnormal']}: {abn_count}"
+        else:
+            fault_plain = label
+        first_action = (
+            "; ".join(fault_actions)
+            if fault_actions
+            else text(risk.get("advice"), action)
+            if risk
+            else action
         )
         piles.append(
             dict(
                 pile_code=text(_pile(row), dev),
                 gun_code=", ".join(text(g) for g in guns) or "—",
-                status_tone="red" if hard or off else "amber" if risk else "green",
+                status_tone="red" if hard or off else "amber" if risk or abn_count else "green",
                 status_label=label,
                 duration_text=text(outage.get("offline_duration_display"))
                 or text(row.get("device_type_name"))
                 or "—",
-                fault_plain=text(fault.get("error_code_display") or risk.get("risk_pattern_label"), label),
-                raw_code=text(fault.get("error_code")),
-                first_action=text(fault.get("ops_action") or risk.get("advice"), action),
+                fault_plain=fault_plain,
+                raw_code=", ".join(fault_codes),
+                first_action=first_action,
             )
         )
     total = site.get("total_operational_devices") or 0
@@ -312,15 +345,18 @@ def _insights(distribution, warnings, language, c, ui, text, event_total, abnorm
         count = sum(r.get("event_count") or 0 for r in rows)
         row = rows[0] if rows else {}
         ratio = export._finite_ratio(row.get("percentage")) if len(rows) == 1 else None
+        affected_orders = sum(r.get("affected_abnormal_orders") or 0 for r in rows)
         causes.append(
             dict(
                 category=key,
                 name=attribution_category_label(key, language),
                 count=count,
-                affected_orders=sum(r.get("affected_abnormal_orders") or 0 for r in rows),
+                affected_orders=affected_orders,
                 ratio=ratio if ratio is not None else round(100 * count / total, 2) if total else 0,
                 color=color,
-                plain_explanation=text(row.get("summary"), c[key] if count else c["no_cause"]),
+                plain_explanation=text(
+                    row.get("summary"), c[key] if (count or affected_orders) else c["no_cause"]
+                ),
                 evidence_plain="; ".join(
                     filter(None, (text(line) for line in row.get("evidence_chain") or ()))
                 )
@@ -357,12 +393,19 @@ def _insights(distribution, warnings, language, c, ui, text, event_total, abnorm
                 severity="high" if n >= 50 else "medium",
             )
         )
+    affected_total = sum(r["affected_orders"] for r in causes)
     return dict(
-        root_cause_short=ui["insights.eventsImpact"].format(count=total)
+        root_cause_short=ui["insights.eventsOrdersImpact"].format(count=total, orders=affected_total)
+        if total and affected_total
+        else ui["insights.eventsImpact"].format(count=total)
         if total
+        else ui["insights.eventsOrdersImpact"].format(count=0, orders=affected_total)
+        if affected_total
         else ui["insights.noRootCause"],
         root_cause_summary=c["cause_comment"].format(events=total, unknown=causes[-1]["count"])
         if total
+        else c["insufficient_evidence"]
+        if affected_total
         else ui["insights.noRootCause"],
         root_causes=causes,
         subhealthy_devices=sub,
@@ -504,6 +547,9 @@ def build_periodic_preview_data(
             title=title,
             date_start=dates[0] if dates else "—",
             date_end=dates[-1] if dates else "—",
+            data_cutoff=_format_display_datetime(
+                meta.get("effective_end") or result.get("effective_end") or window_end, tz
+            ),
             generated_at=_format_display_datetime(meta.get("generated_at") or result.get("generated_at"), tz),
             report_id=report_id,
             scope_label=text(

@@ -1737,7 +1737,11 @@ _READER = r"""    (function () {
         ta.style.opacity = "0";
         document.body.appendChild(ta);
         ta.select();
-        try { document.execCommand("copy"); showToast(successMsg); } catch (e) { showToast(t("toast.copyNotSupported")); }
+        try {
+          showToast(document.execCommand("copy") ? successMsg : t("toast.copyNotSupported"));
+        } catch (e) {
+          showToast(t("toast.copyNotSupported"));
+        }
         document.body.removeChild(ta);
       }
 
@@ -1972,9 +1976,13 @@ _READER = r"""    (function () {
           ? t("kpi.orderFactSome", { done: o.completed_orders, valid: o.valid_orders, abn: o.effective_abnormal_orders })
           : t("kpi.orderFactZero");
         const faultFact = o.unrecovered_faults > 0 ? t("kpi.faultFactSome", { p0: d.dispatch.p0_count }) : t("kpi.faultFactZero");
-        const offlineFact = !m.pile_count && !o.offline_piles ? "—" : o.offline_piles > 0
-          ? t("kpi.offlineFactSome", { total: m.pile_count, pct: ((o.offline_piles / Math.max(1, m.pile_count)) * 100).toFixed(1) })
-          : t("kpi.offlineFactZero");
+        const offlineFact = !m.pile_count && !o.offline_piles
+          ? "—"
+          : o.offline_piles > 0
+            ? (m.pile_count > 0 && o.offline_piles <= m.pile_count
+                ? t("kpi.offlineFactSome", { total: m.pile_count, pct: ((o.offline_piles / m.pile_count) * 100).toFixed(1) })
+                : "—")
+            : t("kpi.offlineFactZero");
 
         const rawOrderBase = Math.max(1, dn.raw_abnormal_orders);
         const filteredOrderPct = Math.round((dn.filtered_business_stops / rawOrderBase) * 100);
@@ -1997,7 +2005,7 @@ _READER = r"""    (function () {
             '<h1 class="hero-headline">' + esc(o.headline) + "</h1>" +
             '<div class="inline-expand" data-acc-item>' +
               '<button type="button" class="inline-trigger" data-acc-trigger aria-expanded="false"><span>' + esc(t("hero.readDetailed")) + "</span>" + CHEVRON_SVG + "</button>" +
-              '<div class="acc-body"><div class="acc-inner"><p class="hero-subtext">' + esc(o.subtext) + " (" + esc(t("hero.dataCutoff", { time: m.generated_at })) + ")</p></div></div>" +
+              '<div class="acc-body"><div class="acc-inner"><p class="hero-subtext">' + esc(o.subtext) + " (" + esc(t("hero.dataCutoff", { time: m.data_cutoff || m.generated_at })) + ")</p></div></div>" +
             "</div>" +
           "</div>" +
 
@@ -2302,8 +2310,8 @@ _READER = r"""    (function () {
 
       function renderSlide3(d) {
         const ins = d.insights;
-        const activeCauses = ins.root_causes.filter(function (c) { return c.count > 0; });
-        const zeroCauses = ins.root_causes.filter(function (c) { return c.count === 0; });
+        const activeCauses = ins.root_causes.filter(function (c) { return c.count > 0 || c.affected_orders > 0; });
+        const zeroCauses = ins.root_causes.filter(function (c) { return c.count === 0 && !c.affected_orders; });
         const subList = ins.subhealthy_devices || [];
         const shortCauseVerdict = ins.root_cause_short || firstSentence(ins.root_cause_summary, 44);
 
@@ -2460,7 +2468,7 @@ _READER = r"""    (function () {
             "</div>" +
             (safeUrl(f.url) ? '<a class="download-cta" href="' + esc(f.url) + '" download="' + esc(f.filename || "ops_report.pdf") + '">' + DOWNLOAD_SVG + "<span>" + esc(f.label) + '</span></a>' : '<strong>' + esc(t("actions.offlineArchiveBadge")) + "</strong>") +
           "</article>" +
-          '<div class="report-footnote tabular">' + esc(m.report_id) + " · " + esc(m.date_start) + " " + esc(t("common.dateTo")) + " " + esc(m.date_end) + " · " + esc(t("hero.dataCutoff", { time: m.generated_at })) + "</div>";
+          '<div class="report-footnote tabular">' + esc(m.report_id) + " · " + esc(m.date_start) + " " + esc(t("common.dateTo")) + " " + esc(m.date_end) + " · " + esc(t("hero.dataCutoff", { time: m.data_cutoff || m.generated_at })) + "</div>";
       }
 
       /* ---------- Drawer Logic ---------- */

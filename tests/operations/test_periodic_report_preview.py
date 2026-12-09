@@ -291,3 +291,46 @@ def test_reader_only_uses_hex_colors_and_web_download_urls():
         check=True,
         timeout=5,
     )
+
+
+def test_single_site_multi_fault_p1_abnormal_and_data_cutoff():
+    assets = [
+        dict(DEVICE, device_id="A", device_code="A", child_device_id="ga", child_device_code="G-A"),
+        dict(DEVICE, device_id="B", device_code="B", child_device_id="gb", child_device_code="G-B"),
+    ]
+    r = assemble_periodic_report(
+        report(
+            assets=assets,
+            orders=[dict(DEVICE, device_id="B", status=5, order_count=4, stopped_reason_code="187")],
+            faults=[
+                dict(fault(0, None), device_id="A", child_device_id="ga", error_code="0x01"),
+                dict(fault(1, None), device_id="A", child_device_id="ga", error_code="0x02"),
+            ],
+        ),
+        AttributionOutcome("skipped_customer_edge"),
+        language="zh",
+        generated_at=START + timedelta(days=30),
+        timezone="UTC",
+    )
+    d = build_periodic_preview_data(**args(r))
+    assert d["meta"]["data_cutoff"] == "2026-07-01 01:00"
+    assert d["meta"]["generated_at"] == "2026-07-31 00:00"
+    piles = {p["pile_code"]: p for p in d["focus"]["single_site_detail"]["piles"]}
+    assert piles["A"]["status_tone"] == "red"
+    assert "0x01" in piles["A"]["raw_code"] and "0x02" in piles["A"]["raw_code"]
+    assert piles["B"]["status_tone"] == "amber"
+    assert "4" in piles["B"]["fault_plain"]
+
+
+def test_zero_event_abnormal_orders_stays_visible_in_root_causes():
+    r = full(
+        report(
+            assets=[dict(DEVICE, child_device_id="g")],
+            orders=[dict(DEVICE, status=5, order_count=3, stopped_reason_code="187")],
+        )
+    )
+    d = build_periodic_preview_data(**args(r))
+    assert d["insights"]["root_causes"][-1]["affected_orders"] == 3
+    assert "3" in d["insights"]["root_cause_short"]
+    html = render_periodic_preview_html(d, "zh").decode()
+    assert "c.count > 0 || c.affected_orders > 0" in html

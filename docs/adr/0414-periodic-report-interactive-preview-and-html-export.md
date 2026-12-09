@@ -29,7 +29,7 @@ status: active
   - 扩展 `FILE_DOWNLOAD_FORMATS = ("docx", "xlsx", "pdf", "html")`，支持 `GET /v1/site-ops/availability-reports/{report_id}/file?format=html` 返回零外链自包含离线交互式 HTML（`Content-Disposition: attachment`、`Cache-Control: no-store`、`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;`）；离线模式下 `report_file.url` 与 `report_file.urls` 置空并改示离线归档提示，避免出现 401 失效链接。
   - 阅读器模板移除 AI Studio 注入脚本，执行 `<script>` 安全转义（`</`、`<!--`、`\u2028`、`\u2029`）、`HEX` 色值与 URL 协议白名单、`availability_rate=null` 兜底及 `postMessage` 同源校验。
 
-## 被否掉的替代形态
+## 备选方案与权衡
 
 - **由大模型按提示词生成 `window.REPORT_DATA` JSON**：在无模型密钥的客户边缘节点不可用，且增加几十秒延迟、截断与数字幻觉风险。
 - **新增独立 `/preview` 公开路径或免鉴权签名 HTML URL**：前者会强制改动全部环境 Nginx 转发白名单，后者会扩大公网免鉴权与外链越权转发攻击面。
