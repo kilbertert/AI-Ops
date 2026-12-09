@@ -16,6 +16,14 @@ from aiops_diagnostics.operator.periodic_fault_dictionary import format_duration
 
 REPORT_COPY = {
     "en": {
+        "other_healthy": "Other chargers operating normally: {n}",
+        "site_ops_owner": "Suggested owner: site operations",
+        "archive_desc": (
+            "Keep a copy of the full report, including "
+            "site details and the evidence behind dispatch priorities."
+        ),
+        "preview_cta": "Open interactive report preview",
+        "download_preview_file": "Download {fmt} report",
         "repeated_open": " ({n:,} repeated unresolved records)",
         "title": "Charging network availability report",
         "daily": "Daily report",
@@ -363,6 +371,11 @@ REPORT_COPY = {
         "site_kit": ("Plan the field visit with the following equipment in mind: {parts}."),
     },
     "zh": {
+        "other_healthy": "其余 {n} 台桩运行正常",
+        "site_ops_owner": "建议负责人：场站运维",
+        "archive_desc": "下载完整报告，留存本期指标、站点明细与派单依据。",
+        "preview_cta": "查看交互式预览报告",
+        "download_preview_file": "下载 {fmt} 报告",
         "repeated_open": "（重复未闭合 {n:,} 条）",
         "title": "充电桩场地运维周期可用报告",
         "daily": "日报",
@@ -618,6 +631,11 @@ REPORT_COPY = {
         "site_kit": "本次到站可按以下清单准备：{parts}。",
     },
     "zh-Hant": {
+        "other_healthy": "其餘 {n} 台充電樁運作正常",
+        "site_ops_owner": "建議負責人：站點維運",
+        "archive_desc": "下載完整報告，保存本期指標、站點明細與派工依據。",
+        "preview_cta": "查看互動式報告預覽",
+        "download_preview_file": "下載 {fmt} 報告",
         "repeated_open": "（重複未結案 {n:,} 筆）",
         "title": "充電站營運維護與可用率報告",
         "daily": "日報",
@@ -881,6 +899,14 @@ REPORT_COPY = {
         "site_kit": "安排到場時，可依下列清單準備：{parts}。",
     },
     "de": {
+        "other_healthy": "Weitere störungsfreie Ladepunkte: {n}",
+        "site_ops_owner": "Zuständig: Standortbetrieb",
+        "archive_desc": (
+            "Archivieren Sie den vollständigen Bericht mit "
+            "Standortdetails und Belegen für die Einsatzplanung."
+        ),
+        "preview_cta": "Interaktive Berichtsvorschau öffnen",
+        "download_preview_file": "Bericht als {fmt} herunterladen",
         "repeated_open": " ({n:,} wiederholte offene Meldungen)",
         "title": "Verfügbarkeitsbericht für das Ladenetz",
         "daily": "Tagesbericht",
@@ -1265,6 +1291,14 @@ REPORT_COPY = {
         "site_kit": ("Für den Einsatz vor Ort ist folgende Ausrüstung einzuplanen: {parts}."),
     },
     "fr": {
+        "other_healthy": "Autres bornes en fonctionnement normal : {n}",
+        "site_ops_owner": "Équipe proposée : exploitation du site",
+        "archive_desc": (
+            "Archivez le rapport complet avec le détail des "
+            "sites et les éléments qui motivent les interventions."
+        ),
+        "preview_cta": "Ouvrir l’aperçu interactif du rapport",
+        "download_preview_file": "Télécharger le rapport au format {fmt}",
         "repeated_open": " ({n:,} signalements répétés non résolus)",
         "title": "Rapport de disponibilité du réseau de recharge",
         "daily": "Rapport quotidien",
@@ -1644,6 +1678,13 @@ REPORT_COPY = {
         "site_kit": ("Voici le matériel à prévoir pour l’intervention : {parts}."),
     },
     "es": {
+        "other_healthy": "Otros cargadores en funcionamiento normal: {n}",
+        "site_ops_owner": "Responsable sugerido: operaciones de la estación",
+        "archive_desc": (
+            "Guarde el informe completo con los datos de cada estación y los motivos de las intervenciones."
+        ),
+        "preview_cta": "Abrir la vista previa interactiva",
+        "download_preview_file": "Descargar el informe en {fmt}",
         "repeated_open": " ({n:,} registros repetidos sin resolver)",
         "title": "Informe de disponibilidad de la red de recarga",
         "daily": "Informe diario",
@@ -2025,6 +2066,13 @@ REPORT_COPY = {
         "site_kit": ("Para la visita, tenga en cuenta el siguiente material: {parts}."),
     },
     "pt": {
+        "other_healthy": "Outros carregadores em operação normal: {n}",
+        "site_ops_owner": "Responsável sugerido: operação da estação",
+        "archive_desc": (
+            "Guarde o relatório completo com os dados de cada estação e os motivos das intervenções."
+        ),
+        "preview_cta": "Abrir a prévia interativa do relatório",
+        "download_preview_file": "Baixar relatório em {fmt}",
         "repeated_open": " ({n:,} registos repetidos por resolver)",
         "title": "Relatório de disponibilidade da rede de recarga",
         "daily": "Relatório diário",
@@ -2402,6 +2450,13 @@ REPORT_COPY = {
         "site_kit": ("Para a visita ao local, leve em conta o seguinte material: {parts}."),
     },
     "vi": {
+        "other_healthy": "Số trụ sạc còn lại hoạt động bình thường: {n}",
+        "site_ops_owner": "Đề xuất phụ trách: đội vận hành trạm",
+        "archive_desc": (
+            "Lưu báo cáo đầy đủ, gồm dữ liệu từng trạm và căn cứ xác định thứ tự ưu tiên xử lý."
+        ),
+        "preview_cta": "Xem trước báo cáo tương tác",
+        "download_preview_file": "Tải báo cáo {fmt}",
         "repeated_open": " ({n:,} bản ghi lặp lại chưa được xử lý)",
         "title": "Báo cáo mức độ sẵn sàng của mạng lưới trạm sạc",
         "daily": "Báo cáo ngày",
@@ -2760,6 +2815,14 @@ REPORT_COPY = {
         "site_kit": ("Để chuẩn bị cho chuyến kiểm tra tại trạm, cần lưu ý danh mục sau: {parts}."),
     },
     "mn": {
+        "other_healthy": "Бусад хэвийн ажиллаж буй цэнэглэгч: {n}",
+        "site_ops_owner": "Хариуцах баг: станцын ашиглалтын баг",
+        "archive_desc": (
+            "Станц бүрийн мэдээлэл, засварын ажлыг эрэмбэлсэн үндэслэл "
+            "бүхий тайланг бүрэн эхээр нь хадгална уу."
+        ),
+        "preview_cta": "Тайланг интерактив хэлбэрээр харах",
+        "download_preview_file": "Тайланг {fmt} хэлбэрээр татах",
         "repeated_open": " (шийдэгдээгүй давтан бүртгэл: {n:,})",
         "title": "Цэнэглэх сүлжээний бэлэн байдлын тайлан",
         "daily": "Өдрийн тайлан",
@@ -3128,6 +3191,11 @@ REPORT_COPY = {
         "site_kit": ("Газар дээрх үзлэгт бэлтгэхдээ дараах жагсаалтыг харгалзана: {parts}."),
     },
     "th": {
+        "other_healthy": "เครื่องชาร์จที่เหลือทำงานปกติ {n} เครื่อง",
+        "site_ops_owner": "ผู้รับผิดชอบที่แนะนำ: ทีมปฏิบัติการประจำสถานี",
+        "archive_desc": "เก็บรายงานฉบับเต็มพร้อมรายละเอียดแต่ละสถานีและข้อมูลที่ใช้จัดลำดับงานซ่อม",
+        "preview_cta": "ดูตัวอย่างรายงานแบบโต้ตอบ",
+        "download_preview_file": "ดาวน์โหลดรายงาน {fmt}",
         "repeated_open": " (รายการซ้ำที่ยังไม่แก้ไข {n:,} รายการ)",
         "title": "รายงานความพร้อมให้บริการ ของเครือข่ายสถานีชาร์จ",
         "daily": "รายงานประจำวัน",
@@ -3440,6 +3508,11 @@ REPORT_COPY = {
         "site_kit": ("สำหรับการเข้าพื้นที่ครั้งนี้ ควรเตรียมรายการต่อไปนี้ไว้: {parts}"),
     },
     "km": {
+        "other_healthy": "ឧបករណ៍សាកដែលនៅសល់ដំណើរការធម្មតា៖ {n}",
+        "site_ops_owner": "ក្រុមដែលគួរទទួលបន្ទុក៖ ក្រុមប្រតិបត្តិការស្ថានីយ",
+        "archive_desc": "រក្សាទុករបាយការណ៍ពេញលេញ រួមទាំងព័ត៌មានតាមស្ថានីយ និងមូលហេតុនៃការផ្ដល់អាទិភាពដល់ការជួសជុល។",
+        "preview_cta": "មើលរបាយការណ៍អន្តរកម្មជាមុន",
+        "download_preview_file": "ទាញយករបាយការណ៍ជា {fmt}",
         "repeated_open": " (កំណត់ត្រាដដែលដែលមិនទាន់ដោះស្រាយ៖ {n:,})",
         "title": "របាយការណ៍ស្តីពី ភាពរួចរាល់នៃបណ្តាញសាក",
         "daily": "របាយការណ៍ប្រចាំថ្ងៃ",
@@ -3899,9 +3972,9 @@ def open_fault_suffix(row, language=DEFAULT_LANGUAGE):
     return report_copy(language)["repeated_open"].format(n=count) if count > 1 else ""
 
 
-def report_language(result, language):
+def report_language(result, language, *, fallback=DEFAULT_LANGUAGE):
     meta = ((result.get("sections") or {}).get("overview") or {}).get("meta") or {}
-    return effective_language(language or meta.get("language") or result.get("language") or DEFAULT_LANGUAGE)
+    return effective_language(language or meta.get("language") or result.get("language") or fallback)
 
 
 def report_timezone(result, timezone=None) -> str:

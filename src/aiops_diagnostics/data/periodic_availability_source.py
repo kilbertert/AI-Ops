@@ -1,9 +1,13 @@
 """周期可用报告的数据边界：调用方只能收窄冻结站点范围。"""
 
+import re
+import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+from pymysql import MySQLError
 
 from aiops_diagnostics.data.sources import MySQLSource, SourceError, _placeholders
 from aiops_diagnostics.identity.query_scope import QueryScope
@@ -62,14 +66,19 @@ def read_baseline(source, site_ids, window_start, window_end):
         if sites is not None:
             site_where += f" AND id IN ({_placeholders(len(sites))})"
             site_params.extend(sites)
-        cur.execute(
-            f"SELECT id, name FROM ch_site WHERE {site_where} LIMIT %s",
-            [*site_params, REPORT_ROWS + 1],
-        )
+        params_sites = [*site_params, REPORT_ROWS + 1]
+        try:
+            cur.execute(f"SELECT id, name, address FROM ch_site WHERE {site_where} LIMIT %s", params_sites)
+        except (sqlite3.OperationalError, MySQLError) as exc:
+            if not re.search(r"""(?:no such column:\s*|unknown column\s+)[`'"]?address\b""", str(exc), re.I):
+                raise
+            cur.execute(f"SELECT id, name FROM ch_site WHERE {site_where} LIMIT %s", params_sites)
         site_names: dict[str, str] = {}
+        site_addresses: dict[str, str] = {}
         for srow in cur.fetchall():
             sid = str(srow.get("id") or "")
             if sid and (allowed is None or sid in allowed):
+                site_addresses[sid] = str(srow.get("address") or "")
                 site_names[sid] = str(srow.get("name") or "")
         for key, relation, columns, cond, bounds in (
             (
@@ -124,6 +133,7 @@ def read_baseline(source, site_ids, window_start, window_end):
                     or (allowed is not None and str(row["site_id"]) not in allowed)
                 ):
                     raise SourceError("周期报告数据超出授权范围", code="mysql.scope_mismatch")
+                row["site_address"] = site_addresses.get(str(row["site_id"]), "")
                 row["site_name"] = site_names.get(str(row["site_id"]), "")
                 for field in ("created_time", "fault_time", "offline_time", "recover_time"):
                     if isinstance(row.get(field), datetime) and row[field].tzinfo is None:

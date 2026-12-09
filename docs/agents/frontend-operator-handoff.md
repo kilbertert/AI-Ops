@@ -67,10 +67,17 @@ order_no是可选的明确选单；无单问题也进入Java的SOP模型循环�
 
 - 标题区显示 `date_range` 和 `site_name`，正文使用 `summary`；若有 `cutoff_note`，照原样显示，不按本机时间重算。
 - 从 `metrics` 依次取 `gun_time_availability`、`fault_free_order_rate`、`unrecovered_hardware_faults`、`continuous_offline_piles`，分别展示枪口时间可用率、无故障订单率、未恢复硬件故障数和持续离线桩数。百分比已格式化；“—”表示没有分母。按 `metric_statuses` 的同名键着色：`normal` 绿、`warning` 黄、`critical` 红、`unknown` 中性。
-- 按原序展示 `priority_actions`，空数组不显示建议区。附件入口使用 `report_file.title`、`format`、`url`，不拼接存储地址。
+- 按原序展示 `priority_actions`，空数组不显示建议区。
+- **三层渐进入口（摘要卡 → 五屏交互式快速预览 → 页底按需下载详情）**：
+  - 聊天摘要卡保留既有 `report_file` 向后兼容，新增 `summary_card.preview`（`url`、11 语种 `action_label`、`schema_version`）。新版前端将卡片底部主按钮文案绑定为 `summary_card.preview.action_label`（中文为“查看交互式预览报告”），点击后导航至前端宿主承接的五屏交互预览页。
+  - 预览页携带同一管家令牌（`Authorization: Bearer` + `X-Business-Entry: operator`）请求 `GET /v1/site-ops/availability-reports/{report_id}?view=preview`（不拉取重型 `result`/`report_markdown`），直接获得：
+    - `preview_data`（完整对齐产品五屏契约 `meta / overview / dispatch / focus / insights / assets_and_actions / report_file`；当 `meta.site_count === 1` 时第 3 屏自动渲染 `focus.single_site_detail` 逐桩视图）；
+    - `locale`（如 `zh-CN`、`zh-Hant`、`en`、`de`、`fr`、`es`、`pt`、`vi`、`mn`、`th`、`km`）与 `ui_i18n`（该激活语种的完整 130+ 键 UI 壳子词典，前端可直接注入 `window.REPORT_I18N[locale] = ui_i18n`，无需手工维护 11 语种界面翻译）；
+    - `export.file_download_urls`（含 `docx`、`xlsx`、`pdf`、`html` 四种受鉴权直链）。
+  - 预览页交互由前端宿主接管：一键复制微信派单调用宿主剪贴板（小程序用 `wx.setClipboardData`，Web 用 Clipboard API）；滑至第 5 屏底部点击下载完整详情报告时，**不要用裸 `<a download>` 直接跳转**，而是由宿主带同一管家令牌触发下方对应端的下载/导出链路。详见 [ADR-0414](../adr/0414-periodic-report-interactive-preview-and-html-export.md)。
 
-- **PC**：当 `export.notify_file_center` 为真，调用一次 `notifyAndOpenFileCenter(-1)` 打开 `importRecords` 导出列表。仍在生成时继续轮询（若报告终态为 `failed`/`expired` 或服务重启恢复，后端会自动收敛 `export.status` 为 `failed`）；若当前环境未配置公司下载中心（如 `export.status="direct_only"`）或投递失败，直接使用 `summary_card.report_file.url` 或 `export.file_download_urls` 带原管家令牌下载，需要重试投递或换格式时再调用 `POST .../{report_id}/export`。下载时保留服务端提供的文件名，不按浏览器时区重写。
-- **移动端 H5/App**：带同一管家身份请求 `GET /v1/site-ops/availability-reports/{report_id}/file?format=docx|xlsx|pdf`，按附件响应保存。不缓存文件地址，不向外部浏览器透传令牌。旧客户端误把动作发到助手时，根据 `clarification.submit_url` 打开日期选择器。
+- **PC**：在预览页底部下载或建单自动投递完整报告时，支持 Word / Excel / PDF 走 `POST /v1/site-ops/availability-reports/{report_id}/export`（当 `export.notify_file_center` 为真时调用 `notifyAndOpenFileCenter(-1)` 打开导出列表）；也支持通过 `GET /v1/site-ops/availability-reports/{report_id}/file?format=html` 带原管家令牌导出**零外链离线单文件交互式 HTML**供离线留档与转发（下载中心不接受 `.html`）。若环境未配置下载中心（`export.status="direct_only"`），直接使用 `export.file_download_urls` 带原管家令牌下载，保留服务端文件名。
+- **移动端 H5/小程序**：聊天摘要卡点击进入五屏预览页（拉取 `?view=preview` 渲染）；用户在预览页底部选择下载完整详情报告时，带同一管家身份请求 `GET /v1/site-ops/availability-reports/{report_id}/file?format=pdf|docx|xlsx`（小程序用 `wx.downloadFile` + `wx.openDocument`），按附件响应保存。不缓存文件地址，不向外部浏览器透传令牌。旧客户端误把动作发到助手时，根据 `clarification.submit_url` 打开日期选择器。
 
 ## 页面与配置
 

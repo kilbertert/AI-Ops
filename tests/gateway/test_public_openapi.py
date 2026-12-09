@@ -137,6 +137,7 @@ def test_media_response_content_type_and_range_match_schema(tmp_path, mime):
 def test_periodic_download_is_an_operator_binary_response(tmp_path):
     from aiops_diagnostics.operator.periodic_report_export import (
         DOCX_CONTENT_TYPE,
+        HTML_CONTENT_TYPE,
         PDF_CONTENT_TYPE,
         XLSX_CONTENT_TYPE,
     )
@@ -145,5 +146,19 @@ def test_periodic_download_is_an_operator_binary_response(tmp_path):
         spec = client.get("/v1/openapi.json").json()
     op = spec["paths"]["/v1/site-ops/availability-reports/{report_id}/file"]["get"]
     assert op["security"] == [{"OperatorBearer": []}]
-    assert set(op["responses"]["200"]["content"]) == {DOCX_CONTENT_TYPE, XLSX_CONTENT_TYPE, PDF_CONTENT_TYPE}
+    assert set(op["responses"]["200"]["content"]) == {
+        DOCX_CONTENT_TYPE,
+        XLSX_CONTENT_TYPE,
+        PDF_CONTENT_TYPE,
+        HTML_CONTENT_TYPE,
+    }
     assert {"404", "409"} <= op["responses"].keys()
+    detail = spec["paths"]["/v1/site-ops/availability-reports/{report_id}"]["get"]
+    assert next(p["schema"]["enum"] for p in detail["parameters"] if p["name"] == "view") == [
+        "full",
+        "preview",
+    ]
+    props = spec["components"]["schemas"]["PeriodicReport"]["properties"]
+    assert {"preview_data", "locale", "schema_version", "view", "ui_i18n"} <= props.keys()
+    assert "preview" in props["summary_card"]["properties"]
+    assert "html" in props["export"]["properties"]["file_download_urls"]["properties"]

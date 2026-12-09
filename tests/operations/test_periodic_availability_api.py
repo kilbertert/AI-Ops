@@ -97,7 +97,13 @@ def test_scoped_report_lifecycle(client, monkeypatch):
     assert polled["result"]["sections"]["overview"]["meta"]["scope_mode"] == "selected"
     assert polled["summary_card"]["site_name"] == "S-1"
     assert polled["summary_card"]["report_file"]["format"] == "docx"
+    preview_url = polled["summary_card"]["preview"]["url"]
+    preview = client.get(preview_url, headers=_headers()).json()
+    assert preview["view"] == "preview" and preview["schema_version"] == 1 and preview["result"] is None
+    assert preview["locale"] == "zh-CN" and preview["ui_i18n"]["nav.overview"]
+    assert preview["preview_data"]["overview"]["effective_abnormal_orders"] == 1
     for path, headers in (
+        (preview_url, {**_headers(), "Authorization": "Bearer revoked"}),
         (f"{PATH}/{report_id}", {**_headers(), "Authorization": "Bearer other"}),
         (f"{PATH}/missing", _headers()),
     ):
@@ -278,7 +284,13 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
             "continuous_offline_piles",
         }
     )
-    assert list(report["export"]["file_download_urls"]) == ["docx", "xlsx", "pdf"]
+    assert client.post(resource + "/export", headers=_headers(), json={"format": "html"}).status_code == 422
+    assert report["export"]["available_formats"] == ["docx", "xlsx", "pdf"]
+    assert (
+        report["export"]["download_formats"]
+        == list(report["export"]["file_download_urls"])
+        == ["docx", "xlsx", "pdf", "html"]
+    )
     for fmt, url in report["export"]["file_download_urls"].items():
         assert url == resource + "/file?format=" + fmt
         assert client.get(url).status_code == 401
@@ -286,6 +298,14 @@ def test_export_delivery_lifecycle(client, monkeypatch, failure):
         r = client.get(url, headers=_headers())
         assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
         assert "filename*=UTF-8''" in r.headers["Content-Disposition"]
+        if fmt == "html":
+            assert r.headers["Content-Type"] == "text/html; charset=utf-8"
+            assert (
+                r.headers["Content-Security-Policy"]
+                == "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+            )
+            assert "选定场站" in r.text and r.content.startswith(b"<!DOCTYPE html>")
+            continue
         assert "选定场站" in file_text(r.content, fmt)
         if fmt == "pdf":
             assert r.headers["Content-Type"] == "application/pdf" and r.content.startswith(b"%PDF-")
@@ -402,6 +422,8 @@ def test_created_language_owns_card_and_all_downloads(client, monkeypatch, heade
         assert response.status_code == 200
         if fmt == "pdf":
             assert PdfReader(BytesIO(response.content)).metadata.title == c["title"]
+        elif fmt == "html":
+            assert c["title"] in response.text
         elif fmt == "docx":
             assert c["title"] in file_text(response.content, fmt)
         else:
@@ -516,7 +538,7 @@ def test_periodic_report_locks_request_timezone_across_card_markdown_and_exports
     for fmt, url in body["export"]["file_download_urls"].items():
         resp = client.get(url, headers=other_headers)
         assert resp.status_code == 200
-        text = file_text(resp.content, fmt)
+        text = resp.text if fmt == "html" else file_text(resp.content, fmt)
         assert "2026-07-01 09:30" in text
         assert "2026-07-01 10:30" not in text
         assert "2026-07-01" in resp.headers["content-disposition"]
@@ -569,3 +591,23 @@ def test_corrupted_stored_site_ids_json_fails_closed(client, monkeypatch, raw_js
         conn.execute("UPDATE async_jobs SET site_ids_json = ? WHERE diagnosis_id = ?", (raw_json, rid))
     res = client.get(f"{PATH}/{rid}", headers=_headers())
     assert res.status_code == 503 and res.json()["error"]["code"] == "PERIODIC_REPORT_UNAVAILABLE"
+
+
+def test_preview_while_queued(client, monkeypatch):
+    runtime = client.app.state.gateway.runtime
+    monkeypatch.setattr(
+        runtime,
+        "get_periodic_availability_report",
+        lambda *a: {
+            "diagnosis_id": "queued-report",
+            "card": "weekly",
+            "status": "queued",
+            "language": "fr",
+            "result": None,
+        },
+    )
+    response = client.get(PATH + "/queued-report?view=preview", headers=_headers())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["preview_data"] is body["result"] is None and body["locale"] == "fr"
+    assert "summary_card" not in body and body["ui_i18n"]["nav.overview"]

@@ -83,6 +83,11 @@ def test_summary_keeps_measured_values_and_cutoff(result):
             "unrecovered_hardware_faults": "critical",
             "continuous_offline_piles": "critical",
         },
+        "preview": {
+            "url": "/v1/site-ops/availability-reports/par_test?view=preview",
+            "action_label": "查看交互式预览报告",
+            "schema_version": 1,
+        },
         "report_file": {
             "title": f"充电桩场地运维可用报告（{date_range}）",
             "format": "docx",
@@ -542,10 +547,12 @@ def test_exports_tolerate_non_finite_scalars_and_null_nested_sections():
             },
         },
     }
-    for fmt in ("docx", "xlsx", "pdf"):
+    for fmt in ("docx", "xlsx", "pdf", "html"):
         _, _, content = render_periodic_availability_report(result=dirty_payload, fmt=fmt, **META)
         assert content
-        if fmt == "pdf":
+        if fmt == "html":
+            text = content.decode()
+        elif fmt == "pdf":
             text = "".join(p.extract_text() for p in PdfReader(BytesIO(content)).pages).replace("\n", "")
         elif fmt == "docx":
             doc = Document(BytesIO(content))

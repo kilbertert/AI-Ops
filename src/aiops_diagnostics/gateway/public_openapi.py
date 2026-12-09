@@ -16,9 +16,12 @@ from aiops_diagnostics.knowledge.knowledge_retrieval import ALLOWED_MEDIA_TYPES
 from aiops_diagnostics.operator.periodic_report_export import (
     DOCX_CONTENT_TYPE,
     EXPORT_FORMATS,
+    FILE_DOWNLOAD_FORMATS,
+    HTML_CONTENT_TYPE,
     PDF_CONTENT_TYPE,
     XLSX_CONTENT_TYPE,
 )
+from aiops_diagnostics.operator.periodic_report_preview import PREVIEW_SCHEMA_VERSION
 
 # 方法也是边界：GET /shortcuts 是用户入口，POST 同路径却是管理接口。
 OPERATIONS = {
@@ -279,15 +282,41 @@ def _schemas() -> dict[str, Any]:
                 kind={"const": "periodic_availability"},
                 export=_object(
                     available_formats={"type": "array", "items": periodic_format},
+                    download_formats={
+                        "type": "array",
+                        "items": {"type": "string", "enum": list(FILE_DOWNLOAD_FORMATS)},
+                    },
                     default_format=string,
                     status=string,
                     format=string,
                     notify_file_center={"type": "boolean"},
                     download_center_record_id={"type": ["string", "null"]},
                     file_name={"type": ["string", "null"]},
-                    file_download_urls=_object(**dict.fromkeys(EXPORT_FORMATS, string)),
+                    file_download_urls=_object(**dict.fromkeys(FILE_DOWNLOAD_FORMATS, string)),
                 ),
+                view={"const": "preview"},
+                schema_version={"const": PREVIEW_SCHEMA_VERSION},
+                locale=string,
+                ui_i18n={"type": "object", "additionalProperties": string},
+                preview_data={
+                    "type": ["object", "null"],
+                    "properties": {
+                        key: {"type": "object"}
+                        for key in (
+                            "meta",
+                            "overview",
+                            "dispatch",
+                            "focus",
+                            "insights",
+                            "assets_and_actions",
+                            "report_file",
+                        )
+                    },
+                },
                 summary_card=_object(
+                    preview=_object(
+                        url=string, action_label=string, schema_version={"const": PREVIEW_SCHEMA_VERSION}
+                    ),
                     report_id=string,
                     period_type=string,
                     window_start=string,
@@ -463,6 +492,10 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
             if p["in"] != "header" or p["name"].lower() in {"range", "last-event-id"}
         ]
         operation["security"] = [] if name == "Media" else [{"ConsumerSession": []}, {"OperatorBearer": []}]
+        if name == "PeriodicReport" and method == "get":
+            next(p for p in operation["parameters"] if p["name"] == "view")["description"] = (
+                "full（默认）返回冻结报告；preview 返回交互式预览及报告语言包，result 为空。"
+            )
         if name != "Media":
             operation["parameters"].extend(
                 [
@@ -528,7 +561,7 @@ def public_schema(app: FastAPI) -> dict[str, Any]:
                 "description": "受控二进制文件",
                 "content": {
                     mime: {"schema": {"type": "string", "format": "binary"}}
-                    for mime in (DOCX_CONTENT_TYPE, XLSX_CONTENT_TYPE, PDF_CONTENT_TYPE)
+                    for mime in (DOCX_CONTENT_TYPE, XLSX_CONTENT_TYPE, PDF_CONTENT_TYPE, HTML_CONTENT_TYPE)
                 },
             }
         elif name == "FilePreview":

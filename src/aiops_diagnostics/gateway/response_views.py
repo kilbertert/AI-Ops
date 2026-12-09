@@ -39,8 +39,14 @@ from aiops_diagnostics.operator.periodic_report_copy import report_language
 from aiops_diagnostics.operator.periodic_report_export import (
     DEFAULT_EXPORT_FORMAT,
     EXPORT_FORMATS,
+    FILE_DOWNLOAD_FORMATS,
     build_periodic_summary_card,
     periodic_file_url,
+)
+from aiops_diagnostics.operator.periodic_report_i18n_packs import preview_locale, ui_i18n_pack
+from aiops_diagnostics.operator.periodic_report_preview import (
+    PREVIEW_SCHEMA_VERSION,
+    build_periodic_preview_data,
 )
 from aiops_diagnostics.publication import agent_content
 
@@ -399,28 +405,46 @@ def _analysis_job_response(job: dict[str, Any], language: str) -> dict[str, Any]
     }
 
 
-def _periodic_report_response(job: dict[str, Any], language: str) -> dict[str, Any]:
+def _periodic_report_response(job: dict[str, Any], language: str, *, view="full") -> dict[str, Any]:
     body = _analysis_job_response(job, job.get("language") or language)
     body["report_id"] = body.pop("analysis_id")
     body["period_type"] = body.pop("card")
     export = {
-        "available_formats": list(EXPORT_FORMATS),
         "default_format": DEFAULT_EXPORT_FORMAT,
         **(job.get("export") or {}),
+        "available_formats": list(EXPORT_FORMATS),
+        "download_formats": list(FILE_DOWNLOAD_FORMATS),
     }
     if body["status"] in {DIAGNOSIS.failed, DIAGNOSIS.expired} and export.get("status") == "generating":
         export["status"] = "failed"
         export["notify_file_center"] = False
+    resolved_lang = report_language(job.get("result") or {}, job.get("language"), fallback=language)
+    if view == "preview":
+        body.update(
+            view=view,
+            schema_version=PREVIEW_SCHEMA_VERSION,
+            locale=preview_locale(resolved_lang),
+            ui_i18n=ui_i18n_pack(resolved_lang),
+            preview_data=None,
+            result=None,
+        )
     if body["status"] == "completed":
         export["file_download_urls"] = {
-            fmt: periodic_file_url(body["report_id"], fmt) for fmt in EXPORT_FORMATS
+            fmt: periodic_file_url(body["report_id"], fmt) for fmt in FILE_DOWNLOAD_FORMATS
         }
-        if body["result"] is not None:
-            body["summary_card"] = build_periodic_summary_card(
-                **{k: body[k] for k in ("report_id", "period_type", "window_start", "window_end", "result")},
+        if job.get("result") is not None:
+            args = dict(
+                report_id=body["report_id"],
+                period_type=body["period_type"],
+                window_start=body["window_start"],
+                window_end=body["window_end"],
+                result=job["result"],
                 site_ids=body.get("site_ids"),
+                language=resolved_lang,
                 export_format=export.get("format") or DEFAULT_EXPORT_FORMAT,
-                language=job.get("language") or report_language(body["result"], language),
             )
+            body["summary_card"] = build_periodic_summary_card(**args)
+            if view == "preview":
+                body["preview_data"] = build_periodic_preview_data(**args)
     body["export"] = export
     return body
