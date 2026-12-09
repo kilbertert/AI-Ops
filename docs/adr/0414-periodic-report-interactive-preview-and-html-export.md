@@ -27,7 +27,7 @@ status: active
 - **受鉴权离线单文件 HTML 导出与下载中心隔离**：
   - 保持 `EXPORT_FORMATS = ("docx", "xlsx", "pdf")` 专供公司下载中心（`POST /export`），严禁向公司 OSS 上传 `.html`；
   - 扩展 `FILE_DOWNLOAD_FORMATS = ("docx", "xlsx", "pdf", "html")`，支持 `GET /v1/site-ops/availability-reports/{report_id}/file?format=html` 返回零外链自包含离线交互式 HTML（`Content-Disposition: attachment`、`Cache-Control: no-store`、`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;`）；离线模式下 `report_file.url` 与 `report_file.urls` 置空并改示离线归档提示，避免出现 401 失效链接。
-  - 阅读器模板移除 AI Studio 注入脚本，执行 `<script>` 安全转义（`</`、`<!--`、`\u2028`、`\u2029`）、`HEX` 色值与 URL 协议白名单、`availability_rate=null` 兜底及 `postMessage` 同源校验。
+  - 阅读器模板移除 AI Studio 注入脚本，执行 `<script>` 安全转义（闭合标签斜杠、HTML 注释起始串及 `\u2028`/`\u2029`）、`HEX` 色值与 URL 协议白名单、`availability_rate=null` 兜底及 `postMessage` 同源校验。
 
 ## 备选方案与权衡
 
