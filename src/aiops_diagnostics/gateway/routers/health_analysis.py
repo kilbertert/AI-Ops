@@ -170,10 +170,11 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     @app.get("/v1/site-ops/availability-reports/{report_id}")
     def get_periodic_report(
         report_id: str,
+        view: Literal["full", "preview"] = "full",
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
         language: str = Depends(request_language),  # noqa: B008
     ) -> dict[str, Any]:
-        return api._periodic_report_response(scoped_report(caller, report_id), language)
+        return api._periodic_report_response(scoped_report(caller, report_id), language, view=view)
 
     def scoped_report(caller, report_id):
         try:
@@ -241,16 +242,14 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     @app.get("/v1/site-ops/availability-reports/{report_id}/file")
     def download_report(
         report_id: str,
-        format: Literal["docx", "xlsx", "pdf"] = "docx",
+        format: Literal["docx", "xlsx", "pdf", "html"] = "docx",
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
     ) -> Response:
         name, mime, data = report_file(scoped_report(caller, report_id), report_id, format)
         disposition = f"attachment; filename=report.{format}; filename*=UTF-8''{quote(name, safe='')}"
-        return Response(
-            content=data,
-            media_type=mime,
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Disposition": disposition,
-            },
-        )
+        headers = {"Cache-Control": "no-store", "Content-Disposition": disposition}
+        if format == "html":
+            headers["Content-Security-Policy"] = (
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+            )
+        return Response(content=data, media_type=mime, headers=headers)

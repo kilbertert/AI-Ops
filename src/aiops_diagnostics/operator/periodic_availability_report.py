@@ -317,6 +317,7 @@ def assemble_periodic_report(
                         "true_fault_free_order_rate",
                     )
                 },
+                **{k: site[k] for k in ("site_address", "device_roster") if k in site},
                 dispatch_level=rank,
                 predominant_models=site["device_models"],
                 unrecovered_hardware_faults=faults,

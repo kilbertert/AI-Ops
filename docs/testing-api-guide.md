@@ -140,9 +140,9 @@ curl -i --max-time 30 "$BASE_URL/v1/assistant/questions/$QA_ID" \
 | R01 | `POST /v1/standard/analyses` | 管家站点时间窗聚合；独立能力 | 202，analysis_id |
 | R02 | `GET /v1/standard/analyses/{analysis_id}` | 聚合报告轮询 | 200，card/result/status |
 | R03 | `POST /v1/site-ops/availability-reports` | 管家创建周期可用报告，可指定 export_format | 202，返回 report_id |
-| R04 | `GET /v1/site-ops/availability-reports/{report_id}` | 同一主体和权限范围轮询周期报告 | 200，完成后读取 summary_card、export 与四段式 result |
+| R04 | `GET /v1/site-ops/availability-reports/{report_id}` | 同一主体和权限范围轮询周期报告；可选 `?view=full\|preview`（默认 `full`） | 200，`full` 返回 summary_card、export 与四段式 result；`preview` 省略 result 并返回精简 `preview_data`、`locale`、`schema_version` 与激活语种 `ui_i18n` |
 | R05 | `POST /v1/site-ops/availability-reports/{report_id}/export` | 投递到公司下载中心 | 200，返回台账编号与通知标记 |
-| R06 | `GET /v1/site-ops/availability-reports/{report_id}/file` | 直接下载报告 | 200，返回二进制附件 |
+| R06 | `GET /v1/site-ops/availability-reports/{report_id}/file` | 直接下载报告（`?format=docx\|xlsx\|pdf\|html`） | 200，返回受鉴权二进制附件或零外链离线单文件 HTML（带 CSP 与 `no-store`） |
 
 A04/C01/D04的limit范围1–200、默认50。历史索引不保证包含仍可交付正文，要用详情接口重验；
 不要只看列表有旧记录就断言权限/TTL绕过。删除会话不是取消在飞任务，也不是删除公司业务订单。

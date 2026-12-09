@@ -1,0 +1,336 @@
+"""预览与冻结报告数字、离线安全边界及旧数据兼容性。"""
+
+import json
+import re
+import shutil
+import sqlite3
+import subprocess
+from datetime import timedelta
+
+import pytest
+
+from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
+from aiops_diagnostics.data.periodic_availability_source import read_baseline
+from aiops_diagnostics.operator.periodic_availability import build_report
+from aiops_diagnostics.operator.periodic_availability_attribution import AttributionOutcome
+from aiops_diagnostics.operator.periodic_availability_report import assemble_periodic_report
+from aiops_diagnostics.operator.periodic_report_export import (
+    build_periodic_summary_card,
+    render_periodic_availability_report,
+)
+from aiops_diagnostics.operator.periodic_report_html_template import render_periodic_preview_html
+from aiops_diagnostics.operator.periodic_report_i18n_packs import (
+    all_ui_i18n_packs,
+    preview_locale,
+    ui_i18n_pack,
+)
+from aiops_diagnostics.operator.periodic_report_preview import build_periodic_preview_data
+from operations.test_periodic_availability import DEVICE, START, fault, outage, report
+from operations.test_periodic_availability_evidence import HI, LO, SQL, mysql  # noqa: F401
+
+
+def args(result, language="zh"):
+    return dict(
+        report_id="sample",
+        period_type=result["period_type"],
+        window_start=result["window_start"],
+        window_end=result["window_end"],
+        result=result,
+        language=language,
+    )
+
+
+def full(b, language="zh"):
+    return assemble_periodic_report(
+        b, AttributionOutcome("skipped_customer_edge"), language=language, generated_at=START, timezone="UTC"
+    )
+
+
+def multi():
+    ids = ("emergency", "module", "fake", "idle", "jitter")
+    assets = [
+        dict(
+            DEVICE,
+            site_id=k,
+            site_name=k,
+            site_address="广东省广州市海珠区" if k == "module" else "",
+            device_code=k,
+            device_id=k,
+            child_device_id="a",
+            pile_brand="YKC1.6",
+        )
+        for k in ids
+    ]
+    return build_report(
+        assets=assets,
+        orders=[
+            dict(DEVICE, site_id="fake", device_id="fake", status=5, order_count=6, stopped_reason_code="187")
+        ],
+        faults=[
+            dict(fault(10, None), site_id="module", device_id="module", error_code="0x02"),
+            dict(fault(0, None), site_id="emergency", device_id="emergency", error_code="0x01"),
+            *(dict(fault(i, i + 1), site_id="jitter", device_id="jitter") for i in [5, 25, 60]),
+        ],
+        offline=[dict(outage(45, None), site_id="module", device_id="module")],
+        window_start=START,
+        window_end=START + timedelta(days=7),
+        period_type="weekly",
+    )
+
+
+def test_counts_and_actions_match_frozen_report():
+    result = full(multi())
+    result["sections"]["site_operations"][0]["unrecovered_hardware_faults"] *= 2
+    a = args(result)
+    card = build_periodic_summary_card(**a)
+    data = build_periodic_preview_data(**a)
+    assert set(data) == {
+        "meta",
+        "overview",
+        "dispatch",
+        "focus",
+        "insights",
+        "assets_and_actions",
+        "report_file",
+    }
+    o, dp = data["overview"], data["dispatch"]
+    assert data["meta"]["date_end"] == "2026-07-07" and data["meta"]["generated_at"] == "2026-07-01 00:00"
+    assert data["meta"]["scope_label"] == card["site_name"]
+    assert card["metrics"] == dict(
+        gun_time_availability=f"{o['availability_rate']:.2f}%",
+        fault_free_order_rate=f"{o['order_success_rate']:.2f}%",
+        unrecovered_hardware_faults=o["unrecovered_faults"],
+        continuous_offline_piles=o["offline_piles"],
+    )
+    assert o["denoise"]["new_alerts"] == 5 and o["denoise"]["folded_fault_clusters"] == 3
+    for tier, n in (("p0", 2), ("p1", 1), ("p2", 2)):
+        groups = dp[tier + "_groups"]
+        assert (
+            dp[tier + "_count"]
+            == sum(g["count"] for g in groups)
+            == sum(len(g["sites"]) for g in groups)
+            == n
+        )
+    assert {g["id"] for g in dp["p0_groups"]} == {"emergency_stop", "rectifier"}
+    assert dp["idle_count"] == 1
+    assert any(s["region"] == "广东省广州市" for g in dp["p0_groups"] for s in g["sites"])
+    assert len(data["focus"]["fake_online_sites"]) == 1
+    assert len(data["insights"]["subhealthy_devices"]) == 1
+    causes = data["insights"]["root_causes"]
+    assert len(causes) == 6
+    assert sum(r["count"] for r in causes) == result["effective_abnormal_events"]
+    assert sum(r["affected_orders"] for r in causes) == result["effective_abnormal_orders"]
+    assert data["assets_and_actions"]["missing_brand_piles"] == 5
+    assert data["assets_and_actions"]["brand_missing_rate"] == 100
+    assert "single_site_detail" not in data["focus"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_single_station_piles(legacy):
+    assets = [
+        dict(DEVICE, device_id=d, device_code=d, child_device_id=d, child_device_code="G-" + d)
+        for d in ["A", "d", "C"]
+    ]
+    r = full(report(assets=assets, faults=[fault(1, None)]))
+    if legacy:
+        for s in (r["sites"][0], r["sections"]["site_operations"][0]):
+            s.pop("device_roster")
+    d = build_periodic_preview_data(**args(r))["focus"]["single_site_detail"]
+    assert d["status"] == "fault"
+    assert [p["status_tone"] for p in d["piles"]] == (
+        ["red", "green"] if legacy else ["green", "green", "red"]
+    )
+    if legacy:
+        assert "2" in d["piles"][-1]["pile_code"]
+    else:
+        assert [p["gun_code"] for p in d["piles"]] == ["G-A", "G-C", "G-d"]
+
+
+@pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
+def test_language_pack_and_offline_archive(language):
+    packs = all_ui_i18n_packs()
+    assert len(packs) == 11
+    pack = ui_i18n_pack(language)
+    assert pack == packs[preview_locale(language)] and pack.keys() == packs["en"].keys()
+    assert len(pack) >= 130
+    for key, label in pack.items():
+        assert label and sorted(re.findall(r"{\w+}", label)) == sorted(re.findall(r"{\w+}", packs["en"][key]))
+    pack.clear()
+    assert ui_i18n_pack(language)
+    r = full(multi(), language)
+    a = args(r, language)
+    d = build_periodic_preview_data(**a)
+    _, _, html = render_periodic_availability_report(**a, fmt="html")
+    if not language.startswith("zh"):
+        assert not re.search(r"[\u3400-\u9fff]", json.dumps(d, ensure_ascii=False) + html.decode())
+    assert d["report_file"]["url"].endswith("format=docx")
+    assert d["report_file"]["available_formats"] == ["docx", "xlsx", "pdf"]
+    assert b"_aistudio-iframe" not in html and b"<script src=" not in html
+    assert "actions.offlineArchiveHint" in html.decode()
+
+
+@pytest.mark.parametrize("assets", [[], [dict(DEVICE, child_device_id="g")], [DEVICE]])
+def test_missing_denominators_and_archive_encoding(assets):
+    d = build_periodic_preview_data(**args(full(report(assets=assets))), offline_mode=True)
+    assert d["overview"]["availability_rate"] == (
+        100.0 if assets and "child_device_id" in assets[0] else None
+    )
+    assert d["overview"]["order_success_rate"] is None
+    assert d["report_file"]["url"] == ""
+    assert d["report_file"]["urls"] == {}
+    if assets:
+        assert d["focus"]["single_site_detail"]["status"] == "healthy"
+        if "child_device_id" in assets[0]:
+            assert (
+                d["focus"]["single_site_detail"]["unavailable_text"]
+                == ui_i18n_pack("zh")["kpi.availFactZero"]
+            )
+    d["meta"]["title"] = "</script><img onerror=1>\u2028\u2029"
+    html = render_periodic_preview_html(d, "en").decode()
+    assert "</script><img" not in html and r"<\/script><img onerror=1>\u2028\u2029" in html
+    assert "/v1/site-ops/" not in html
+
+
+@pytest.mark.parametrize("has_address", [True, False])
+def test_scoped_address_in_every_row(mysql, has_address):  # noqa: F811
+    source, db = mysql
+    if has_address:
+        db.execute("ALTER TABLE ch_site ADD address TEXT")
+        db.execute("UPDATE ch_site SET address='City Square'")
+    rows = read_baseline(source, ("s",), LO, HI)
+    assert all(
+        data and all(r["site_address"] == ("City Square" if has_address else "") for r in data)
+        for data in rows.values()
+    )
+
+
+def test_unrelated_database_error_does_not_fall_back(mysql, monkeypatch):  # noqa: F811
+    source, _ = mysql
+    statements = []
+
+    def denied(self, stmt, args):
+        statements.append(stmt)
+        raise sqlite3.OperationalError("permission denied for address")
+
+    monkeypatch.setattr(SQL, "execute", denied)
+    with pytest.raises(sqlite3.OperationalError, match="permission denied"):
+        read_baseline(source, ("s",), LO, HI)
+    assert len(statements) == 1
+
+
+def test_historical_partial_rows_and_supplementary_han_name():
+    r = full(report(assets=[dict(DEVICE, child_device_id="g")]))
+    station = r["sections"]["site_operations"][0]
+    station.update(
+        site_name="Port-𠮷",
+        continuously_offline_devices=[{"device_code": "ABC", "offline_seconds": float("nan")}],
+    )
+    r["sections"]["overview"]["dispatch_priorities"] = {"P0": [{"site_id": "1", "action": "Inspect"}]}
+    r["sections"]["root_cause_distribution"]["categories"] = [
+        {"label": "Pending", "event_count": 1, "affected_abnormal_orders": 2, "percentage": float("nan")}
+    ]
+    r["sites"][0]["fault_clusters"] = [{"error_code": "0x99", "trigger_count": None}]
+    r["sections"]["root_cause_distribution"]["cluster_attributions"] = [
+        {"category": "legacy_unknown", "error_code": "0x99"}
+    ]
+    a = args(r, "en")
+    d = build_periodic_preview_data(**a)
+    assert d["overview"]["denoise"]["new_alerts"] == 1
+    assert d["insights"]["root_causes"][-1]["raw_codes"] == "0x99"
+    assert d["focus"]["single_site_detail"]["site_name"] == "1"
+    assert d["focus"]["severe_sites"][0]["offline_days"] is None
+    assert (
+        d["insights"]["root_causes"][-1]["count"],
+        d["insights"]["root_causes"][-1]["affected_orders"],
+    ) == (1, 2)
+    assert "𠮷" not in json.dumps(d, ensure_ascii=False, allow_nan=False)
+    assert "𠮷" not in render_periodic_availability_report(**a, fmt="html")[2].decode()
+
+
+def test_reader_only_uses_hex_colors_and_web_download_urls():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node.js 执行离线阅读器的边界检查")
+    html = render_periodic_preview_html({}, "en").decode()
+    guards = html[html.index("const safeColor =") : html.index("function buildDonutSvg")]
+    subprocess.run(
+        [
+            node,
+            "-e",
+            guards
+            + r"""
+        const assert = require("node:assert/strict");
+        assert.equal(safeColor("#01aBef"), "#01aBef");
+        for (const value of ["red", "#abc", "#01234567", "var(--color)"]) {
+          assert.equal(safeColor(value), "#64748B");
+        }
+        for (const value of ["", "//localhost/file", "file:report.pdf", "data:text/plain,abc"]) {
+          assert.equal(safeUrl(value), false);
+        }
+        for (const value of ["/file", "http://localhost/file", "https://localhost/file"]) {
+          assert.equal(safeUrl(value), true);
+        }
+    """,
+        ],
+        check=True,
+        timeout=5,
+    )
+    total_expr = re.search(r"const totalIssues = ([^;]+);", html)
+    assert total_expr is not None
+    subprocess.run(
+        [
+            node,
+            "-e",
+            f"""
+        const assert = require("node:assert/strict");
+        const calc = (dp) => {total_expr.group(1)};
+        assert.strictEqual(calc({{p0_count: 2, p1_count: 1, p2_count: 2}}), 5);
+        assert.strictEqual(calc({{p0_count: 0, p1_count: 0, p2_count: 0}}), 0);
+    """,
+        ],
+        check=True,
+        timeout=5,
+    )
+
+
+def test_single_site_multi_fault_p1_abnormal_and_data_cutoff():
+    assets = [
+        dict(DEVICE, device_id="A", device_code="A", child_device_id="ga", child_device_code="G-A"),
+        dict(DEVICE, device_id="B", device_code="B", child_device_id="gb", child_device_code="G-B"),
+    ]
+    r = assemble_periodic_report(
+        report(
+            assets=assets,
+            orders=[dict(DEVICE, device_id="B", status=5, order_count=4, stopped_reason_code="187")],
+            faults=[
+                dict(fault(0, None), device_id="A", child_device_id="ga", error_code="0x01"),
+                dict(fault(1, None), device_id="A", child_device_id="ga", error_code="0x02"),
+            ],
+        ),
+        AttributionOutcome("skipped_customer_edge"),
+        language="zh",
+        generated_at=START + timedelta(days=30),
+        timezone="UTC",
+    )
+    d = build_periodic_preview_data(**args(r))
+    assert d["meta"]["data_cutoff"] == "2026-07-01 01:00"
+    assert d["meta"]["generated_at"] == "2026-07-31 00:00"
+    piles = {p["pile_code"]: p for p in d["focus"]["single_site_detail"]["piles"]}
+    assert piles["A"]["status_tone"] == "red"
+    assert "0x01" in piles["A"]["raw_code"] and "0x02" in piles["A"]["raw_code"]
+    assert piles["B"]["status_tone"] == "amber"
+    assert "4" in piles["B"]["fault_plain"]
+
+
+def test_zero_event_abnormal_orders_stays_visible_in_root_causes():
+    r = full(
+        report(
+            assets=[dict(DEVICE, child_device_id="g")],
+            orders=[dict(DEVICE, status=5, order_count=3, stopped_reason_code="187")],
+        )
+    )
+    d = build_periodic_preview_data(**args(r))
+    assert d["insights"]["root_causes"][-1]["affected_orders"] == 3
+    assert "3" in d["insights"]["root_cause_short"]
+    html = render_periodic_preview_html(d, "zh").decode()
+    assert "c.count > 0 || c.affected_orders > 0" in html

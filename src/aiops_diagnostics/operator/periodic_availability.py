@@ -177,7 +177,11 @@ def clean_periodic_data(value, *, preserve=(), max_string_length=TEXT_CHARS, key
             for k, v in value.items()
         }
     if isinstance(value, (tuple, list)):
-        return [clean_periodic_data(v, preserve=preserve, max_string_length=max_string_length) for v in value]
+        item_key = "child_device_code" if key == "child_device_codes" else ""
+        return [
+            clean_periodic_data(v, key=item_key, preserve=preserve, max_string_length=max_string_length)
+            for v in value
+        ]
     if isinstance(value, (bytes, bytearray)):
         value = bytes(value).decode("utf-8", errors="replace")
     if isinstance(value, str) or (key in PERIODIC_ID_FIELDS and PHONE_NUMBER.fullmatch(str(value))):
@@ -409,6 +413,9 @@ def _site(site_id, inputs, start, end, historical_cutoff):
         "raw_offline_records": sum(st["offline"] for st in stats.values()),
         "site_id": site_id,
         "site_name": name,
+        "site_address": next(
+            (r["site_address"] for rows in inputs for r in rows if r.get("site_address")), ""
+        ),
         **_rates(
             len(asset_types),
             (end - start).total_seconds(),
@@ -475,10 +482,33 @@ def build_report(
     raw = sum(breakdown.values())
     slices = {dim: defaultdict(Counter) for dim in _DIMS}
     samples, candidates, devices = [], [], set()
+    include_roster = len(sites) <= 5 and sum(len(s["_devices"]) for s in sites) <= 200
     for site in sites:
         samples.extend(site.pop("_samples"))
         candidates.extend(site.pop("_candidates"))
         stats = site.pop("_stats")
+        if include_roster:
+            guns = defaultdict(set)
+            for asset in grouped[site["site_id"]][0]:
+                if asset.get("child_device_code"):
+                    guns[str(asset["device_id"])].add(str(asset["child_device_code"]))
+            open_faults = {str(row["device_id"]) for row in site["unrecovered_hardware_faults"]}
+            offline_devices = {str(row["device_id"]) for row in site["continuously_offline_devices"]}
+            site["device_roster"] = [
+                {
+                    **{k: row.get(k) for k in ("device_code", "protocol", "device_type_name", "spec")},
+                    "device_id": dev,
+                    "child_device_codes": sorted(guns[dev]),
+                    "fault_triggers": stats[dev]["fault_triggers"],
+                    "reconnect_count": stats[dev]["reconnect"],
+                    "open_fault": dev in open_faults,
+                    "open_offline": dev in offline_devices,
+                }
+                for dev, row in sorted(
+                    site["_devices"].items(),
+                    key=lambda item: (str(item[1].get("device_code") or ""), item[0]),
+                )
+            ]
         for dev, row in site.pop("_devices").items():
             devices.add(dev)
             st = stats[dev]
