@@ -2069,12 +2069,17 @@ _READER = r"""    (function () {
         const totalIssues = (Number(dp.p0_count) || 0) + (Number(dp.p1_count) || 0) + (Number(dp.p2_count) || 0);
 
         if (totalIssues === 0) {
+          const hasEvidence = d.meta.site_count > 0 && d.meta.gun_count > 0 &&
+            Number.isFinite(d.overview.availability_rate);
+          const statusHtml = hasEvidence
+            ? '<div class="empty-icon">' + CHECK_SVG + "</div>" +
+              '<h3 class="empty-title">' + esc(t("dispatch.healthyTitle")) + "</h3>" +
+              '<p class="empty-sub tabular">' + esc(t("dispatch.healthySub")) + "</p>"
+            : '<h3 class="empty-title">' + esc(t("dispatch.noEvidence")) + "</h3>";
           slides[1].innerHTML =
             '<div class="slide-head"><h2 class="slide-title">' + esc(t("dispatch.title")) + "</h2></div>" +
             '<article class="card empty-state">' +
-              '<div class="empty-icon">' + CHECK_SVG + "</div>" +
-              '<h3 class="empty-title">' + esc(t("dispatch.healthyTitle")) + "</h3>" +
-              '<p class="empty-sub tabular">' + esc(t("dispatch.healthySub")) + "</p>" +
+              statusHtml +
             "</article>";
           return;
         }

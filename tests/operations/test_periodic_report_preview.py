@@ -247,6 +247,63 @@ def test_historical_partial_rows_and_supplementary_han_name():
     assert "𠮷" not in render_periodic_availability_report(**a, fmt="html")[2].decode()
 
 
+@pytest.mark.parametrize(
+    ("language", "neutral"),
+    [("zh", "没有可用于评估派单的场站数据"), ("en", "No site data to assess dispatch needs")],
+)
+def test_offline_dispatch_requires_observation_before_showing_healthy(language, neutral):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node.js 执行离线派单渲染")
+    empty = dict(p0_count=0, p1_count=0, p2_count=0)
+    healthy = dict(site_count=1, pile_count=1, gun_count=1)
+    unknown = dict(availability_rate=None)
+    observed = dict(availability_rate=100)
+    site = dict(name="Test Station", short_action="Check charger", first_action="Check charger")
+    actionable = dict(empty, p0_count=1, p0_groups=[dict(sites=[site], count=1)])
+    cases = [
+        (dict(site_count=0, pile_count=0, gun_count=0), unknown, empty, "neutral"),
+        (dict(site_count=1, pile_count=0, gun_count=0), unknown, empty, "neutral"),
+        (healthy, unknown, empty, "neutral"),
+        (healthy, observed, empty, "healthy"),
+        (healthy, observed, actionable, "action"),
+    ]
+    for meta, overview, dispatch, expected in cases:
+        data = dict(meta=meta, overview=overview, dispatch=dispatch)
+        html = render_periodic_preview_html(data, language).decode()
+        start = html.index("window.REPORT_DATA=")
+        end = html.index("\n", html.index("window.REPORT_LOCALE="))
+        payload = html[start:end] + "\n"
+        renderer = html[html.index("function renderSlide1(") : html.index("/* ---------- Slide 2:")]
+        subprocess.run(
+            [
+                node,
+                "-e",
+                "const window = {};\n"
+                + payload
+                + renderer
+                + r"""
+        const assert = require("node:assert/strict");
+        const pack = window.REPORT_I18N[window.REPORT_LOCALE];
+        const slides = [{}, {}], state = {activeTier: "p0"};
+        const CHECK_SVG = "check-icon", CHEVRON_SVG = "", SEARCH_SVG = "";
+        const esc = String, t = (key) => pack[key], joinMeta = (parts) => parts.join(" ");
+        renderSlide1(window.REPORT_DATA);
+        const rendered = slides[1].innerHTML;
+        const [stateExpected, neutral] = process.argv.slice(1);
+        assert.equal(rendered.includes(neutral), stateExpected === "neutral");
+        assert.equal(rendered.includes(pack["dispatch.healthyTitle"]), stateExpected === "healthy");
+        assert.equal(rendered.includes("check-icon"), stateExpected === "healthy");
+        assert.equal(rendered.includes("Check charger"), stateExpected === "action");
+        """,
+                expected,
+                neutral,
+            ],
+            check=True,
+            timeout=5,
+        )
+
+
 def test_reader_only_uses_hex_colors_and_web_download_urls():
     node = shutil.which("node")
     if not node:

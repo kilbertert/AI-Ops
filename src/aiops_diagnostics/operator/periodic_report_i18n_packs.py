@@ -76,6 +76,7 @@ _PACKS = {
         ),
         "dispatch.title": "紧急派单作战台",
         "dispatch.searchAllBtn": "搜索全部 {n} 站",
+        "dispatch.noEvidence": "没有可用于评估派单的场站数据",
         "dispatch.healthyTitle": "当前运行健康，无待派单场站",
         "dispatch.healthySub": "P0 紧急抢修 0 站 · P1 体验排查 0 站 · P2 隐患与闲置 0 站",
         "dispatch.tierEmpty": "当前分级无待跟进场站",
@@ -214,6 +215,7 @@ _PACKS = {
         ),
         "dispatch.title": "Priority Field Dispatch Console",
         "dispatch.searchAllBtn": "Search All {n} Sites",
+        "dispatch.noEvidence": "No site data to assess dispatch needs",
         "dispatch.healthyTitle": "All Sites Healthy — No Dispatch Required",
         "dispatch.healthySub": "P0 Emergency 0 · P1 Experience 0 · P2 Preventive & Idle 0",
         "dispatch.tierEmpty": "No follow-up sites in this priority tier",
@@ -353,6 +355,7 @@ _PACKS = {
         ),
         "dispatch.title": "Priorisierte Einsatzdisposition",
         "dispatch.searchAllBtn": "Alle {n} Standorte durchsuchen",
+        "dispatch.noEvidence": "Keine Standortdaten zur Bewertung des Einsatzbedarfs",
         "dispatch.healthyTitle": "Netzbetrieb stabil — keine Einsätze nötig",
         "dispatch.healthySub": "P0 Notfall 0 · P1 Ladeerlebnis 0 · P2 Prävention 0",
         "dispatch.tierEmpty": "Keine offenen Standorte in dieser Prioritätsstufe",
@@ -493,6 +496,7 @@ _PACKS = {
         ),
         "dispatch.title": "Điều phối công việc tại trạm theo mức ưu tiên",
         "dispatch.searchAllBtn": "Tìm trong tất cả {n} trạm",
+        "dispatch.noEvidence": "Không có dữ liệu trạm để đánh giá nhu cầu điều phối",
         "dispatch.healthyTitle": "Mọi trạm đều bình thường — không cần điều phối",
         "dispatch.healthySub": "P0 Khẩn cấp: 0 · P1 Trải nghiệm sạc: 0 · P2 Phòng ngừa hoặc nhàn rỗi: 0",
         "dispatch.tierEmpty": "Không có trạm nào cần theo dõi ở mức ưu tiên này",
@@ -633,6 +637,7 @@ _PACKS = {
         ),
         "dispatch.title": "Станцад хийх ажлын эрэмбэ",
         "dispatch.searchAllBtn": "Бүх {n} станцаас хайх",
+        "dispatch.noEvidence": "Дуудлага хуваарилах хэрэгцээг үнэлэх станцын өгөгдөл байхгүй",
         "dispatch.healthyTitle": "Бүх станц хэвийн — засварын баг илгээх шаардлагагүй",
         "dispatch.healthySub": (
             "P0 Яаралтай: 0 · P1 Цэнэглэлтийн чанар: 0 · P2 Урьдчилан сэргийлэлт ба сул зогсолт: 0"
@@ -776,6 +781,7 @@ _PACKS = {
         ),
         "dispatch.title": "งานภาคสนามตามลำดับความสำคัญ",
         "dispatch.searchAllBtn": "ค้นหาจากทั้ง {n} สถานี",
+        "dispatch.noEvidence": "ไม่มีข้อมูลสถานีสำหรับประเมินความจำเป็นในการส่งทีม",
         "dispatch.healthyTitle": "ทุกสถานีทำงานปกติ ไม่ต้องส่งทีมเข้าตรวจ",
         "dispatch.healthySub": ("P0 งานเร่งด่วน 0 · P1 คุณภาพการชาร์จ 0 · P2 งานป้องกันและสถานีที่ไม่มีการใช้งาน 0"),
         "dispatch.tierEmpty": "ไม่มีสถานีที่ต้องติดตามในระดับนี้",
@@ -917,6 +923,7 @@ _PACKS = {
         ),
         "dispatch.title": "Interventions sur site par priorité",
         "dispatch.searchAllBtn": "Rechercher parmi les {n} sites",
+        "dispatch.noEvidence": "Aucune donnée de site pour évaluer le besoin d’intervention",
         "dispatch.healthyTitle": "Tous les sites fonctionnent normalement : aucune intervention nécessaire",
         "dispatch.healthySub": (
             "P0 Urgence : 0 · P1 Qualité de recharge : 0 · P2 Prévention et inactivité : 0"
@@ -1062,6 +1069,7 @@ _PACKS = {
         ),
         "dispatch.title": "Intervenciones en campo por prioridad",
         "dispatch.searchAllBtn": "Buscar en las {n} estaciones",
+        "dispatch.noEvidence": "No hay datos de estaciones para evaluar si se requiere una intervención",
         "dispatch.healthyTitle": (
             "Todas las estaciones funcionan correctamente; no se requieren intervenciones"
         ),
@@ -1205,6 +1213,7 @@ _PACKS = {
         ),
         "dispatch.title": "Intervenções em campo por prioridade",
         "dispatch.searchAllBtn": "Pesquisar nas {n} estações",
+        "dispatch.noEvidence": "Não há dados de estações para avaliar a necessidade de intervenção",
         "dispatch.healthyTitle": "Todas as estações operam normalmente; nenhuma intervenção necessária",
         "dispatch.healthySub": "P0 Urgência: 0 · P1 Qualidade da recarga: 0 · P2 Prevenção e ociosidade: 0",
         "dispatch.tierEmpty": "Nenhuma estação precisa de acompanhamento nesta prioridade",
@@ -1344,6 +1353,7 @@ _PACKS = {
         ),
         "dispatch.title": "優先派工總覽",
         "dispatch.searchAllBtn": "搜尋全部 {n} 站",
+        "dispatch.noEvidence": "沒有可用於評估派單的站點資料",
         "dispatch.healthyTitle": "各站運作正常，無需派工",
         "dispatch.healthySub": "P0 緊急搶修 0 站 · P1 充電體驗 0 站 · P2 預防維護與閒置 0 站",
         "dispatch.tierEmpty": "此優先等級沒有待追蹤站點",
@@ -1482,6 +1492,7 @@ _PACKS = {
         ),
         "dispatch.title": "ការចាត់ក្រុមបច្ចេកទេសតាមអាទិភាព",
         "dispatch.searchAllBtn": "ស្វែងរកក្នុងស្ថានីយទាំង {n}",
+        "dispatch.noEvidence": "គ្មានទិន្នន័យស្ថានីយសម្រាប់វាយតម្លៃតម្រូវការចាត់ក្រុមការងារ",
         "dispatch.healthyTitle": "គ្រប់ស្ថានីយដំណើរការល្អ មិនចាំបាច់ចាត់ក្រុមទៅទេ",
         "dispatch.healthySub": "P0 ជួសជុលបន្ទាន់៖ 0 · P1 ពិនិត្យការសាក៖ 0 · P2 បង្ការ ឬពិនិត្យការទុកចោល៖ 0",
         "dispatch.tierEmpty": "គ្មានស្ថានីយត្រូវតាមដាននៅកម្រិតអាទិភាពនេះទេ",
