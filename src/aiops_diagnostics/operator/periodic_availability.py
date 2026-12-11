@@ -13,7 +13,7 @@ from aiops_diagnostics.common.redaction import (
     redact_text,
 )
 from aiops_diagnostics.common.scalar_rules import as_datetime, as_integer, format_stored_time
-from aiops_diagnostics.data.periodic_availability_source import TEXT_CHARS
+from aiops_diagnostics.data.periodic_availability_source import REGION_CODE_FIELDS, TEXT_CHARS
 from aiops_diagnostics.identity.order_identity import is_order_identifier
 from aiops_diagnostics.operator.device_offline import instant, merged
 from aiops_diagnostics.operator.periodic_fault_dictionary import DEFAULT_FAULT_DICTIONARY
@@ -416,6 +416,10 @@ def _site(site_id, inputs, start, end, historical_cutoff):
         "site_address": next(
             (r["site_address"] for rows in inputs for r in rows if r.get("site_address")), ""
         ),
+        **{
+            field: next((r[field] for rows in inputs for r in rows if r.get(field)), "")
+            for field in REGION_CODE_FIELDS
+        },
         **_rates(
             len(asset_types),
             (end - start).total_seconds(),
