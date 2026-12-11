@@ -31,7 +31,7 @@ status: active
   - 阅读器模板移除 AI Studio 注入脚本，执行 `<script>` 安全转义（闭合标签斜杠、HTML 注释起始串及 `\u2028`/`\u2029`）、`HEX` 色值与 URL 协议白名单、`availability_rate=null` 兜底及 `postMessage` 同源校验。
 - **预览数组分页、24h 静默派生缓存与抽屉分批渲染（ZT-13273）**：
   - 复用既有 `GET /v1/site-ops/availability-reports/{report_id}` 增加可选查询参数 `section`（`summary`/`dispatch`/`p0`/`p1`/`p2`/`fake_online_sites`/`single_site_piles`/`subhealthy_devices`/`batches`）、`group`、`region`、`q`、`page`（`>= 1`）与 `page_size`（默认 `50`、上限 `200`）；未传 `section` 时不得携带筛选或分页参数，失败即拒绝返回 `422 INVALID_PREVIEW_QUERY`。不传分页参数时 `?view=full` 与 `?view=preview` 保持原有响应兼容；`section=summary` 返回剥离大数组明细的五屏摘要并补齐计数守恒字段，其余分页 `section` 返回 `preview_page`（`section`/`group`/`region`/`q`/`items`/`total`/`page`/`page_size`/`has_more`），并同步更新公开 OpenAPI 契约。
-  - 保持主库 `gateway_schema`（`VERSION = 4`）与 `async_jobs` 冻结结果不变，在网关数据目录旁路维护独立派生预览缓存库（`<gateway_db_stem>-periodic-preview-cache.db` 中的 `periodic_preview_cache` 表）并辅以进程内 32 条有界 LRU 缓存；缓存严格按 `(report_id, scope_fingerprint, language)` 隔离（跨主体或无权访问仍返回 404），命中刷新 `last_accessed_at`，读写入口惰性删除静默满 `86400s`（24h）的派生记录，过期再访时从 `async_jobs` 冻结结果按需重建。
+  - 保持主库 `gateway_schema`（`VERSION = 4`）与 `async_jobs` 冻结结果不变，在网关数据目录旁路维护独立派生预览缓存库（`<gateway_db_stem>-periodic-preview-cache.db` 中的 `periodic_preview_cache` 表）并辅以进程内 32 条有界 LRU 缓存；缓存严格按 `(report_id, scope_fingerprint, language)` 隔离（跨主体或无权访问仍返回 404），命中刷新 `last_accessed_at`，读写入口惰性删除静默满 `86400s`（24h）的派生记录，过期再访时从 `async_jobs` 冻结结果按需重建。派生缓存的 SQLite 或文件系统不可用时，直接使用已授权的冻结结果生成预览，不修改原报告或删除缓存文件。
   - 离线 HTML 阅读器模板抽屉改为每批 50 条增量追加渲染（`DRAWER_BATCH_SIZE = 50`），避免大数组一次性拼接 `innerHTML` 引发前端卡顿，同时保持全量离线导出与 KPI/总数守恒不受影响。
 
 ## 备选方案与权衡

@@ -859,3 +859,52 @@ def test_preview_pagination_cache_idle_eviction_and_scope_isolation(client, monk
     # Original async_jobs frozen result remains intact
     still_full = client.get(f"{PATH}/{rid}", headers=_headers())
     assert still_full.status_code == 200 and still_full.json()["result"] is not None
+
+
+@pytest.mark.parametrize("cache_failure", ["read", "write"])
+def test_preview_uses_frozen_report_when_derived_cache_is_unavailable(client, monkeypatch, cache_failure):
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *args: nullcontext("mysql"))
+    monkeypatch.setattr(
+        runner,
+        "read_baseline",
+        lambda *args: {
+            "assets": [],
+            "orders": [{"site_id": "S-1", "type": 1, "status": 5}],
+            "faults": [],
+            "offline": [],
+        },
+    )
+    monkeypatch.setattr(
+        runner, "run_ai_attribution", lambda **kw: runner.AttributionOutcome("degraded_model_unavailable")
+    )
+    created = client.post(PATH, json={**BODY, "site_ids": ["S-1"]}, headers=_headers())
+    assert created.status_code == 202, created.text
+    report_id = created.json()["report_id"]
+    frozen = _poll(client, report_id)["result"]
+    store = client.app.state.gateway.store
+    if cache_failure == "read":
+        store._preview_cache_path.write_bytes(b"invalid derived SQLite file")
+    else:
+
+        def write_unavailable(*args, **kwargs):
+            raise OSError("fixture: cache write unavailable")
+
+        monkeypatch.setattr(store, "put_periodic_preview_cache", write_unavailable)
+
+    for query in ("view=preview", "section=summary", "section=p0"):
+        response = client.get(f"{PATH}/{report_id}?{query}", headers=_headers())
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["result"] is None
+        if query == "section=p0":
+            assert body["preview_page"]["section"] == "p0"
+        else:
+            assert body["preview_data"]["overview"]["effective_abnormal_orders"] == 1
+
+    assert client.get(f"{PATH}/{report_id}", headers=_headers()).json()["result"] == frozen
+    denied = client.get(
+        f"{PATH}/{report_id}?view=preview", headers={**_headers(), "Authorization": "Bearer other"}
+    )
+    assert denied.status_code == 404
+    if cache_failure == "read":
+        assert store._preview_cache_path.read_bytes() == b"invalid derived SQLite file"
