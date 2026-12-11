@@ -29,14 +29,19 @@ status: active
   - 保持 `EXPORT_FORMATS = ("docx", "xlsx", "pdf")` 专供公司下载中心（`POST /export`），严禁向公司 OSS 上传 `.html`；
   - 扩展 `FILE_DOWNLOAD_FORMATS = ("docx", "xlsx", "pdf", "html")`，支持 `GET /v1/site-ops/availability-reports/{report_id}/file?format=html` 返回零外链自包含离线交互式 HTML（`Content-Disposition: attachment`、`Cache-Control: no-store`、`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;`）；离线模式下 `report_file.url` 与 `report_file.urls` 置空并改示离线归档提示，避免出现 401 失效链接。
   - 阅读器模板移除 AI Studio 注入脚本，执行 `<script>` 安全转义（闭合标签斜杠、HTML 注释起始串及 `\u2028`/`\u2029`）、`HEX` 色值与 URL 协议白名单、`availability_rate=null` 兜底及 `postMessage` 同源校验。
+- **预览数组分页、24h 静默派生缓存与抽屉分批渲染（ZT-13273）**：
+  - 复用既有 `GET /v1/site-ops/availability-reports/{report_id}` 增加可选查询参数 `section`（`summary`/`dispatch`/`p0`/`p1`/`p2`/`fake_online_sites`/`single_site_piles`/`subhealthy_devices`/`batches`）、`group`、`region`、`q`、`page`（`>= 1`）与 `page_size`（默认 `50`、上限 `200`）；未传 `section` 时不得携带筛选或分页参数，失败即拒绝返回 `422 INVALID_PREVIEW_QUERY`。不传分页参数时 `?view=full` 与 `?view=preview` 保持原有响应兼容；`section=summary` 返回剥离大数组明细的五屏摘要并补齐计数守恒字段，其余分页 `section` 返回 `preview_page`（`section`/`group`/`region`/`q`/`items`/`total`/`page`/`page_size`/`has_more`），并同步更新公开 OpenAPI 契约。
+  - 保持主库 `gateway_schema`（`VERSION = 4`）与 `async_jobs` 冻结结果不变，在网关数据目录旁路维护独立派生预览缓存库（`<gateway_db_stem>-periodic-preview-cache.db` 中的 `periodic_preview_cache` 表）并辅以进程内 32 条有界 LRU 缓存；缓存严格按 `(report_id, scope_fingerprint, language)` 隔离（跨主体或无权访问仍返回 404），命中刷新 `last_accessed_at`，读写入口惰性删除静默满 `86400s`（24h）的派生记录，过期再访时从 `async_jobs` 冻结结果按需重建。
+  - 离线 HTML 阅读器模板抽屉改为每批 50 条增量追加渲染（`DRAWER_BATCH_SIZE = 50`），避免大数组一次性拼接 `innerHTML` 引发前端卡顿，同时保持全量离线导出与 KPI/总数守恒不受影响。
 
 ## 备选方案与权衡
 
 - **由大模型按提示词生成 `window.REPORT_DATA` JSON**：在无模型密钥的客户边缘节点不可用，且增加几十秒延迟、截断与数字幻觉风险。
 - **新增独立 `/preview` 公开路径或免鉴权签名 HTML URL**：前者会强制改动全部环境 Nginx 转发白名单，后者会扩大公网免鉴权与外链越权转发攻击面。
 - **将 `.html` 纳入公司下载中心 `EXPORT_FORMATS`**：存在公司 OSS 域同源存储型 XSS 与上传扩展名拒收风险。
+- **引入 Redis 外部缓存或升级主库 `gateway_schema` 存放派生预览缓存**：前者会在客户边缘单容器部署增加额外外部中间件依赖与运维面，后者会破坏 `gateway_schema` `VERSION = 4` 稳定契约并将可重建派生缓存混入核心状态库。
 
 ## 后果与验收
 
-- 运营人员可在小程序/PC 内秒开 5 屏交互式预览（大盘、按动作分桶派单、搜索与复制派单、单站逐桩/高危假在线、六大归因与台账行动），页底再按既有 Bearer 鉴权链路下载 PDF/Word/Excel，PC 端也可导出离线单文件 HTML 归档分享。
-- 自动化测试覆盖：多站与单站（含新旧报告兼容）守恒断言、空分母/零订单/NaN/扩展汉字边界、全部 11 语种 UI 包键对齐与零中文泄漏、`ch_site.address` 读取与权限报错不回退、离线 HTML XSS/HEX/URL 护栏、OpenAPI 与鉴权（200/401/404）及 CSP 响应头验证，并通过无外网 Chromium 交互渲染验证。
+- 运营人员可在小程序/PC 内秒开 5 屏交互式预览（大盘、按动作分桶派单、搜索与复制派单、单站逐桩/高危假在线、六大归因与台账行动），大租户预览按 `section`/`page`/`page_size` 受限分页拉取并命中 24h 静默自动回收的派生缓存，页底再按既有 Bearer 鉴权链路下载 PDF/Word/Excel，PC 端也可导出抽屉分批渲染的离线单文件 HTML 归档分享。
+- 自动化测试覆盖：多站与单站（含新旧报告兼容）守恒断言、空分母/零订单/NaN/扩展汉字边界、全部 11 语种 UI 包键对齐与零中文泄漏、`ch_site.address` 读取与权限报错不回退、离线 HTML XSS/HEX/URL 护栏与抽屉分批渲染、五类数组分页/筛选/越权 404 隔离/静默 24h 清理与按需重建、OpenAPI 与鉴权（200/401/404/422）及 CSP 响应头验证，并通过无外网 Chromium 交互渲染验证。

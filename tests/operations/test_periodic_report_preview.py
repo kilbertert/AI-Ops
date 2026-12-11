@@ -611,3 +611,51 @@ def test_zero_event_abnormal_orders_stays_visible_in_root_causes():
     assert "3" in d["insights"]["root_cause_short"]
     html = render_periodic_preview_html(d, "zh").decode()
     assert "c.count > 0 || c.affected_orders > 0" in html
+
+
+def test_single_site_piles_pagination_summary_and_html_drawer_batching():
+    from aiops_diagnostics.operator.periodic_report_preview import (
+        build_periodic_preview_summary,
+        slice_periodic_preview_section,
+    )
+
+    assets = [
+        dict(
+            DEVICE,
+            device_id=f"P-{i:03d}",
+            device_code=f"P-{i:03d}",
+            child_device_id=f"g-{i:03d}",
+            child_device_code=f"G-{i:03d}",
+        )
+        for i in range(120)
+    ]
+    r = full(report(assets=assets, faults=[dict(fault(1, None), device_id="P-005", child_device_id="g-005")]))
+    full_data = build_periodic_preview_data(**args(r))
+    assert len(full_data["focus"]["single_site_detail"]["piles"]) == 120
+
+    summary = build_periodic_preview_summary(full_data)
+    assert summary["focus"]["single_site_detail"]["piles"] == []
+    assert summary["focus"]["single_site_detail"]["piles_total"] == 120
+    assert summary["overview"] == full_data["overview"]
+
+    collected = []
+    for page in (1, 2, 3):
+        sl = slice_periodic_preview_section(full_data, section="single_site_piles", page=page, page_size=50)
+        assert sl["total"] == 120
+        assert sl["has_more"] is (page < 3)
+        collected.extend(sl["items"])
+    assert collected == full_data["focus"]["single_site_detail"]["piles"]
+
+    q_hit = slice_periodic_preview_section(
+        full_data, section="single_site_piles", q="P-005", page=1, page_size=10
+    )
+    assert q_hit["total"] == 1 and q_hit["items"][0]["pile_code"] == "P-005"
+
+    for unsupported in ("single_site_piles", "batches"):
+        with pytest.raises(ValueError, match="region filter is not supported"):
+            slice_periodic_preview_section(full_data, section=unsupported, region="广东")
+
+    html = render_periodic_preview_html(full_data, "zh").decode()
+    assert "DRAWER_BATCH_SIZE = 50" in html
+    assert "appendDrawerBatch" in html
+    assert "data-drawer-load-more" in html

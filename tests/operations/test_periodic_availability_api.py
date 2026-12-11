@@ -611,3 +611,251 @@ def test_preview_while_queued(client, monkeypatch):
     body = response.json()
     assert body["preview_data"] is body["result"] is None and body["locale"] == "fr"
     assert "summary_card" not in body and body["ui_i18n"]["nav.overview"]
+
+
+def test_preview_pagination_cache_idle_eviction_and_scope_isolation(client, monkeypatch):
+    from aiops_diagnostics.gateway import response_views
+    from operations.test_periodic_availability import DEVICE, fault, outage
+    from operations.test_periodic_report_preview import multi
+
+    def read_multi(mysql, sites, start, end):
+        ids = ("emergency", "module", "fake", "idle", "jitter", "jitter_gd")
+        return {
+            "assets": [
+                dict(
+                    DEVICE,
+                    site_id=k,
+                    site_name=k,
+                    site_address=(
+                        "广东省广州市海珠区"
+                        if k in ("module", "jitter_gd")
+                        else "广西壮族自治区南宁市"
+                        if k == "jitter"
+                        else ""
+                    ),
+                    province_code=(
+                        "440000" if k in ("module", "jitter_gd") else "450000" if k == "jitter" else None
+                    ),
+                    device_code=k,
+                    device_id=k,
+                    child_device_id="a",
+                    pile_brand="YKC1.6",
+                )
+                for k in ids
+            ],
+            "orders": [
+                dict(
+                    DEVICE,
+                    site_id="fake",
+                    device_id="fake",
+                    status=5,
+                    order_count=6,
+                    stopped_reason_code="187",
+                )
+            ],
+            "faults": [
+                dict(fault(10, None), site_id="module", device_id="module", error_code="0x02"),
+                dict(fault(0, None), site_id="emergency", device_id="emergency", error_code="0x01"),
+                *(
+                    dict(
+                        fault(0, 1),
+                        site_id=sid,
+                        site_name=sid,
+                        device_id=sid,
+                        device_code=sid,
+                        child_device_id="a",
+                        fault_time=start + timedelta(minutes=m),
+                        recover_time=start + timedelta(minutes=m + 1),
+                    )
+                    for sid in ("jitter", "jitter_gd")
+                    for m in (5, 15, 25)
+                ),
+            ],
+            "offline": [dict(outage(45, None), site_id="module", device_id="module")],
+        }
+
+    # Allow all 5 sites in scope for this test.
+    monkeypatch.setattr(runner, "scoped_mysql_source", lambda *a: nullcontext("mysql"))
+    monkeypatch.setattr(runner, "read_baseline", read_multi)
+    monkeypatch.setattr(
+        runner, "run_ai_attribution", lambda **kw: runner.AttributionOutcome("skipped_customer_edge")
+    )
+    _ = multi  # keep import symmetry
+
+    created = client.post(PATH, json=BODY, headers=_headers())
+    assert created.status_code == 202, created.text
+    rid = created.json()["report_id"]
+    polled = _poll(client, rid)
+    assert polled["status"] == "completed"
+
+    # 1. Backward compatibility: ?view=preview without pagination returns full preview_data
+    build_calls = []
+    real_build = response_views.build_periodic_preview_data
+
+    def counted_build(**kwargs):
+        build_calls.append(kwargs["report_id"])
+        return real_build(**kwargs)
+
+    monkeypatch.setattr(response_views, "build_periodic_preview_data", counted_build)
+    full_preview_res = client.get(f"{PATH}/{rid}?view=preview", headers=_headers())
+    assert full_preview_res.status_code == 200
+    full_preview = full_preview_res.json()["preview_data"]
+    assert len(build_calls) == 1
+
+    # 2. Paginated section query hits derived cache (no rebuild) and bounds page size
+    p1 = client.get(f"{PATH}/{rid}?view=preview&section=p0&page=1&page_size=1", headers=_headers())
+    assert p1.status_code == 200
+    body1 = p1.json()
+    assert body1["preview_data"] is None
+    page1 = body1["preview_page"]
+    assert page1["section"] == "p0"
+    assert page1["total"] == 2
+    assert page1["page"] == 1
+    assert page1["page_size"] == 1
+    assert page1["has_more"] is True
+    assert len(page1["items"]) == 1
+    assert len(build_calls) == 1  # served from derived cache
+
+    p2 = client.get(f"{PATH}/{rid}?view=preview&section=p0&page=2&page_size=1", headers=_headers())
+    assert p2.status_code == 200
+    page2 = p2.json()["preview_page"]
+    assert page2["has_more"] is False
+    assert len(page2["items"]) == 1
+    assert [i["name"] for i in page1["items"] + page2["items"]] == [
+        s["name"] for g in full_preview["dispatch"]["p0_groups"] for s in g["sites"]
+    ]
+
+    # 3. Filtering by group / region / q
+    filtered = client.get(
+        f"{PATH}/{rid}?view=preview&section=p0&group=rectifier&region=广东&q=module",
+        headers=_headers(),
+    )
+    assert filtered.status_code == 200
+    fpage = filtered.json()["preview_page"]
+    assert fpage["total"] == 1 and fpage["items"][0]["name"] == "module"
+
+    # 4. Summary mode omits heavy arrays while preserving KPIs and counts
+    summary_res = client.get(f"{PATH}/{rid}?view=preview&section=summary", headers=_headers())
+    assert summary_res.status_code == 200
+    sdata = summary_res.json()["preview_data"]
+    assert sdata["overview"] == full_preview["overview"]
+    assert all(g["sites"] == [] for g in sdata["dispatch"]["p0_groups"])
+    assert sdata["focus"]["fake_online_sites"] == []
+    assert sdata["insights"]["subhealthy_devices"] == []
+    assert sdata["assets_and_actions"]["batches"] == []
+
+    # 5. Conservation across all other sections
+    all_dispatch = [
+        s
+        for tier in ("p0", "p1", "p2")
+        for g in full_preview["dispatch"][f"{tier}_groups"]
+        for s in g["sites"]
+    ]
+    for sec, expected_items in (
+        ("dispatch", all_dispatch),
+        ("fake_online_sites", full_preview["focus"]["fake_online_sites"]),
+        ("subhealthy_devices", full_preview["insights"]["subhealthy_devices"]),
+        ("batches", full_preview["assets_and_actions"]["batches"]),
+    ):
+        collected = []
+        page_no = 1
+        while True:
+            r = client.get(
+                f"{PATH}/{rid}?view=preview&section={sec}&page={page_no}&page_size=2",
+                headers=_headers(),
+            )
+            assert r.status_code == 200
+            pg = r.json()["preview_page"]
+            collected.extend(pg["items"])
+            assert pg["total"] == len(expected_items)
+            if not pg["has_more"]:
+                break
+            page_no += 1
+        assert len(collected) == len(expected_items)
+
+    # 6. Cross-subject & revoked callers receive 404 on paginated slices
+    for bad_token in ("other", "revoked"):
+        r = client.get(
+            f"{PATH}/{rid}?view=preview&section=p0&page=1&page_size=1",
+            headers={**_headers(), "Authorization": f"Bearer {bad_token}"},
+        )
+        assert r.status_code == 404 and r.json()["error"]["code"] == "PERIODIC_REPORT_NOT_FOUND"
+
+    # Store-level scope_fingerprint isolation: another scope cannot read cached preview
+    store = client.app.state.gateway.store
+    assert store.get_periodic_preview_cache(rid, "other-scope-fingerprint", "zh") is None
+
+    # 7. Pagination params without section or unsupported region filter fail closed with 422
+    bad_q = client.get(f"{PATH}/{rid}?view=preview&page=1&page_size=10", headers=_headers())
+    assert bad_q.status_code == 422
+    for unsupported_sec in ("single_site_piles", "batches"):
+        bad_region = client.get(
+            f"{PATH}/{rid}?view=preview&section={unsupported_sec}&region=广东省广州市",
+            headers=_headers(),
+        )
+        assert bad_region.status_code == 422 and bad_region.json()["error"]["code"] == "INVALID_PREVIEW_QUERY"
+
+    # 7b. subhealthy_devices carries resolved site region and filters across two regions
+    sub_all = full_preview["insights"]["subhealthy_devices"]
+    assert {item["region"] for item in sub_all} == {"广东", "广西"}
+    for region_name, expected_site in (("广东", "jitter_gd"), ("广西", "jitter")):
+        sub_match = client.get(
+            f"{PATH}/{rid}?view=preview&section=subhealthy_devices&region={region_name}&page=1&page_size=10",
+            headers=_headers(),
+        )
+        assert sub_match.status_code == 200
+        pg = sub_match.json()["preview_page"]
+        assert pg["total"] == 1 and pg["items"][0]["site_name"] == expected_site
+    sub_miss = client.get(
+        f"{PATH}/{rid}?view=preview&section=subhealthy_devices&region=不存在省&page=1&page_size=10",
+        headers=_headers(),
+    )
+    assert sub_miss.status_code == 200 and sub_miss.json()["preview_page"]["total"] == 0
+
+    # 7c. Switching export format refreshes cached preview_data.report_file without cache rebuild
+    builds_before_export = len(build_calls)
+    monkeypatch.setattr(
+        type(client.app.state.gateway.download_center),
+        "upload_and_register_export",
+        lambda self, **kw: ("oss-key", "rec-pdf-1"),
+    )
+    exp = client.post(f"{PATH}/{rid}/export", json={"format": "pdf"}, headers=_headers())
+    assert exp.status_code == 200, exp.text
+    after_export = client.get(f"{PATH}/{rid}?view=preview", headers=_headers())
+    assert after_export.status_code == 200
+    after_body = after_export.json()
+    assert len(build_calls) == builds_before_export  # still served from derived cache
+    assert after_body["summary_card"]["report_file"]["format"] == "pdf"
+    assert after_body["preview_data"]["report_file"]["url"].endswith("format=pdf")
+    assert after_body["preview_data"]["report_file"]["filename"].endswith(".pdf")
+    assert "PDF" in after_body["preview_data"]["report_file"]["label"]
+
+    # 8. Idle 24h (86400s) lazy eviction deletes derived cache and rebuilds on demand from async_jobs
+    fake_now = [1_800_000_000.0]
+    monkeypatch.setattr("aiops_diagnostics.gateway.gateway_store.time.time", lambda: fake_now[0])
+    # Re-populate at controlled timestamp
+    store.invalidate_periodic_preview_cache(rid)
+    r_fresh = client.get(f"{PATH}/{rid}?view=preview&section=p0&page=1&page_size=2", headers=_headers())
+    assert r_fresh.status_code == 200
+    builds_after_seed = len(build_calls)
+
+    # Access after 12h refreshes last_accessed_at -> still cached after another 12h + 1s from seed
+    fake_now[0] += 43_200.0
+    r_mid = client.get(f"{PATH}/{rid}?view=preview&section=p0&page=1&page_size=2", headers=_headers())
+    assert r_mid.status_code == 200
+    assert len(build_calls) == builds_after_seed
+
+    fake_now[0] += 43_201.0  # 12h+1s since last access (24h+1s since seed) -> still alive
+    r_still = client.get(f"{PATH}/{rid}?view=preview&section=p0&page=1&page_size=2", headers=_headers())
+    assert r_still.status_code == 200
+    assert len(build_calls) == builds_after_seed
+
+    # Silent for full 86400s -> lazily evicted and rebuilt from frozen async_jobs
+    fake_now[0] += 86_400.0
+    r_rebuilt = client.get(f"{PATH}/{rid}?view=preview&section=p0&page=1&page_size=2", headers=_headers())
+    assert r_rebuilt.status_code == 200
+    assert r_rebuilt.json()["preview_page"]["total"] == 2
+    assert len(build_calls) == builds_after_seed + 1
+    # Original async_jobs frozen result remains intact
+    still_full = client.get(f"{PATH}/{rid}", headers=_headers())
+    assert still_full.status_code == 200 and still_full.json()["result"] is not None

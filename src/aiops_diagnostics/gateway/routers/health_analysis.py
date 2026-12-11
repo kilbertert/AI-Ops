@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Response, status
+from fastapi import Depends, FastAPI, Query, Response, status
 
 from aiops_diagnostics.common.scalar_rules import format_stored_time, now_utc
 from aiops_diagnostics.conversation.faq import PLATFORM_OPERATOR
@@ -24,6 +24,10 @@ from aiops_diagnostics.operator.periodic_report_copy import report_copy, report_
 from aiops_diagnostics.operator.periodic_report_export import (
     periodic_file_url,
     render_periodic_availability_report,
+)
+from aiops_diagnostics.operator.periodic_report_preview import (
+    MAX_PREVIEW_PAGE_SIZE,
+    PREVIEW_REGION_FILTER_SECTIONS,
 )
 
 
@@ -171,10 +175,51 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
     def get_periodic_report(
         report_id: str,
         view: Literal["full", "preview"] = "full",
+        section: Literal[
+            "summary",
+            "dispatch",
+            "p0",
+            "p1",
+            "p2",
+            "fake_online_sites",
+            "single_site_piles",
+            "subhealthy_devices",
+            "batches",
+        ]
+        | None = None,
+        group: str | None = None,
+        region: str | None = None,
+        q: str | None = None,
+        page: int | None = Query(default=None, ge=1),
+        page_size: int | None = Query(default=None, ge=1, le=MAX_PREVIEW_PAGE_SIZE),
         caller: ScopeContext = Depends(operator_caller),  # noqa: B008
         language: str = Depends(request_language),  # noqa: B008
     ) -> dict[str, Any]:
-        return api._periodic_report_response(scoped_report(caller, report_id), language, view=view)
+        if section is None and any(v is not None for v in (group, region, q, page, page_size)):
+            raise StandardAPIError(
+                422,
+                "INVALID_PREVIEW_QUERY",
+                "section is required when filtering or paginating preview",
+            )
+        if region is not None and region.strip() and section not in PREVIEW_REGION_FILTER_SECTIONS:
+            raise StandardAPIError(
+                422,
+                "INVALID_PREVIEW_QUERY",
+                f"region filter is not supported for section {section}",
+            )
+        return api._periodic_report_response(
+            scoped_report(caller, report_id),
+            language,
+            view="preview" if section is not None else view,
+            store=context.store,
+            scope_fingerprint=caller.scope_fingerprint,
+            section=section,
+            group=group,
+            region=region,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
 
     def scoped_report(caller, report_id):
         try:

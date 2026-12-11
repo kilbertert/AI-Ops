@@ -45,8 +45,12 @@ from aiops_diagnostics.operator.periodic_report_export import (
 )
 from aiops_diagnostics.operator.periodic_report_i18n_packs import preview_locale, ui_i18n_pack
 from aiops_diagnostics.operator.periodic_report_preview import (
+    DEFAULT_PREVIEW_PAGE_SIZE,
     PREVIEW_SCHEMA_VERSION,
     build_periodic_preview_data,
+    build_periodic_preview_summary,
+    refresh_periodic_preview_report_file,
+    slice_periodic_preview_section,
 )
 from aiops_diagnostics.publication import agent_content
 
@@ -405,7 +409,20 @@ def _analysis_job_response(job: dict[str, Any], language: str) -> dict[str, Any]
     }
 
 
-def _periodic_report_response(job: dict[str, Any], language: str, *, view="full") -> dict[str, Any]:
+def _periodic_report_response(
+    job: dict[str, Any],
+    language: str,
+    *,
+    view="full",
+    store: Any = None,
+    scope_fingerprint: str | None = None,
+    section: str | None = None,
+    group: str | None = None,
+    region: str | None = None,
+    q: str | None = None,
+    page: int | None = None,
+    page_size: int | None = None,
+) -> dict[str, Any]:
     body = _analysis_job_response(job, job.get("language") or language)
     body["report_id"] = body.pop("analysis_id")
     body["period_type"] = body.pop("card")
@@ -419,15 +436,18 @@ def _periodic_report_response(job: dict[str, Any], language: str, *, view="full"
         export["status"] = "failed"
         export["notify_file_center"] = False
     resolved_lang = report_language(job.get("result") or {}, job.get("language"), fallback=language)
-    if view == "preview":
+    effective_view = "preview" if section is not None else view
+    if effective_view == "preview":
         body.update(
-            view=view,
+            view=effective_view,
             schema_version=PREVIEW_SCHEMA_VERSION,
             locale=preview_locale(resolved_lang),
             ui_i18n=ui_i18n_pack(resolved_lang),
             preview_data=None,
             result=None,
         )
+        if section is not None:
+            body["preview_page"] = None
     if body["status"] == "completed":
         export["file_download_urls"] = {
             fmt: periodic_file_url(body["report_id"], fmt) for fmt in FILE_DOWNLOAD_FORMATS
@@ -444,7 +464,51 @@ def _periodic_report_response(job: dict[str, Any], language: str, *, view="full"
                 export_format=export.get("format") or DEFAULT_EXPORT_FORMAT,
             )
             body["summary_card"] = build_periodic_summary_card(**args)
-            if view == "preview":
-                body["preview_data"] = build_periodic_preview_data(**args)
+            if effective_view == "preview":
+                cache_scope = (
+                    scope_fingerprint
+                    if scope_fingerprint is not None
+                    else str(job.get("scope_fingerprint") or "")
+                )
+                full_preview = None
+                if store is not None and cache_scope and hasattr(store, "get_periodic_preview_cache"):
+                    full_preview = store.get_periodic_preview_cache(
+                        body["report_id"],
+                        cache_scope,
+                        resolved_lang,
+                        schema_version=PREVIEW_SCHEMA_VERSION,
+                    )
+                if full_preview is None:
+                    full_preview = build_periodic_preview_data(**args)
+                    if store is not None and cache_scope and hasattr(store, "put_periodic_preview_cache"):
+                        store.put_periodic_preview_cache(
+                            body["report_id"],
+                            cache_scope,
+                            resolved_lang,
+                            full_preview,
+                            schema_version=PREVIEW_SCHEMA_VERSION,
+                        )
+                else:
+                    full_preview = refresh_periodic_preview_report_file(
+                        full_preview,
+                        report_id=body["report_id"],
+                        date_range=str((body["summary_card"] or {}).get("date_range") or ""),
+                        export_format=str(args["export_format"]),
+                        language=resolved_lang,
+                    )
+                if section is None:
+                    body["preview_data"] = full_preview
+                elif section == "summary":
+                    body["preview_data"] = build_periodic_preview_summary(full_preview)
+                else:
+                    body["preview_page"] = slice_periodic_preview_section(
+                        full_preview,
+                        section=section,
+                        group=group,
+                        region=region,
+                        q=q,
+                        page=page or 1,
+                        page_size=page_size or DEFAULT_PREVIEW_PAGE_SIZE,
+                    )
     body["export"] = export
     return body

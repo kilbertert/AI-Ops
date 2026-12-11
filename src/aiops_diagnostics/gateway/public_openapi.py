@@ -21,7 +21,10 @@ from aiops_diagnostics.operator.periodic_report_export import (
     PDF_CONTENT_TYPE,
     XLSX_CONTENT_TYPE,
 )
-from aiops_diagnostics.operator.periodic_report_preview import PREVIEW_SCHEMA_VERSION
+from aiops_diagnostics.operator.periodic_report_preview import (
+    PREVIEW_PAGINATED_SECTIONS,
+    PREVIEW_SCHEMA_VERSION,
+)
 
 # 方法也是边界：GET /shortcuts 是用户入口，POST 同路径却是管理接口。
 OPERATIONS = {
@@ -311,6 +314,20 @@ def _schemas() -> dict[str, Any]:
                             "assets_and_actions",
                             "report_file",
                         )
+                    },
+                },
+                preview_page={
+                    "type": ["object", "null"],
+                    "properties": {
+                        "section": {"type": "string", "enum": list(PREVIEW_PAGINATED_SECTIONS)},
+                        "group": {"type": ["string", "null"]},
+                        "region": {"type": ["string", "null"]},
+                        "q": {"type": ["string", "null"]},
+                        "items": {"type": "array", "items": {"type": "object"}},
+                        "total": {"type": "integer"},
+                        "page": {"type": "integer"},
+                        "page_size": {"type": "integer"},
+                        "has_more": {"type": "boolean"},
                     },
                 },
                 summary_card=_object(
