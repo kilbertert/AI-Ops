@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -226,8 +226,14 @@ class QAEventStore:
     def append(self, qa_id: str, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self.append_many(qa_id, [(event_type, payload)])[0]
 
-    def append_many(self, qa_id: str, events: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
-        """在单个写事务内按序写入多帧事件并统一唤醒订阅者（避免终局复核替换竞态）。"""
+    def append_many(
+        self,
+        qa_id: str,
+        events: list[tuple[str, dict[str, Any]]],
+        *,
+        write_guard: Callable[[sqlite3.Connection], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """在单个写事务内写入多帧；可先在同一连接上执行有条件的状态更新。"""
         if not events:
             return []
         now = now_utc()
@@ -235,6 +241,8 @@ class QAEventStore:
         force_cleanup = any(et == "run_started" for et, _ in events)
         created: list[dict[str, Any]] = []
         with self._connection(write=True) as conn:
+            if write_guard is not None and not write_guard(conn):
+                return []
             self._maybe_expire(conn, now, force=force_cleanup)
             row = conn.execute(
                 "SELECT seq, event_type FROM assistant_qa_events WHERE qa_id = ? ORDER BY seq DESC LIMIT 1",

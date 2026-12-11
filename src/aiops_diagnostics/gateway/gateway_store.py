@@ -831,6 +831,7 @@ class GatewayStore:
         result: dict[str, Any] | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> bool:
         if status not in ACTIVE_DIAGNOSIS_STATUSES | TERMINAL_DIAGNOSIS_STATUSES:
             raise ValueError("invalid assistant-question status")
@@ -845,7 +846,9 @@ class GatewayStore:
             if status == "expired"
             else None
         )
-        with self._connection(write=True) as connection:
+        with (
+            nullcontext(connection) if connection is not None else self._connection(write=True) as connection
+        ):
             self._expire_assistant_questions(connection, now)
             updated = connection.execute(
                 """

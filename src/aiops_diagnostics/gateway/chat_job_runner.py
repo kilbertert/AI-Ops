@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sqlite3
 import threading
 from typing import Any
 
@@ -393,15 +394,31 @@ def execute_native_agent_qa(
             preserve_completed=registration.preserve_completed,
             claim_id=registration.claim_id,
         )
-        runtime.store.update_assistant_question(qa_id, status="failed", error_code=exc.code)
+        code = exc.code
+        payload = {"status": "failed", "elapsed_ms": 0, "error_code": code}
+        if exc.http_status == 429:
+            payload["error"] = {"code": code, "retryable": exc.retryable}
+            if retry_after := getattr(exc, "retry_after_seconds", None):
+                payload["error"]["retry_after_seconds"] = retry_after
+            if isinstance(resolved_qa_events, QAEventStore) and resolved_qa_events.path == runtime.store.path:
+                # 已接收的边缘问答必须在同一提交中公布失败状态与重试提示，
+                # 避免 SSE 用相同游标提前合成一个不含重试间隔的终态。
+                try:
+                    resolved_qa_events.append_many(
+                        qa_id,
+                        [("run_failed", payload)],
+                        write_guard=lambda conn: runtime.store.update_assistant_question(
+                            qa_id, status="failed", error_code=code, connection=conn
+                        ),
+                    )
+                except (OSError, sqlite3.DatabaseError) as event_error:
+                    _LOGGER.warning("native quota event unavailable: %s", type(event_error).__name__)
+                    runtime.store.update_assistant_question(qa_id, status="failed", error_code=code)
+                return
+        runtime.store.update_assistant_question(qa_id, status="failed", error_code=code)
         if resolved_qa_events is not None:
             with contextlib.suppress(Exception):
                 if not resolved_qa_events.has_terminal_event(qa_id):
-                    payload = {"status": "failed", "elapsed_ms": 0, "error_code": exc.code}
-                    if exc.http_status == 429:
-                        payload["error"] = {"code": exc.code, "retryable": exc.retryable}
-                        if retry_after := getattr(exc, "retry_after_seconds", None):
-                            payload["error"]["retry_after_seconds"] = retry_after
                     resolved_qa_events.append(qa_id, "run_failed", payload)
 
         return

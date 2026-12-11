@@ -15,7 +15,7 @@ status: active
 - **隔离执行容量（Bulkhead）**：原生问答使用独立线程池，通用池继续处理健康报告等作业。以鉴权后的有效租户为键实施并发配额（Per-Tenant Concurrency Cap），不是按用户、会话或请求参数计数。默认每进程 8 个执行槽，每租户最多 4 个；租户覆写也受全局上限约束。
 - **轮转分配空槽（Round-Robin Fair Queueing）**：每租户内部先来先服务；每次从有资格的租户取一项，有余项就把该租户移到队尾。跳过仍在并发上限的租户，不让它阻挡别人。轮转只保证获得空槽的机会，不抢占已运行的请求，也不保证每个租户获得相同的模型时间。
 - **限定等待人数和等待时间**：Little 定律的稳态关系是平均等待数 = 实际通过率 × 平均等待时间。它解释为什么不能把排队当成容量，不直接给出最优限值。默认单租户最多等 8 项、全进程最多等 32 项，零表示不能等。借鉴 [CoDel 的驻留时间](https://www.rfc-editor.org/rfc/rfc8289.html)，以单调时钟约束每项等待时间（默认 30 秒），不采用网络丢包控制律。即使所有执行槽长期阻塞，按最早期限唤醒的守护线程也会摘除过期项；此期限不截断已经开始的推理。
-- **让客户端区分两种失败**：未获准入时不保留 QA 记录。租户已满为 `TENANT_CONCURRENCY_LIMITED`，全局已满为 `NATIVE_QUEUE_FULL`，均返回 [HTTP 429](https://www.rfc-editor.org/rfc/rfc6585.html#section-4)、`Cache-Control: no-store` 与[整数秒 Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)。重试间隔参考最早等待项的到期时间，至少一秒，不是槽位预约。已接收的问答则保留原 QA ID；等待超时先释放会话，再记录 `failed/NATIVE_QUEUE_TIMEOUT` 和 `run_failed` 事件。排队中取消不启动推理，释放后发布 `cancelled` 与 `run_cancelled`。
+- **让客户端区分两种失败**：未获准入时不保留 QA 记录。租户已满为 `TENANT_CONCURRENCY_LIMITED`，全局已满为 `NATIVE_QUEUE_FULL`，均返回 [HTTP 429](https://www.rfc-editor.org/rfc/rfc6585.html#section-4)、`Cache-Control: no-store` 与[整数秒 Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)。重试间隔参考最早等待项的到期时间，至少一秒，不是槽位预约。已接收的问答则保留原 QA ID；等待超时先释放会话，再记录 `failed/NATIVE_QUEUE_TIMEOUT` 和 `run_failed` 事件。排队中取消不启动推理，释放后发布 `cancelled` 与 `run_cancelled`。 已接收的边缘问答若收到中心配额拒绝，本地失败状态与含重试提示的 `run_failed` 事件同事务提交；先取消则不覆盖其终态。事件存储不可用时仍保留可轮询的失败状态。
 - **保留一个调度接缝**：`NativeInferenceDispatcher` 只负责提交、摘除等待项、读取计数和停机。网关持有会话认领、鉴权、持久化与事件；调度器不读 SQLite，不获得独立业务权限。关闭时取消未开始的任务，不中断正在执行的任务。五项进程级设置及默认值见 [环境模板](../../.env.example)。
 
 ## 被否掉的替代形态
