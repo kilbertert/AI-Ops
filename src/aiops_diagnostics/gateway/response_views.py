@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import sqlite3
 from typing import Any
 
 from fastapi import Request, status
@@ -471,23 +472,33 @@ def _periodic_report_response(
                     else str(job.get("scope_fingerprint") or "")
                 )
                 full_preview = None
-                if store is not None and cache_scope and hasattr(store, "get_periodic_preview_cache"):
-                    full_preview = store.get_periodic_preview_cache(
-                        body["report_id"],
-                        cache_scope,
-                        resolved_lang,
-                        schema_version=PREVIEW_SCHEMA_VERSION,
-                    )
-                if full_preview is None:
-                    full_preview = build_periodic_preview_data(**args)
-                    if store is not None and cache_scope and hasattr(store, "put_periodic_preview_cache"):
-                        store.put_periodic_preview_cache(
+                cache_available = store is not None and bool(cache_scope)
+                if cache_available and hasattr(store, "get_periodic_preview_cache"):
+                    try:
+                        full_preview = store.get_periodic_preview_cache(
                             body["report_id"],
                             cache_scope,
                             resolved_lang,
-                            full_preview,
                             schema_version=PREVIEW_SCHEMA_VERSION,
                         )
+                    except (OSError, sqlite3.DatabaseError) as exc:
+                        cache_available = False
+                        _LOGGER.warning("periodic preview cache read unavailable: %s", type(exc).__name__)
+                if full_preview is None:
+                    full_preview = build_periodic_preview_data(**args)
+                    if cache_available and hasattr(store, "put_periodic_preview_cache"):
+                        try:
+                            store.put_periodic_preview_cache(
+                                body["report_id"],
+                                cache_scope,
+                                resolved_lang,
+                                full_preview,
+                                schema_version=PREVIEW_SCHEMA_VERSION,
+                            )
+                        except (OSError, sqlite3.DatabaseError) as exc:
+                            _LOGGER.warning(
+                                "periodic preview cache write unavailable: %s", type(exc).__name__
+                            )
                 else:
                     full_preview = refresh_periodic_preview_report_file(
                         full_preview,
