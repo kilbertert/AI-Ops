@@ -1776,8 +1776,8 @@ _READER = r"""    (function () {
         return { cls: "tone-red", label: t("kpi.toneLow") };
       }
 
-      function countTone(n) {
-        if (n === 0) return { cls: "tone-green", label: t("kpi.toneHealthy") };
+      function countTone(n, hasOperatingAssets) {
+        if (n === 0) return hasOperatingAssets ? { cls: "tone-green", label: t("kpi.toneHealthy") } : { cls: "tone-muted", label: "—" };
         if (n <= 5) return { cls: "tone-amber", label: t("kpi.tonePending") };
         return { cls: "tone-red", label: t("kpi.toneUrgent") };
       }
@@ -1964,8 +1964,9 @@ _READER = r"""    (function () {
         const dn = o.denoise;
         const availTone = rateTone(o.availability_rate, 95, 88, "—");
         const orderTone = rateTone(o.order_success_rate, 95, 90);
-        const faultTone = countTone(o.unrecovered_faults);
-        const offlineTone = countTone(o.offline_piles);
+        const hasOperatingAssets = m.pile_count > 0;
+        const faultTone = countTone(o.unrecovered_faults, hasOperatingAssets);
+        const offlineTone = countTone(o.offline_piles, hasOperatingAssets);
 
         const orderValHtml = o.order_success_rate === null
           ? '<span class="tone-muted">—</span>'
@@ -1975,8 +1976,10 @@ _READER = r"""    (function () {
         const orderFact = o.valid_orders > 0
           ? t("kpi.orderFactSome", { done: o.completed_orders, valid: o.valid_orders, abn: o.effective_abnormal_orders })
           : t("kpi.orderFactZero");
-        const faultFact = o.unrecovered_faults > 0 ? t("kpi.faultFactSome", { p0: d.dispatch.p0_count }) : t("kpi.faultFactZero");
-        const offlineFact = !m.pile_count && !o.offline_piles
+        const faultFact = o.unrecovered_faults > 0
+          ? t("kpi.faultFactSome", { p0: d.dispatch.p0_count })
+          : hasOperatingAssets ? t("kpi.faultFactZero") : "—";
+        const offlineFact = !hasOperatingAssets && !o.offline_piles
           ? "—"
           : o.offline_piles > 0
             ? (m.pile_count > 0 && o.offline_piles <= m.pile_count
