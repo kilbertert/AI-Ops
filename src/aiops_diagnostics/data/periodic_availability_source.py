@@ -62,37 +62,46 @@ def read_baseline(source, site_ids, window_start, window_end):
         allowed = None if sites is None else set(sites)
         # 单独读取同快照 ch_site 名称映射，避免 MySQL 8.0 下 iot_device_failure_records
         # (utf8mb4_general_ci) 与 ch_site (utf8mb4_0900_ai_ci) 跨表 JOIN 触发 1267 排序规则冲突。
-        site_where = "tenant_id = %s"
-        site_params: list[object] = [source.scope.tenant_id]
-        if sites is not None:
-            site_where += f" AND id IN ({_placeholders(len(sites))})"
-            site_params.extend(sites)
-        params_sites = [*site_params, REPORT_ROWS + 1]
         optional_columns = ["address", *REGION_CODE_FIELDS]
-        while True:
-            columns = ", ".join(["id", "name", *optional_columns])
-            try:
-                cur.execute(f"SELECT {columns} FROM ch_site WHERE {site_where} LIMIT %s", params_sites)
-                break
-            except (sqlite3.OperationalError, MySQLError) as exc:
-                missing = re.search(
-                    r"""(?:no such column:\s*|unknown column\s+)[`'"]?"""
-                    r"(address|province_code|city_code|area_code)\b",
-                    str(exc),
-                    re.I,
-                )
-                if not missing or missing[1].lower() not in optional_columns:
-                    raise
-                optional_columns.remove(missing[1].lower())
+
+        def read_site_metadata(ids, limit):
+            where = "tenant_id = %s"
+            params = [source.scope.tenant_id]
+            if ids is not None:
+                where += f" AND id IN ({_placeholders(len(ids))})"
+                params.extend(ids)
+            while True:
+                columns = ", ".join(["id", "name", *optional_columns])
+                try:
+                    cur.execute(f"SELECT {columns} FROM ch_site WHERE {where} LIMIT %s", [*params, limit])
+                    break
+                except (sqlite3.OperationalError, MySQLError) as exc:
+                    missing = re.search(
+                        r"""(?:no such column:\s*|unknown column\s+)[`'"]?"""
+                        r"(address|province_code|city_code|area_code)\b",
+                        str(exc),
+                        re.I,
+                    )
+                    if not missing or missing[1].lower() not in optional_columns:
+                        raise
+                    optional_columns.remove(missing[1].lower())
+            return cur.fetchall()
+
         site_metadata = {}
-        for srow in cur.fetchall():
-            sid = str(srow.get("id") or "")
-            if sid and (allowed is None or sid in allowed):
-                site_metadata[sid] = dict(
-                    site_name=str(srow.get("name") or ""),
-                    site_address=str(srow.get("address") or ""),
-                    **{field: srow.get(field) or "" for field in REGION_CODE_FIELDS},
-                )
+
+        def remember_sites(rows, wanted):
+            for row in rows:
+                sid = str(row.get("id") or "")
+                if sid and (wanted is None or sid in wanted):
+                    site_metadata[sid] = dict(
+                        site_name=str(row.get("name") or ""),
+                        site_address=str(row.get("address") or ""),
+                        **{field: row.get(field) or "" for field in REGION_CODE_FIELDS},
+                    )
+
+        site_rows = read_site_metadata(sites, REPORT_ROWS + 1)
+        listing_saturated = len(site_rows) > REPORT_ROWS
+        remember_sites(site_rows, allowed)
         for key, relation, columns, cond, bounds in (
             (
                 "assets",
@@ -146,11 +155,27 @@ def read_baseline(source, site_ids, window_start, window_end):
                     or (allowed is not None and str(row["site_id"]) not in allowed)
                 ):
                     raise SourceError("周期报告数据超出授权范围", code="mysql.scope_mismatch")
-                metadata = site_metadata.get(str(row["site_id"]), {})
-                for field in ("site_name", "site_address", *REGION_CODE_FIELDS):
-                    row[field] = metadata.get(field, "")
                 for field in ("created_time", "fault_time", "offline_time", "recover_time"):
                     if isinstance(row.get(field), datetime) and row[field].tzinfo is None:
                         row[field] = row[field].replace(tzinfo=zone)
             result[key] = rows
+
+        if listing_saturated:
+            # 只补查已核验的事实行缺失的站点，不扩大授权范围或重读整个租户。
+            missing_ids = {
+                str(row["site_id"])
+                for rows in result.values()
+                for row in rows
+                if row["site_id"] and str(row["site_id"]) not in site_metadata
+            }
+            ids = sorted(missing_ids)
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset : offset + 500]
+                remember_sites(read_site_metadata(batch, len(batch) + 1), set(batch))
+
+        for rows in result.values():
+            for row in rows:
+                metadata = site_metadata.get(str(row["site_id"]), {})
+                for field in ("site_name", "site_address", *REGION_CODE_FIELDS):
+                    row[field] = metadata.get(field, "")
     return result

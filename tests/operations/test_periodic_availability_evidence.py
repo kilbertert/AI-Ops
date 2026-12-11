@@ -322,3 +322,29 @@ def test_snowflake_ids_and_aware_recover_time_preserved(mysql):
         )
     }
     assert fw_rows["v2"]["event_count"] == 1 and fw_rows["v3"]["event_count"] == 0
+
+
+@pytest.mark.parametrize("scoped", [True, False])
+def test_baseline_keeps_metadata_for_a_fact_site_beyond_the_site_listing_limit(mysql, monkeypatch, scoped):
+    from aiops_diagnostics.data import periodic_availability_source
+
+    source, db = mysql
+    monkeypatch.setattr(periodic_availability_source, "REPORT_ROWS", 5)
+    source.scope = QueryScope("t", ("s",) if scoped else None, None)
+    db.execute("ALTER TABLE ch_site ADD address")
+    db.execute("ALTER TABLE ch_site ADD province_code")
+    db.execute("DELETE FROM ch_site")
+    db.executemany(
+        "INSERT INTO ch_site(id,name,tenant_id) VALUES(?, '旧站', 't')", [(f"retired-{i}",) for i in range(6)]
+    )
+    db.execute(
+        "INSERT INTO ch_site(id,name,tenant_id,address,province_code) VALUES (?,?,?,?,?)",
+        ("s", "北站", "t", "广西南宁", 450000),
+    )
+    baseline = read_baseline(source, None, LO, HI)
+    for key in ("assets", "orders", "faults", "offline"):
+        rows = [row for row in baseline[key] if row["site_id"] == "s"]
+        assert rows
+        assert {(r["site_name"], r["site_address"], r["province_code"]) for r in rows} == {
+            ("北站", "广西南宁", 450000)
+        }
