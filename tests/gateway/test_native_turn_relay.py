@@ -800,7 +800,8 @@ def test_no_release_after_revocation_secret_or_wrong_receipt(pair, monkeypatch, 
         assert not QAEventStore(rt.store.path).has_delta_events(qa["qa_id"])
 
 
-def test_center_quota_rejects_without_claim_or_model(pair, monkeypatch):
+@pytest.mark.parametrize("outcome", ["persisted", "ledger_unavailable", "cancelled"])
+def test_center_quota_rejects_without_claim_or_model(pair, monkeypatch, outcome):
     from aiops_diagnostics.execution.tenant_scheduler import InProcessTenantFairScheduler, TenantQuotaPolicy
     from aiops_diagnostics.gateway.native_turn_relay import EdgeTurn
 
@@ -814,14 +815,49 @@ def test_center_quota_rejects_without_claim_or_model(pair, monkeypatch):
     monkeypatch.setattr(EdgeTurn, "callback", lambda *a, **kw: calls.append("claim"))
     pair.center.runtime._native_model_step = lambda **kw: calls.append("model")
     rt = pair.edge.runtime
+    original_append = QAEventStore.append_many
+    before_write = []
+    called = threading.Event()
+
+    def observe_append(events, qa_id, rows, **kwargs):
+        if not any(
+            name == "run_failed" and data.get("error_code") == "TENANT_CONCURRENCY_LIMITED"
+            for name, data in rows
+        ):
+            return original_append(events, qa_id, rows, **kwargs)
+        before_write.append(rt.store.get_assistant_question(qa_id, pair.caller.scope_fingerprint)["status"])
+        try:
+            if outcome == "ledger_unavailable":
+
+                def write_unavailable(*args, **kwargs):
+                    raise sqlite3.OperationalError("fixture: ledger write unavailable")
+
+                # append_many 已在同一事务中尝试更新 QA 后才进入此处。
+                monkeypatch.setattr(events, "_maybe_expire", write_unavailable)
+            if outcome == "cancelled":
+                rt.cancel_assistant_qa(pair.caller, qa_id)
+            return original_append(events, qa_id, rows, **kwargs)
+        finally:
+            called.set()
+
+    monkeypatch.setattr(QAEventStore, "append_many", observe_append)
     try:
         qa = rt.start_native_agent_qa(pair.caller, "配额测试", binding=pair.binding)
         result = wait_qa(rt, qa["qa_id"], pair.caller)
-        assert result["status"] == "failed" and result["error_code"] == "TENANT_CONCURRENCY_LIMITED"
+        assert called.wait(5)
+        assert before_write == ["running"]
         events = QAEventStore(rt.store.path).list_after(qa["qa_id"])
-        last = events[-1]
-        assert last["event"] == "run_failed" and last["data"]["error"]["retryable"] is True, last
-        assert last["data"]["error"]["retry_after_seconds"] >= 1
+        if outcome == "cancelled":
+            assert result["status"] == "cancelled"
+            assert [event["event"] for event in events] == ["run_cancelled"]
+        else:
+            assert result["status"] == "failed" and result["error_code"] == "TENANT_CONCURRENCY_LIMITED"
+            if outcome == "persisted":
+                (last,) = events
+                assert last["event"] == "run_failed" and last["data"]["error"]["retryable"] is True, last
+                assert last["data"]["error"]["retry_after_seconds"] >= 1
+            else:
+                assert not events
         assert not calls and not rt.native_edge_relay.turns
     finally:
         release.set()
