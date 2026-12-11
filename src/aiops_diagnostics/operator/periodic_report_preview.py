@@ -149,11 +149,11 @@ def _single(site, raw, warnings, name, c, ui, text):
         )
     online = _pct(site.get("device_time_availability"))
     lost = _days(raw.get("unavailable_gun_seconds"))
+    has_fault = any(p["status_tone"] != "green" for p in piles) or bool(site.get("effective_abnormal_orders"))
+    has_operating_assets = total > 0 or bool(roster)
     return dict(
         site_name=name,
-        status="fault"
-        if any(p["status_tone"] != "green" for p in piles) or site.get("effective_abnormal_orders")
-        else "healthy",
+        status="fault" if has_fault else "healthy" if has_operating_assets else "unknown",
         online_rate=online,
         model_summary=", ".join(
             f"{text(m.get('device_type_name'), c['unknown'])} × {m.get('device_count', 0)}"
@@ -162,12 +162,12 @@ def _single(site, raw, warnings, name, c, ui, text):
         or c["unknown"],
         valid_orders=site.get("total_valid_orders") or 0,
         abnormal_orders=site.get("effective_abnormal_orders") or 0,
-        unavailable_text=ui["kpi.availFactLoss"].format(days=lost)
+        unavailable_text=c["no_assets"]
+        if online is None
+        else ui["kpi.availFactLoss"].format(days=lost)
         if lost
         else ui["kpi.availFactZero"]
         if lost is not None
-        else c["no_assets"]
-        if online is None
         else "—",
         summary_note=text(site.get("site_summary"), c["interpret"]),
         piles=piles,
