@@ -6,6 +6,7 @@ from functools import cache
 from typing import Any
 
 from aiops_diagnostics.common.i18n import CJK_TEXT, language_spec
+from aiops_diagnostics.data.periodic_availability_source import REGION_CODE_FIELDS
 from aiops_diagnostics.operator import periodic_report_projection as export
 from aiops_diagnostics.operator.periodic_availability import clean_periodic_text
 from aiops_diagnostics.operator.periodic_availability_report import _protocol_as_brand
@@ -42,6 +43,55 @@ _HAN_EXTENSIONS = re.compile(r"[\uf900-\ufaff\U00020000-\U0002ffff\U00030000-\U0
 _REGION = re.compile(
     r"^(?:中国|中國)?\s*((?:[\u3400-\u9fff]{2,12}?(?:省|自治区|自治區)\s*)?[\u3400-\u9fff]{2,12}?市|[\u3400-\u9fff]{2,12}?(?:省|自治区|自治區))"
 )
+
+
+# GB/T 2260：前两位表示省级行政区；短名用于区域筛选，不推断城市或海外区域。
+_PROVINCE_NAMES = {
+    "11": "北京",
+    "12": "天津",
+    "13": "河北",
+    "14": "山西",
+    "15": "内蒙古",
+    "21": "辽宁",
+    "22": "吉林",
+    "23": "黑龙江",
+    "31": "上海",
+    "32": "江苏",
+    "33": "浙江",
+    "34": "安徽",
+    "35": "福建",
+    "36": "江西",
+    "37": "山东",
+    "41": "河南",
+    "42": "湖北",
+    "43": "湖南",
+    "44": "广东",
+    "45": "广西",
+    "46": "海南",
+    "50": "重庆",
+    "51": "四川",
+    "52": "贵州",
+    "53": "云南",
+    "54": "西藏",
+    "61": "陕西",
+    "62": "甘肃",
+    "63": "青海",
+    "64": "宁夏",
+    "65": "新疆",
+    "71": "台湾",
+    "81": "香港",
+    "82": "澳门",
+}
+
+
+def _site_region(site, raw):
+    for field in REGION_CODE_FIELDS:
+        code = str(site.get(field) or raw.get(field) or "").strip()
+        if re.fullmatch(r"[0-9]{6}", code) and (name := _PROVINCE_NAMES.get(code[:2])):
+            return name
+    address = (site.get("site_address") or raw.get("site_address") or "").strip()
+    match = _REGION.match(address)
+    return match[1] if match else ""
 
 
 def _pct(ratio):
@@ -203,9 +253,7 @@ def _dispatch(priorities, sites, raw_sites, warnings, language, c, ui, text):
             sid = str(record.get("site_id"))
             site, raw = by_id.get(sid, {}), raw_sites.get(sid, {})
             name = text(site.get("site_name") or record.get("site_name"), sid)
-            address = (site.get("site_address") or raw.get("site_address") or "").strip()
-            match = _REGION.match(address)
-            region = text(match[1]) if match else ""
+            region = text(_site_region(site, raw))
             faults = site.get("unrecovered_hardware_faults") or []
             fault = faults[0] if faults else {}
             outages = site.get("continuously_offline_devices") or []

@@ -72,6 +72,7 @@ order_no是可选的明确选单；无单问题也进入Java的SOP模型循环�
   - 聊天摘要卡保留既有 `report_file` 向后兼容，新增 `summary_card.preview`（`url`、11 语种 `action_label`、`schema_version`）。新版前端将卡片底部主按钮文案绑定为 `summary_card.preview.action_label`（中文为“查看交互式预览报告”），点击后导航至前端宿主承接的五屏交互预览页。
   - 预览页携带同一管家令牌（`Authorization: Bearer` + `X-Business-Entry: operator`）请求 `GET /v1/site-ops/availability-reports/{report_id}?view=preview`（不拉取重型 `result`/`report_markdown`），直接获得：
     - `preview_data`（完整对齐产品五屏契约 `meta / overview / dispatch / focus / insights / assets_and_actions / report_file`；当 `meta.site_count === 1` 时第 3 屏自动渲染 `focus.single_site_detail` 逐桩视图）；
+    - 区域筛选直接使用站点项的 `region`：新报告由站点区划码解析为省级短名（如“广西”），历史报告回退地址省市；空串不显示区域。派单、高危与假在线列表及离线 HTML 使用同一解析结果，非中文语种不输出中文区域名；站名猜区域仅保留为旧后端无 `preview_data` 时的客户端兜底。
     - `locale`（如 `zh-CN`、`zh-Hant`、`en`、`de`、`fr`、`es`、`pt`、`vi`、`mn`、`th`、`km`）与 `ui_i18n`（该激活语种的完整 130+ 键 UI 壳子词典，前端可直接注入 `window.REPORT_I18N[locale] = ui_i18n`，无需手工维护 11 语种界面翻译）；
     - `export.file_download_urls`（含 `docx`、`xlsx`、`pdf`、`html` 四种受鉴权直链）。
   - 预览页交互由前端宿主接管：一键复制微信派单调用宿主剪贴板（小程序用 `wx.setClipboardData`，Web 用 Clipboard API）；滑至第 5 屏底部点击下载完整详情报告时，**不要用裸 `<a download>` 直接跳转**，而是由宿主带同一管家令牌触发下方对应端的下载/导出链路。详见 [ADR-0414](../adr/0414-periodic-report-interactive-preview-and-html-export.md)。

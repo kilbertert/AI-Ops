@@ -8,6 +8,7 @@ import subprocess
 from datetime import timedelta
 
 import pytest
+from pymysql.err import OperationalError as MySQLOperationalError
 
 from aiops_diagnostics.common.i18n import SUPPORTED_LANGUAGES
 from aiops_diagnostics.data.periodic_availability_source import read_baseline
@@ -125,6 +126,51 @@ def test_counts_and_actions_match_frozen_report():
     assert "single_site_detail" not in data["focus"]
 
 
+@pytest.mark.parametrize(
+    ("codes", "expected"),
+    [
+        ({"province_code": "450000"}, "广西"),
+        ({"province_code": 450000, "city_code": "500100"}, "广西"),
+        ({"city_code": "450100"}, "广西"),
+        ({"province_code": "", "area_code": 450102}, "广西"),
+        ({"province_code": "990000", "city_code": "500100"}, "重庆"),
+        ({"province_code": "45oops", "area_code": "520102"}, "贵州"),
+    ],
+)
+def test_region_codes_survive_report_pipeline(codes, expected):
+    # 首行没有区划码，后续故障行仍须补齐冻结站点与 site_operations。
+    baseline = report(
+        assets=[dict(DEVICE, child_device_id="g", site_address="广东省广州市")],
+        faults=[dict(fault(1, None), **codes)],
+    )
+    result = full(baseline)
+    data = build_periodic_preview_data(**args(result))
+    for key, value in codes.items():
+        assert result["sites"][0][key] == value
+        assert result["sections"]["site_operations"][0][key] == value
+    assert data["dispatch"]["p0_groups"][0]["sites"][0]["region"] == expected
+
+
+def test_region_code_without_address_and_legacy_fallback():
+    result = full(report(faults=[fault(1, None)]))
+    station = result["sections"]["site_operations"][0]
+    station["province_code"] = "450000"
+    assert (
+        build_periodic_preview_data(**args(result))["dispatch"]["p0_groups"][0]["sites"][0]["region"]
+        == "广西"
+    )
+    station.pop("province_code")
+    station["site_address"] = "广东省广州市海珠区"
+    for code in (None, "", "990000", "45bad", "450000.0", "４５００００", True):
+        station["province_code"] = code
+        assert (
+            build_periodic_preview_data(**args(result))["dispatch"]["p0_groups"][0]["sites"][0]["region"]
+            == "广东省广州市"
+        )
+    station["site_address"] = "Overseas"
+    assert build_periodic_preview_data(**args(result))["dispatch"]["p0_groups"][0]["sites"][0]["region"] == ""
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_single_station_piles(legacy):
     assets = [
@@ -158,8 +204,13 @@ def test_language_pack_and_offline_archive(language):
     pack.clear()
     assert ui_i18n_pack(language)
     r = full(multi(), language)
+    for station in (*r["sites"], *r["sections"]["site_operations"]):
+        station["province_code"] = "450000"
     a = args(r, language)
     d = build_periodic_preview_data(**a)
+    regions = [s["region"] for g in d["dispatch"]["p0_groups"] for s in g["sites"]]
+    regions.extend(s["region"] for s in d["focus"]["severe_sites"] + d["focus"]["fake_online_sites"])
+    assert regions and set(regions) == ({"广西"} if language.startswith("zh") else {""})
     _, _, html = render_periodic_availability_report(**a, fmt="html")
     if not language.startswith("zh"):
         assert not re.search(r"[\u3400-\u9fff]", json.dumps(d, ensure_ascii=False) + html.decode())
@@ -204,16 +255,52 @@ def test_scoped_address_in_every_row(mysql, has_address):  # noqa: F811
     )
 
 
-def test_unrelated_database_error_does_not_fall_back(mysql, monkeypatch):  # noqa: F811
-    source, _ = mysql
+@pytest.mark.parametrize("missing", [None, "address", "province_code", "city_code", "area_code", "all"])
+@pytest.mark.parametrize("mysql_errors", [False, True])
+def test_scoped_region_columns_and_missing_column_compatibility(request, missing, mysql_errors, monkeypatch):
+    source, db = request.getfixturevalue("mysql")
+    execute = SQL.execute
+
+    def mysql_execute(self, stmt, params):
+        try:
+            return execute(self, stmt, params)
+        except sqlite3.OperationalError as exc:
+            field = str(exc).removeprefix("no such column: ")
+            raise MySQLOperationalError(1054, f"Unknown column '{field}' in 'field list'") from exc
+
+    if mysql_errors:
+        monkeypatch.setattr(SQL, "execute", mysql_execute)
+    values = dict(address="广东省广州市", province_code="450000", city_code="450100", area_code="450102")
+    for field, value in values.items():
+        if missing not in (field, "all"):
+            db.execute(f"ALTER TABLE ch_site ADD {field} TEXT")
+            db.execute(f"UPDATE ch_site SET {field}=?", [value])
+    # 同 id 的其他租户不能覆盖当前站点的元数据。
+    db.execute("INSERT INTO ch_site(id,name,tenant_id) VALUES('s','Other','other')")
+    rows = read_baseline(source, ("s",), LO, HI)
+    for data in rows.values():
+        assert data
+        for row in data:
+            assert row["site_name"] == "北站"
+            for field, value in values.items():
+                key = "site_address" if field == "address" else field
+                assert row[key] == ("" if missing in (field, "all") else value)
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["permission denied for address", "permission denied for province_code", "no such column: name"],
+)
+def test_unrelated_database_error_does_not_fall_back(request, monkeypatch, message):
+    source, _ = request.getfixturevalue("mysql")
     statements = []
 
     def denied(self, stmt, args):
         statements.append(stmt)
-        raise sqlite3.OperationalError("permission denied for address")
+        raise sqlite3.OperationalError(message)
 
     monkeypatch.setattr(SQL, "execute", denied)
-    with pytest.raises(sqlite3.OperationalError, match="permission denied"):
+    with pytest.raises(sqlite3.OperationalError, match=re.escape(message)):
         read_baseline(source, ("s",), LO, HI)
     assert len(statements) == 1
 

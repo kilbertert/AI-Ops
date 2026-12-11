@@ -15,6 +15,7 @@ from aiops_diagnostics.identity.query_scope import QueryScope
 REPORT_ROWS = 100_000
 EVIDENCE_ROWS = 50
 TEXT_CHARS = 512
+REGION_CODE_FIELDS = ("province_code", "city_code", "area_code")
 OPERATING_DEVICE = "m.operation_type = 1 AND m.enable_status = 1"
 
 
@@ -67,19 +68,31 @@ def read_baseline(source, site_ids, window_start, window_end):
             site_where += f" AND id IN ({_placeholders(len(sites))})"
             site_params.extend(sites)
         params_sites = [*site_params, REPORT_ROWS + 1]
-        try:
-            cur.execute(f"SELECT id, name, address FROM ch_site WHERE {site_where} LIMIT %s", params_sites)
-        except (sqlite3.OperationalError, MySQLError) as exc:
-            if not re.search(r"""(?:no such column:\s*|unknown column\s+)[`'"]?address\b""", str(exc), re.I):
-                raise
-            cur.execute(f"SELECT id, name FROM ch_site WHERE {site_where} LIMIT %s", params_sites)
-        site_names: dict[str, str] = {}
-        site_addresses: dict[str, str] = {}
+        optional_columns = ["address", *REGION_CODE_FIELDS]
+        while True:
+            columns = ", ".join(["id", "name", *optional_columns])
+            try:
+                cur.execute(f"SELECT {columns} FROM ch_site WHERE {site_where} LIMIT %s", params_sites)
+                break
+            except (sqlite3.OperationalError, MySQLError) as exc:
+                missing = re.search(
+                    r"""(?:no such column:\s*|unknown column\s+)[`'"]?"""
+                    r"(address|province_code|city_code|area_code)\b",
+                    str(exc),
+                    re.I,
+                )
+                if not missing or missing[1].lower() not in optional_columns:
+                    raise
+                optional_columns.remove(missing[1].lower())
+        site_metadata = {}
         for srow in cur.fetchall():
             sid = str(srow.get("id") or "")
             if sid and (allowed is None or sid in allowed):
-                site_addresses[sid] = str(srow.get("address") or "")
-                site_names[sid] = str(srow.get("name") or "")
+                site_metadata[sid] = dict(
+                    site_name=str(srow.get("name") or ""),
+                    site_address=str(srow.get("address") or ""),
+                    **{field: srow.get(field) or "" for field in REGION_CODE_FIELDS},
+                )
         for key, relation, columns, cond, bounds in (
             (
                 "assets",
@@ -133,8 +146,9 @@ def read_baseline(source, site_ids, window_start, window_end):
                     or (allowed is not None and str(row["site_id"]) not in allowed)
                 ):
                     raise SourceError("周期报告数据超出授权范围", code="mysql.scope_mismatch")
-                row["site_address"] = site_addresses.get(str(row["site_id"]), "")
-                row["site_name"] = site_names.get(str(row["site_id"]), "")
+                metadata = site_metadata.get(str(row["site_id"]), {})
+                for field in ("site_name", "site_address", *REGION_CODE_FIELDS):
+                    row[field] = metadata.get(field, "")
                 for field in ("created_time", "fault_time", "offline_time", "recover_time"):
                     if isinstance(row.get(field), datetime) and row[field].tzinfo is None:
                         row[field] = row[field].replace(tzinfo=zone)
