@@ -634,11 +634,7 @@ def test_preview_pagination_cache_idle_eviction_and_scope_isolation(client, monk
                         else ""
                     ),
                     province_code=(
-                        "440000"
-                        if k in ("module", "jitter_gd")
-                        else "450000"
-                        if k == "jitter"
-                        else None
+                        "440000" if k in ("module", "jitter_gd") else "450000" if k == "jitter" else None
                     ),
                     device_code=k,
                     device_id=k,
