@@ -306,6 +306,78 @@ def test_offline_dispatch_requires_observation_before_showing_healthy(language, 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
 @pytest.mark.parametrize(
+    ("case", "fault_badge", "offline_badge"),
+    [
+        ("empty", "tone-muted", "tone-muted"),
+        ("order_only", "tone-muted", "tone-muted"),
+        ("observed", "tone-green", "tone-green"),
+        ("fault_only", "tone-amber", "tone-muted"),
+        ("offline_only", "tone-muted", "tone-amber"),
+    ],
+)
+def test_offline_overview_does_not_call_zero_assets_healthy(language, case, fault_badge, offline_badge):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node.js 执行离线概览渲染")
+    assets = [dict(DEVICE, child_device_id="g")] if case == "observed" else []
+    orders = [dict(DEVICE, status=4)] if case == "order_only" else []
+    faults = [fault(10, None)] if case == "fault_only" else []
+    offline = [outage(20, None)] if case == "offline_only" else []
+    result = full(report(assets=assets, orders=orders, faults=faults, offline=offline), language)
+    data = build_periodic_preview_data(**args(result, language), offline_mode=True)
+    assert data["meta"]["site_count"] == (0 if case == "empty" else 1)
+    assert data["meta"]["pile_count"] == int(case == "observed")
+    assert data["overview"]["unrecovered_faults"] == int(case == "fault_only")
+    assert data["overview"]["offline_piles"] == int(case == "offline_only")
+
+    html = render_periodic_preview_html(data, language).decode()
+    start = html.index("window.REPORT_DATA=")
+    end = html.index("\n", html.index("window.REPORT_LOCALE="))
+    tone_helpers = html[html.index("function rateTone(") : html.index("function countTone(")]
+    count_start = html.index("function countTone(")
+    count_end = html.index("\n      }", count_start) + len("\n      }")
+    renderer = html[html.index("function renderSlide0(") : html.index("/* ---------- Slide 1:")]
+    rendered = subprocess.run(
+        [node, "-", fault_badge, offline_badge],
+        input="const window = {};\n"
+        + html[start:end]
+        + "\n"
+        + tone_helpers
+        + html[count_start:count_end]
+        + "\n"
+        + renderer
+        + r"""
+        const assert = require("node:assert/strict");
+        const pack = window.REPORT_I18N[window.REPORT_LOCALE];
+        const slides = [{}], CHEVRON_SVG = "", state = { locale: window.REPORT_LOCALE };
+        const esc = String, t = (key) => pack[key];
+        renderSlide0(window.REPORT_DATA);
+        const cards = [...slides[0].innerHTML.matchAll(/<article class="kpi-card">([\s\S]*?)<\/article>/g)];
+        const [faultTone, offlineTone] = process.argv.slice(2);
+        for (const [index, tone, healthyFact] of [
+          [2, faultTone, "kpi.faultFactZero"],
+          [3, offlineTone, "kpi.offlineFactZero"],
+        ]) {
+          const card = cards[index][1];
+          const badge = card.match(/class="kpi-status ([^"]+)">([^<]*)/);
+          const fact = card.match(/class="kpi-fact tabular">([^<]*)/);
+          assert.equal(badge[1], tone);
+          assert.equal(badge[2], tone === "tone-muted" ? "—"
+            : pack[tone === "tone-green" ? "kpi.toneHealthy" : "kpi.tonePending"]);
+          if (tone === "tone-muted") assert.equal(fact[1], "—");
+          assert.equal(fact[1] === pack[healthyFact], tone === "tone-green");
+        }
+        """,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    assert rendered.returncode == 0, rendered.stderr
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize(
     ("assets", "order_status", "expected", "tone"),
     [
         ([], 4, "unknown", "tone-muted"),
