@@ -1659,9 +1659,12 @@ _READER = r"""    (function () {
         drawerTitle: "",
         drawerPriority: "P0",
         drawerItems: [],
+        drawerFiltered: [],
+        drawerRenderedCount: 0,
         drawerQuery: "",
         drawerRegion: "__ALL__"
       };
+      const DRAWER_BATCH_SIZE = 50;
 
       const elTopbar = document.getElementById("topbar");
       const elTopTitle = document.getElementById("topbar-title");
@@ -2537,29 +2540,59 @@ _READER = r"""    (function () {
         if (activeTab) centerScrollChild(elDrawerRegions, activeTab, false);
       }
 
+      function renderDrawerItemHtml(s, idx) {
+        return (
+          '<div class="drawer-item">' +
+            '<div class="drawer-item-top">' +
+              '<div class="row-main">' +
+                '<div class="row-name" style="-webkit-line-clamp:unset;">' + esc(s.name) + "</div>" +
+                '<div class="row-short tabular" style="-webkit-line-clamp:unset;">' + joinMeta([s.region, s.pile_code, s.metric_value]) + (s.raw_code ? (' · <span class="mono-code">' + esc(s.raw_code) + "</span>") : "") + "</div>" +
+              "</div>" +
+              '<button type="button" class="btn-soft btn-dark" data-drawer-copy="' + idx + '">' + esc(t("dispatch.copyShort")) + "</button>" +
+            "</div>" +
+            '<div class="kv-row"><span class="kv-label">' + esc(t("dispatch.kvIssue")) + '</span><span class="kv-val muted">' + esc(s.issue_plain) + "</span></div>" +
+            '<div class="kv-row"><span class="kv-label">' + esc(t("dispatch.kvSpare")) + '</span><span class="kv-val">' + esc(s.spare_parts) + "</span></div>" +
+            '<div class="kv-row"><span class="kv-label">' + esc(t("dispatch.kvFirstAction")) + '</span><span class="kv-val"><strong>' + esc(s.first_action) + "</strong></span></div>" +
+          "</div>"
+        );
+      }
+
+      function appendDrawerBatch() {
+        const list = state.drawerFiltered;
+        const start = state.drawerRenderedCount;
+        if (start >= list.length) return;
+        const existingMore = elDrawerBody.querySelector("[data-drawer-load-more-wrap]");
+        if (existingMore) existingMore.remove();
+        const end = Math.min(start + DRAWER_BATCH_SIZE, list.length);
+        const chunk = [];
+        for (let idx = start; idx < end; idx += 1) {
+          chunk.push(renderDrawerItemHtml(list[idx], idx));
+        }
+        state.drawerRenderedCount = end;
+        if (end < list.length) {
+          chunk.push(
+            '<div data-drawer-load-more-wrap style="text-align:center;padding:12px 0;">' +
+              '<button type="button" class="btn-soft btn-dark" data-drawer-load-more="1">' +
+                esc(end + " / " + list.length + " · +" + Math.min(DRAWER_BATCH_SIZE, list.length - end)) +
+              "</button>" +
+            "</div>"
+          );
+        }
+        elDrawerBody.insertAdjacentHTML("beforeend", chunk.join(""));
+      }
+
       function renderDrawerList() {
         const list = getFilteredDrawerItems();
+        state.drawerFiltered = list;
+        state.drawerRenderedCount = 0;
         elDrawerCount.textContent = list.length + " " + t("common.sitesUnit");
+        elDrawerBody.scrollTop = 0;
         if (list.length === 0) {
           elDrawerBody.innerHTML = '<div class="empty-state"><p class="empty-sub">' + esc(t("drawer.noMatch")) + "</p></div>";
           return;
         }
-        elDrawerBody.innerHTML = list.map(function (s, idx) {
-          return (
-            '<div class="drawer-item">' +
-              '<div class="drawer-item-top">' +
-                '<div class="row-main">' +
-                  '<div class="row-name" style="-webkit-line-clamp:unset;">' + esc(s.name) + "</div>" +
-                  '<div class="row-short tabular" style="-webkit-line-clamp:unset;">' + joinMeta([s.region, s.pile_code, s.metric_value]) + (s.raw_code ? (' · <span class="mono-code">' + esc(s.raw_code) + "</span>") : "") + "</div>" +
-                "</div>" +
-                '<button type="button" class="btn-soft btn-dark" data-drawer-copy="' + idx + '">' + esc(t("dispatch.copyShort")) + "</button>" +
-              "</div>" +
-              '<div class="kv-row"><span class="kv-label">' + esc(t("dispatch.kvIssue")) + '</span><span class="kv-val muted">' + esc(s.issue_plain) + "</span></div>" +
-              '<div class="kv-row"><span class="kv-label">' + esc(t("dispatch.kvSpare")) + '</span><span class="kv-val">' + esc(s.spare_parts) + "</span></div>" +
-              '<div class="kv-row"><span class="kv-label">' + esc(t("dispatch.kvFirstAction")) + '</span><span class="kv-val"><strong>' + esc(s.first_action) + "</strong></span></div>" +
-            "</div>"
-          );
-        }).join("");
+        elDrawerBody.innerHTML = "";
+        appendDrawerBatch();
       }
 
       function openAllDispatchDrawer() {
@@ -2715,15 +2748,28 @@ _READER = r"""    (function () {
           return;
         }
 
+        const drawerLoadMoreBtn = e.target.closest("[data-drawer-load-more]");
+        if (drawerLoadMoreBtn) {
+          appendDrawerBatch();
+          return;
+        }
+
         const drawerCopyBtn = e.target.closest("[data-drawer-copy]");
         if (drawerCopyBtn) {
-          const site = getFilteredDrawerItems()[Number(drawerCopyBtn.getAttribute("data-drawer-copy"))];
+          const site = state.drawerFiltered[Number(drawerCopyBtn.getAttribute("data-drawer-copy"))];
           if (site) {
             const dr = window.REPORT_DATA.meta.date_start + " " + t("common.dateTo") + " " + window.REPORT_DATA.meta.date_end;
             copyText(formatSiteDispatchText(site, state.drawerPriority, dr), t("toast.copiedSite", { name: site.name }));
           }
         }
       });
+
+      elDrawerBody.addEventListener("scroll", function () {
+        if (!state.drawerOpen || state.drawerRenderedCount >= state.drawerFiltered.length) return;
+        if (elDrawerBody.scrollTop + elDrawerBody.clientHeight >= elDrawerBody.scrollHeight - 240) {
+          appendDrawerBatch();
+        }
+      }, { passive: true });
 
       elBackdrop.addEventListener("click", closeDrawer);
       elDrawerClose.addEventListener("click", closeDrawer);

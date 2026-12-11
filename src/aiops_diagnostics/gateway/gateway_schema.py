@@ -948,3 +948,31 @@ def rehearse(path: Path, backup: Path) -> dict:
         report = startup(trial)
         integrity(trial)
     return report
+
+
+def ensure_periodic_preview_cache(path: Path) -> None:
+    """初始化独立于 gateway.db 的周期报告派生预览缓存库（不改动 gateway_schema VERSION=4）。"""
+    path = Path(path)
+    ensure_private_directory(path.parent)
+    with gateway_db.initialize(path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS periodic_preview_cache (
+                report_id TEXT NOT NULL,
+                scope_fingerprint TEXT NOT NULL,
+                language TEXT NOT NULL,
+                schema_version INTEGER NOT NULL,
+                preview_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                last_accessed_at REAL NOT NULL,
+                PRIMARY KEY (report_id, scope_fingerprint, language)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_periodic_preview_cache_last_accessed
+                ON periodic_preview_cache (last_accessed_at)
+            """
+        )
+    protect_private_file(path)

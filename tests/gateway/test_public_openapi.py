@@ -154,11 +154,13 @@ def test_periodic_download_is_an_operator_binary_response(tmp_path):
     }
     assert {"404", "409"} <= op["responses"].keys()
     detail = spec["paths"]["/v1/site-ops/availability-reports/{report_id}"]["get"]
-    assert next(p["schema"]["enum"] for p in detail["parameters"] if p["name"] == "view") == [
-        "full",
-        "preview",
-    ]
+    params = {p["name"]: p for p in detail["parameters"]}
+    assert params["view"]["schema"]["enum"] == ["full", "preview"]
+    assert {"section", "group", "region", "q", "page", "page_size"} <= params.keys()
     props = spec["components"]["schemas"]["PeriodicReport"]["properties"]
-    assert {"preview_data", "locale", "schema_version", "view", "ui_i18n"} <= props.keys()
+    assert {"preview_data", "preview_page", "locale", "schema_version", "view", "ui_i18n"} <= props.keys()
+    assert {"section", "items", "total", "page", "page_size", "has_more"} <= props["preview_page"][
+        "properties"
+    ].keys()
     assert "preview" in props["summary_card"]["properties"]
     assert "html" in props["export"]["properties"]["file_download_urls"]["properties"]

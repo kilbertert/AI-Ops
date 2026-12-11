@@ -7,7 +7,10 @@ import logging
 import re
 import secrets
 import sqlite3
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
@@ -76,6 +79,8 @@ ASSISTANT_QUESTION_RESTART_ERROR_CODE = "QA_INTERRUPTED_BY_RESTART"
 ASSISTANT_QUESTION_RESTART_ERROR_MESSAGE = (
     "the gateway restarted while this question was still being answered"
 )
+PERIODIC_PREVIEW_CACHE_IDLE_TTL_SECONDS = 86400
+PERIODIC_PREVIEW_CACHE_MEMORY_MAX_ITEMS = 32
 
 
 class GatewayStore:
@@ -83,6 +88,12 @@ class GatewayStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path.expanduser().resolve()
+        self._preview_cache_path = self.path.with_name(f"{self.path.stem}-periodic-preview-cache.db")
+        self._preview_cache_ready = False
+        self._preview_cache_lock = threading.RLock()
+        self._preview_cache_mem: OrderedDict[tuple[str, str, str, int], tuple[dict[str, Any], float]] = (
+            OrderedDict()
+        )
         ensure_private_directory(self.path.parent)
         self._initialize()
 
@@ -1260,6 +1271,188 @@ class GatewayStore:
                 key = str(row["tenant_id"]) if row["tenant_id"] else ""
                 counts[key] = counts.get(key, 0) + int(row["n"])
         return counts
+
+    def _ensure_preview_cache(self) -> None:
+        if self._preview_cache_ready and self._preview_cache_path.exists():
+            return
+        gateway_schema.ensure_periodic_preview_cache(self._preview_cache_path)
+        self._preview_cache_ready = True
+
+    def _evict_memory_preview_cache_locked(self, cutoff: float) -> None:
+        stale = [key for key, (_, accessed_at) in self._preview_cache_mem.items() if accessed_at <= cutoff]
+        for key in stale:
+            self._preview_cache_mem.pop(key, None)
+
+    def _store_memory_preview_cache_locked(
+        self, key: tuple[str, str, str, int], payload: dict[str, Any], now_ts: float
+    ) -> None:
+        self._preview_cache_mem[key] = (payload, now_ts)
+        self._preview_cache_mem.move_to_end(key)
+        while len(self._preview_cache_mem) > PERIODIC_PREVIEW_CACHE_MEMORY_MAX_ITEMS:
+            self._preview_cache_mem.popitem(last=False)
+
+    def get_periodic_preview_cache(
+        self,
+        report_id: str,
+        scope_fingerprint: str,
+        language: str,
+        *,
+        schema_version: int = 1,
+    ) -> dict[str, Any] | None:
+        """读取派生预览缓存；命中刷新 last_accessed_at，读写入口惰性清理静默满 24h 的记录。"""
+        if not report_id or not scope_fingerprint or not language:
+            return None
+        now_ts = time.time()
+        cutoff = now_ts - PERIODIC_PREVIEW_CACHE_IDLE_TTL_SECONDS
+        key = (report_id, scope_fingerprint, language, int(schema_version))
+        with self._preview_cache_lock:
+            self._evict_memory_preview_cache_locked(cutoff)
+            mem_hit = self._preview_cache_mem.get(key)
+            if mem_hit is not None:
+                payload, _ = mem_hit
+                self._store_memory_preview_cache_locked(key, payload, now_ts)
+                if self._preview_cache_path.exists():
+                    self._ensure_preview_cache()
+                    with gateway_db.connection(self._preview_cache_path, write=True) as conn:
+                        conn.execute(
+                            "DELETE FROM periodic_preview_cache WHERE last_accessed_at <= ?",
+                            (cutoff,),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE periodic_preview_cache
+                            SET last_accessed_at = ?
+                            WHERE report_id = ? AND scope_fingerprint = ? AND language = ?
+                            """,
+                            (now_ts, report_id, scope_fingerprint, language),
+                        )
+                return payload
+
+            if not self._preview_cache_path.exists():
+                return None
+            self._ensure_preview_cache()
+            with gateway_db.connection(self._preview_cache_path, write=True) as conn:
+                conn.execute(
+                    "DELETE FROM periodic_preview_cache WHERE last_accessed_at <= ?",
+                    (cutoff,),
+                )
+                row = conn.execute(
+                    """
+                    SELECT preview_json
+                    FROM periodic_preview_cache
+                    WHERE report_id = ?
+                      AND scope_fingerprint = ?
+                      AND language = ?
+                      AND schema_version = ?
+                    """,
+                    (report_id, scope_fingerprint, language, int(schema_version)),
+                ).fetchone()
+                if row is None:
+                    return None
+                try:
+                    parsed = json.loads(row["preview_json"])
+                except (TypeError, ValueError):
+                    parsed = None
+                if not isinstance(parsed, dict):
+                    conn.execute(
+                        """
+                        DELETE FROM periodic_preview_cache
+                        WHERE report_id = ? AND scope_fingerprint = ? AND language = ?
+                        """,
+                        (report_id, scope_fingerprint, language),
+                    )
+                    return None
+                conn.execute(
+                    """
+                    UPDATE periodic_preview_cache
+                    SET last_accessed_at = ?
+                    WHERE report_id = ? AND scope_fingerprint = ? AND language = ?
+                    """,
+                    (now_ts, report_id, scope_fingerprint, language),
+                )
+            self._store_memory_preview_cache_locked(key, parsed, now_ts)
+            return parsed
+
+    def put_periodic_preview_cache(
+        self,
+        report_id: str,
+        scope_fingerprint: str,
+        language: str,
+        preview_data: dict[str, Any],
+        *,
+        schema_version: int = 1,
+    ) -> None:
+        """写入派生预览缓存并惰性清理静默满 24h 的过期条目。"""
+        if not report_id or not scope_fingerprint or not language or not isinstance(preview_data, dict):
+            return
+        now_ts = time.time()
+        cutoff = now_ts - PERIODIC_PREVIEW_CACHE_IDLE_TTL_SECONDS
+        key = (report_id, scope_fingerprint, language, int(schema_version))
+        serialized = json.dumps(preview_data, ensure_ascii=False, separators=(",", ":"))
+        with self._preview_cache_lock:
+            self._evict_memory_preview_cache_locked(cutoff)
+            self._ensure_preview_cache()
+            with gateway_db.connection(self._preview_cache_path, write=True) as conn:
+                conn.execute(
+                    "DELETE FROM periodic_preview_cache WHERE last_accessed_at <= ?",
+                    (cutoff,),
+                )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO periodic_preview_cache (
+                        report_id,
+                        scope_fingerprint,
+                        language,
+                        schema_version,
+                        preview_json,
+                        created_at,
+                        last_accessed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        report_id,
+                        scope_fingerprint,
+                        language,
+                        int(schema_version),
+                        serialized,
+                        now_ts,
+                        now_ts,
+                    ),
+                )
+            self._store_memory_preview_cache_locked(key, preview_data, now_ts)
+
+    def purge_idle_periodic_preview_cache(self, *, now: float | None = None) -> int:
+        """显式清理静默满 24h 的派生预览缓存条目，返回 SQLite 删除行数。"""
+        now_ts = time.time() if now is None else float(now)
+        cutoff = now_ts - PERIODIC_PREVIEW_CACHE_IDLE_TTL_SECONDS
+        with self._preview_cache_lock:
+            self._evict_memory_preview_cache_locked(cutoff)
+            if not self._preview_cache_path.exists():
+                return 0
+            self._ensure_preview_cache()
+            with gateway_db.connection(self._preview_cache_path, write=True) as conn:
+                cursor = conn.execute(
+                    "DELETE FROM periodic_preview_cache WHERE last_accessed_at <= ?",
+                    (cutoff,),
+                )
+                return int(cursor.rowcount or 0)
+
+    def invalidate_periodic_preview_cache(self, report_id: str | None = None) -> None:
+        """清理指定报告或全部派生预览缓存（不影响 async_jobs 冻结结果）。"""
+        with self._preview_cache_lock:
+            if report_id is None:
+                self._preview_cache_mem.clear()
+            else:
+                for key in [k for k in self._preview_cache_mem if k[0] == report_id]:
+                    self._preview_cache_mem.pop(key, None)
+            if not self._preview_cache_path.exists():
+                return
+            self._ensure_preview_cache()
+            with gateway_db.connection(self._preview_cache_path, write=True) as conn:
+                if report_id is None:
+                    conn.execute("DELETE FROM periodic_preview_cache")
+                else:
+                    conn.execute("DELETE FROM periodic_preview_cache WHERE report_id = ?", (report_id,))
 
     def _initialize(self) -> None:
         gateway_schema.ensure(self.path)

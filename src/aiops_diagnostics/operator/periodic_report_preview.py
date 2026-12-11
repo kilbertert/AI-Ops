@@ -28,7 +28,31 @@ from aiops_diagnostics.operator.periodic_report_projection import (
     periodic_preview_url,
 )
 
-__all__ = ["PREVIEW_SCHEMA_VERSION", "build_periodic_preview_data", "periodic_preview_url"]
+__all__ = [
+    "DEFAULT_PREVIEW_PAGE_SIZE",
+    "MAX_PREVIEW_PAGE_SIZE",
+    "PREVIEW_PAGINATED_SECTIONS",
+    "PREVIEW_SCHEMA_VERSION",
+    "PREVIEW_SECTIONS",
+    "build_periodic_preview_data",
+    "build_periodic_preview_summary",
+    "periodic_preview_url",
+    "slice_periodic_preview_section",
+]
+
+DEFAULT_PREVIEW_PAGE_SIZE = 50
+MAX_PREVIEW_PAGE_SIZE = 200
+PREVIEW_PAGINATED_SECTIONS = (
+    "dispatch",
+    "p0",
+    "p1",
+    "p2",
+    "fake_online_sites",
+    "single_site_piles",
+    "subhealthy_devices",
+    "batches",
+)
+PREVIEW_SECTIONS = ("summary", *PREVIEW_PAGINATED_SECTIONS)
 
 _COLORS = {
     "hardware_fault": "#E11D48",
@@ -679,3 +703,113 @@ def build_periodic_preview_data(
         return value
 
     return clean(data)
+
+
+def build_periodic_preview_summary(preview_data: dict[str, Any]) -> dict[str, Any]:
+    """返回不含大数组明细的五屏摘要视图，保留所有 KPI 与计数守恒。"""
+    dispatch = dict(preview_data.get("dispatch") or {})
+    for tier in ("p0", "p1", "p2"):
+        key = f"{tier}_groups"
+        groups = dispatch.get(key) or []
+        dispatch[key] = [{**group, "sites": []} for group in groups]
+
+    focus = dict(preview_data.get("focus") or {})
+    fake_sites = focus.get("fake_online_sites") or []
+    focus["fake_online_total"] = len(fake_sites)
+    focus["fake_online_sites"] = []
+    if "single_site_detail" in focus and isinstance(focus["single_site_detail"], dict):
+        single = dict(focus["single_site_detail"])
+        piles = single.get("piles") or []
+        single["piles_total"] = len(piles)
+        single["piles"] = []
+        focus["single_site_detail"] = single
+
+    insights = dict(preview_data.get("insights") or {})
+    subhealthy = insights.get("subhealthy_devices") or []
+    insights["subhealthy_total"] = len(subhealthy)
+    insights["subhealthy_devices"] = []
+
+    assets = dict(preview_data.get("assets_and_actions") or {})
+    batches = assets.get("batches") or []
+    assets["batches_total"] = len(batches)
+    assets["batches"] = []
+
+    return {
+        **preview_data,
+        "dispatch": dispatch,
+        "focus": focus,
+        "insights": insights,
+        "assets_and_actions": assets,
+    }
+
+
+def _matches_preview_query(item: dict[str, Any], needle: str) -> bool:
+    haystack = " ".join(str(v) for v in item.values() if isinstance(v, str) and v).casefold()
+    return needle in haystack
+
+
+def slice_periodic_preview_section(
+    preview_data: dict[str, Any],
+    *,
+    section: str,
+    group: str | None = None,
+    region: str | None = None,
+    q: str | None = None,
+    page: int = 1,
+    page_size: int = DEFAULT_PREVIEW_PAGE_SIZE,
+) -> dict[str, Any]:
+    """从完整预览对象按 section/筛选/分页切出受限单页。"""
+    if section not in PREVIEW_PAGINATED_SECTIONS:
+        raise ValueError(f"unsupported preview section: {section!r}")
+    if page < 1:
+        raise ValueError("page must be >= 1")
+    if page_size < 1 or page_size > MAX_PREVIEW_PAGE_SIZE:
+        raise ValueError(f"page_size must be between 1 and {MAX_PREVIEW_PAGE_SIZE}")
+
+    group_filter = group.strip() if isinstance(group, str) and group.strip() else None
+    region_filter = region.strip() if isinstance(region, str) and region.strip() else None
+    query_filter = q.strip() if isinstance(q, str) and q.strip() else None
+
+    rows: list[dict[str, Any]]
+    if section in ("p0", "p1", "p2", "dispatch"):
+        dispatch = preview_data.get("dispatch") or {}
+        tiers = ("p0", "p1", "p2") if section == "dispatch" else (section,)
+        rows = []
+        for tier in tiers:
+            for grp in dispatch.get(f"{tier}_groups") or ():
+                if group_filter is not None and str(grp.get("id") or "") != group_filter:
+                    continue
+                rows.extend(grp.get("sites") or ())
+    elif section == "fake_online_sites":
+        rows = list((preview_data.get("focus") or {}).get("fake_online_sites") or ())
+    elif section == "single_site_piles":
+        single = (preview_data.get("focus") or {}).get("single_site_detail") or {}
+        rows = list(single.get("piles") or ())
+    elif section == "subhealthy_devices":
+        rows = list((preview_data.get("insights") or {}).get("subhealthy_devices") or ())
+    else:  # batches
+        rows = list((preview_data.get("assets_and_actions") or {}).get("batches") or ())
+        if group_filter is not None:
+            rows = [row for row in rows if str(row.get("dimension") or "") == group_filter]
+
+    if region_filter is not None:
+        rows = [row for row in rows if str(row.get("region") or "") == region_filter]
+    if query_filter is not None:
+        needle = query_filter.casefold()
+        rows = [row for row in rows if _matches_preview_query(row, needle)]
+
+    total = len(rows)
+    start = (page - 1) * page_size
+    end = start + page_size
+    items = rows[start:end]
+    return {
+        "section": section,
+        "group": group_filter,
+        "region": region_filter,
+        "q": query_filter,
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "has_more": end < total,
+    }
