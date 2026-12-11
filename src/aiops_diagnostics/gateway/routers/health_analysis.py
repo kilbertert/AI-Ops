@@ -25,7 +25,10 @@ from aiops_diagnostics.operator.periodic_report_export import (
     periodic_file_url,
     render_periodic_availability_report,
 )
-from aiops_diagnostics.operator.periodic_report_preview import MAX_PREVIEW_PAGE_SIZE
+from aiops_diagnostics.operator.periodic_report_preview import (
+    MAX_PREVIEW_PAGE_SIZE,
+    PREVIEW_REGION_FILTER_SECTIONS,
+)
 
 
 def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
@@ -197,6 +200,12 @@ def register(app: FastAPI, context: Any, deps: GatewayDeps, api: Any) -> None:
                 422,
                 "INVALID_PREVIEW_QUERY",
                 "section is required when filtering or paginating preview",
+            )
+        if region is not None and region.strip() and section not in PREVIEW_REGION_FILTER_SECTIONS:
+            raise StandardAPIError(
+                422,
+                "INVALID_PREVIEW_QUERY",
+                f"region filter is not supported for section {section}",
             )
         return api._periodic_report_response(
             scoped_report(caller, report_id),

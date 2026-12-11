@@ -49,6 +49,7 @@ from aiops_diagnostics.operator.periodic_report_preview import (
     PREVIEW_SCHEMA_VERSION,
     build_periodic_preview_data,
     build_periodic_preview_summary,
+    refresh_periodic_preview_report_file,
     slice_periodic_preview_section,
 )
 from aiops_diagnostics.publication import agent_content
@@ -487,6 +488,14 @@ def _periodic_report_response(
                             full_preview,
                             schema_version=PREVIEW_SCHEMA_VERSION,
                         )
+                else:
+                    full_preview = refresh_periodic_preview_report_file(
+                        full_preview,
+                        report_id=body["report_id"],
+                        date_range=str((body["summary_card"] or {}).get("date_range") or ""),
+                        export_format=str(args["export_format"]),
+                        language=resolved_lang,
+                    )
                 if section is None:
                     body["preview_data"] = full_preview
                 elif section == "summary":

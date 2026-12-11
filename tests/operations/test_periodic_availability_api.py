@@ -619,14 +619,27 @@ def test_preview_pagination_cache_idle_eviction_and_scope_isolation(client, monk
     from operations.test_periodic_report_preview import multi
 
     def read_multi(mysql, sites, start, end):
-        ids = ("emergency", "module", "fake", "idle", "jitter")
+        ids = ("emergency", "module", "fake", "idle", "jitter", "jitter_gd")
         return {
             "assets": [
                 dict(
                     DEVICE,
                     site_id=k,
                     site_name=k,
-                    site_address="广东省广州市海珠区" if k == "module" else "",
+                    site_address=(
+                        "广东省广州市海珠区"
+                        if k in ("module", "jitter_gd")
+                        else "广西壮族自治区南宁市"
+                        if k == "jitter"
+                        else ""
+                    ),
+                    province_code=(
+                        "440000"
+                        if k in ("module", "jitter_gd")
+                        else "450000"
+                        if k == "jitter"
+                        else None
+                    ),
                     device_code=k,
                     device_id=k,
                     child_device_id="a",
@@ -647,7 +660,20 @@ def test_preview_pagination_cache_idle_eviction_and_scope_isolation(client, monk
             "faults": [
                 dict(fault(10, None), site_id="module", device_id="module", error_code="0x02"),
                 dict(fault(0, None), site_id="emergency", device_id="emergency", error_code="0x01"),
-                *(dict(fault(i, i + 1), site_id="jitter", device_id="jitter") for i in [5, 25, 60]),
+                *(
+                    dict(
+                        fault(0, 1),
+                        site_id=sid,
+                        site_name=sid,
+                        device_id=sid,
+                        device_code=sid,
+                        child_device_id="a",
+                        fault_time=start + timedelta(minutes=m),
+                        recover_time=start + timedelta(minutes=m + 1),
+                    )
+                    for sid in ("jitter", "jitter_gd")
+                    for m in (5, 15, 25)
+                ),
             ],
             "offline": [dict(outage(45, None), site_id="module", device_id="module")],
         }
@@ -705,7 +731,7 @@ def test_preview_pagination_cache_idle_eviction_and_scope_isolation(client, monk
 
     # 3. Filtering by group / region / q
     filtered = client.get(
-        f"{PATH}/{rid}?view=preview&section=p0&group=rectifier&region=广东省广州市&q=module",
+        f"{PATH}/{rid}?view=preview&section=p0&group=rectifier&region=广东&q=module",
         headers=_headers(),
     )
     assert filtered.status_code == 200
@@ -763,9 +789,50 @@ def test_preview_pagination_cache_idle_eviction_and_scope_isolation(client, monk
     store = client.app.state.gateway.store
     assert store.get_periodic_preview_cache(rid, "other-scope-fingerprint", "zh") is None
 
-    # 7. Pagination params without section fail closed with 422
+    # 7. Pagination params without section or unsupported region filter fail closed with 422
     bad_q = client.get(f"{PATH}/{rid}?view=preview&page=1&page_size=10", headers=_headers())
     assert bad_q.status_code == 422
+    for unsupported_sec in ("single_site_piles", "batches"):
+        bad_region = client.get(
+            f"{PATH}/{rid}?view=preview&section={unsupported_sec}&region=广东省广州市",
+            headers=_headers(),
+        )
+        assert bad_region.status_code == 422 and bad_region.json()["error"]["code"] == "INVALID_PREVIEW_QUERY"
+
+    # 7b. subhealthy_devices carries resolved site region and filters across two regions
+    sub_all = full_preview["insights"]["subhealthy_devices"]
+    assert {item["region"] for item in sub_all} == {"广东", "广西"}
+    for region_name, expected_site in (("广东", "jitter_gd"), ("广西", "jitter")):
+        sub_match = client.get(
+            f"{PATH}/{rid}?view=preview&section=subhealthy_devices&region={region_name}&page=1&page_size=10",
+            headers=_headers(),
+        )
+        assert sub_match.status_code == 200
+        pg = sub_match.json()["preview_page"]
+        assert pg["total"] == 1 and pg["items"][0]["site_name"] == expected_site
+    sub_miss = client.get(
+        f"{PATH}/{rid}?view=preview&section=subhealthy_devices&region=不存在省&page=1&page_size=10",
+        headers=_headers(),
+    )
+    assert sub_miss.status_code == 200 and sub_miss.json()["preview_page"]["total"] == 0
+
+    # 7c. Switching export format refreshes cached preview_data.report_file without cache rebuild
+    builds_before_export = len(build_calls)
+    monkeypatch.setattr(
+        type(client.app.state.gateway.download_center),
+        "upload_and_register_export",
+        lambda self, **kw: ("oss-key", "rec-pdf-1"),
+    )
+    exp = client.post(f"{PATH}/{rid}/export", json={"format": "pdf"}, headers=_headers())
+    assert exp.status_code == 200, exp.text
+    after_export = client.get(f"{PATH}/{rid}?view=preview", headers=_headers())
+    assert after_export.status_code == 200
+    after_body = after_export.json()
+    assert len(build_calls) == builds_before_export  # still served from derived cache
+    assert after_body["summary_card"]["report_file"]["format"] == "pdf"
+    assert after_body["preview_data"]["report_file"]["url"].endswith("format=pdf")
+    assert after_body["preview_data"]["report_file"]["filename"].endswith(".pdf")
+    assert "PDF" in after_body["preview_data"]["report_file"]["label"]
 
     # 8. Idle 24h (86400s) lazy eviction deletes derived cache and rebuilds on demand from async_jobs
     fake_now = [1_800_000_000.0]

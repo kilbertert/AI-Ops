@@ -651,6 +651,10 @@ def test_single_site_piles_pagination_summary_and_html_drawer_batching():
     )
     assert q_hit["total"] == 1 and q_hit["items"][0]["pile_code"] == "P-005"
 
+    for unsupported in ("single_site_piles", "batches"):
+        with pytest.raises(ValueError, match="region filter is not supported"):
+            slice_periodic_preview_section(full_data, section=unsupported, region="广东")
+
     html = render_periodic_preview_html(full_data, "zh").decode()
     assert "DRAWER_BATCH_SIZE = 50" in html
     assert "appendDrawerBatch" in html

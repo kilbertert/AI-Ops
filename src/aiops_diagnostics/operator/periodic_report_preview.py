@@ -52,6 +52,9 @@ PREVIEW_PAGINATED_SECTIONS = (
     "subhealthy_devices",
     "batches",
 )
+PREVIEW_REGION_FILTER_SECTIONS = frozenset(
+    {"dispatch", "p0", "p1", "p2", "fake_online_sites", "subhealthy_devices"}
+)
 PREVIEW_SECTIONS = ("summary", *PREVIEW_PAGINATED_SECTIONS)
 
 _COLORS = {
@@ -396,7 +399,9 @@ def _dispatch(priorities, sites, raw_sites, warnings, language, c, ui, text):
     )
 
 
-def _insights(distribution, warnings, language, c, ui, text, event_total, abnormal):
+def _insights(distribution, warnings, language, c, ui, text, event_total, abnormal, sites=(), raw_sites=None):
+    by_id = {str(s.get("site_id")): s for s in sites}
+    raw_by_id = raw_sites or {}
     categories = defaultdict(list)
     for row in distribution.get("categories") or ():
         key = row.get("category")
@@ -438,6 +443,7 @@ def _insights(distribution, warnings, language, c, ui, text, event_total, abnorm
         )
     sub = []
     for row in warnings:
+        sid = str(row.get("site_id") or "")
         n = row.get("trigger_count") or 0
         pattern = text(
             row.get("risk_pattern_label"),
@@ -452,7 +458,8 @@ def _insights(distribution, warnings, language, c, ui, text, event_total, abnorm
         pile = text(_pile(row))
         sub.append(
             dict(
-                site_name=text(row.get("site_name"), str(row.get("site_id") or "")),
+                site_name=text(row.get("site_name"), sid),
+                region=text(_site_region(by_id.get(sid, {}), raw_by_id.get(sid, {}))),
                 pile_code=pile,
                 pattern=pattern,
                 trigger_count=n,
@@ -665,6 +672,8 @@ def build_periodic_preview_data(
             text,
             funnel.get("effective_abnormal_events") or 0,
             abnormal,
+            sites=sites,
+            raw_sites=raw_sites,
         ),
         assets_and_actions=_assets(quality, total, c, text),
         report_file=dict(
@@ -703,6 +712,29 @@ def build_periodic_preview_data(
         return value
 
     return clean(data)
+
+
+def refresh_periodic_preview_report_file(
+    preview_data: dict[str, Any],
+    *,
+    report_id: str,
+    date_range: str,
+    export_format: str,
+    language: str,
+) -> dict[str, Any]:
+    """在派生缓存命中时同步刷新可变的导出格式下载元信息，不原地修改缓存对象。"""
+    fmt = export_format if export_format in export.EXPORT_FORMATS else export.DEFAULT_EXPORT_FORMAT
+    c = export.report_copy(language)
+    title = "充电桩运维可用性报告" if language == "zh" else c["title"]
+    existing = dict(preview_data.get("report_file") or {})
+    offline_mode = not existing.get("url") and not existing.get("urls")
+    if not offline_mode:
+        existing["url"] = export.periodic_file_url(report_id, fmt)
+    existing["filename"] = clean_periodic_text(f"{title} {date_range}.{fmt}", preserve={str(report_id)})
+    existing["label"] = clean_periodic_text(
+        c["download_preview_file"].format(fmt=fmt.upper()), preserve={str(report_id)}
+    )
+    return {**preview_data, "report_file": existing}
 
 
 def build_periodic_preview_summary(preview_data: dict[str, Any]) -> dict[str, Any]:
@@ -793,6 +825,8 @@ def slice_periodic_preview_section(
             rows = [row for row in rows if str(row.get("dimension") or "") == group_filter]
 
     if region_filter is not None:
+        if section not in PREVIEW_REGION_FILTER_SECTIONS:
+            raise ValueError(f"region filter is not supported for section: {section!r}")
         rows = [row for row in rows if str(row.get("region") or "") == region_filter]
     if query_filter is not None:
         needle = query_filter.casefold()
