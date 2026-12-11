@@ -2165,6 +2165,9 @@ _READER = r"""    (function () {
         if (isSingle && f.single_site_detail) {
           const sd = f.single_site_detail;
           const isHealthy = sd.status === "healthy";
+          const isFault = sd.status === "fault";
+          const statusTone = isHealthy ? "tone-green" : (isFault ? "tone-red" : "tone-muted");
+          const statusKey = isHealthy ? "focus.singleHealthy" : (isFault ? "focus.singleFault" : "focus.singleUnknown");
           const pilesHtml = sd.piles.map(function (p) {
             const toneCls = p.status_tone === "green" ? "tone-green" : (p.status_tone === "amber" ? "tone-amber" : "tone-red");
             return (
@@ -2187,7 +2190,7 @@ _READER = r"""    (function () {
             '<div class="slide-head"><h2 class="slide-title">' + esc(sd.site_name) + " · " + esc(t("focus.singleDiagSuffix")) + "</h2></div>" +
             '<div class="split-grid is-single">' +
               '<article class="card">' +
-                '<div class="kpi-status ' + (isHealthy ? "tone-green" : "tone-red") + '" style="margin-bottom:10px;">' + esc(isHealthy ? t("focus.singleHealthy") : t("focus.singleFault")) + "</div>" +
+                '<div class="kpi-status ' + statusTone + '" style="margin-bottom:10px;">' + esc(t(statusKey)) + "</div>" +
                 '<div class="kpi-value tabular">' + (sd.online_rate === null ? "—" : sd.online_rate.toFixed(2) + '<span class="kpi-unit">' + esc(t("focus.onlineSuffix")) + "</span>") + "</div>" +
                 '<div class="row-short tabular" style="margin-top:12px;-webkit-line-clamp:unset;">' + esc(sd.model_summary) + " · " + esc(t("focus.ordersPair", { valid: sd.valid_orders, abn: sd.abnormal_orders })) + "</div>" +
                 '<p class="hero-subtext" style="margin-top:14px;">' + esc(sd.summary_note) + "</p>" +

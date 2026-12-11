@@ -304,6 +304,67 @@ def test_offline_dispatch_requires_observation_before_showing_healthy(language, 
         )
 
 
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize(
+    ("assets", "order_status", "expected", "tone"),
+    [
+        ([], 4, "unknown", "tone-muted"),
+        ([dict(DEVICE, child_device_id="g")], 4, "healthy", "tone-green"),
+        ([DEVICE], 4, "healthy", "tone-green"),
+        ([], 5, "fault", "tone-red"),
+    ],
+)
+def test_single_site_health_distinguishes_absent_assets_from_faults_and_observed_data(
+    language, assets, order_status, expected, tone
+):
+    result = full(report(assets=assets, orders=[dict(DEVICE, status=order_status)]), language)
+    data = build_periodic_preview_data(**args(result, language), offline_mode=True)
+    detail = data["focus"]["single_site_detail"]
+    pack = ui_i18n_pack(language)
+    assert data["meta"]["site_count"] == 1
+    assert detail["valid_orders"] == 1
+    assert detail["status"] == expected
+    assert (detail["online_rate"] is None) == (not assets or "child_device_id" not in assets[0])
+    assert (detail["unavailable_text"] == pack["kpi.availFactZero"]) == (detail["online_rate"] == 100)
+
+    node = shutil.which("node")
+    if not node:
+        return
+    html = render_periodic_preview_html(data, language).decode()
+    start = html.index("window.REPORT_DATA=")
+    end = html.index("\n", html.index("window.REPORT_LOCALE="))
+    renderer = html[html.index("function renderSlide2(") : html.index("const activeSevere")]
+    subprocess.run(
+        [
+            node,
+            "-e",
+            "const window = {};\n"
+            + html[start:end]
+            + "\n"
+            + renderer
+            + "}\n"
+            + r"""
+        const assert = require("node:assert/strict");
+        const pack = window.REPORT_I18N[window.REPORT_LOCALE];
+        const slides = [{}, {}, {}], CHEVRON_SVG = "";
+        const esc = String, t = (key) => pack[key], joinMeta = (parts) => parts.join(" ");
+        renderSlide2(window.REPORT_DATA);
+        const [tone, key] = process.argv.slice(1);
+        const badge = slides[2].innerHTML.match(/class="kpi-status ([^"]+)"[^>]*>([^<]*)/);
+        assert.deepEqual(badge.slice(1), [tone, pack[key]]);
+        """,
+            tone,
+            {
+                "unknown": "focus.singleUnknown",
+                "healthy": "focus.singleHealthy",
+                "fault": "focus.singleFault",
+            }[expected],
+        ],
+        check=True,
+        timeout=5,
+    )
+
+
 def test_reader_only_uses_hex_colors_and_web_download_urls():
     node = shutil.which("node")
     if not node:
