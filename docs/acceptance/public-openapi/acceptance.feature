@@ -4,7 +4,7 @@ Feature: 测试同事通过公网 OpenAPI 查看用户接口
       Given Gateway 已启动
       When 访问 GET /v1/openapi.json 和 GET /v1/docs
       Then 返回有效的 OpenAPI 3.1 JSON 与中文接口查阅页
-      And 规范只含测试文档列出的 23 个用户接口
+      And 规范的 HTTP 方法和路径与同版本测试指南列出的用户操作完全一致
       And 无凭据请求业务接口仍被拒绝
 
     Scenario: 导入规范后区分调用身份
