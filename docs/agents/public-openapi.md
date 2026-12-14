@@ -20,6 +20,8 @@
 部署后在本地检出与部署版本相同的仓库提交，再发下列 GET；不提交问题、不读业务数据、不调用模型：
 
 ```bash
+(
+set -eu
 curl --fail --max-time 20 https://api.mall.qushiyun.com/v1/openapi.json -o /tmp/aiops-public-openapi.json
 python - /tmp/aiops-public-openapi.json docs/testing-api-guide.md <<'PY'
 import json
@@ -51,7 +53,13 @@ if actual != documented:
 print(f"已核对 {len(actual)} 个操作")
 PY
 curl --fail --max-time 20 https://api.mall.qushiyun.com/v1/docs -o /tmp/aiops-public-api-docs.html
-curl --max-time 20 -o /dev/null -w '%{http_code}\n' https://api.mall.qushiyun.com/v1/faq/catalog
+status=$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' https://api.mall.qushiyun.com/v1/faq/catalog)
+if [ "$status" != 401 ]; then
+    printf '预期 HTTP 401，实际 HTTP %s\n' "$status" >&2
+    exit 1
+fi
+printf 'HTTP %s\n' "$status"
+)
 ```
 
 预期：规范的 HTTP 方法和路径与同版本[测试指南](../testing-api-guide.md)清单完全一致，不多也不少；HTML 链接指向同源规范且无外部脚本；最后请求 401。
