@@ -1,5 +1,5 @@
 ---
-description: "Dify 执行与发布面：(tenant,entry)→app_id 注册表 fail-closed、DSL 只拉不推+provider UUID 逐次拉取解析绝不存储、试用=同路径+哈希校验冻结候选临时 app、chat_dify_runs 独立账、发布→路由 CAS、撤回留行、SSE 身份合同、成功=三个事实不是 200、scope_fingerprint 门控读"
+description: "Dify 仍承担管理、编排与知识面：注册表 fail-closed、DSL 显式拉取、受管客户端草稿原生试用、发布与路由；旧运行账保留历史证据"
 kind: architecture
 relations:
   requires:
@@ -12,15 +12,12 @@ relations:
 code:
   paths:
     - src/aiops_diagnostics/dify/dify_app_registry.py
-    - src/aiops_diagnostics/dify/dify_chatflow.py
     - src/aiops_diagnostics/publication/dify_dsl_sync.py
     - src/aiops_diagnostics/dify/dify_dsl_client.py
     - src/aiops_diagnostics/dify/dify_dsl_mapping.py
     - src/aiops_diagnostics/dify/dify_trial.py
-    - src/aiops_diagnostics/consumer/consumer_trial.py
     - src/aiops_diagnostics/gateway/native_agent_runtime.py
     - src/aiops_diagnostics/dify/dify_run_store.py
-    - src/aiops_diagnostics/dify/dify_chat_workflow.py
     - src/aiops_diagnostics/dify/dify_debug_identity.py
     - src/aiops_diagnostics/gateway/dify_publish_ops.py
     - src/aiops_diagnostics/gateway/routers/dify_console.py
@@ -32,7 +29,7 @@ code:
 
 # Dify 执行与发布面
 
-一条线：**注册表 → DSL 拉取 → 试用 → 发布 → 路由**。Dify 永远不推——pull-only（保存无出站 webhook），每次同步/发布都是我们的显式动作。
+Dify 保留管理、编排与知识面。DSL 由平台显式拉取（保存不推送 webhook）；双端聊天与客户端草稿试用执行原生 `AgentSpec`，不回退到 Dify Chatflow 或 Java 节点。退役边界见 [ADR-0410](../../docs/adr/0410-retire-legacy-dify-and-java-node-chat-runtimes.md)。
 
 ## 注册表（app_id 是我们的数据）
 
@@ -44,18 +41,16 @@ code:
 
 - `publication/dify_dsl_sync.py` (resolve_pulled_config, sync_binding_from_dify)：只拉不推，落草稿不落发布；工具 provider 的 UUID→名映射由 `tool_provider_ids()` **逐次拉取时从控制台解析、绝不存储**（不进配置/注册表/制品）——重建的 Dify 实例或重建的 provider 因此不会让已发布内容失效；匹配按 `DeclaredTool` 的 `provider_type/provider_id/enabled` 三元组。`knowledge_base_ids` 是运营输入，**不从 DSL 取**（Dify dataset UUID ≠ 我们的 kb id）；agent 已存在后 `model` 永不被 DSL 覆盖。dry-run 与真拉调用同一个函数所以不会不一致——bridge 侧解析被否（bridge 跑系统 python 无 pydantic）。`commit_workflow_snapshot` 已抽成独立步骤——冻结图持久化可被拉取路径以外的生产方调用（环境候选准备消费它）。
 
-## 试用 = 同路径 + 冻结候选
+## 受管草稿试用
 
-- 试用走**同一条执行路径**换草稿值，不是第二引擎（ADR-0022）；护栏（白名单 fail-closed、证据日志、`max_turns=8`/`max_tool_calls=16` 预算）是继承的不是重实现。
-- `dify_trial.py`：`build_trial_scope` 共享 Dify/Java 试用合同；`-1` 平台哨兵="没有可用身份"**不是**"看全部"；范围不可解析=空集 fail-closed，绝不回落 self；身份不成立时回落调试租户（ADR-0028）。
-- 客户端草稿预览按执行引擎选执行器：Dify 草稿由 `consumer/consumer_trial.py` 的 `ConsumerTrial` 创建临时应用，发布后重新导出并核对冻结图内容；原生草稿由 `gateway/native_agent_runtime.py` 的 `NativeAgentTrial` 在进程内执行，不创建临时 Dify 应用。预览不推进正式版本或路由。
+- 草稿试用使用现行原生运行器，不推进正式版本或路由。停用环境安装验收有独立短时授权，不是聊天路由的回退路径。
+- `dify_trial.py`：`build_trial_scope` 为试用作业与停用环境验收构造范围；`-1` 平台哨兵="没有可用身份"**不是**"看全部"；范围不可解析=空集 fail-closed，绝不回落 self；身份不成立时回落调试租户（ADR-0028）。
+- 受管客户端客服草稿的 DSL 从 Dify 导出，编译成 `AgentSpec`，交给 `gateway/native_agent_runtime.py` 的 `NativeAgentTrial`，不创建临时 Dify 应用。旧引擎在导出 DSL 前以 `409 ROUTE_ENGINE_RETIRED` 拒绝；非客户端客服目标返回 `409 TRIAL_TARGET_INVALID`。
 - 客户端草稿预览走 `/v1/dify/management/trial`，另有 `/result` 和 `/cancel`；独立工作台的管家预览走 `/v1/dify/management/operator/preview` 及其结果、取消端点。旧 `/v1/dify/trial*` 与浏览器侧旧预览桥已退役，不再使用旧 bridge 报告渲染（ADR-0377）。
 
-## 运行账与 SSE
+## 历史运行账与试用回读
 
-- `chat_dify_runs`（`dify_run_store.py`）是独立表——node 形状的列（`expected_node_id`、`exec_config_state`）会对没有节点的 run 说谎；Dify 运行保留 app/workflow/run/task 身份与 grant id（`cdg_` 随机 id，引用 `chat_data_grants` 行；哈希 `token_hash` 只在 grants 表上）。成功要求**同轮次**取数快照存在（详见 [consumer-chat](../consumer/consumer-chat.mdx)）。
-- `dify_chat_workflow.py`/`dify_chatflow.py`：Service-API 执行 + SSE 身份连续性——每个事件的 `workflow_run_id/task_id/conversation_id/message_id` 必须匹配 `workflow_started`；`message_end`+`workflow_finished` 都要到；上游响应体**永不转发**（`DIFY_UNAVAILABLE`）——可能含内部地址/凭据片段。service key 从 0600 文件读；取消按 `task_id`。
-- **成功 = 三个事实同时成立**：跑的 workflow==注册 id、同轮取数快照存在、输出适配且 order_no 匹配——"Dify 返回 200"不是成功（ADR-0124 §3）。
+- `chat_dify_runs` 保留旧 Dify 运行账及其身份记录；旧 SSE 和成功条件见 [ADR-0124](../../docs/adr/0124-chat-dify-route-uses-a-one-shot-data-grant.md)。历史记录可读不代表旧引擎还能执行；现行双端聊天均用原生运行器（ADR-0410）。
 - `scope_fingerprint` 门控读：提交与回读必须用同一 scope 构造器，否则试用 id 永久不可读（真 bug，现有测试钉住异指纹上下文）。
 - 表结构权威在 `gateway_schema.py`（ADR-0244，合同归 [gateway-store](../gateway/gateway-store.mdx)）：本页全部表（registry/runs/bindings/grants）的 DDL 只在那里声明一次。
 
@@ -63,7 +58,7 @@ code:
 
 - 旧 `/v1/dify/publish` 与 `/v1/operator/publish` 已退役（ADR-0375）。受管应用发布走 `/v1/dify/management/publish`，独立工作台的管家发布走 `/v1/dify/management/operator/publish`。两者都由受控管理面处理，不使用旧独立共享密钥入口。
 - `chat_route_bindings` 是路由指针表：发布推进、撤回置 `retracted` **留行**（ADR-0127）、恢复是另一次显式发布（细节见 [publication-lifecycle](../publication/publication-lifecycle.mdx) 与 [execution-delegation](../execution/execution-delegation.mdx)）。
-- 状态位置：草稿只在 Dify（chat app 无草稿区，保存即覆盖单一指针）；试用另记 trial 作业，临时 app 仅用于 Dify 草稿；已发布=不可变 `agent_versions` 行+路由指针；运行时逐请求读指针。
+- 状态位置：Dify 管理草稿可显式拉取为本地草稿；预览另记试用作业，不创建临时应用，也不写正式路由；已发布=不可变 `agent_versions` 行+路由指针，运行时逐请求读指针。
 - `DIFY_APP_NOT_BOUND`(404) 与 `ORDER_NOT_FOUND`(404) 是不同消息；不认识的 404 报 "unconfirmed" 为 502，绝不猜（ADR-0064）。
 - `ops/dify-exposure-registry.md` 是 Dify 可达面的唯一枚举（CI 断言声明==路由）；`/v1/dify/` nginx 前缀是登记的例外（保留 `Authorization`，不注入会话）。枚举面已扩：`/v1/dify/management/environment*`（发布 key+活跃公司会话+显式环境授权）与 `ckx_` 候选知识连接 Bearer（工作区级、无默认来源回落）——登记是唯一声明，新增面先入表再可达。
 
@@ -72,7 +67,6 @@ code:
 - `src/aiops_diagnostics/dify/dify_app_registry.py`（(tenant,entry)→app_id fail-closed）
 - `src/aiops_diagnostics/publication/dify_dsl_sync.py` (resolve_pulled_config, sync_binding_from_dify, commit_workflow_snapshot——草稿收敛与冻结图持久化；ADR-0376) + `dify_dsl_client.py` (tool_provider_ids，逐次拉取解析绝不存储) + `dify_dsl_mapping.py` (`DeclaredTool` 三元组匹配)
 - `gateway/routers/dify_management.py`（受管发布、管家预览）与 `gateway/routers/dify_console.py`（客户端草稿预览）；`gateway/dify_publish_ops.py` 保留发布审计、受管草稿与试用辅助逻辑。
-- `consumer/consumer_trial.py`（Dify 客户端草稿预览、临时应用和冻结图内容校验）与 `gateway/native_agent_runtime.py`（原生客户端草稿预览）
+- `gateway/native_agent_runtime.py`（原生客户端客服草稿预览）。
 - `src/aiops_diagnostics/dify/dify_run_store.py`（chat_dify_runs）
-- `src/aiops_diagnostics/dify/dify_chat_workflow.py`（Service-API + SSE 身份）
 - `ops/dify-exposure-registry.md`（暴露面唯一枚举）
