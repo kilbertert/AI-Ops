@@ -1217,6 +1217,15 @@ def _render_file(
     subtitle = _subtitle(
         meta, sites, kpi, language, display_tz, site_ids=site_ids, preserve=_preserved_ids(result)
     )
+    # 仅调整文档着色：明确没有运营桩的零计数不表示健康；
+    # 正数仍告警，缺失运营桩数的历史报告及公开摘要卡状态保持兼容。
+    devices = kpi.get("total_operational_devices")
+    if type(devices) is int and devices == 0:
+        statuses = dict(card["metric_statuses"])
+        for key in ("unrecovered_hardware_faults", "continuous_offline_piles"):
+            if card["metrics"][key] == 0:
+                statuses[key] = "unknown"
+        card = dict(card, metric_statuses=statuses)
     print_title = c["title"]
     if fmt == "pdf":
         return f"{safe}.pdf", PDF_CONTENT_TYPE, _pdf(print_title, subtitle, card, tables, language)
