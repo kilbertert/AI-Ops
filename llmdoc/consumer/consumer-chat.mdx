@@ -1,5 +1,5 @@
 ---
-description: "消费者客服链（MIN_SERVICEABLE_CALLBACK_VERSION=6 硬闸，ADR-0383）：Dify 官方 Agent 提议工具调用与正文、五类资源+原子预算 8、grant 六元组复核+取数前后重验、SSE 身份四元组与最终回答抽取规则、自然正文+程序附加来源/媒体与 URL 闸（ADR-0250）、发布顺序先撤 grant 后 completed、conversation_id 续会话、试用范围限制、历史 v1–5 只读可查但禁止恢复激活（409 CONSUMER_VERSION_UPGRADE_REQUIRED）、登记准入 TENANT_ENVIRONMENT_NOT_ENABLED/CONSUMER_TARGET_CHANGED"
+description: "消费者客服链：Gateway 原生 AgentSpec 运行、本人范围与当前绑定复核、管理台原生草稿预览和停用候选隔离；旧 Dify SSE 仅作历史证据（ADR-0410）。"
 kind: architecture
 relations:
   requires:
@@ -11,7 +11,6 @@ relations:
 code:
   paths:
     - src/aiops_diagnostics/consumer/consumer_agent.py
-    - src/aiops_diagnostics/consumer/consumer_chat_service.py
     - src/aiops_diagnostics/consumer/agent_contract.py
     - src/aiops_diagnostics/consumer/consumer_binding.py
     - src/aiops_diagnostics/consumer/billing.py
@@ -22,58 +21,46 @@ code:
     - src/aiops_diagnostics/consumer/consumer_knowledge.py
     - src/aiops_diagnostics/consumer/presentation.py
     - src/aiops_diagnostics/consumer/consumer_publication.py
-    - src/aiops_diagnostics/consumer/consumer_trial.py
     - src/aiops_diagnostics/consumer/consumer_tool_grants.py
     - src/aiops_diagnostics/consumer/consumer_facts.py
     - src/aiops_diagnostics/consumer/consumer_photo.py
     - src/aiops_diagnostics/consumer/presentation.json
     - src/aiops_diagnostics/gateway/consumer_chat_dispatch.py
-    - src/aiops_diagnostics/dify/dify_chatflow.py
+    - src/aiops_diagnostics/gateway/routers/assistant.py
+    - src/aiops_diagnostics/gateway/native_agent_runtime.py
+    - src/aiops_diagnostics/consumer/native_readback.py
+    - src/aiops_diagnostics/onboarding/consumer_trial.py
+    - tests/consumer/test_consumer_native_chat.py
+    - tests/consumer/test_consumer_draft_trial.py
     - src/aiops_diagnostics/dify/dify_run_store.py
     - tests/gateway/test_assistant_api.py
     - tests/consumer/test_consumer_agent_flow.py
-    - tools/verification/verify_consumer_agent.py
     - tools/verification/verify_consumer_knowledge_picker.py
 ---
 
-# 消费者客服链（callback_version=6）
+# 消费者客服链
 
-入口 `POST /v1/assistant/questions` platform=consumer → `consumer_chat_service.start()`。Gateway 持有身份、范围、grant 签发、历史组装、工具授权、结果抽取与持久化；Dify 官方 Function Calling Agent（钉 `langgenius/agent:0.0.51`，`agent_contract.py`）只提议工具调用和正文——三节点图 `MODE="consumer_orchestration"`、`TOOL="consumer_knowledge"`。
+本文描述当前仓库的执行边界，不代表特定环境已部署或通过业务验收。
 
-## 协议硬闸与历史
+## 线上执行与回读
 
-- `MIN_SERVICEABLE_CALLBACK_VERSION = 6` 是全链路硬闸（ADR-0383）：`agent_contract.py` 发布与试运行仅接受 v6 Agent 编排图，`chat_execution.py` 绑定/快照合法集合收敛为 `{6}`；旧 `legacy_callbacks.py`、`consumer_intent.py` 与 `GatewayRuntime.classify_consumer` 已物理退役，历史 v1–5 版本仅通过 `versions()` 只读可查，尝试恢复为正式 active 路由显式返回 `409 CONSUMER_VERSION_UPGRADE_REQUIRED`。多语言提示文案 `consumer_clarification_message` / `trial_message` 已收拢至 `presentation.py`。
-- 历史两轮有界：`completed_context(before, limit=6)` 最多 6 个已完成回合且**每回合再授权**（见 [conversation/conversation-store](../conversation/conversation-store.mdx)）；序列化为 `question[:2000]`/`answer[:4000]` 装进 32,000 字符 `conversation_context`，标 `historical_results_are_not_current:true`。
+- `POST /v1/assistant/questions` 的消费者路由由 Gateway 选择当前绑定，配置了聊天绑定时只接受 `engine="native"`；旧引擎不回退执行，返回 `409 ROUTE_ENGINE_RETIRED`。未配置聊天路由时，原有的确定性订单查询仍可用。本人范围、订单归属和只读数据边界不变。
+- Gateway 以自己的 `conversation_id` 组装当前会话上下文，启动原生 `AgentSpec` / `ScopedAgentRunner`。原生执行器经已授权的消费者工具读取订单、知识及现场信息，不用 Dify Chatflow SSE 或 Java 节点来执行聊天，也不提供业务写工具。
+- 回读不是简单返回旧快照。原生回读守卫校验当前绑定、发布应用身份及调用者权限；已撤销或漂移的绑定不会被用来返回先前回复。会话续接、绑定撤回、发布应用变化和过期回读由原生聊天测试覆盖。自然正文和程序添加的来源/媒体沿用消费者呈现规则，原生呈现入口见下方索引。
+- 知识授权与 CPMS 数据授权仍分开。知识库使用租户、环境和库的显式授权及授权代数；CPMS 目标变化应与用户范围越界区分。以源码中的当前读路径为准，不把旧回调令牌或事件签名视作现行聊天协议。
 
-## 工具面与预算
+## 管理台预览与停用候选
 
-- 固定 6 类资源 `{"knowledge","orders","status","billing","support","nearby_sites"}`（既有冻结 5 工具 `AgentSpec` 指纹保持兼容）；每轮运行上限 **8** 次工具调用——每次预留在 `dify_run_store.py` 同一事务原子追加扣减，超顶拒 `CONSUMER_TOOL_BUDGET`。
-- `status`/`billing` 还要求按绑定的 `live_order_status`/`live_billing_record` 开关。
-- grant = 能力令牌绑六元组 `(grant_id, scope_fingerprint, order_no, tenant_id, environment, workflow_id)`；`callback()` 重匹配全部六个，并统一经 `execution/turn_guard.py` 的 `TurnGuard`（ADR-0384）在取数**前和后**调用 `verify_callback_active`（180s TTL）：线上（`LiveTurnGuard`）与管理台预览（`StudioTrialTurnGuard`）均先跑 `common/environment_registry.require_registered` 登记准入（环境/租户被禁 → `TENANT_ENVIRONMENT_NOT_ENABLED` 403，登记器缺失 → `ENVIRONMENT_REGISTRY_UNAVAILABLE`），停用候选由 `onboarding/consumer_trial.py` 注入 `CandidateTurnGuard`（跳过本机登记闸并由候选租约远程/本地复核）。`kind=service` 另要求 `CONSUMER_SCOPE_REQUIRED`——consumer 范围只有 self。
-- 试用/预览（`service_trial`）只许查明确选中的订单，orders 列表整体拒绝。`ConsumerTrial` 统一经 `TurnGuard` 驱动三种形态：Studio 草稿/路由预览（默认 `StudioTrialTurnGuard`）、停用候选（`onboarding` 注入 `CandidateTurnGuard`：app_id 在创建前由 `uuid5(IMPORT_NAMESPACE, workspace_id:request_id)` 确定性选好——丢响应仍能定点回收；导入后 `site-enable` 保持 disabled；`finally` 无条件 `guard.close()`）、`published`（复用已发布的 `(app_id, workflow_id, key)` 三元组——不建临时 app 不做删除）。`ect_` 目标租约由 `onboarding/trial.py` 经 `register_consumer_callback_dispatcher` 注册到 `POST /v1/internal/consumer-data/{capability}` 且 capability 必须 `agent`（否则 `GRANT_CAPABILITY_MISMATCH`）；候选路径 `read`/`knowledge` 仍过同一 `live_*` 开关（`CHATFLOW_LIVE_DISABLED`），并要求 `context.calls` 证据或 `CHATFLOW_EVIDENCE_UNAVAILABLE`。`ect_` 租约的铸造/吊销机制归 [environment-onboarding](../gateway/environment-onboarding.mdx)。
-- C 端 CPMS 授权（`consumer_tool_grants.py`）：只带 `tenant-id`+`user-id` 头、无 token；范围=本人订单站点；越界是**跳过**不是拒绝。登记器启用时 `_current` 对 grant 冻结 `base_url` 复核当前 `cpms_base(tenant)`，漂移 → `ConsumerToolRefused("CONSUMER_TARGET_CHANGED")`；`record` 写证据前重跑 `_current`（后台取数撤权校验）；`gateway/dependencies.py` 的 `install_exception_handlers` 把 `ConsumerToolRefused` 统一映射 403 `{code, "consumer tool request refused", retryable:false}` + `no-store`——与"越界跳过"不同轴（冻结目标变了而非范围越界）。
-- 知识授权（`knowledge_access.py`）：显式 `(tenant, env, library)` 行在发布和检索两处检查，吊销即时生效；`generation()` 让授权代数单调（`granted_at=MAX(excluded, granted_at+0.000001)`）——吊销→重授不能让钉在旧代上的凭据复活，委派层复核此代数。端点解析登记器优先——`consumer_endpoint`/`approved_business_endpoint` 在 `environment_registry_file` 配置时经 `require(tenant)` 取登记行 `cpms_base_url`（连带校验 enabled），未配才回落 `business_environments_file` manifest（两个文件不是同一件东西）。
+- 受管消费者草稿经 `NativeAgentTrial` 编译并试运行；草稿试用不创建临时 Dify 聊天应用，不等于发布。历史试运行结果不能让退役引擎重新执行。
+- 独立的环境停用候选仍由 `onboarding/consumer_trial.py` 的 `CandidateTurnGuard` 校验候选租约及允许读的订单或知识。候选回调注册属于 [环境接入](../gateway/environment-onboarding.mdx)，不是线上聊天的 Dify 回退路径。
 
-## SSE 与最终回答（规则不是启发式）
+## 历史协议
 
-- 身份四元组 `(workflow_run_id, task_id, conversation_id, message_id)` 在 `workflow_started` 绑死后每个事件必须匹配；`workflow_id` 必须等于请求的；`message_end` 与 `workflow_finished` 都要到齐（`dify_chatflow.py`）。任一漂移 → `DIFY_WORKFLOW_*`/`DIFY_CHATFLOW_INVALID`，半截正文绝不交付。
-- 最终回答抽取：最后一个 `agent_final_node` 参数指定节点（v6 恒传 `"answer"`）且 `parent_id is None`、`status=="success"`、`tool_responses==[]`、`llm_response` 非空的 `agent_log` 事件；同节点 `status=="start"` 的 `agent_log` 会重置候选。答案 ≤32,000 字符。
-- consumer `final_answer` 交付 Agent 自然正文+程序附加来源/媒体（ADR-0250，回 ADR-0232 形态）：任一工具记录未完成 → `CHATFLOW_EVIDENCE_UNAVAILABLE`；`SAFETY` 正则（作用于 question）仍回落 `fallback("safety")`；`raw` 非 str/空/>8,000 → `CHATFLOW_ANSWER_INVALID`；`retrieval_status`：有来源=`found`、任一知识调用 `unavailable/limited/refused`=`unavailable`、否则 `not_found`。
-- 块=脱敏正文+每来源 `reference` 块+媒体块（按 url 去重 ≤4，仅 `status=="found"` 调用、按 `retrieved_reference_id` 去重的来源）+support 文本行（`final_answer` 追加）。`render_sources_answer`（`consumer_documents.py`）：正文经 `redact_text(preserve=订单号 | 已核验站号与场站电话)`；URL 闸——正文每个 http(s)/www. 链接必须逐字见于所引来源 content 或 `support_urls`、仅 https、无 userinfo，紧邻配对括号剥外层，否则 `CHATFLOW_ANSWER_INVALID`。
-- Dify `user` = `sha256(scope_fingerprint:binding.key:workflow_id)`；`bind_workflow`/`bind_message` 拒绝身份漂移。多轮续聊用 **Gateway 自己的 `conversation_id`**，不是 Dify 的（旧链才用 `upstream_conversation_id`+绑定指纹相等）。
-
-## 发布顺序与失败语义
-
-- 数据 grant **先于** run 置 `completed` 被吊销——completed 的运行不持有活凭据（`consumer_chat_service.py`）。
-- `require_result` 回读核对：绑定未变 + `require_evidence` + `deliverable()` + `snapshot == qa.result`；交付闸 `consumer_binding.require_pinned`（stable-field/能力子集/知识子集/路由 revision/identity digest + `_route` 文件绑定）同样先跑 `require_registered`——被禁租户连交付也 403。
-- `succeeded` 过了窗口仍是 succeeded，`_expire_in` 只转 `running→expired`；能否交付由 `run_deliverability` 判。
-- 业务拒绝回喂模型作为工具结果（不是 run 失败）；预算耗尽、`CHATFLOW_EVIDENCE_UNAVAILABLE`（历史回合快照不再等于 qa.result）、SSE 身份不匹配、运行 180s 过期是终止路径。
-- 本链没有任何业务写工具可声明。
+- [ADR-0410](../../docs/adr/0410-retire-legacy-dify-and-java-node-chat-runtimes.md) 保留 Dify 管理、编排与知识面及旧运行账，不再执行旧 Dify Chatflow / Java 节点聊天。旧回调版本和 SSE 四元组、最终节点抽取、单次 grant 与旧交付顺序，见 [ADR-0124](../../docs/adr/0124-chat-dify-route-uses-a-one-shot-data-grant.md) 和原始历史记录；这些不再是线上原生执行路径的验收条件。
 
 ## 本人订单构成
 
-`billing`复用同次订单详情GET：保留总额/支付/退款，并在v6增加摘要、费用构成、分时记录与缺项说明；
-旧callback1–5经`include_composition=False`保持七键投影。取数前后授权与8次预算不变。
+`billing`复用同次订单详情 GET，保留总额、支付、退款、费用构成、分时记录和缺项说明；旧回调投影按历史协议解读。
 `mall_payment`是独立第二来源：`sources.MySQLSource.mall_billing_records`一致快照读商城父/子/明细/支付，
 `consumer_chat_dispatch.py` 的 `_consumer_mall_payment` 任何失败降级为`read_failed`证据而非打断账务；`billing.py`
 只做同名读数相等判定（match/mismatch/unknown），不计算差额。
@@ -81,11 +68,11 @@ code:
 `decode_billing_number`仅是账务JSON的`parse_float`异常映射回调。原始日期/分时时钟在scalar台账中单独登记，
 保留来源偏移或naive，不能用会补UTC的`parse_stored_time`替代；格式与日历校验仍由`_source_time`执行。
 币种缺失/冲突不猜；创建时间不是计费开始，分时电量可能费用反推，feeRate不保证每kWh，不能据此判断计费正确。
-`upgrade_consumer_flow.py --order-composition`只接受现役v6三节点图，
+`upgrade_consumer_flow.py --order-composition`只接受迁移输入的 v6 三节点图，
 剥除**至多一个**已知V1–V6块（零块可迁——迁移正是为无块提示词追加一块而存在；重复块或剥后残留`aiops-order-composition:`标记即拒绝），
 替换两条已撤销旧句后把`ORDER_COMPOSITION_INSTRUCTION`追加到全文末尾（≤16,000字符、幂等；逐字文案以工具源码为准）。
-现役别名指向**V5**——V5 既被剥除也被追加，V1–V4 与 V6 常量仅作剥除输入。
-注意两轴不能混：回调协议版本是 6（硬闸），构成块标记是 5——生产环境提示词实际带哪个标记
+迁移工具别名指向**V5**——V5 既被剥除也被追加，V1–V4 与 V6 常量仅作剥除输入。
+注意两轴不能混：历史回调协议版本是 6，构成块标记是 5——生产环境提示词实际带哪个标记
 超出本仓可证范围，能钉的只有迁移工具输出。
 事实约束优先于安抚：缺币种时开头说明且全文金额无币种单位，null不称未收费，
 只列来源记录，不自主合计/税基/差额归因或作未核验“无异常”结论；迁移测试不证明自然回答语义。
@@ -96,19 +83,14 @@ v4起要求各语言逐字段核对金额和缺项：0/0.00是已提供零收费
 状态完成只表示当前订单状态，未取得过程证据不等于无异常或后台没保存日志；模型回放不证明确定性语义保证。
 交付自ADR-0250恢复自然正文——`consumer_order_evidence`程序呈现器已删，来源/媒体由程序附加，模型职责回到工具调用与正文表达。
 manage桥不转发Accept-Language，英文预览用既有Gateway受管trial入口，方法见订单构成QA，凭据只在受控进程运行时读取。
-未知/重复块拒绝，不能只部署Gateway却保留旧图提示。依据与细节见`docs/adr/0246-consumer-order-composition.md`、
+迁移工具拒绝未知或重复块。依据与细节见`docs/adr/0246-consumer-order-composition.md`、
 `docs/adr/0247-consumer-order-facts-rendered.md`（呈现取舍由ADR-0250更新）、`docs/adr/0250-natural-replies-and-nonblocking-currency.md`及`docs/agents/consumer-wf01/order-composition-qa.md`。
 
 ## Canonical anchors
 
-- `src/aiops_diagnostics/consumer/consumer_agent.py`（callback 合同、历史组装、资源分派、final_answer 正文+来源交付）
-- `src/aiops_diagnostics/consumer/consumer_documents.py`（render_sources_answer：正文脱敏+reference/media 块+URL 闸）
-- `src/aiops_diagnostics/consumer/billing.py`（C 端账单解析与商城支付读数相等判定）
-- `src/aiops_diagnostics/consumer/consumer_chat_service.py`（start/grant/吊销/发布顺序/读回）
-- `src/aiops_diagnostics/consumer/consumer_binding.py`（require_pinned 交付闸 + 登记准入）
-- `src/aiops_diagnostics/dify/dify_chatflow.py`（SSE 身份四元组 + agent_final_node 抽取）
-- `src/aiops_diagnostics/dify/dify_run_store.py`（运行账、180s、原子预算）
-- `src/aiops_diagnostics/consumer/agent_contract.py`（v6 编排图契约与构成块常量）
-- `src/aiops_diagnostics/consumer/consumer_tool_grants.py`（C 端 CPMS 授权、冻结 base_url 漂移复核、证据写前重验）
-- `src/aiops_diagnostics/consumer/presentation.py`（答复渲染、多语言文案包及 `consumer_clarification_message` / `trial_message`）
-- `src/aiops_diagnostics/gateway/consumer_chat_dispatch.py`（C 端分发与回读守卫、`_consumer_mall_payment` 降级快照读）
+- `src/aiops_diagnostics/gateway/routers/assistant.py`（消费者聊天入口与原生路由）
+- `src/aiops_diagnostics/gateway/native_agent_runtime.py`（原生消费者工具、最终呈现、草稿预览与会话上下文）
+- `src/aiops_diagnostics/gateway/consumer_chat_dispatch.py` 与 `src/aiops_diagnostics/consumer/native_readback.py`（当前绑定、运行及回读守卫）
+- `src/aiops_diagnostics/onboarding/consumer_trial.py`（停用候选租约与读权限）
+- `src/aiops_diagnostics/consumer/billing.py` 与 `src/aiops_diagnostics/consumer/consumer_documents.py`（账务与来源/媒体呈现）
+- `tests/consumer/test_consumer_native_chat.py` 与 `tests/consumer/test_consumer_draft_trial.py`（原生线上路由与草稿预览回归）
