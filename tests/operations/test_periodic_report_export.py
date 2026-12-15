@@ -131,6 +131,61 @@ def test_card_rate_status_uses_unrounded_measurement(ratio, display, status):
     assert not card["is_partial_window"] and card["cutoff_note"] is None
 
 
+@pytest.mark.parametrize("fmt", ["docx", "pdf"])
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("scope_empty", ("64748B", "64748B")),
+        ("inventory_empty", ("64748B", "64748B")),
+        ("order_only", ("64748B", "64748B")),
+        ("observed", ("16A34A", "16A34A")),
+        ("fault_only", ("DC2626", "64748B")),
+        ("offline_only", ("64748B", "DC2626")),
+        ("legacy", ("16A34A", "16A34A")),
+    ],
+)
+def test_document_kpi_colors_distinguish_no_operating_devices(case, expected, fmt):
+    baseline = report(
+        assets=[dict(DEVICE, child_device_id="a", type=1)] if case == "observed" else [],
+        orders=[dict(DEVICE, status=4)] if case == "order_only" else [],
+        faults=[fault(10, None)] if case == "fault_only" else [],
+        offline=[outage(20, None)] if case == "offline_only" else [],
+    )
+    if case == "scope_empty":
+        baseline["reason_code"] = "SCOPE_EMPTY"
+    result = (
+        {}
+        if case == "legacy"
+        else assemble_periodic_report(baseline, AttributionOutcome("skipped_no_anomalies"))
+    )
+    key_counts = {
+        "unrecovered_hardware_faults": int(case == "fault_only"),
+        "continuous_offline_piles": int(case == "offline_only"),
+    }
+    card = build_periodic_summary_card(result=result, **META)
+    for key, count in key_counts.items():
+        assert card["metrics"][key] == count
+        assert card["metric_statuses"][key] == ("critical" if count else "normal")
+
+    payload = render_periodic_availability_report(result=result, fmt=fmt, **META)[2]
+    if fmt == "docx":
+        word = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        with ZipFile(BytesIO(payload)) as package:
+            root = ET.fromstring(package.read("word/document.xml"))
+        colors = [top.attrib[word + "color"] for top in root.findall(f".//{word}tcBorders/{word}top")]
+        assert tuple(colors[2:4]) == expected
+        return
+
+    operations = PdfReader(BytesIO(payload)).pages[0].get_contents().operations
+    color, strokes = None, []
+    for operands, operator in operations:
+        if operator == b"RG":
+            color = "".join(f"{round(float(component) * 255):02X}" for component in operands)
+        elif operator == b"S" and color in {"64748B", "16A34A", "DC2626", "D97706"}:
+            strokes.append(color)
+    assert tuple(strokes[2:4]) == expected
+
+
 def test_dispatch_sorted_redacted_deduplicated_and_filled(result):
     overview = result["sections"]["overview"]
     overview["global_summary"] = "".join(overview["plain_summary_lines"])
