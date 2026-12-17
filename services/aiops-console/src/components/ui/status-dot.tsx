@@ -16,21 +16,28 @@ export type StatusDotProps = {
   className?: string
 }
 
-const DOT_COLOR: Record<string, string> = {
-  success: 'bg-state-success-solid',
-  green: 'bg-state-success-solid',
-  warning: 'bg-state-warning-solid',
-  yellow: 'bg-state-warning-solid',
-  error: 'bg-state-destructive-solid',
-  red: 'bg-state-destructive-solid',
-  normal: 'bg-state-accent-solid',
-  disabled: 'bg-text-quaternary',
-  default: 'bg-text-quaternary',
-  gray: 'bg-text-quaternary',
+const DOT_COLOR: Record<StatusDotStatus, string> = {
+  success: 'bg-md-success',
+  green: 'bg-md-success',
+  warning: 'bg-md-warning',
+  yellow: 'bg-md-warning',
+  error: 'bg-md-error',
+  red: 'bg-md-error',
+  normal: 'bg-md-primary',
+  disabled: 'bg-md-outline',
+  default: 'bg-md-outline',
+  gray: 'bg-md-outline',
 }
 
 export function StatusDot({ status = 'default', size = 'medium', className = '' }: StatusDotProps) {
   const dim = size === 'small' ? 'size-1.5' : 'size-2'
   const color = DOT_COLOR[status] ?? DOT_COLOR.default
-  return <span aria-hidden className={['inline-block shrink-0 rounded-full', dim, color, className].join(' ')} />
+  return (
+    <span
+      aria-hidden="true"
+      className={['inline-block shrink-0 rounded-full', dim, color, className]
+        .filter(Boolean)
+        .join(' ')}
+    />
+  )
 }
