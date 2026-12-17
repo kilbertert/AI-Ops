@@ -130,7 +130,7 @@ export function WorkflowManagedStrip({
     : ''
   const studioLink = (
     <a
-      className="system-sm-medium text-text-accent underline"
+      className="system-sm-medium text-text-accent underline underline-offset-4 transition-opacity hover:opacity-80"
       href={`/aiops/studio?app=${encodeURIComponent(status.app_id)}&entry=${status.entry || 'consumer'}`}
     >
       返回工作台
@@ -154,32 +154,40 @@ export function WorkflowManagedStrip({
       {studioLink}
       <Drawer swipeDirection="right">
         <DrawerTrigger
-          render={<Button variant="secondary" size="small" className="aiops-glass-pill-btn" />}
+          render={
+            <Button
+              variant="secondary"
+              size="small"
+              className="rounded-full! border-divider-regular px-3.5"
+            />
+          }
         >
           受管发布
         </DrawerTrigger>
         <DrawerPortal>
-          <DrawerBackdrop className="fixed backdrop-blur-[2px]" />
+          <DrawerBackdrop className="fixed bg-[var(--aiops-m3-scrim)]" />
           <DrawerViewport>
-            <DrawerPopup className="aiops-glass-drawer">
-              <div className="flex items-center justify-between border-b border-divider-subtle bg-background-section-burn/40 px-6 py-4">
-                <div className="flex items-center gap-2.5">
+            <DrawerPopup className="aiops-m3-drawer">
+              <div className="flex items-center justify-between gap-3 border-b border-divider-subtle bg-components-panel-bg px-6 py-4">
+                <div className="flex min-w-0 items-center gap-2.5">
                   <span
                     aria-hidden="true"
-                    className="aiops-glass-pill flex size-8 items-center justify-center rounded-xl text-text-accent"
+                    className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-[var(--aiops-m3-primary-container)] text-[var(--aiops-m3-on-primary-container)]"
                   >
                     <span className="i-ri-rocket-2-line size-4" />
                   </span>
-                  <DrawerTitle className="system-lg-semibold text-text-primary">
+                  <DrawerTitle className="truncate system-lg-semibold text-text-primary">
                     {envBadge ? `受管发布 · ${envBadge}` : '受管发布'}
                   </DrawerTitle>
                 </div>
-                {studioLink}
-                <DrawerCloseButton aria-label="关闭受管发布" />
+                <div className="flex shrink-0 items-center gap-3">
+                  {studioLink}
+                  <DrawerCloseButton aria-label="关闭受管发布" />
+                </div>
               </div>
               <DrawerContent>
                 <div className="flex flex-col gap-4">
-                  <div className="aiops-glass-card rounded-2xl p-4">
+                  <div className="rounded-2xl border border-divider-subtle bg-components-panel-bg p-4">
                     <KnowledgeAccess
                       appId={status.app_id}
                       disabled={disabled || busy || !!trial}
@@ -189,10 +197,10 @@ export function WorkflowManagedStrip({
                       onBlocked={setSelectionBlocked}
                     />
                   </div>
-                  <div className="aiops-glass-card rounded-2xl p-4">
+                  <div className="rounded-2xl border border-divider-subtle bg-components-panel-bg p-4">
                     <ShortcutsEditor key={status.app_id} appId={status.app_id} disabled={disabled || busy || !!trial} />
                   </div>
-                  <div className="aiops-glass-card rounded-2xl p-4">
+                  <div className="rounded-2xl border border-divider-subtle bg-components-panel-bg p-4">
                     <ManagedPublish
                       status={status}
                       save={async () => {
@@ -206,13 +214,13 @@ export function WorkflowManagedStrip({
                       disabled={disabled || !!trial || selectionBlocked}
                     />
                   </div>
-                  <div className="aiops-glass-card flex flex-col gap-3 rounded-2xl p-4">
+                  <div className="flex flex-col gap-3 rounded-2xl border border-divider-subtle bg-components-panel-bg p-4">
                     <span className="system-sm-semibold text-text-primary">预览客户端客服</span>
                     {status.remote_managed ? (
                       <div
                         role="status"
                         aria-label="预览结果"
-                        className="rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3 system-sm-regular text-text-secondary"
+                        className="rounded-xl bg-background-section-burn/55 p-3 system-sm-regular text-text-secondary"
                       >
                         跨环境编辑模式：支持编辑提示词、知识库授权及发布/回滚至{' '}
                         {envBadge || status.environment}{' '}
@@ -257,7 +265,7 @@ export function WorkflowManagedStrip({
                         <div
                           role="status"
                           aria-label="预览结果"
-                          className="max-h-80 overflow-y-auto rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3 system-sm-regular whitespace-pre-wrap text-text-secondary"
+                          className="max-h-80 overflow-y-auto rounded-xl bg-background-section-burn/55 p-3 system-sm-regular whitespace-pre-wrap text-text-secondary"
                         >
                           {message}
                         </div>
@@ -406,7 +414,11 @@ function KnowledgeAccess({
       <p className="system-xs-regular text-text-tertiary">
         在此选择本次发布要使用的库；提示词与选库一起保存、一起发布。
       </p>
-      {!node && <p role="alert">未找到可选库的客服节点，请检查编排</p>}
+      {!node && (
+        <p role="alert" className="system-xs-medium text-text-destructive">
+          未找到可选库的客服节点，请检查编排
+        </p>
+      )}
       {libraries.map((row) => (
         <label key={row.id} className="flex items-center gap-2">
           <Checkbox
@@ -419,7 +431,7 @@ function KnowledgeAccess({
               )
             }
           />
-          <span>
+          <span className="system-sm-regular text-text-primary">
             {row.name}
             {!row.allowed && '（尚未允许对客）'}
           </span>
@@ -443,7 +455,9 @@ function KnowledgeAccess({
           </div>
         ))}
       {loaded && (!selected.length || invalid.length > 0) && (
-        <p role="alert">请为本应用选择有效且允许对客的知识库；本次提示词与选库尚未发布。</p>
+        <p role="alert" className="system-xs-medium text-text-destructive">
+          请为本应用选择有效且允许对客的知识库；本次提示词与选库尚未发布。
+        </p>
       )}
       {saveFailed && (
         <Button size="small" disabled={disabled || busy} onClick={() => void choose(selected)}>
@@ -676,7 +690,11 @@ function ShortcutsEditor({ appId, disabled = false }: { appId: string; disabled?
           {notice}
         </p>
       )}
-      {busy && <p role="status">正在同步快捷指令…</p>}
+      {busy && (
+        <p role="status" className="system-sm-regular text-text-secondary">
+          正在同步快捷指令…
+        </p>
+      )}
       {data &&
         (edit ? (
           <ShortcutForm
@@ -841,7 +859,7 @@ function ShortcutForm({
         {initial ? '编辑草稿' : '新增快捷指令'}
       </legend>
       <div className="grid gap-3 sm:grid-cols-2">
-        <label>
+        <label className="grid gap-1.5">
           编码
           <Input
             value={draft.code}
@@ -850,45 +868,73 @@ function ShortcutForm({
             onValueChange={(code) => setDraft({ ...draft, code })}
           />
         </label>
-        <label>
+        <label className="grid gap-1.5">
           排序
           <Input type="number" min={0} max={9999} value={sort} onValueChange={setSort} />
         </label>
-        <label className="grid gap-1">
+        <label className="grid gap-1.5">
           类型
-          <select
-            className="rounded-lg border border-divider-regular bg-components-panel-bg px-2 py-1"
-            disabled={!!initial}
-            value={draft.kind}
-            onChange={(e) => {
-              const kind = e.target.value === 'banner' ? 'banner' : 'button'
-              setDraft({
-                ...draft,
-                kind,
-                intent: kind === 'banner' && draft.intent === 'order_issue' ? 'knowledge' : draft.intent,
-              })
-              if (kind === 'banner') setMode('jump')
-            }}
-          >
-            <option value="button">按钮</option>
-            <option value="banner">横幅</option>
-          </select>
+          <div className="relative">
+            <select
+              className="h-9 w-full appearance-none rounded-[12px] border border-divider-regular bg-components-panel-bg pr-9 pl-3 system-sm-regular text-text-primary transition-colors hover:border-text-tertiary focus:border-[var(--aiops-m3-primary)] focus:ring-2 focus:ring-[var(--aiops-m3-focus-ring)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+              disabled={!!initial}
+              value={draft.kind}
+              onChange={(e) => {
+                const kind = e.target.value === 'banner' ? 'banner' : 'button'
+                setDraft({
+                  ...draft,
+                  kind,
+                  intent: kind === 'banner' && draft.intent === 'order_issue' ? 'knowledge' : draft.intent,
+                })
+                if (kind === 'banner') setMode('jump')
+              }}
+            >
+              <option value="button">按钮</option>
+              <option value="banner">横幅</option>
+            </select>
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 text-text-tertiary"
+            >
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </div>
         </label>
-        <label className="grid gap-1">
+        <label className="grid gap-1.5">
           意图
-          <select
-            className="rounded-lg border border-divider-regular bg-components-panel-bg px-2 py-1"
-            value={draft.intent}
-            onChange={(e) => setDraft({ ...draft, intent: e.target.value })}
-          >
-            {Object.entries(intentNames)
-              .filter(([key]) => key !== 'order_issue' || mode === 'order')
-              .map(([key, name]) => (
-                <option key={key} value={key}>
-                  {name}
-                </option>
-              ))}
-          </select>
+          <div className="relative">
+            <select
+              className="h-9 w-full appearance-none rounded-[12px] border border-divider-regular bg-components-panel-bg pr-9 pl-3 system-sm-regular text-text-primary transition-colors hover:border-text-tertiary focus:border-[var(--aiops-m3-primary)] focus:ring-2 focus:ring-[var(--aiops-m3-focus-ring)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+              value={draft.intent}
+              onChange={(e) => setDraft({ ...draft, intent: e.target.value })}
+            >
+              {Object.entries(intentNames)
+                .filter(([key]) => key !== 'order_issue' || mode === 'order')
+                .map(([key, name]) => (
+                  <option key={key} value={key}>
+                    {name}
+                  </option>
+                ))}
+            </select>
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 text-text-tertiary"
+            >
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </div>
         </label>
       </div>
       <div className="flex flex-wrap gap-2" role="group" aria-label="行为模式">
@@ -970,12 +1016,12 @@ function ShortcutForm({
             </label>
           ))}
       </div>
-      <p className="system-xs-regular">
+      <p className="system-xs-regular text-text-secondary">
         已配 {languages.length - missing.length}/{languages.length} 语
         {missing.length > 0 && ` · 待补：${missing.map((tag) => languageNames[tag] || tag).join('、')}`}
       </p>
       {error && (
-        <p role="alert" className="text-text-destructive">
+        <p role="alert" className="system-xs-medium text-text-destructive">
           {error}
         </p>
       )}

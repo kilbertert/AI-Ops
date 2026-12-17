@@ -6,89 +6,892 @@
 <title>知识库挂接</title>
 <style>
   :root {
-    --bg: #0f1115; --panel: #171a21; --line: #2a2f3a; --text: #e6e9ef;
-    --muted: #9aa4b2; --accent: #4c8dff; --ok: #3fb950; --warn: #d29922; --err: #f85149;
+    color-scheme: light dark;
+
+    /* Google Material Design 3 — Light Theme (default) */
+    --md-surface: #f8f9fc;
+    --md-card-surface: #ffffff;
+    --md-row-surface: #f2f4f9;
+    --md-row-hover: #eceef4;
+    --md-input-surface: #ffffff;
+    --md-surface-container-lowest: #ffffff;
+    --md-surface-container-low: #f2f4f9;
+    --md-surface-container: #eceef4;
+    --md-surface-container-high: #e6e8ee;
+
+    --md-primary: #0b57d0;
+    --md-primary-hover: #0842a0;
+    --md-on-primary: #ffffff;
+    --md-primary-container: #d3e3fd;
+    --md-on-primary-container: #041e49;
+
+    --md-secondary-container: #dce3f2;
+    --md-on-secondary-container: #0d1d31;
+
+    --md-on-surface: #191c20;
+    --md-on-surface-variant: #44474e;
+    --md-placeholder: #5f6368;
+    --md-outline: #74777f;
+    --md-outline-variant: #c4c6d0;
+
+    --md-success: #146c2e;
+    --md-success-container: #c4eed0;
+    --md-on-success-container: #072711;
+
+    --md-error: #b3261e;
+    --md-error-container: #f9dedc;
+    --md-on-error-container: #410e0b;
+
+    --md-inverse-surface: #2e3036;
+    --md-inverse-on-surface: #eff0f7;
+
+    --md-elevation-1: 0 1px 2px 0 rgba(0, 0, 0, 0.06), 0 1px 3px 1px rgba(0, 0, 0, 0.04);
+    --md-elevation-2: 0 1px 2px 0 rgba(0, 0, 0, 0.1), 0 2px 6px 2px rgba(0, 0, 0, 0.06);
+    --md-motion-fast: 160ms cubic-bezier(0.2, 0, 0, 1);
+    --md-motion-standard: 240ms cubic-bezier(0.2, 0, 0, 1);
   }
-  @media (prefers-color-scheme: light) {
-    :root { --bg:#f6f7f9; --panel:#fff; --line:#dfe3ea; --text:#1b1f27;
-            --muted:#5b6472; --accent:#1f6feb; }
+
+  :root[data-theme="dark"] {
+    /* Google Material Design 3 — Dark Theme */
+    --md-surface: #111318;
+    --md-card-surface: #1b1e25;
+    --md-row-surface: #22262f;
+    --md-row-hover: #2a2f3a;
+    --md-input-surface: #12151b;
+    --md-surface-container-lowest: #12151b;
+    --md-surface-container-low: #1b1e25;
+    --md-surface-container: #22262f;
+    --md-surface-container-high: #2d313c;
+
+    --md-primary: #a8c7fa;
+    --md-primary-hover: #bfd7fb;
+    --md-on-primary: #062e6f;
+    --md-primary-container: #0842a0;
+    --md-on-primary-container: #d3e3fd;
+
+    --md-secondary-container: #36475f;
+    --md-on-secondary-container: #d6e3ff;
+
+    --md-on-surface: #e2e2e9;
+    --md-on-surface-variant: #c4c6d0;
+    --md-placeholder: #9aa0aa;
+    --md-outline: #8e9099;
+    --md-outline-variant: #44474e;
+
+    --md-success: #6dd58c;
+    --md-success-container: #0f5223;
+    --md-on-success-container: #c4eed0;
+
+    --md-error: #f2b8b5;
+    --md-error-container: #8c1d18;
+    --md-on-error-container: #f9dedc;
+
+    --md-inverse-surface: #e2e2e9;
+    --md-inverse-on-surface: #2e3036;
+
+    --md-elevation-1: 0 1px 2px 0 rgba(0, 0, 0, 0.36), 0 1px 3px 1px rgba(0, 0, 0, 0.24);
+    --md-elevation-2: 0 2px 4px 0 rgba(0, 0, 0, 0.44), 0 3px 8px 2px rgba(0, 0, 0, 0.28);
   }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--text);
-         font: 15px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
-  main { max-width: 880px; margin: 0 auto; padding: 24px 16px 64px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .sub { color: var(--muted); margin: 0 0 24px; font-size: 13px; }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-            padding: 18px; margin-bottom: 16px; }
-  h2 { font-size: 15px; margin: 0 0 12px; }
-  label { display:block; font-size: 13px; color: var(--muted); margin: 12px 0 4px; }
-  input[type=text] { width:100%; padding:9px 11px; border-radius:8px;
-    border:1px solid var(--line); background:var(--bg); color:var(--text); font-size:14px; }
-  .kb { display:flex; gap:10px; align-items:flex-start; padding:9px 0;
-        border-bottom:1px solid var(--line); }
-  .kb:last-child { border-bottom:0; }
-  .kb .meta { flex:1; min-width:0; }
-  .kb .name { font-weight:600; }
-  .kb .id { color:var(--muted); font-size:12px; word-break:break-all; font-family:ui-monospace, monospace; }
-  button { background:var(--accent); color:#fff; border:0; border-radius:8px;
-           padding:9px 16px; font-size:14px; cursor:pointer; }
-  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
-  button:disabled { opacity:.5; cursor:default; }
-  .row { display:flex; gap:10px; align-items:center; margin-top:14px; flex-wrap:wrap; }
-  .hint { color:var(--muted); font-size:12.5px; }
-  .toast { margin-top:12px; padding:10px 12px; border-radius:8px; font-size:13.5px; display:none; }
-  .toast.ok { display:block; background:rgba(63,185,80,.12); color:var(--ok); }
-  .toast.err { display:block; background:rgba(248,81,73,.12); color:var(--err); }
-  .src { display:flex; justify-content:space-between; gap:12px; padding:10px 0;
-         border-bottom:1px solid var(--line); }
-  .src:last-child { border-bottom:0; }
-  code { font-family: ui-monospace, monospace; font-size: 12.5px; }
-  .empty { color: var(--muted); font-size: 13.5px; }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      /* Google Material Design 3 — Dark Theme */
+      --md-surface: #111318;
+      --md-card-surface: #1b1e25;
+      --md-row-surface: #22262f;
+      --md-row-hover: #2a2f3a;
+      --md-input-surface: #12151b;
+      --md-surface-container-lowest: #12151b;
+      --md-surface-container-low: #1b1e25;
+      --md-surface-container: #22262f;
+      --md-surface-container-high: #2d313c;
+
+      --md-primary: #a8c7fa;
+      --md-primary-hover: #bfd7fb;
+      --md-on-primary: #062e6f;
+      --md-primary-container: #0842a0;
+      --md-on-primary-container: #d3e3fd;
+
+      --md-secondary-container: #36475f;
+      --md-on-secondary-container: #d6e3ff;
+
+      --md-on-surface: #e2e2e9;
+      --md-on-surface-variant: #c4c6d0;
+      --md-placeholder: #9aa0aa;
+      --md-outline: #8e9099;
+      --md-outline-variant: #44474e;
+
+      --md-success: #6dd58c;
+      --md-success-container: #0f5223;
+      --md-on-success-container: #c4eed0;
+
+      --md-error: #f2b8b5;
+      --md-error-container: #8c1d18;
+      --md-on-error-container: #f9dedc;
+
+      --md-inverse-surface: #e2e2e9;
+      --md-inverse-on-surface: #2e3036;
+
+      --md-elevation-1: 0 1px 2px 0 rgba(0, 0, 0, 0.36), 0 1px 3px 1px rgba(0, 0, 0, 0.24);
+      --md-elevation-2: 0 2px 4px 0 rgba(0, 0, 0, 0.44), 0 3px 8px 2px rgba(0, 0, 0, 0.28);
+    }
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--md-surface);
+    color: var(--md-on-surface);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code {
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--md-surface-container);
+    color: var(--md-on-surface);
+  }
+
+  /* ── M3 Top App Bar ───────────────────────────────────────────── */
+  .top-app-bar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--md-card-surface);
+    border-bottom: 1px solid var(--md-outline-variant);
+  }
+
+  .top-app-bar-inner {
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 20px 20px 18px;
+  }
+
+  .app-bar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .brand-emblem {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 14px;
+    background: var(--md-primary-container);
+    color: var(--md-on-primary-container);
+  }
+
+  .brand-emblem svg {
+    width: 24px;
+    height: 24px;
+    display: block;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 24px;
+    line-height: 32px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: var(--md-on-surface);
+  }
+
+  .scope-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 9999px;
+    background: var(--md-row-surface);
+    border: 1px solid var(--md-outline-variant);
+    color: var(--md-on-surface-variant);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .scope-chip svg {
+    width: 15px;
+    height: 15px;
+    color: var(--md-primary);
+    flex-shrink: 0;
+  }
+
+  .scope-chip code {
+    background: transparent;
+    padding: 0;
+    color: var(--md-on-surface);
+    font-size: 12px;
+  }
+
+  .app-sub {
+    margin: 10px 0 0;
+    color: var(--md-on-surface-variant);
+    font-size: 13.5px;
+    line-height: 1.6;
+  }
+
+  /* ── Main Layout & M3 Cards ───────────────────────────────────── */
+  main {
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 24px 20px 72px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .md-card {
+    background: var(--md-card-surface);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: 20px;
+    padding: 24px;
+    box-shadow: var(--md-elevation-1);
+  }
+
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+  }
+
+  .card-title-group {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .step-badge {
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 9999px;
+    background: var(--md-primary-container);
+    color: var(--md-on-primary-container);
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  h2 {
+    margin: 0;
+    font-size: 16px;
+    line-height: 24px;
+    font-weight: 500;
+    color: var(--md-on-surface);
+  }
+
+  .count-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 9999px;
+    background: var(--md-surface-container);
+    color: var(--md-on-surface-variant);
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .count-chip.active {
+    background: var(--md-primary-container);
+    color: var(--md-on-primary-container);
+  }
+
+  /* ── M3 Pill Buttons ──────────────────────────────────────────── */
+  .md-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 20px;
+    border-radius: 9999px;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background-color var(--md-motion-fast),
+                border-color var(--md-motion-fast),
+                color var(--md-motion-fast),
+                box-shadow var(--md-motion-fast),
+                transform var(--md-motion-fast);
+    white-space: nowrap;
+  }
+
+  .md-btn svg {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+  }
+
+  .md-btn:focus-visible {
+    outline: 2px solid var(--md-primary);
+    outline-offset: 2px;
+  }
+
+  .md-btn:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .md-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  .md-btn-filled {
+    background: var(--md-primary);
+    color: var(--md-on-primary);
+  }
+
+  .md-btn-filled:hover:not(:disabled) {
+    background: var(--md-primary-hover);
+    box-shadow: var(--md-elevation-2);
+  }
+
+  .md-btn-outlined {
+    background: transparent;
+    color: var(--md-primary);
+    border-color: var(--md-outline);
+  }
+
+  .md-btn-outlined:hover:not(:disabled) {
+    background: var(--md-row-surface);
+    border-color: var(--md-primary);
+  }
+
+  .md-btn-danger-outlined {
+    height: 36px;
+    padding: 0 16px;
+    font-size: 13px;
+    background: transparent;
+    color: var(--md-error);
+    border-color: var(--md-outline-variant);
+  }
+
+  .md-btn-danger-outlined:hover:not(:disabled) {
+    background: var(--md-error-container);
+    color: var(--md-on-error-container);
+    border-color: var(--md-error);
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 12px 16px;
+    margin-top: 16px;
+    flex-wrap: wrap;
+  }
+
+  .row-flush {
+    margin-top: 0;
+  }
+
+  .hint {
+    color: var(--md-on-surface-variant);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .hint strong {
+    color: var(--md-on-surface);
+    font-weight: 600;
+  }
+
+  /* ── M3 Outlined Text Fields ──────────────────────────────────── */
+  .field-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  @media (max-width: 640px) {
+    .field-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .field label {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--md-on-surface-variant);
+    margin: 0;
+  }
+
+  input[type="text"] {
+    width: 100%;
+    height: 44px;
+    padding: 0 14px;
+    border-radius: 12px;
+    border: 1px solid var(--md-outline);
+    background: var(--md-input-surface);
+    color: var(--md-on-surface);
+    font-family: inherit;
+    font-size: 14px;
+    transition: border-color var(--md-motion-fast), box-shadow var(--md-motion-fast);
+  }
+
+  input[type="text"]::placeholder {
+    color: var(--md-placeholder);
+  }
+
+  input[type="text"]:hover {
+    border-color: var(--md-on-surface);
+  }
+
+  input[type="text"]:focus {
+    outline: none;
+    border-color: var(--md-primary);
+    box-shadow: 0 0 0 2px var(--md-primary);
+  }
+
+  /* ── M3 Selectable Checkbox List (#available) ─────────────────── */
+  .kb-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .kb {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    padding: 14px 16px;
+    border-radius: 12px;
+    background: var(--md-row-surface);
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background-color var(--md-motion-fast), border-color var(--md-motion-fast);
+    user-select: none;
+  }
+
+  .kb:hover {
+    background: var(--md-row-hover);
+  }
+
+  .kb.is-selected,
+  .kb:has(input[type="checkbox"]:checked) {
+    background: var(--md-row-hover);
+    border-color: var(--md-primary);
+  }
+
+  @supports (background: color-mix(in srgb, red 50%, blue)) {
+    .kb.is-selected,
+    .kb:has(input[type="checkbox"]:checked) {
+      background: color-mix(in srgb, var(--md-primary-container) 42%, var(--md-row-surface));
+    }
+  }
+
+  .kb input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 18px;
+    height: 18px;
+    min-width: 18px;
+    margin: 2px 0 0;
+    border-radius: 4px;
+    border: 2px solid var(--md-outline);
+    background: transparent;
+    cursor: pointer;
+    position: relative;
+    transition: background-color var(--md-motion-fast), border-color var(--md-motion-fast);
+  }
+
+  .kb input[type="checkbox"]:hover {
+    border-color: var(--md-on-surface);
+  }
+
+  .kb input[type="checkbox"]:focus-visible {
+    outline: 2px solid var(--md-primary);
+    outline-offset: 2px;
+  }
+
+  .kb input[type="checkbox"]:checked {
+    background: var(--md-primary);
+    border-color: var(--md-primary);
+  }
+
+  .kb input[type="checkbox"]:checked::after {
+    content: "";
+    position: absolute;
+    left: 4.5px;
+    top: 1px;
+    width: 5px;
+    height: 9px;
+    border-right: 2px solid var(--md-on-primary);
+    border-bottom: 2px solid var(--md-on-primary);
+    transform: rotate(45deg);
+  }
+
+  .kb .meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .kb .kb-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .kb .name {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--md-on-surface);
+    word-break: break-word;
+  }
+
+  .kb .id {
+    color: var(--md-on-surface-variant);
+    font-size: 12px;
+    word-break: break-all;
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  }
+
+  /* ── Tonal Chips ──────────────────────────────────────────────── */
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .chip-success {
+    background: var(--md-success-container);
+    color: var(--md-on-success-container);
+  }
+
+  .chip-primary {
+    background: var(--md-primary-container);
+    color: var(--md-on-primary-container);
+  }
+
+  .chip-tonal {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 8px;
+    background: var(--md-surface-container-high);
+    color: var(--md-on-surface-variant);
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    font-weight: 400;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ── Bound Sources List Cards (#sources) ──────────────────────── */
+  .src-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .src {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 16px;
+    border-radius: 14px;
+    background: var(--md-row-surface);
+    transition: background-color var(--md-motion-fast);
+  }
+
+  .src:hover {
+    background: var(--md-row-hover);
+  }
+
+  .src-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .src-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .src-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--md-on-surface);
+    word-break: break-all;
+  }
+
+  .src-display {
+    font-size: 13px;
+    color: var(--md-on-surface-variant);
+  }
+
+  .src-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .src-actions {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+  }
+
+  @media (max-width: 560px) {
+    .src {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .src-actions {
+      justify-content: flex-end;
+    }
+  }
+
+  /* ── Empty / Status States ────────────────────────────────────── */
+  .empty {
+    padding: 18px 16px;
+    border-radius: 12px;
+    background: var(--md-row-surface);
+    color: var(--md-on-surface-variant);
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+
+  .console-note {
+    margin-top: 12px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--md-error-container);
+    color: var(--md-on-error-container);
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .console-note:empty {
+    display: none;
+  }
+
+  /* ── M3 Snackbar / Banner (#toast) ────────────────────────────── */
+  .toast {
+    margin-top: 0;
+    max-height: 0;
+    padding: 0 16px;
+    border-radius: 12px;
+    border: 0 solid transparent;
+    font-size: 13.5px;
+    font-weight: 500;
+    line-height: 1.5;
+    overflow: hidden;
+    opacity: 0;
+    transform: translateY(-4px);
+    pointer-events: none;
+    transition: opacity var(--md-motion-standard),
+                transform var(--md-motion-standard),
+                max-height var(--md-motion-standard),
+                margin-top var(--md-motion-standard),
+                padding var(--md-motion-standard);
+  }
+
+  .toast.ok,
+  .toast.err {
+    margin-top: 14px;
+    max-height: 160px;
+    padding: 12px 16px;
+    border-width: 1px;
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  .toast.ok {
+    background: var(--md-success-container);
+    color: var(--md-on-success-container);
+    border-color: var(--md-success);
+  }
+
+  .toast.err {
+    background: var(--md-error-container);
+    color: var(--md-on-error-container);
+    border-color: var(--md-error);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+    .md-btn:active:not(:disabled) {
+      transform: none;
+    }
+  }
 </style>
 </head>
 <body>
-<main>
-  <h1>知识库挂接</h1>
-  <p class="sub">
-    勾选本租户的 RAGFlow 知识库，起一个名字，保存即可生效 —— 不需要改配置、不需要重启。
-    这里的名字就是你在 Dify「外部知识库 API」里要填的 <code>Knowledge ID</code>。<br>
-    本页需要管理端身份（<code>aiops:agents:manage</code>）。
-  </p>
+<header class="top-app-bar">
+  <div class="top-app-bar-inner">
+    <div class="app-bar-head">
+      <div class="brand">
+        <span class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3L3 7.5L12 12L21 7.5L12 3Z"/>
+            <path d="M3 12L12 16.5L21 12"/>
+            <path d="M3 16.5L12 21L21 16.5"/>
+          </svg>
+        </span>
+        <h1>知识库挂接</h1>
+      </div>
+      <span class="scope-chip" title="本页需要管理端权限">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+        </svg>
+        管理端身份 <code>aiops:agents:manage</code>
+      </span>
+    </div>
+    <p class="app-sub">
+      勾选本租户的 RAGFlow 知识库，起一个名字，保存即可生效 —— 不需要改配置、不需要重启。
+      这里的名字就是你在 Dify「外部知识库 API」里要填的 <code>Knowledge ID</code>。
+    </p>
+  </div>
+</header>
 
-  <section>
-    <h2>0. 去 RAGFlow 建库</h2>
-    <div class="row">
-      <button id="open-console" class="ghost">打开 RAGFlow</button>
+<main>
+  <section class="md-card">
+    <div class="card-header">
+      <div class="card-title-group">
+        <span class="step-badge" aria-hidden="true">1</span>
+        <h2>去 RAGFlow 建库</h2>
+      </div>
+    </div>
+    <div class="row row-flush">
+      <button id="open-console" type="button" class="md-btn md-btn-filled">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+          <polyline points="15 3 21 3 21 9"/>
+          <line x1="10" y1="14" x2="21" y2="3"/>
+        </svg>
+        打开 RAGFlow
+      </button>
       <span class="hint">以<strong>本租户</strong>身份进入。这里新建的库，回来刷新就能勾选 —— 不需要登记。</span>
     </div>
-    <div class="empty" id="console-note"></div>
+    <div id="console-note" class="console-note" role="alert"></div>
   </section>
 
-  <section>
-    <h2>1. 选择知识库</h2>
+  <section class="md-card">
+    <div class="card-header">
+      <div class="card-title-group">
+        <span class="step-badge" aria-hidden="true">2</span>
+        <h2>选择知识库</h2>
+      </div>
+      <span id="selected-count" class="count-chip">已选 0 项</span>
+    </div>
     <div id="available" class="empty">读取中…</div>
     <div class="row">
-      <button id="reload" class="ghost">重新读取</button>
+      <button id="reload" type="button" class="md-btn md-btn-outlined">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="23 4 23 10 17 10"/>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+        </svg>
+        重新读取
+      </button>
       <span class="hint">只列出本租户名下的库。看不到某个库，通常是它建在别的账号下。</span>
     </div>
   </section>
 
-  <section>
-    <h2>2. 起名并保存</h2>
-    <label for="knowledge_id">Knowledge ID（填进 Dify 的那个名字）</label>
-    <input id="knowledge_id" type="text" placeholder="例如 kb-ulink-客服" autocomplete="off">
-    <label for="display_name">显示名称（可选，仅自己看）</label>
-    <input id="display_name" type="text" placeholder="例如 Ulink 客服知识库">
+  <section class="md-card">
+    <div class="card-header">
+      <div class="card-title-group">
+        <span class="step-badge" aria-hidden="true">3</span>
+        <h2>起名并保存</h2>
+      </div>
+    </div>
+    <div class="field-grid">
+      <div class="field">
+        <label for="knowledge_id">Knowledge ID（填进 Dify 的那个名字）</label>
+        <input id="knowledge_id" type="text" placeholder="例如 kb-ulink-客服" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="display_name">显示名称（可选，仅自己看）</label>
+        <input id="display_name" type="text" placeholder="例如 Ulink 客服知识库">
+      </div>
+    </div>
     <div class="row">
-      <button id="save">保存并生效</button>
+      <button id="save" type="button" class="md-btn md-btn-filled">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="20 6 9 17 4 12"/>
+        </svg>
+        保存并生效
+      </button>
       <span class="hint">已存在的同名会整条替换成这次勾选的结果。</span>
     </div>
-    <div id="toast" class="toast"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" aria-hidden="true"></div>
   </section>
 
-  <section>
-    <h2>3. 已挂接</h2>
+  <section class="md-card">
+    <div class="card-header">
+      <div class="card-title-group">
+        <span class="step-badge" aria-hidden="true">4</span>
+        <h2>已挂接</h2>
+      </div>
+      <span id="sources-count" class="count-chip">0 条</span>
+    </div>
     <div id="sources" class="empty">读取中…</div>
   </section>
 </main>
@@ -98,6 +901,14 @@
   const $ = (id) => document.getElementById(id);
   const TOKEN_KEY = "aiops.knowledge.token";
   const selected = new Map();   // knowledge_base_id -> name
+  let toastTimer = null;
+
+  function updateSelectedCount() {
+    const badge = $("selected-count");
+    if (!badge) return;
+    badge.textContent = "已选 " + selected.size + " 项";
+    badge.className = "count-chip" + (selected.size ? " active" : "");
+  }
 
   function token() {
     // The page never stores the token itself: it reads whatever the operator's
@@ -132,57 +943,87 @@
 
   function toast(text, ok) {
     const el = $("toast");
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    el.setAttribute("role", ok ? "status" : "alert");
+    el.setAttribute("aria-live", ok ? "polite" : "assertive");
+    el.removeAttribute("aria-hidden");
     el.textContent = text;
     el.className = "toast " + (ok ? "ok" : "err");
-    if (ok) setTimeout(() => { el.className = "toast"; }, 4000);
+    if (ok) {
+      toastTimer = setTimeout(() => {
+        el.className = "toast";
+        el.textContent = "";
+        el.setAttribute("aria-hidden", "true");
+        toastTimer = null;
+      }, 4000);
+    }
   }
 
   function renderAvailable(items) {
     const box = $("available");
-    box.className = "";
+    box.className = "kb-list";
     if (!items.length) {
       box.className = "empty";
       box.textContent = "本租户名下没有知识库。先在 RAGFlow 里用这个租户建一个，再回来刷新。";
+      updateSelectedCount();
       return;
     }
     box.innerHTML = "";
     items.forEach((item) => {
       const row = document.createElement("label");
-      row.className = "kb";
+      row.className = "kb" + (selected.has(item.knowledge_base_id) ? " is-selected" : "");
       const check = document.createElement("input");
       check.type = "checkbox";
       check.checked = selected.has(item.knowledge_base_id);
       check.addEventListener("change", () => {
-        if (check.checked) selected.set(item.knowledge_base_id, item.name);
-        else selected.delete(item.knowledge_base_id);
+        if (check.checked) {
+          selected.set(item.knowledge_base_id, item.name);
+          row.classList.add("is-selected");
+        } else {
+          selected.delete(item.knowledge_base_id);
+          row.classList.remove("is-selected");
+        }
+        updateSelectedCount();
       });
       const meta = document.createElement("div");
       meta.className = "meta";
+      const top = document.createElement("div");
+      top.className = "kb-top";
       const name = document.createElement("div");
       name.className = "name";
       name.textContent = item.name || "(未命名)";
+      top.append(name);
+      if (item.bound) {
+        const tag = document.createElement("span");
+        tag.className = "chip chip-success";
+        tag.textContent = "已挂接";
+        top.append(tag);
+      }
       const id = document.createElement("div");
       id.className = "id";
       id.textContent = item.knowledge_base_id + " · " + item.document_count +
         " 文档 / " + item.chunk_count + " 段";
-      meta.append(name, id);
-      if (item.bound) {
-        const tag = document.createElement("span");
-        tag.className = "hint";
-        tag.textContent = "已挂接";
-        meta.append(tag);
-      }
+      meta.append(top, id);
       row.append(check, meta);
       // **这一行是必需的**：上面只是把 checkbox 与文字装进 label，label 本身
       // 从没进过容器。少了它，接口有数据、页面却永远是空白列表 —— 而接口返回
       // 200 时没有任何报错可看，所以这个缺陷只在"第一次真的拿到库"时暴露。
       box.append(row);
     });
+    updateSelectedCount();
   }
 
   function renderSources(rows) {
     const box = $("sources");
-    box.className = "";
+    const countBadge = $("sources-count");
+    if (countBadge) {
+      countBadge.textContent = rows.length + " 条";
+      countBadge.className = "count-chip" + (rows.length ? " active" : "");
+    }
+    box.className = "src-list";
     if (!rows.length) {
       box.className = "empty";
       box.textContent = "还没有挂接任何知识库。";
@@ -192,32 +1033,69 @@
     rows.forEach((row) => {
       const wrap = document.createElement("div");
       wrap.className = "src";
-      const left = document.createElement("div");
-      const id = document.createElement("div");
-      id.innerHTML = "<strong></strong>";
-      id.firstChild.textContent = row.knowledge_id;
-      const sub = document.createElement("div");
-      sub.className = "id";
-      sub.textContent = (row.display_name ? row.display_name + " · " : "") +
-        row.knowledge_base_ids.length + " 个库： " + row.knowledge_base_ids.join("， ");
-      left.append(id, sub);
+
+      const info = document.createElement("div");
+      info.className = "src-info";
+
+      const head = document.createElement("div");
+      head.className = "src-head";
+      const title = document.createElement("strong");
+      title.className = "src-title";
+      title.textContent = row.knowledge_id;
+      const kbCount = document.createElement("span");
+      kbCount.className = "chip chip-primary";
+      kbCount.textContent = row.knowledge_base_ids.length + " 个库";
+      head.append(title, kbCount);
+      info.append(head);
+
+      if (row.display_name) {
+        const disp = document.createElement("div");
+        disp.className = "src-display";
+        disp.textContent = row.display_name;
+        info.append(disp);
+      }
+
+      const chips = document.createElement("div");
+      chips.className = "src-chips";
+      row.knowledge_base_ids.forEach((kbId) => {
+        const chip = document.createElement("span");
+        chip.className = "chip chip-tonal";
+        chip.textContent = kbId;
+        chip.title = kbId;
+        chips.append(chip);
+      });
+      info.append(chips);
+
+      const actions = document.createElement("div");
+      actions.className = "src-actions";
       const del = document.createElement("button");
-      del.className = "ghost";
+      del.type = "button";
+      del.className = "md-btn md-btn-danger-outlined";
       del.textContent = "删除";
+      del.setAttribute("aria-label", "删除 " + row.knowledge_id);
       del.addEventListener("click", async () => {
         if (!confirm("删除后 Dify 用这个名字会直接 404，确定？")) return;
+        del.disabled = true;
         try {
           await api("/v1/knowledge/sources/" + encodeURIComponent(row.knowledge_id), { method: "DELETE" });
           await load();
           toast("已删除：" + row.knowledge_id, true);
-        } catch (error) { toast(error.message, false); }
+        } catch (error) {
+          toast(error.message, false);
+        } finally {
+          del.disabled = false;
+        }
       });
-      wrap.append(left, del);
+      actions.append(del);
+
+      wrap.append(info, actions);
       box.append(wrap);
     });
   }
 
   async function load() {
+    const reloadBtn = $("reload");
+    reloadBtn.disabled = true;
     try {
       const [available, sources] = await Promise.all([
         api("/v1/knowledge/available"),
@@ -230,6 +1108,8 @@
       $("available").textContent = "读取失败：" + error.message;
       $("sources").className = "empty";
       $("sources").textContent = "读取失败：" + error.message;
+    } finally {
+      reloadBtn.disabled = false;
     }
   }
 
@@ -241,6 +1121,9 @@
     // 为什么不是 fetch 跟随 303：跨源重定向上的 Set-Cookie 不会被浏览器保存
     // （2026-10-22 真浏览器实测：跳到 36:10081 时 40+ 个请求全无 Cookie 头）。
     // 所以网关对 fetch 回 **200 + target**，cookie 种在这次**同源**应答上 —— 那一定被保存。
+    const btn = $("open-console");
+    $("console-note").textContent = "";
+    btn.disabled = true;
     try {
       const response = await fetch("/v1/knowledge/console", {
         headers: {
@@ -259,7 +1142,11 @@
         return;
       }
       location.href = body.target;
-    } catch (error) { $("console-note").textContent = error.message; }
+    } catch (error) {
+      $("console-note").textContent = error.message;
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $("save").addEventListener("click", async () => {
@@ -269,6 +1156,8 @@
     if (!/^[A-Za-z0-9._:-]+$/.test(knowledgeId)) {
       return toast("Knowledge ID 只能用字母、数字和 . _ : -", false);
     }
+    const btn = $("save");
+    btn.disabled = true;
     try {
       // tenant_id 由服务端按调用者身份校验；这里传当前页面已知的那个，
       // 不一致会被服务端以 403 拒绝，而不是被静默改写。
@@ -284,7 +1173,11 @@
       });
       toast("已保存并生效：" + knowledgeId, true);
       await load();
-    } catch (error) { toast(error.message, false); }
+    } catch (error) {
+      toast(error.message, false);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   load();

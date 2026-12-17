@@ -63,18 +63,20 @@ export function AiopsKnowledgeOpenCard() {
   return (
     <div
       id="aiops-kb-open-card"
-      className="fixed right-5 bottom-5 z-[2147483000] max-w-[260px] rounded-[10px] border border-[#3a3f4b] bg-[#1c1f26] px-3.5 py-3 text-[13px] leading-normal text-[#f2f4f8] shadow-[0_6px_24px_rgba(0,0,0,0.35)]"
+      className="fixed right-5 bottom-5 z-[2147483000] max-w-[276px] rounded-[16px] border border-divider-regular bg-components-panel-bg px-4 py-3.5 text-[13px] leading-normal text-text-primary shadow-md"
     >
       <button
         type="button"
         aria-label="收起"
         onClick={() => setDismissed(true)}
-        className="absolute top-1.5 right-2 cursor-pointer border-0 bg-transparent p-0.5 text-[15px] leading-none text-[#9aa4b2] hover:text-white"
+        className="absolute top-2 right-2 flex size-7 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[15px] leading-none text-text-tertiary transition-colors hover:bg-background-section-burn hover:text-text-primary focus-visible:outline-2 focus-visible:outline-[var(--aiops-m3-primary)]"
       >
         ×
       </button>
-      <div className="mb-1 pr-4 font-semibold">知识库在 RAGFlow 里管理</div>
-      <div className="mb-2.5 text-xs text-[#9aa4b2]">
+      <div className="mb-1 pr-7 text-[14px] font-semibold text-text-primary">
+        知识库在 RAGFlow 里管理
+      </div>
+      <div className="mb-3 text-[12px] leading-relaxed text-text-secondary">
         建库、传文档、解析都在 RAGFlow 完成，回来这里就能选。
       </div>
       <a
@@ -82,7 +84,7 @@ export function AiopsKnowledgeOpenCard() {
         target="_blank"
         rel="noopener noreferrer"
         onClick={handleOpenClick}
-        className="inline-block rounded-md bg-[#2f6feb] px-3 py-1.5 text-[12.5px] font-medium text-white no-underline hover:bg-[#3879f5]"
+        className="inline-flex items-center rounded-full bg-[var(--aiops-m3-primary)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--aiops-m3-on-primary)] no-underline transition-colors hover:bg-[var(--aiops-m3-primary-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--aiops-m3-primary)]"
       >
         打开 RAGFlow
       </a>
