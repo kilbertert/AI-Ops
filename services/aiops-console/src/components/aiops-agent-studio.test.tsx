@@ -1249,4 +1249,60 @@ describe('AgentStudio', () => {
     expect(dialog.textContent).toContain('当前环境执行节点模板尚未包含该工具')
     expect(dialog.textContent).toContain('settlement.settlementAmount')
   })
+
+  it('dismisses ToolContractDialog on Escape and DefaultSopReferenceDialog on overlay scrim click', async () => {
+    const dialogStudio = {
+      ...baseOperatorStudio,
+      default_sop: '官方最新管家 SOP 基准：按证据工具逐项核对，不编造未返回的字段。',
+      available_tools: [
+        {
+          name: 'cpms_order_detail',
+          title: '订单详情',
+          description: 'Read authorized order detail.',
+          category: '订单',
+          summary: '读取授权订单的基础诊断字段。',
+          inputs: [
+            { name: 'order_no', description: '待查询充电订单号', type: 'string', source: 'model', required: true },
+          ],
+          outputs: [{ path: 'orderNo', type: 'string', description: '充电订单号' }],
+        },
+      ],
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        if (body.action === 'studio-apps') {
+          return new Response(JSON.stringify({ apps: baseApps }), { status: 200 })
+        }
+        if (body.action === 'operator-studio') {
+          return new Response(JSON.stringify(dialogStudio), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }),
+    )
+
+    render(<AgentStudio />)
+
+    // 1. Open ToolContractDialog and dismiss via Escape key on document
+    fireEvent.click(await screen.findByRole('button', { name: '查看接口结构：订单详情' }))
+    expect(await screen.findByRole('dialog', { name: '工具接口结构：订单详情' })).toBeTruthy()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: '工具接口结构：订单详情' })).toBeNull()
+
+    // 2. Open DefaultSopReferenceDialog, confirm clicking dialog body keeps it open, and dismiss via scrim click
+    fireEvent.click(screen.getByRole('button', { name: '查看官方 SOP 基准' }))
+    const sopDialog = await screen.findByRole('dialog', { name: '官方最新管家 SOP 基准' })
+    const scrim = sopDialog.parentElement
+    expect(scrim).toBeTruthy()
+
+    fireEvent.mouseDown(sopDialog)
+    fireEvent.click(sopDialog)
+    expect(screen.getByRole('dialog', { name: '官方最新管家 SOP 基准' })).toBeTruthy()
+
+    fireEvent.mouseDown(scrim!)
+    fireEvent.click(scrim!)
+    expect(screen.queryByRole('dialog', { name: '官方最新管家 SOP 基准' })).toBeNull()
+  })
 })

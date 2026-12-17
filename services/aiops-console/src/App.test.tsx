@@ -126,6 +126,7 @@ describe('AI-Ops Standalone Console', () => {
   afterEach(() => {
     cleanup()
     window.sessionStorage.clear()
+    document.documentElement.dataset.theme = 'light'
     vi.unstubAllGlobals()
   })
 
@@ -1833,6 +1834,65 @@ describe('AI-Ops Standalone Console', () => {
     } finally {
       intervals.mockRestore()
     }
+  })
+
+  it('toggles M3 light/dark theme via Top App Bar and renders zero legacy SVG refraction filters', async () => {
+    render(<App />)
+
+    const toggleButton = await screen.findByRole('button', { name: '切换深浅色主题' })
+    expect(document.documentElement.dataset.theme).toBe('light')
+    expect(toggleButton.getAttribute('title')).toContain('浅色模式')
+    expect(document.querySelector('#aiops-liquid-pill')).toBeNull()
+    expect(document.querySelector('#aiops-liquid-surface')).toBeNull()
+    expect(document.querySelector('svg filter')).toBeNull()
+
+    fireEvent.click(toggleButton)
+    expect(document.documentElement.dataset.theme).toBe('dark')
+    expect(toggleButton.getAttribute('title')).toContain('深色模式')
+
+    fireEvent.click(toggleButton)
+    expect(document.documentElement.dataset.theme).toBe('light')
+    expect(toggleButton.getAttribute('title')).toContain('浅色模式')
+  })
+
+  it('opens the 5-step onboarding wizard from the unenrolled host CTA on the releases tab', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+        if (body.action === 'studio-apps') return Response.json({ apps: [], platform_account: true })
+        if (body.action === 'environment-drafts') {
+          return new Response(JSON.stringify(mockCatalogue), { status: 200 })
+        }
+        if (body.action === 'environment-wizard' && body.wizard_action === 'release_overview') {
+          return new Response(
+            JSON.stringify({
+              ...mockReleases,
+              enrolled: false,
+              is_control: false,
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({ tasks: [], sources: [], plans: [] }), { status: 200 })
+      }),
+    )
+
+    window.history.pushState(null, '', '/aiops/environments')
+    render(<App />)
+
+    const releasesTab = await screen.findByRole('tab', { name: '版本与发版' })
+    fireEvent.click(releasesTab)
+
+    expect(await screen.findByText('该客户主机尚未完成自助接入')).toBeTruthy()
+    const openWizardButton = await screen.findByRole('button', { name: '打开 5 步自助开通向导' })
+    fireEvent.click(openWizardButton)
+
+    const wizardRegion = await screen.findByRole('region', { name: '新客户 5 步自助开通向导' })
+    expect(wizardRegion).toBeTruthy()
+    const stepOneButton = within(wizardRegion).getByRole('button', { name: /1\. 接入主机/ })
+    expect(stepOneButton.getAttribute('aria-current')).toBe('step')
+    expect((within(wizardRegion).getByLabelText('环境代号') as HTMLInputElement).value).toBe('jiejia')
   })
 
 })

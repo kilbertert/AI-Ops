@@ -25,7 +25,7 @@ export function StatusPill({
   const style = badgeToneStyles[tone]
   return (
     <span
-      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 system-xs-medium whitespace-nowrap shadow-2xs ${style.wrap} ${className}`}
+      className={`inline-flex shrink-0 items-center gap-1.5 rounded-[8px] px-2.5 py-0.5 md-label-medium whitespace-nowrap ${style.wrap} ${className}`}
     >
       {dot && <StatusDot status={style.dot} size="small" />}
       <span>{children}</span>
@@ -97,109 +97,29 @@ export function CopyableChip({ label, value }: { label?: string; value: string }
 
   const text = status === 'copied' ? '已复制' : status === 'failed' ? '失败' : '复制'
   return (
-    <span className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-divider-subtle bg-background-section-burn px-2.5 py-1 font-mono text-[11px] text-text-secondary">
-      {label && <span className="font-sans text-text-tertiary">{label}</span>}
+    <span className="inline-flex max-w-full items-center gap-1.5 rounded-[8px] bg-md-surface-container px-2.5 py-1 font-mono text-[12px] leading-4 text-md-on-surface transition-colors hover:bg-md-surface-container-high">
+      {label && <span className="font-sans md-label-small text-md-on-surface-variant">{label}</span>}
       <span className="break-all select-all">{value}</span>
       <button
         type="button"
         onClick={copy}
         aria-label={`复制 ${value}`}
         title={status === 'idle' ? `复制 ${value}` : text}
-        className={`ml-0.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-sans text-[10px] font-medium transition-colors ${
+        className={`md-focus-ring ml-0.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 font-sans md-label-small transition-colors ${
           status === 'copied'
-            ? 'bg-components-badge-bg-green-soft text-text-success'
+            ? 'bg-md-success-container text-md-on-success-container'
             : status === 'failed'
-              ? 'bg-components-badge-bg-red-soft text-text-destructive'
-              : 'text-text-tertiary hover:bg-components-button-ghost-bg-hover hover:text-text-primary'
+              ? 'bg-md-error-container text-md-on-error-container'
+              : 'text-md-on-surface-variant hover:bg-md-surface-container-highest hover:text-md-on-surface'
         }`}
       >
         <span
           aria-hidden="true"
-          className={`size-3 ${status === 'copied' ? 'i-ri-check-line' : 'i-ri-file-copy-line'}`}
+          className={`size-3.5 ${status === 'copied' ? 'i-ri-check-line' : 'i-ri-file-copy-line'}`}
         />
         <span>{text}</span>
       </button>
     </span>
-  )
-}
-
-export function CompactProgressSteps({
-  draftReady,
-  hasValidPlan,
-  hasReadyOnboard,
-  hasActivated,
-}: {
-  draftReady: boolean
-  hasValidPlan: boolean
-  hasReadyOnboard: boolean
-  hasActivated: boolean
-}) {
-  const planDone = hasValidPlan || hasReadyOnboard || hasActivated
-  const steps = [
-    { num: '1', label: '配置草稿', done: draftReady, active: !draftReady },
-    { num: '2', label: '预检计划', done: draftReady && planDone, active: draftReady && !planDone },
-    {
-      num: '3',
-      label: '一键开通',
-      done: draftReady && (hasReadyOnboard || hasActivated),
-      active: draftReady && hasValidPlan && !hasReadyOnboard && !hasActivated,
-    },
-    {
-      num: '4',
-      label: '确认发布',
-      done: draftReady && hasActivated,
-      active: draftReady && hasReadyOnboard && !hasActivated,
-    },
-  ]
-  return (
-    <ol
-      aria-label="开通流程指引"
-      className="grid grid-cols-2 gap-3 sm:flex sm:items-center sm:gap-2"
-    >
-      {steps.map((step, index) => (
-        <li
-          key={step.num}
-          className={`flex items-center gap-2 ${index < steps.length - 1 ? 'sm:flex-1' : 'sm:shrink-0'}`}
-        >
-          <div className="flex shrink-0 items-center gap-2">
-            <span
-              className={`flex size-6 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold transition-all ${
-                step.done
-                  ? 'border border-state-success-active/60 bg-components-badge-bg-green-soft text-text-success'
-                  : step.active
-                    ? 'bg-state-accent-solid text-text-primary-on-surface ring-4 ring-state-accent-hover'
-                    : 'border border-divider-subtle bg-components-badge-bg-gray-soft text-text-tertiary'
-              }`}
-            >
-              {step.done ? (
-                <span aria-hidden="true" className="i-ri-check-line size-3.5" />
-              ) : (
-                step.num
-              )}
-            </span>
-            <span
-              className={`system-xs-medium whitespace-nowrap ${
-                step.active
-                  ? 'text-text-accent'
-                  : step.done
-                    ? 'text-text-primary'
-                    : 'text-text-tertiary'
-              }`}
-            >
-              {step.label}
-            </span>
-          </div>
-          {index < steps.length - 1 && (
-            <div
-              aria-hidden="true"
-              className={`mx-1 hidden h-0.5 flex-1 rounded-full sm:block ${
-                step.done ? 'bg-state-success-solid/45' : 'bg-divider-subtle'
-              }`}
-            />
-          )}
-        </li>
-      ))}
-    </ol>
   )
 }
 
@@ -241,6 +161,7 @@ export function PublishConfirmButton({
     <Button
       type="button"
       variant="primary"
+      size="small"
       disabled={busy || dirty || registryChanged || !publishPlanId || publishExpired}
       onClick={() => {
         if (

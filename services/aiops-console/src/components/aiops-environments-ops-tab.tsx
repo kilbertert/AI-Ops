@@ -1,6 +1,7 @@
 import type { Dispatch, SetStateAction } from 'react'
 import { Button } from './ui/button'
 import { Checkbox } from './ui/checkbox'
+import { Chip } from './ui/chip'
 import { Input } from './ui/input'
 import {
   Select,
@@ -12,6 +13,7 @@ import {
   SelectValue,
 } from './ui/select'
 import { StatusDot } from './ui/status-dot'
+import { Surface } from './ui/surface'
 import { CopyableChip, PublishConfirmButton, StatusPill } from './aiops-environments-shared'
 import {
   type ConsumerSource,
@@ -119,8 +121,8 @@ function OpsTaskCard({
               : taskLabels[item.state] || item.state
 
   return (
-    <article className="space-y-3 rounded-xl border border-divider-subtle bg-background-section-burn/35 p-4 transition-colors hover:border-divider-regular">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <article className="space-y-3.5 rounded-[16px] bg-md-surface-container-low p-4 transition-colors hover:bg-md-surface-container/75 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <CopyableChip value={item.id} />
           <StatusPill tone={taskTone(item.state)}>
@@ -137,7 +139,7 @@ function OpsTaskCard({
         {['queued', 'running', 'reconcile'].includes(item.state) && (
           <Button
             type="button"
-            variant="secondary"
+            variant="outlined"
             size="small"
             onClick={() => onSiteTasks({ id: item.id, cancel: true })}
           >
@@ -168,9 +170,9 @@ function OpsTaskCard({
 
       {/* 一键开通 */}
       {item.action === 'tenant-onboard' && (
-        <section aria-label={`一键开通进度：${item.tenant_id}`} className="space-y-2.5">
+        <section aria-label={`一键开通进度：${item.tenant_id}`} className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="system-sm-semibold text-text-primary">
+            <p className="md-title-small text-md-on-surface">
               一键开通 · {item.tenant_id}：
               {item.state === 'observed'
                 ? item.result.ready_to_publish
@@ -189,13 +191,13 @@ function OpsTaskCard({
             />
           </div>
           {(item.result.stages || []).length > 0 && (
-            <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+            <ul className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
               {(item.result.stages || []).map((stage) => (
                 <li
                   key={stage.action}
-                  className={`space-y-1 rounded-xl border p-2.5 system-xs-regular ${stageBoxClass(stage.state)}`}
+                  className={`space-y-1.5 rounded-[12px] border p-3 md-body-small ${stageBoxClass(stage.state)}`}
                 >
-                  <div className="flex items-center gap-1.5 font-medium text-text-primary">
+                  <div className="flex items-center gap-1.5 md-label-medium">
                     <StatusDot status={badgeToneStyles[taskTone(stage.state)].dot} size="small" />
                     <span>
                       {onboardingStageLabels[stage.action] || stage.action}：
@@ -203,11 +205,11 @@ function OpsTaskCard({
                       {stage.version ? ` · v${stage.version}` : ''}
                     </span>
                   </div>
-                  <span className="block font-mono text-[11px] break-all text-text-tertiary">
+                  <span className="block font-mono md-body-small break-all opacity-80">
                     {stage.id}
                   </span>
                   {stage.error_code && (
-                    <span role="alert" className="block text-[11px] text-text-destructive">
+                    <span role="alert" className="block md-label-small text-md-error">
                       {stage.error_code}
                     </span>
                   )}
@@ -221,7 +223,7 @@ function OpsTaskCard({
       {/* 正式发布 */}
       {item.action === 'environment-publish' && (
         <section className="flex flex-wrap items-center justify-between gap-3">
-          <p className="system-sm-semibold text-text-primary">
+          <p className="md-title-small text-md-on-surface">
             正式开通 · {item.tenant_id}：
             {publicationPhases[String(item.result?.phase || '')] ||
               String(item.result?.phase || '')}
@@ -232,7 +234,7 @@ function OpsTaskCard({
             item.result?.phase !== 'restored' && (
               <Button
                 type="button"
-                variant="secondary"
+                variant="tonal"
                 tone="destructive"
                 size="small"
                 disabled={busy}
@@ -252,33 +254,33 @@ function OpsTaskCard({
       )}
 
       {item.action === 'workspace-prepare' && (
-        <p className="system-sm-semibold text-text-primary">候选工作区 · {item.tenant_id}</p>
+        <p className="md-title-small text-md-on-surface">候选工作区 · {item.tenant_id}</p>
       )}
       {item.action === 'knowledge-prepare' && (
-        <p className="system-sm-semibold text-text-primary">候选知识资源 · {item.tenant_id}</p>
+        <p className="md-title-small text-md-on-surface">候选知识资源 · {item.tenant_id}</p>
       )}
       {item.action === 'knowledge-connect' && (
-        <p className="system-sm-semibold text-text-primary">候选知识连接 · {item.tenant_id}</p>
+        <p className="md-title-small text-md-on-surface">候选知识连接 · {item.tenant_id}</p>
       )}
       {item.action === 'operator-prepare' && (
-        <p className="system-sm-semibold text-text-primary">候选管家应用 · {item.tenant_id}</p>
+        <p className="md-title-small text-md-on-surface">候选管家应用 · {item.tenant_id}</p>
       )}
       {item.action === 'consumer-prepare' && (
-        <p className="system-sm-semibold text-text-primary">候选消费者应用 · {item.tenant_id}</p>
+        <p className="md-title-small text-md-on-surface">候选消费者应用 · {item.tenant_id}</p>
       )}
 
       {item.action === 'host-verify' && (
-        <section aria-label={`主机身份验收：${item.environment}`} className="space-y-1">
-          <p className="system-sm-semibold text-text-primary">
+        <section aria-label={`主机身份验收：${item.environment}`} className="space-y-1.5">
+          <p className="md-title-small text-md-on-surface">
             主机身份验收 · {item.environment}：{taskLabels[item.state] || item.state}
           </p>
           {item.result.evidence && (
-            <div className="flex flex-wrap gap-3 system-xs-regular text-text-secondary">
+            <div className="flex flex-wrap gap-3 md-body-small text-md-on-surface-variant">
               <span>现场主机：{item.result.evidence.remote_hostname || '未采集'}</span>
               <span>服务身份：{item.result.evidence.service_user_present ? '存在' : '缺失'}</span>
             </div>
           )}
-          <p className="system-xs-regular text-text-tertiary">
+          <p className="md-body-small text-md-on-surface-variant">
             仅证明任务落在已登记主机，不代替正式网络、容量与业务验收
           </p>
         </section>
@@ -286,7 +288,7 @@ function OpsTaskCard({
 
       {item.action === 'site-install' && (
         <section aria-label={`空机初装进度：${item.tenant_id}`} className="space-y-1">
-          <p className="system-sm-semibold text-text-primary">
+          <p className="md-title-small text-md-on-surface">
             空机初装 · {item.tenant_id}：
             {item.state === 'observed'
               ? item.result.installation === 'already_installed'
@@ -297,7 +299,9 @@ function OpsTaskCard({
                 : taskLabels[item.state] || item.state}
           </p>
           {item.result.version && (
-            <p className="system-xs-regular text-text-secondary">实际版本：{item.result.version}</p>
+            <p className="md-body-small text-md-on-surface-variant">
+              实际版本：{item.result.version}
+            </p>
           )}
         </section>
       )}
@@ -307,16 +311,16 @@ function OpsTaskCard({
           aria-label={`候选安装进度：${item.tenant_id}`}
           className="flex flex-wrap items-center justify-between gap-3"
         >
-          <div className="space-y-0.5">
-            <p className="system-sm-semibold text-text-primary">
+          <div className="space-y-1">
+            <p className="md-title-small text-md-on-surface">
               停用候选安装 · {item.tenant_id}：{taskLabels[item.state] || item.state}
             </p>
             {item.result.version && (
-              <p className="system-xs-regular text-text-secondary">
+              <p className="md-body-small text-md-on-surface-variant">
                 实际版本：{item.result.version}
               </p>
             )}
-            <p className="system-xs-regular text-text-tertiary">
+            <p className="md-body-small text-md-on-surface-variant">
               安装回执不含运行登记 · 业务未验收 · 正式入口未启用
             </p>
           </div>
@@ -324,7 +328,7 @@ function OpsTaskCard({
             !item.cancel_requested && (
               <Button
                 type="button"
-                variant="secondary"
+                variant="outlined"
                 size="small"
                 disabled={
                   busy || dirty || saved?.registry_changed || !plan || plan.state === 'expired'
@@ -350,11 +354,11 @@ function OpsTaskCard({
 
       {item.action === 'candidate-register' && (
         <div className="space-y-3">
-          <section aria-label={`候选登记进度：${item.tenant_id}`}>
-            <p className="system-sm-semibold text-text-primary">
+          <section aria-label={`候选登记进度：${item.tenant_id}`} className="space-y-1">
+            <p className="md-title-small text-md-on-surface">
               候选运行登记 · {item.tenant_id}：{taskLabels[item.state] || item.state}
             </p>
-            <p className="system-xs-regular text-text-tertiary">
+            <p className="md-body-small text-md-on-surface-variant">
               {['registered', 'unchanged'].includes(item.result.result || '')
                 ? '运行资源已登记'
                 : '运行登记尚未确认'}{' '}
@@ -364,13 +368,13 @@ function OpsTaskCard({
           {['registered', 'unchanged'].includes(item.result.result || '') && (
             <section
               aria-label={`业务验证选择：${item.tenant_id}`}
-              className="space-y-3 rounded-xl border border-divider-subtle bg-components-panel-bg p-3.5"
+              className="space-y-3 rounded-[14px] bg-md-surface-container-lowest p-4"
             >
               <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <label
                     htmlFor={`case-${item.id}`}
-                    className="block system-xs-medium text-text-secondary"
+                    className="block md-label-medium text-md-on-surface-variant"
                   >
                     受控验收案例
                   </label>
@@ -383,7 +387,7 @@ function OpsTaskCard({
                 </div>
                 <Button
                   type="button"
-                  variant="secondary-accent"
+                  variant="tonal"
                   disabled={
                     busy ||
                     dirty ||
@@ -411,8 +415,10 @@ function OpsTaskCard({
                   验证已登记业务：{item.tenant_id}
                 </Button>
               </div>
-              <fieldset className="flex flex-wrap items-center gap-4">
-                <legend className="mb-1 system-xs-medium text-text-tertiary">本次验证范围</legend>
+              <fieldset className="flex flex-wrap items-center gap-4 border-0 p-0">
+                <legend className="mb-1.5 md-label-medium text-md-on-surface-variant">
+                  本次验证范围
+                </legend>
                 {Object.entries({
                   consumer: '智能客服（知识与本人订单）',
                   order: '异常订单分析',
@@ -420,7 +426,7 @@ function OpsTaskCard({
                 }).map(([key, label]) => (
                   <label
                     key={key}
-                    className="flex cursor-pointer items-center gap-2 system-xs-regular text-text-secondary"
+                    className="flex cursor-pointer items-center gap-2 md-body-small text-md-on-surface"
                   >
                     <Checkbox
                       aria-label={label}
@@ -446,7 +452,7 @@ function OpsTaskCard({
 
       {item.action === 'candidate-validate' && (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="system-sm-semibold text-text-primary">
+          <p className="md-title-small text-md-on-surface">
             业务技术验证 · {item.tenant_id}：{taskLabels[item.state] || item.state}
             ；业务准确性待确认，正式入口未启用
           </p>
@@ -481,9 +487,9 @@ function OpsTaskCard({
       )}
 
       {item.action === 'candidate-prepare' && (
-        <section aria-label={`候选准备进度：${item.tenant_id}`} className="space-y-2.5">
+        <section aria-label={`候选准备进度：${item.tenant_id}`} className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="system-sm-semibold text-text-primary">
+            <p className="md-title-small text-md-on-surface">
               候选准备 · {item.tenant_id}：
               {item.state === 'observed'
                 ? '资源已准备，尚未开通'
@@ -492,7 +498,7 @@ function OpsTaskCard({
             {item.state === 'observed' && (
               <Button
                 type="button"
-                variant="secondary"
+                variant="outlined"
                 size="small"
                 disabled={busy || dirty || saved?.registry_changed}
                 onClick={() => {
@@ -512,24 +518,24 @@ function OpsTaskCard({
             )}
           </div>
           {(item.result.steps || []).length > 0 && (
-            <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+            <ul className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
               {(item.result.steps || []).map((step) => (
                 <li
                   key={step.action}
-                  className={`rounded-xl border p-2.5 system-xs-regular ${stageBoxClass(step.state)}`}
+                  className={`space-y-1.5 rounded-[12px] border p-3 md-body-small ${stageBoxClass(step.state)}`}
                 >
-                  <div className="flex items-center gap-1.5 font-medium text-text-primary">
+                  <div className="flex items-center gap-1.5 md-label-medium">
                     <StatusDot status={badgeToneStyles[taskTone(step.state)].dot} size="small" />
                     <span>
                       {preparationSteps[step.action] || step.action}：
                       {taskLabels[step.state] || step.state}
                     </span>
                   </div>
-                  <span className="block font-mono text-[11px] break-all text-text-tertiary">
+                  <span className="block font-mono md-body-small break-all opacity-80">
                     {step.id}
                   </span>
                   {step.error_code && (
-                    <span role="alert" className="text-text-destructive">
+                    <span role="alert" className="block md-label-small text-md-error">
                       {step.error_code}
                     </span>
                   )}
@@ -537,7 +543,7 @@ function OpsTaskCard({
               ))}
             </ul>
           )}
-          <p className="system-xs-regular text-text-tertiary">
+          <p className="md-body-small text-md-on-surface-variant">
             {item.result.initial_installation != null
               ? `基础初装：${
                   initialInstallationLabels[item.result.initial_installation] ||
@@ -554,22 +560,22 @@ function OpsTaskCard({
         item.result.app_id) && (
         <div className="flex flex-wrap gap-2">
           {item.result.workspace_id && (
-            <p className="rounded-md border border-divider-subtle bg-components-panel-bg px-2.5 py-0.5 font-mono text-[11px] break-all text-text-secondary">
+            <p className="rounded-[8px] bg-md-surface-container-lowest px-2.5 py-1 font-mono md-body-small break-all text-md-on-surface-variant">
               工作区编号：{item.result.workspace_id}
             </p>
           )}
           {item.result.knowledge_base_id && (
-            <p className="rounded-md border border-divider-subtle bg-components-panel-bg px-2.5 py-0.5 font-mono text-[11px] break-all text-text-secondary">
+            <p className="rounded-[8px] bg-md-surface-container-lowest px-2.5 py-1 font-mono md-body-small break-all text-md-on-surface-variant">
               知识库编号：{item.result.knowledge_base_id}
             </p>
           )}
           {item.result.connection_id && (
-            <p className="rounded-md border border-divider-subtle bg-components-panel-bg px-2.5 py-0.5 font-mono text-[11px] break-all text-text-secondary">
+            <p className="rounded-[8px] bg-md-surface-container-lowest px-2.5 py-1 font-mono md-body-small break-all text-md-on-surface-variant">
               连接编号：{item.result.connection_id}
             </p>
           )}
           {item.result.app_id && (
-            <p className="rounded-md border border-divider-subtle bg-components-panel-bg px-2.5 py-0.5 font-mono text-[11px] break-all text-text-secondary">
+            <p className="rounded-[8px] bg-md-surface-container-lowest px-2.5 py-1 font-mono md-body-small break-all text-md-on-surface-variant">
               应用编号：{item.result.app_id}
             </p>
           )}
@@ -583,7 +589,7 @@ function OpsTaskCard({
             return (
               <p
                 key={check.id || check.capability}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 system-xs-regular ${badgeToneStyles[tone].wrap}`}
+                className={`inline-flex items-center gap-1.5 rounded-[8px] px-2.5 py-0.5 md-label-medium ${badgeToneStyles[tone].wrap}`}
               >
                 <StatusDot status={badgeToneStyles[tone].dot} size="small" />
                 <span>
@@ -600,11 +606,11 @@ function OpsTaskCard({
         item.state === 'observed' &&
         !dirty &&
         !saved?.registry_changed && (
-          <div className="space-y-2.5 rounded-xl border border-divider-subtle bg-components-panel-bg p-3">
+          <div className="space-y-3 rounded-[14px] bg-md-surface-container-lowest p-4">
             <div className="flex flex-wrap gap-2">
               <Button
                 type="button"
-                variant="secondary"
+                variant="outlined"
                 size="small"
                 disabled={busy}
                 onClick={() =>
@@ -618,7 +624,7 @@ function OpsTaskCard({
               </Button>
               <Button
                 type="button"
-                variant="secondary"
+                variant="outlined"
                 size="small"
                 onClick={() => onSiteTasks({ consumer_sources: true })}
               >
@@ -626,9 +632,11 @@ function OpsTaskCard({
               </Button>
             </div>
             {consumerSources.length > 0 && (
-              <div className="flex flex-wrap items-end gap-2">
-                <div className="min-w-52 flex-1 space-y-1 system-xs-medium text-text-secondary">
-                  <span>消费者来源模板：{item.tenant_id}</span>
+              <div className="flex flex-wrap items-end gap-2.5">
+                <div className="min-w-52 flex-1 space-y-1.5">
+                  <span className="block md-label-medium text-md-on-surface-variant">
+                    消费者来源模板：{item.tenant_id}
+                  </span>
                   <Select
                     value={consumerSource || null}
                     onValueChange={(value) => onConsumerSourceChange(value ?? '')}
@@ -636,7 +644,6 @@ function OpsTaskCard({
                     <SelectTrigger
                       aria-label={`消费者来源模板：${item.tenant_id}`}
                       size="medium"
-                      className="border border-divider-regular bg-components-panel-bg text-xs"
                     >
                       <SelectValue placeholder="请选择已发布模板">
                         {(() => {
@@ -645,7 +652,7 @@ function OpsTaskCard({
                         })()}
                       </SelectValue>
                     </SelectTrigger>
-                    <SelectContent className="w-(--anchor-width)">
+                    <SelectContent className="w-full">
                       {consumerSources.map((source) => (
                         <SelectItem key={source.app_id} value={source.app_id}>
                           <SelectItemText>
@@ -659,7 +666,7 @@ function OpsTaskCard({
                 </div>
                 <Button
                   type="button"
-                  variant="secondary"
+                  variant="tonal"
                   size="small"
                   disabled={busy || !consumerSource}
                   onClick={() =>
@@ -687,7 +694,7 @@ function OpsTaskCard({
           <div>
             <Button
               type="button"
-              variant="secondary"
+              variant="outlined"
               size="small"
               disabled={busy}
               onClick={() =>
@@ -709,7 +716,7 @@ function OpsTaskCard({
           <div>
             <Button
               type="button"
-              variant="secondary"
+              variant="outlined"
               size="small"
               disabled={busy}
               onClick={() =>
@@ -734,7 +741,7 @@ function OpsTaskCard({
               <Button
                 key={tenant.id}
                 type="button"
-                variant="secondary"
+                variant="outlined"
                 size="small"
                 disabled={busy}
                 onClick={() =>
@@ -794,36 +801,46 @@ export default function EnvironmentOpsTab({
       className="space-y-5"
     >
       {!selected && (
-        <section
+        <Surface
+          as="section"
+          variant="lowest"
+          radius="2xl"
           aria-label="运行排查状态"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-dashed border-divider-regular bg-components-panel-bg px-6 py-6"
+          className="flex flex-wrap items-center justify-between gap-4 border border-dashed border-md-outline-variant px-6 py-6"
         >
-          <p className="system-sm-regular text-text-secondary">
+          <p className="md-body-medium text-md-on-surface-variant">
             {canCreate
               ? '当前处于新建环境草稿模式，保存环境后即可查看节点与任务记录。'
               : '当前暂无已分配环境，请联系管理员授权后刷新目录。'}
           </p>
           {canCreate && (
-            <Button type="button" variant="secondary" size="small" onClick={onGoToConfig}>
+            <Button type="button" variant="tonal" size="small" onClick={onGoToConfig}>
               前往连接配置
             </Button>
           )}
-        </section>
+        </Surface>
       )}
+
       {/* 1. 运行节点与工具 */}
       {selected && (
-        <section aria-label="运行节点与工具" className="aiops-glass-elevated rounded-2xl p-6">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
+        <Surface
+          as="section"
+          variant="lowest"
+          radius="2xl"
+          aria-label="运行节点与工具"
+          className="border border-md-outline-variant/60 p-5 sm:p-6"
+        >
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
               <span
                 aria-hidden="true"
-                className="flex size-8 items-center justify-center rounded-lg bg-components-icon-bg-blue-soft text-text-accent"
+                className="flex size-9 shrink-0 items-center justify-center rounded-[12px] bg-md-primary-container text-md-on-primary-container"
               >
                 <span className="i-ri-cpu-line size-4" />
               </span>
               <div>
-                <h3 className="system-md-semibold text-text-primary">运行节点与工具</h3>
-                <p className="mt-0.5 system-xs-regular text-text-tertiary">
+                <h3 className="md-title-medium text-md-on-surface">运行节点与工具</h3>
+                <p className="mt-0.5 md-body-small text-md-on-surface-variant">
                   {selectedOverview?.is_control
                     ? '实时执行节点心跳与工具兼容性'
                     : '远端环境受管任务点时回执（非实时心跳）'}
@@ -832,37 +849,37 @@ export default function EnvironmentOpsTab({
             </div>
             <Button
               type="button"
-              variant="secondary"
+              variant="outlined"
               size="small"
               disabled={busy || overviewBusy}
               onClick={onRefreshOverview}
             >
               <span
                 aria-hidden="true"
-                className={`mr-1 i-ri-refresh-line size-3.5 ${overviewBusy ? 'animate-spin' : ''}`}
+                className={`i-ri-refresh-line size-3.5 ${overviewBusy ? 'animate-spin' : ''}`}
               />
               刷新运行状态
             </Button>
           </div>
 
           {!selectedOverview || selectedOverview.nodes.length === 0 ? (
-            <p className="rounded-xl bg-background-section-burn/60 py-6 text-center system-xs-regular text-text-tertiary">
+            <p className="rounded-[14px] bg-md-surface-container-low py-7 text-center md-body-medium text-md-on-surface-variant">
               {selectedOverview?.is_control ? '暂无在线节点心跳记录' : '暂无受管任务节点回执'}
             </p>
           ) : (
-            <div className="grid gap-3 md:grid-cols-2">
+            <div className="grid gap-3.5 md:grid-cols-2">
               {selectedOverview.nodes.map((node) => (
                 <div
                   key={`${node.source}-${node.node_id}`}
-                  className="space-y-2.5 rounded-xl border border-divider-subtle bg-background-section-burn/50 p-4 system-xs-regular"
+                  className="space-y-3 rounded-[16px] bg-md-surface-container-low p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span
                         aria-hidden="true"
-                        className="i-ri-server-line size-4 text-text-secondary"
+                        className="i-ri-server-line size-4 text-md-on-surface-variant"
                       />
-                      <span className="font-mono system-sm-semibold text-text-primary">
+                      <span className="font-mono md-title-small text-md-on-surface">
                         {node.node_id}
                       </span>
                     </div>
@@ -870,12 +887,14 @@ export default function EnvironmentOpsTab({
                       {nodeStatusLabels[node.status] || node.status}
                     </StatusPill>
                   </div>
-                  <div className="grid grid-cols-2 gap-2 rounded-lg bg-components-panel-bg/80 px-3 py-2 text-text-secondary">
+
+                  <div className="grid grid-cols-2 gap-2 rounded-[12px] bg-md-surface-container-lowest px-3.5 py-2.5 md-body-small text-md-on-surface-variant">
                     <span>版本：{node.version || '—'}</span>
                     <span>观测：{formatTimestamp(node.observed_at)}</span>
                   </div>
+
                   {node.source === 'heartbeat' ? (
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       <div className="flex items-center gap-2">
                         <StatusPill
                           tone={node.tools_compatible ? 'success' : 'warning'}
@@ -888,18 +907,18 @@ export default function EnvironmentOpsTab({
                       </div>
                       {node.available_tools.length > 0 && (
                         <details className="group">
-                          <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-[11px] text-text-tertiary select-none hover:text-text-primary [&::-webkit-details-marker]:hidden">
+                          <summary className="md-focus-ring inline-flex cursor-pointer list-none items-center gap-1 rounded-[6px] md-label-medium text-md-on-surface-variant select-none hover:text-md-on-surface [&::-webkit-details-marker]:hidden">
                             <span>展开工具清单（{node.available_tools.length}）</span>
                             <span
                               aria-hidden="true"
-                              className="i-ri-arrow-down-s-line size-3.5 transition-transform group-open:rotate-180"
+                              className="i-ri-arrow-down-s-line size-4 transition-transform group-open:rotate-180"
                             />
                           </summary>
-                          <div className="mt-2 flex flex-wrap gap-1.5">
+                          <div className="mt-2.5 flex flex-wrap gap-1.5">
                             {node.available_tools.map((tool) => (
                               <span
                                 key={tool}
-                                className="rounded-md border border-divider-subtle bg-components-panel-bg px-2 py-0.5 font-mono text-[11px] text-text-secondary"
+                                className="rounded-[8px] bg-md-surface-container-lowest px-2.5 py-1 font-mono text-[12px] leading-4 text-md-on-surface-variant"
                               >
                                 {tool}
                               </span>
@@ -909,7 +928,7 @@ export default function EnvironmentOpsTab({
                       )}
                     </div>
                   ) : (
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-text-tertiary">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 md-body-small text-md-on-surface-variant">
                       <span>主机：{node.remote_hostname || '—'}</span>
                       {node.installation && (
                         <span>
@@ -923,39 +942,47 @@ export default function EnvironmentOpsTab({
               ))}
             </div>
           )}
-        </section>
+        </Surface>
       )}
 
-      {/* 2. 全环境运行对比表（收纳于此，不再占首屏） */}
+      {/* 2. 全环境运行对比表 */}
       {overview && overview.environments.length > 0 && (
-        <section aria-label="环境总览" className="aiops-glass-elevated overflow-hidden rounded-2xl">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-divider-subtle px-6 py-4">
-            <div className="flex items-center gap-2.5">
+        <Surface
+          as="section"
+          variant="lowest"
+          radius="2xl"
+          aria-label="环境总览"
+          className="overflow-hidden border border-md-outline-variant/60"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-md-outline-variant/50 px-5 py-4 sm:px-6">
+            <div className="flex flex-wrap items-center gap-2.5">
               <span
                 aria-hidden="true"
-                className="flex size-7 items-center justify-center rounded-lg bg-components-icon-bg-indigo-soft text-text-accent"
+                className="flex size-9 shrink-0 items-center justify-center rounded-[12px] bg-md-secondary-container text-md-on-secondary-container"
               >
                 <span className="i-ri-server-line size-4" />
               </span>
-              <h3 className="system-md-semibold text-text-primary">环境总览</h3>
-              <span className="rounded-md bg-background-section-burn px-2 py-0.5 system-xs-regular text-text-tertiary tabular-nums">
+              <h3 className="md-title-medium text-md-on-surface">环境总览</h3>
+              <Chip tone="neutral" variant="tonal" size="sm" className="tabular-nums">
                 目录 R{overview.registry_revision}
                 {overview.control_version ? ` · v${overview.control_version}` : ''}
-              </span>
+              </Chip>
             </div>
           </div>
+
           <div className="overflow-x-auto">
-            <table className="w-full text-left system-xs-regular">
+            <table className="w-full text-left md-body-medium">
               <thead>
-                <tr className="border-b border-divider-subtle bg-background-section-burn/55 text-text-tertiary">
-                  <th className="px-6 py-2.5 font-medium">环境</th>
-                  <th className="px-3 py-2.5 font-medium">准入状态</th>
-                  <th className="px-3 py-2.5 font-medium">租户</th>
-                  <th className="px-3 py-2.5 font-medium">节点与版本</th>
-                  <th className="px-6 py-2.5 font-medium">草稿</th>
+                <tr className="border-b border-md-outline-variant/50 bg-md-surface-container-low text-md-on-surface-variant md-label-medium">
+                  <th className="px-6 py-3 font-medium">环境</th>
+                  <th className="px-3 py-3 font-medium">准入状态</th>
+                  <th className="px-3 py-3 font-medium">租户</th>
+                  <th className="px-3 py-3 font-medium">节点与版本</th>
+                  <th className="px-4 py-3 font-medium">草稿</th>
+                  <th className="w-10 pr-5" aria-hidden="true" />
                 </tr>
               </thead>
-              <tbody className="divide-y divide-divider-subtle">
+              <tbody className="divide-y divide-md-outline-variant/45">
                 {overview.environments.map((env) => {
                   const isCurrent = selected === env.id
                   const activateEnv = () => {
@@ -965,44 +992,58 @@ export default function EnvironmentOpsTab({
                   return (
                     <tr
                       key={env.id}
-                      tabIndex={0}
                       onClick={activateEnv}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter' || event.key === ' ') {
-                          event.preventDefault()
-                          activateEnv()
-                        }
-                      }}
-                      className={`cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-state-accent-solid ${
+                      className={`group transition-colors ${
                         isCurrent
-                          ? 'bg-state-accent-hover/65'
-                          : 'hover:bg-components-panel-on-panel-item-bg-hover'
+                          ? 'bg-md-primary-container/35'
+                          : 'cursor-pointer hover:bg-md-surface-container-low'
                       }`}
                     >
-                      <td className="px-6 py-3 font-medium text-text-primary">
-                        <div className="flex items-center gap-2">
-                          <span>
+                      <td className="px-6 py-3.5 font-medium text-md-on-surface">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            aria-current={isCurrent ? 'true' : undefined}
+                            disabled={busy || isCurrent}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              activateEnv()
+                            }}
+                            className="md-focus-ring inline-flex cursor-pointer items-center rounded-[6px] text-left font-medium text-md-on-surface transition-colors hover:text-md-primary disabled:cursor-default disabled:hover:text-md-on-surface"
+                          >
                             {env.name}（{env.id}）{env.is_control ? ' · 控制环境' : ''}
-                          </span>
+                          </button>
                           {isCurrent && (
-                            <span className="rounded bg-components-badge-bg-blue-light-soft px-1.5 py-0.5 text-[10px] font-medium text-text-accent">
+                            <span className="rounded-[6px] bg-md-primary-container px-2 py-0.5 md-label-small text-md-on-primary-container">
                               当前
                             </span>
                           )}
                         </div>
                       </td>
-                      <td className="px-3 py-3">
+                      <td className="px-3 py-3.5">
                         <StatusPill tone={envTone(env.status)}>
                           {environmentStatusLabels[env.status] || env.status}
                         </StatusPill>
                       </td>
-                      <td className="px-3 py-3 text-text-primary tabular-nums">
+                      <td className="px-3 py-3.5 text-md-on-surface tabular-nums">
                         {env.enabled_tenant_count}/{env.tenant_count}
                       </td>
-                      <td className="px-3 py-3 text-text-secondary">{summarizeNodeCell(env)}</td>
-                      <td className="px-6 py-3 text-text-secondary tabular-nums">
+                      <td className="px-3 py-3.5 md-body-small text-md-on-surface-variant">
+                        {summarizeNodeCell(env)}
+                      </td>
+                      <td className="px-4 py-3.5 md-body-small text-md-on-surface-variant tabular-nums">
                         {env.draft_revision != null ? `V${env.draft_revision}` : '无'}
                         {env.registry_changed ? '（目录已变更）' : ''}
+                      </td>
+                      <td className="w-10 py-3.5 pr-5 text-right">
+                        <span
+                          aria-hidden="true"
+                          className={`inline-block i-ri-arrow-right-s-line size-4 transition-transform ${
+                            isCurrent
+                              ? 'text-md-primary'
+                              : 'text-md-on-surface-variant/60 group-hover:translate-x-0.5 group-hover:text-md-on-surface'
+                          }`}
+                        />
                       </td>
                     </tr>
                   )
@@ -1010,42 +1051,45 @@ export default function EnvironmentOpsTab({
               </tbody>
             </table>
           </div>
-        </section>
+        </Surface>
       )}
 
       {/* 3. 全量任务历史与单步排障操作 */}
       {selected && (
-        <section
+        <Surface
+          as="section"
+          variant="lowest"
+          radius="2xl"
           aria-label="现场预检任务"
-          className="aiops-glass-elevated space-y-4 rounded-2xl p-6"
+          className="space-y-4 border border-md-outline-variant/60 p-5 sm:p-6"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-divider-subtle pb-4">
-            <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-md-outline-variant/50 pb-4">
+            <div className="flex items-center gap-3">
               <span
                 aria-hidden="true"
-                className="flex size-8 items-center justify-center rounded-lg bg-components-icon-bg-indigo-soft text-text-accent"
+                className="flex size-9 shrink-0 items-center justify-center rounded-[12px] bg-md-secondary-container text-md-on-secondary-container"
               >
                 <span className="i-ri-terminal-box-line size-4" />
               </span>
-              <h3 className="system-md-semibold text-text-primary">环境准备任务</h3>
-              <span className="rounded-full bg-background-section-burn px-2.5 py-0.5 system-xs-medium text-text-tertiary tabular-nums">
+              <h3 className="md-title-medium text-md-on-surface">环境准备任务</h3>
+              <Chip tone="neutral" variant="tonal" size="sm" className="tabular-nums">
                 共 {tasks.length} 条
-              </span>
+              </Chip>
             </div>
-            <Button type="button" variant="secondary" size="small" onClick={() => onSiteTasks()}>
-              <span aria-hidden="true" className="mr-1 i-ri-refresh-line size-3.5" />
+            <Button type="button" variant="outlined" size="small" onClick={() => onSiteTasks()}>
+              <span aria-hidden="true" className="i-ri-refresh-line size-3.5" />
               刷新任务
             </Button>
           </div>
 
           {draftReady && (!plan || plan.state === 'expired') && tasks.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-divider-subtle bg-background-section-burn/70 px-4 py-2.5">
-              <span className="system-xs-regular text-text-secondary">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] bg-md-surface-container-low px-4 py-3">
+              <span className="md-body-small text-md-on-surface-variant">
                 执行单步登记、业务验证或正式发布前需持有有效预检计划。
               </span>
               <Button
                 type="button"
-                variant="secondary"
+                variant="tonal"
                 size="small"
                 disabled={busy}
                 onClick={onPreflight}
@@ -1065,40 +1109,38 @@ export default function EnvironmentOpsTab({
                   ['single', `单步与核验 (${singleTasksCount})`],
                 ] as const
               ).map(([key, label]) => (
-                <button
+                <Chip
                   key={key}
-                  type="button"
-                  aria-pressed={taskFilter === key}
+                  as="button"
+                  variant="filter"
+                  size="md"
+                  selected={taskFilter === key}
                   onClick={() => onTaskFilterChange(key)}
-                  className={`cursor-pointer rounded-full border px-3 py-1 system-xs-medium tabular-nums transition-colors ${
-                    taskFilter === key
-                      ? 'border-state-accent-solid bg-state-accent-hover text-text-accent shadow-2xs'
-                      : 'border-divider-subtle bg-components-card-bg text-text-secondary hover:bg-components-panel-on-panel-item-bg-hover'
-                  }`}
+                  className="tabular-nums"
                 >
                   {label}
-                </button>
+                </Chip>
               ))}
             </div>
           )}
 
           {taskError && (
-            <div className="rounded-xl border border-state-destructive-border bg-state-destructive-hover px-3.5 py-2.5">
-              <p role="alert" className="system-xs-medium text-text-destructive">
+            <div className="rounded-[14px] bg-md-error-container px-4 py-3">
+              <p role="alert" className="md-body-small font-medium text-md-on-error-container">
                 {taskError}
               </p>
             </div>
           )}
 
           {visibleOpsTasks.length === 0 && (
-            <div className="flex flex-col items-center justify-center gap-2 rounded-xl bg-background-section-burn/50 py-8 text-center">
-              <p className="system-sm-regular text-text-secondary">
+            <div className="flex flex-col items-center justify-center gap-3 rounded-[16px] bg-md-surface-container-low py-10 text-center">
+              <p className="md-body-medium text-md-on-surface-variant">
                 {tasks.length === 0 ? '当前环境暂无任务记录' : '当前筛选下无任务记录'}
               </p>
               {tasks.length > 0 && taskFilter !== 'all' && (
                 <Button
                   type="button"
-                  variant="secondary"
+                  variant="tonal"
                   size="small"
                   onClick={() => onTaskFilterChange('all')}
                 >
@@ -1129,7 +1171,7 @@ export default function EnvironmentOpsTab({
               />
             ))}
           </div>
-        </section>
+        </Surface>
       )}
     </div>
   )
