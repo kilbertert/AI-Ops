@@ -232,6 +232,7 @@ export type OnboardingWizardProps = {
   initialEnvironment?: string
   initialName?: string
   initialApiDomain?: string
+  strictTargetEnvironment?: boolean
   onClose?: () => void
   onOpenAdvancedConfig?: () => void
   onOpenLegacyOnboard?: () => void
@@ -249,11 +250,19 @@ export default function OnboardingWizard({
   initialEnvironment = '',
   initialName = '',
   initialApiDomain = '',
+  strictTargetEnvironment = false,
   onClose,
   onOpenAdvancedConfig,
   onOpenLegacyOnboard,
 }: OnboardingWizardProps) {
-  const [savedDraft] = useState<Partial<WizardNonSecretDraft> | null>(() => readSavedDraft())
+  const [savedDraft] = useState<Partial<WizardNonSecretDraft> | null>(() => {
+    const draft = readSavedDraft()
+    if (!draft) return null
+    if (strictTargetEnvironment && initialEnvironment) {
+      return draft.envId?.trim() === initialEnvironment.trim() ? draft : null
+    }
+    return draft
+  })
 
   const [step, setStep] = useState<WizardStep>(
     savedDraft?.step && [1, 2, 3, 4, 5].includes(savedDraft.step) ? savedDraft.step : 1,
@@ -1526,7 +1535,9 @@ export default function OnboardingWizard({
                           selected={picked}
                           onClick={() => {
                             setSelectedTenantId(t.id)
-                            if (t.name) setSelectedTenantName(t.name)
+                            if (t.name && (!picked || !selectedTenantName.trim())) {
+                              setSelectedTenantName(t.name)
+                            }
                           }}
                         >
                           {t.name}（{t.id}）

@@ -1855,7 +1855,18 @@ describe('AI-Ops Standalone Console', () => {
     expect(toggleButton.getAttribute('title')).toContain('浅色模式')
   })
 
-  it('opens the 5-step onboarding wizard from the unenrolled host CTA on the releases tab', async () => {
+  it('opens the 5-step onboarding wizard from the unenrolled host CTA on the releases tab without leaking another environment draft', async () => {
+    window.sessionStorage.setItem(
+      'aiops-onboarding-wizard-draft:v1',
+      JSON.stringify({
+        step: 3,
+        envId: 'other-env',
+        customerName: '其他已存草稿客户',
+        serverIp: '198.51.100.9',
+        selectedTenantId: '9999',
+        selectedTenantName: '旧租户',
+      }),
+    )
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
@@ -1893,6 +1904,8 @@ describe('AI-Ops Standalone Console', () => {
     const stepOneButton = within(wizardRegion).getByRole('button', { name: /1\. 接入主机/ })
     expect(stepOneButton.getAttribute('aria-current')).toBe('step')
     expect((within(wizardRegion).getByLabelText('环境代号') as HTMLInputElement).value).toBe('jiejia')
+    expect((within(wizardRegion).getByLabelText('客户名称') as HTMLInputElement).value).toBe('捷佳四轮国内充电')
+    expect((within(wizardRegion).getByLabelText('服务器公网 IP') as HTMLInputElement).value).toBe('')
   })
 
 })

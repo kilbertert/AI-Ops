@@ -82,6 +82,7 @@ export default function EnvironmentManagement({
   const publicationStates = useRef(new Map<string, string>())
   const [expiredPlanIds, setExpiredPlanIds] = useState<string[]>([])
   const [showWizard, setShowWizard] = useState(false)
+  const [wizardStrictTarget, setWizardStrictTarget] = useState(false)
   const [showEnvironmentActions, setShowEnvironmentActions] = useState(false)
   const [envQuery, setEnvQuery] = useState('')
   const [workspaceBusyKey, setWorkspaceBusyKey] = useState('')
@@ -127,6 +128,7 @@ export default function EnvironmentManagement({
     const value = candidate?.draft ?? { ...empty(), ...current }
     setPlan(null)
     setShowWizard(false)
+    setWizardStrictTarget(false)
     setConsumerSources([])
     setConsumerSource('')
     setOnboardInitial(false)
@@ -843,6 +845,7 @@ export default function EnvironmentManagement({
                   disabled={busy}
                   onClick={() => {
                     setShowEnvironmentActions(false)
+                    setWizardStrictTarget(false)
                     setShowWizard(!showWizard)
                   }}
                 >
@@ -1253,6 +1256,7 @@ export default function EnvironmentManagement({
                     </Button>
                   </div>
                   <OnboardingWizard
+                    key={`${wizardStrictTarget ? 'strict' : 'resume'}:${draft?.id || selected || ''}`}
                     initialEnvironment={draft?.id || selected || ''}
                     initialName={draft?.name || ''}
                     initialApiDomain={
@@ -1260,13 +1264,19 @@ export default function EnvironmentManagement({
                         ? draft.company_gateway_url.replace(/^https?:\/\//, '')
                         : ''
                     }
-                    onClose={() => setShowWizard(false)}
+                    strictTargetEnvironment={wizardStrictTarget}
+                    onClose={() => {
+                      setShowWizard(false)
+                      setWizardStrictTarget(false)
+                    }}
                     onOpenAdvancedConfig={() => {
                       setShowWizard(false)
+                      setWizardStrictTarget(false)
                       setActiveTab('config')
                     }}
                     onOpenLegacyOnboard={() => {
                       setShowWizard(false)
+                      setWizardStrictTarget(false)
                       setActiveTab('onboard')
                     }}
                   />
@@ -1341,7 +1351,10 @@ export default function EnvironmentManagement({
                     environment={selected}
                     environmentName={draft?.name || selected}
                     isControl={Boolean(selectedOverview?.is_control || selected === '41')}
-                    onOpenWizard={() => setShowWizard(true)}
+                    onOpenWizard={() => {
+                      setWizardStrictTarget(true)
+                      setShowWizard(true)
+                    }}
                   />
                 ) : (
                   <div
