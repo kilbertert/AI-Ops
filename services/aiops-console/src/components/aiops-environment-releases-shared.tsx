@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from 'react'
+import { Fragment, useId, type ReactNode } from 'react'
 
 export type IngressDiff = {
   changed: boolean
@@ -227,18 +227,18 @@ export function cleanReleaseSummary(entry: ReleaseCatalogEntry): string {
 export function categoryBadgeClass(category: string): string {
   switch (category) {
     case '新增':
-      return 'bg-components-badge-bg-blue-light-soft text-text-accent'
+      return 'bg-md-primary-container text-md-on-primary-container'
     case '修复':
-      return 'bg-components-badge-bg-green-soft text-text-success'
+      return 'bg-md-success-container text-md-on-success-container'
     case '变更':
-      return 'bg-components-badge-bg-indigo-soft text-text-accent'
+      return 'bg-md-secondary-container text-md-on-secondary-container'
     case '注意事项':
-      return 'bg-components-badge-bg-orange-soft text-text-warning'
+      return 'bg-md-warning-container text-md-on-warning-container'
     case '安全':
     case '移除':
-      return 'bg-components-badge-bg-red-soft text-text-destructive'
+      return 'bg-md-error-container text-md-on-error-container'
     default:
-      return 'bg-background-section-burn text-text-secondary'
+      return 'bg-md-surface-container-high text-md-on-surface-variant'
   }
 }
 
@@ -249,7 +249,7 @@ export function renderInlineCode(text: string): ReactNode {
       return (
         <code
           key={idx}
-          className="mx-0.5 rounded bg-background-section-burn px-1 py-0.5 font-mono text-[11px] text-text-primary"
+          className="mx-0.5 rounded-[6px] bg-md-surface-container-high px-1.5 py-0.5 font-mono md-body-small text-md-on-surface"
         >
           {part.slice(1, -1)}
         </code>
@@ -267,17 +267,21 @@ export function renderFormattedChangelogItem(raw: string): ReactNode {
     const rest = (leadBold[3] || '').trim()
     return (
       <>
-        <strong className="font-semibold text-text-primary">{renderInlineCode(title)}</strong>
+        <strong className="font-semibold text-md-on-surface">{renderInlineCode(title)}</strong>
         {rest ? (
           <>
-            <span className="text-text-tertiary">{sep || '：'}</span>
-            <span className="text-text-secondary">{renderInlineCode(rest.replace(/\*\*/g, ''))}</span>
+            <span className="text-md-on-surface-variant">{sep || '：'}</span>
+            <span className="text-md-on-surface-variant">
+              {renderInlineCode(rest.replace(/\*\*/g, ''))}
+            </span>
           </>
         ) : null}
       </>
     )
   }
-  return <span className="text-text-secondary">{renderInlineCode(raw.replace(/\*\*/g, ''))}</span>
+  return (
+    <span className="text-md-on-surface-variant">{renderInlineCode(raw.replace(/\*\*/g, ''))}</span>
+  )
 }
 
 export function stringField(obj: Record<string, unknown> | undefined, key: string): string {
@@ -298,36 +302,36 @@ export function jobStatusMeta(job: ReleaseJob): {
   if (job.state === 'queued') {
     return {
       label: '排队待执行',
-      badgeClass: 'bg-components-badge-bg-orange-soft text-text-warning',
-      iconClass: 'i-ri-time-line text-text-warning',
+      badgeClass: 'bg-md-warning-container text-md-on-warning-container',
+      iconClass: 'i-ri-time-line text-md-warning',
     }
   }
   if (job.state === 'running') {
     return {
       label: '执行中…',
-      badgeClass: 'bg-components-badge-bg-blue-light-soft text-text-accent',
-      iconClass: 'i-ri-loader-2-line animate-spin text-text-accent',
+      badgeClass: 'bg-md-primary-container text-md-on-primary-container',
+      iconClass: 'i-ri-loader-2-line animate-spin text-md-primary',
     }
   }
   if (job.passed) {
     return {
       label: '通过',
-      badgeClass: 'bg-components-badge-bg-green-soft text-text-success',
-      iconClass: 'i-ri-checkbox-circle-fill text-text-success',
+      badgeClass: 'bg-md-success-container text-md-on-success-container',
+      iconClass: 'i-ri-checkbox-circle-fill text-md-success',
     }
   }
   if (job.state === 'failed') {
     const detail = job.error_code || job.failed_step || '异常'
     return {
       label: `失败（${detail}）`,
-      badgeClass: 'bg-components-badge-bg-red-soft text-text-destructive',
-      iconClass: 'i-ri-close-circle-fill text-text-destructive',
+      badgeClass: 'bg-md-error-container text-md-on-error-container',
+      iconClass: 'i-ri-close-circle-fill text-md-error',
     }
   }
   return {
     label: job.state || '已记录',
-    badgeClass: 'bg-components-badge-bg-gray-soft text-text-tertiary',
-    iconClass: 'i-ri-time-line text-text-tertiary',
+    badgeClass: 'bg-md-surface-container-high text-md-on-surface-variant',
+    iconClass: 'i-ri-time-line text-md-on-surface-variant',
   }
 }
 
@@ -342,9 +346,10 @@ export function ReleaseChangelogBody({
   expanded: boolean
   onToggleExpand: () => void
 }) {
+  const contentId = useId()
   const totalItems = sections.reduce((acc, sec) => acc + sec.items.length, 0)
   if (totalItems === 0) {
-    return <p className="text-xs leading-relaxed text-text-secondary">{fallbackSummary}</p>
+    return <p className="md-body-medium text-md-on-surface-variant">{fallbackSummary}</p>
   }
 
   const MAX_COLLAPSED = 6
@@ -360,44 +365,48 @@ export function ReleaseChangelogBody({
   }
 
   return (
-    <div className="space-y-2.5">
-      {visibleSections.map((sec) => (
-        <div key={sec.category} className="space-y-1.5">
-          <div className="flex items-center gap-1.5">
-            <span
-              className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium ${categoryBadgeClass(sec.category)}`}
-            >
-              {sec.category}
-            </span>
-          </div>
-          <ul className="space-y-1.5 pl-1">
-            {sec.items.map((item, idx) => (
-              <li
-                key={`${sec.category}-${idx}`}
-                className="flex items-start gap-2 text-xs leading-relaxed"
+    <div className="space-y-3.5">
+      <div id={contentId} className="space-y-3.5">
+        {visibleSections.map((sec) => (
+          <div key={sec.category} className="space-y-2">
+            <div className="flex items-center gap-2">
+              <span
+                className={`inline-flex items-center rounded-[8px] px-2.5 py-0.5 md-label-medium ${categoryBadgeClass(sec.category)}`}
               >
-                <span
-                  aria-hidden="true"
-                  className="mt-2 size-1 shrink-0 rounded-full bg-text-quaternary"
-                />
-                <span className="min-w-0 flex-1 break-words">
-                  {renderFormattedChangelogItem(item)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ))}
+                {sec.category}
+              </span>
+            </div>
+            <ul className="space-y-2 pl-1">
+              {sec.items.map((item, idx) => (
+                <li
+                  key={`${sec.category}-${idx}`}
+                  className="flex items-start gap-2.5 md-body-medium leading-relaxed"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="mt-2 size-1.5 shrink-0 rounded-full bg-md-outline"
+                  />
+                  <span className="min-w-0 flex-1 break-words">
+                    {renderFormattedChangelogItem(item)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
       {totalItems > MAX_COLLAPSED && (
         <button
           type="button"
+          aria-expanded={expanded}
+          aria-controls={contentId}
           onClick={onToggleExpand}
-          className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-text-accent hover:underline"
+          className="md-state-layer md-focus-ring inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 md-label-large text-md-primary transition-colors hover:bg-md-primary-container/40"
         >
           <span>{expanded ? '收起部分说明' : `展开全部 ${totalItems} 条更新内容`}</span>
           <span
             aria-hidden="true"
-            className={`size-3.5 transition-transform ${
+            className={`size-4 transition-transform ${
               expanded ? 'i-ri-arrow-down-s-line rotate-180' : 'i-ri-arrow-down-s-line'
             }`}
           />

@@ -438,23 +438,23 @@ export const nodeStatusLabels: Record<string, string> = {
 
 export const badgeToneStyles: Record<BadgeTone, { wrap: string; dot: StatusDotStatus }> = {
   success: {
-    wrap: 'bg-components-badge-bg-green-soft text-text-success border-state-success-active/50',
+    wrap: 'bg-md-success-container text-md-on-success-container',
     dot: 'success',
   },
   warning: {
-    wrap: 'bg-components-badge-bg-orange-soft text-text-warning border-state-warning-active/40',
+    wrap: 'bg-md-warning-container text-md-on-warning-container',
     dot: 'warning',
   },
   error: {
-    wrap: 'bg-components-badge-bg-red-soft text-text-destructive border-state-destructive-border',
+    wrap: 'bg-md-error-container text-md-on-error-container',
     dot: 'error',
   },
   info: {
-    wrap: 'bg-components-badge-bg-blue-light-soft text-text-accent border-divider-accent',
+    wrap: 'bg-md-primary-container text-md-on-primary-container',
     dot: 'normal',
   },
   neutral: {
-    wrap: 'bg-components-badge-bg-gray-soft text-text-tertiary border-divider-subtle',
+    wrap: 'bg-md-surface-container-high text-md-on-surface-variant',
     dot: 'disabled',
   },
 }
@@ -496,23 +496,14 @@ export function appTone(state: string): BadgeTone {
 
 export function stageBoxClass(state: string): string {
   if (state === 'observed')
-    return 'border-state-success-active/40 bg-components-badge-bg-green-soft/60'
+    return 'bg-md-success-container/55 text-md-on-success-container border-md-success/20'
   if (state === 'running' || state === 'queued')
-    return 'border-divider-accent/70 bg-components-badge-bg-blue-light-soft/70'
+    return 'bg-md-primary-container/55 text-md-on-primary-container border-md-primary/25'
   if (state === 'reconcile')
-    return 'border-state-warning-active/40 bg-components-badge-bg-orange-soft/60'
+    return 'bg-md-warning-container/60 text-md-on-warning-container border-md-warning/25'
   if (state === 'blocked' || state === 'expired')
-    return 'border-state-destructive-border bg-components-badge-bg-red-soft/60'
-  return 'border-divider-subtle bg-background-section-burn/70'
-}
-
-export function taskActionIcon(action?: string): string {
-  if (action === 'tenant-onboard') return 'i-ri-rocket-line'
-  if (action === 'environment-publish') return 'i-ri-checkbox-circle-line'
-  if (action === 'host-verify') return 'i-ri-shield-check-line'
-  if (action === 'site-install' || action === 'candidate-install') return 'i-ri-server-line'
-  if (action === 'candidate-validate') return 'i-ri-pulse-line'
-  return 'i-ri-terminal-box-line'
+    return 'bg-md-error-container/60 text-md-on-error-container border-md-error/25'
+  return 'bg-md-surface-container-lowest text-md-on-surface border-md-outline-variant/50'
 }
 
 export function formatTimestamp(ts: number | null | undefined): string {

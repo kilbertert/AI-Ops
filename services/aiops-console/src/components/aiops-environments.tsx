@@ -9,7 +9,10 @@ import {
   AlertDialogTitle,
 } from './ui/alert-dialog'
 import { Button } from './ui/button'
+import { Chip } from './ui/chip'
 import { StatusDot } from './ui/status-dot'
+import { Surface } from './ui/surface'
+import { TabButton, TabsList } from './ui/tabs'
 import { useEffect, useRef, useState } from 'react'
 import { manage, ManagementHttpError, messages } from '../lib/manage'
 import EnvironmentConfigTab from './aiops-environments-config-tab'
@@ -36,7 +39,6 @@ import {
   isPublishReadyOnboard,
 } from './aiops-environments-types'
 import EnvironmentReleasesPanel from './aiops-environment-releases'
-import { LiquidGlassSurface } from './liquid-glass'
 import OnboardingWizard from './aiops-onboarding-wizard'
 
 export default function EnvironmentManagement({
@@ -80,6 +82,7 @@ export default function EnvironmentManagement({
   const publicationStates = useRef(new Map<string, string>())
   const [expiredPlanIds, setExpiredPlanIds] = useState<string[]>([])
   const [showWizard, setShowWizard] = useState(false)
+  const [wizardStrictTarget, setWizardStrictTarget] = useState(false)
   const [showEnvironmentActions, setShowEnvironmentActions] = useState(false)
   const [envQuery, setEnvQuery] = useState('')
   const [workspaceBusyKey, setWorkspaceBusyKey] = useState('')
@@ -125,6 +128,7 @@ export default function EnvironmentManagement({
     const value = candidate?.draft ?? { ...empty(), ...current }
     setPlan(null)
     setShowWizard(false)
+    setWizardStrictTarget(false)
     setConsumerSources([])
     setConsumerSource('')
     setOnboardInitial(false)
@@ -741,7 +745,10 @@ export default function EnvironmentManagement({
   })
 
   return (
-    <section aria-label="环境与租户管理" className="h-full overflow-y-auto bg-background-body">
+    <section
+      aria-label="环境与租户管理"
+      className="h-full overflow-y-auto bg-md-surface text-md-on-surface"
+    >
       <AlertDialog
         open={pending !== null}
         onOpenChange={(open) => {
@@ -749,12 +756,10 @@ export default function EnvironmentManagement({
         }}
       >
         <AlertDialogContent>
-          <div className="p-6">
-            <AlertDialogTitle>放弃未保存修改？</AlertDialogTitle>
-            <AlertDialogDescription>
-              继续后将重新读取所选环境，当前输入不会保存。
-            </AlertDialogDescription>
-          </div>
+          <AlertDialogTitle>放弃未保存修改？</AlertDialogTitle>
+          <AlertDialogDescription>
+            继续后将重新读取所选环境，当前输入不会保存。
+          </AlertDialogDescription>
           <AlertDialogActions>
             <AlertDialogCancelButton>继续编辑</AlertDialogCancelButton>
             <AlertDialogConfirmButton
@@ -769,22 +774,41 @@ export default function EnvironmentManagement({
         </AlertDialogContent>
       </AlertDialog>
 
-      <div className="mx-auto max-w-[1360px] space-y-3 px-3 py-3 sm:space-y-4 sm:px-6 sm:py-5">
-        <header className="px-1">
-          <div className="flex items-center justify-between gap-3">
-            <h1 className="system-xl-semibold text-text-primary">环境与租户</h1>
+      <div className="mx-auto max-w-[1380px] space-y-5 px-4 py-5 sm:px-6 sm:py-6">
+        <header className="px-0.5">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h1 className="md-headline-small text-md-on-surface">环境与租户</h1>
+              <p className="md-body-medium text-md-on-surface-variant">
+                统一管理业务环境接入目录、租户开通、版本发版与运行状态排查
+              </p>
+            </div>
             <Button
-              variant="ghost"
+              variant={showEnvironmentActions ? 'tonal' : 'outlined'}
+              size="medium"
               aria-expanded={showEnvironmentActions}
               aria-controls="environment-actions"
               onClick={() => setShowEnvironmentActions(!showEnvironmentActions)}
             >
-              环境操作 <span aria-hidden="true" className="i-ri-arrow-down-s-line size-4" />
+              环境操作
+              <span
+                aria-hidden="true"
+                className={`i-ri-arrow-down-s-line size-4 transition-transform duration-150 ${
+                  showEnvironmentActions ? 'rotate-180' : ''
+                }`}
+              />
             </Button>
           </div>
           {showEnvironmentActions && (
-            <div id="environment-actions" className="mt-2 flex flex-wrap justify-end gap-2">
+            <Surface
+              id="environment-actions"
+              variant="low"
+              radius="lg"
+              className="mt-3 flex flex-wrap items-center justify-end gap-2 border border-md-outline-variant/50 px-3.5 py-2.5"
+            >
               <Button
+                variant="outlined"
+                size="small"
                 disabled={busy}
                 onClick={() =>
                   navigate(() => {
@@ -793,10 +817,13 @@ export default function EnvironmentManagement({
                   })
                 }
               >
+                <span aria-hidden="true" className="i-ri-refresh-line size-3.5" />
                 刷新目录
               </Button>
               {data?.can_create && (
                 <Button
+                  variant="tonal"
+                  size="small"
                   disabled={busy}
                   onClick={() =>
                     navigate(() => {
@@ -807,44 +834,52 @@ export default function EnvironmentManagement({
                     })
                   }
                 >
+                  <span aria-hidden="true" className="i-ri-add-line size-3.5" />
                   新增环境
                 </Button>
               )}
               {data && !isScopedReadonly && (
                 <Button
+                  variant={showWizard ? 'outlined' : 'primary'}
+                  size="small"
                   disabled={busy}
                   onClick={() => {
                     setShowEnvironmentActions(false)
+                    setWizardStrictTarget(false)
                     setShowWizard(!showWizard)
                   }}
                 >
+                  <span
+                    aria-hidden="true"
+                    className={`size-3.5 ${showWizard ? 'i-ri-close-line' : 'i-ri-server-line'}`}
+                  />
                   {showWizard ? '关闭自助向导' : '接入新服务器'}
                 </Button>
               )}
-            </div>
+            </Surface>
           )}
         </header>
 
         {/* 全局反馈条 */}
         {error && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-state-destructive-border bg-state-destructive-hover px-4 py-3 shadow-2xs">
+          <div className="flex items-center gap-3 rounded-[16px] bg-md-error-container px-4 py-3 text-md-on-error-container">
             <span
               aria-hidden="true"
-              className="i-ri-error-warning-fill size-4 shrink-0 text-text-destructive"
+              className="i-ri-error-warning-fill size-4 shrink-0 text-md-error"
             />
-            <p role="alert" className="system-sm-medium text-text-destructive">
+            <p role="alert" className="md-body-medium font-medium text-md-on-error-container">
               {error}
             </p>
           </div>
         )}
         {notice && (
-          <div className="flex items-center justify-between gap-2.5 rounded-xl border border-state-success-active/60 bg-state-success-hover px-4 py-3 shadow-2xs">
-            <div className="flex items-center gap-2.5">
+          <div className="flex items-center justify-between gap-3 rounded-[16px] bg-md-success-container px-4 py-3 text-md-on-success-container">
+            <div className="flex items-center gap-3">
               <span
                 aria-hidden="true"
-                className="i-ri-checkbox-circle-fill size-4 shrink-0 text-text-success"
+                className="i-ri-checkbox-circle-fill size-4 shrink-0 text-md-success"
               />
-              <p role="status" className="system-sm-medium text-text-success">
+              <p role="status" className="md-body-medium font-medium text-md-on-success-container">
                 {notice}
               </p>
             </div>
@@ -852,47 +887,52 @@ export default function EnvironmentManagement({
               type="button"
               aria-label="关闭提示"
               onClick={() => setNotice('')}
-              className="cursor-pointer rounded-md p-1 text-text-success/75 transition-colors hover:bg-components-panel-bg/60 hover:text-text-success"
+              className="md-state-layer md-focus-ring inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-md-on-success-container transition-colors"
             >
               <span aria-hidden="true" className="i-ri-close-line size-4" />
             </button>
           </div>
         )}
         {!data && !error && (
-          <div className="aiops-glass-elevated space-y-4 rounded-2xl p-6">
+          <Surface
+            variant="lowest"
+            radius="2xl"
+            className="space-y-5 border border-md-outline-variant/60 p-6"
+          >
             <div className="flex items-center gap-3">
               <span
                 aria-hidden="true"
-                className="i-ri-loader-2-line size-5 animate-spin text-text-accent"
+                className="i-ri-loader-2-line size-5 animate-spin text-md-primary"
               />
-              <p role="status" className="system-sm-medium text-text-secondary">
+              <p role="status" className="md-body-medium font-medium text-md-on-surface-variant">
                 正在读取环境目录…
               </p>
             </div>
-            <div className="grid gap-4 lg:grid-cols-[15rem_minmax(0,1fr)]">
-              <div className="space-y-2">
-                <div className="h-14 animate-pulse rounded-xl bg-background-section-burn" />
-                <div className="h-14 animate-pulse rounded-xl bg-background-section-burn/70" />
+            <div className="grid gap-5 lg:grid-cols-[276px_minmax(0,1fr)]">
+              <div className="space-y-2.5">
+                <div className="h-16 animate-pulse rounded-[14px] bg-md-surface-container-low" />
+                <div className="h-16 animate-pulse rounded-[14px] bg-md-surface-container-low/70" />
               </div>
-              <div className="h-32 animate-pulse rounded-xl bg-background-section-burn/60" />
+              <div className="h-40 animate-pulse rounded-[20px] bg-md-surface-container-low/80" />
             </div>
-          </div>
+          </Surface>
         )}
         {data && overviewError && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-state-destructive-border bg-state-destructive-hover px-4 py-3">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] bg-md-error-container px-4 py-3 text-md-on-error-container">
+            <div className="flex items-center gap-2.5">
               <span
                 aria-hidden="true"
-                className="i-ri-error-warning-line size-4 shrink-0 text-text-destructive"
+                className="i-ri-error-warning-line size-4 shrink-0 text-md-error"
               />
-              <p role="alert" className="system-sm-medium text-text-destructive">
+              <p role="alert" className="md-body-medium font-medium text-md-on-error-container">
                 {overviewError}
               </p>
             </div>
             {!overview && (
               <Button
                 type="button"
-                variant="secondary"
+                variant="outlined"
+                tone="destructive"
                 size="small"
                 disabled={busy || overviewBusy}
                 onClick={() => void refreshOverview()}
@@ -903,31 +943,32 @@ export default function EnvironmentManagement({
           </div>
         )}
 
-        {/* 主体双栏：精致左侧环境栏 + 层次分明的右侧工作台 */}
+        {/* 主体双栏：M3 Navigation Drawer 左侧环境轨 + 右侧主工作区 */}
         {data && draft && (
-          <div className="grid items-start gap-3 lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-5">
+          <div className="grid items-start gap-4 lg:grid-cols-[276px_minmax(0,1fr)] lg:gap-6">
             {/* 左侧业务环境列表 */}
-            <LiquidGlassSurface
+            <Surface
               as="aside"
-              variant="rail"
-              className="hidden rounded-xl p-3 lg:sticky lg:top-4 lg:block"
+              variant="low"
+              radius="2xl"
+              className="hidden border border-md-outline-variant/45 p-3.5 lg:sticky lg:top-20 lg:block lg:max-h-[calc(100vh-6.5rem)] lg:overflow-y-auto"
             >
-              <div className="mb-2.5 flex items-center justify-between px-1.5">
-                <span className="system-xs-semibold text-text-secondary">
+              <div className="mb-3 flex items-center justify-between gap-2 px-2">
+                <span className="md-title-small text-md-on-surface">
                   业务环境（{rows.length}）
                 </span>
                 {rows.length > 0 && (
-                  <span className="rounded-full bg-background-section-burn px-2 py-0.5 text-[11px] text-text-tertiary tabular-nums">
+                  <Chip tone="success" variant="tonal" size="sm" className="tabular-nums">
                     {rows.filter((r) => r.enabled).length} 已启用
-                  </span>
+                  </Chip>
                 )}
               </div>
 
               {rows.length > 4 && (
-                <div className="relative mb-2.5">
+                <div className="relative mb-3">
                   <span
                     aria-hidden="true"
-                    className="pointer-events-none absolute top-1/2 left-2.5 i-ri-search-line size-3.5 -translate-y-1/2 text-text-tertiary"
+                    className="pointer-events-none absolute top-1/2 left-3 i-ri-search-line size-4 -translate-y-1/2 text-md-on-surface-variant"
                   />
                   <input
                     type="search"
@@ -935,14 +976,14 @@ export default function EnvironmentManagement({
                     placeholder="搜索环境名称或编号…"
                     value={envQuery}
                     onChange={(event) => setEnvQuery(event.target.value)}
-                    className="h-8 w-full rounded-lg border border-divider-subtle bg-background-section-burn/70 pr-7 pl-8 system-xs-regular text-text-primary placeholder:text-text-quaternary focus:border-state-accent-solid focus:bg-components-panel-bg focus:outline-hidden"
+                    className="h-9 w-full rounded-full border border-md-outline-variant bg-md-surface-container-lowest pr-8 pl-9 md-body-small text-md-on-surface outline-none transition-[border-color,box-shadow] placeholder:text-md-on-surface-variant/85 hover:border-md-outline focus:border-md-primary focus:ring-2 focus:ring-md-primary/20"
                   />
                   {envQuery && (
                     <button
                       type="button"
                       aria-label="清空环境筛选"
                       onClick={() => setEnvQuery('')}
-                      className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-text-tertiary hover:text-text-primary"
+                      className="md-focus-ring absolute top-1/2 right-2 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-surface-container-high hover:text-md-on-surface"
                     >
                       <span aria-hidden="true" className="i-ri-close-line size-3.5" />
                     </button>
@@ -950,7 +991,7 @@ export default function EnvironmentManagement({
                 </div>
               )}
 
-              <nav aria-label="业务环境列表" className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-1">
+              <nav aria-label="业务环境列表" className="space-y-1">
                 {filteredRows.map((row) => {
                   const envSummary = overview?.environments.find((item) => item.id === row.id)
                   const active = selected === row.id
@@ -959,97 +1000,101 @@ export default function EnvironmentManagement({
                   const enabledT = envSummary?.enabled_tenant_count ?? 0
                   const ratio = totalT > 0 ? Math.round((enabledT / totalT) * 100) : 0
                   return (
-                    <div
+                    <button
                       key={row.id}
-                      className={`relative overflow-hidden rounded-xl border transition-all ${
+                      type="button"
+                      disabled={busy}
+                      aria-label={`${row.name}（${row.id}）`}
+                      aria-current={active ? 'true' : undefined}
+                      onClick={() => {
+                        navigate(() => select(data, row.id))
+                      }}
+                      className={`md-state-layer md-focus-ring block w-full cursor-pointer rounded-[14px] px-3.5 py-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                         active
-                          ? 'aiops-glass-pill border-state-accent-solid/60 bg-state-accent-hover/70 shadow-sm'
-                          : 'border-transparent hover:border-divider-subtle hover:bg-background-section-burn/55'
+                          ? 'bg-md-secondary-container text-md-on-secondary-container'
+                          : 'bg-transparent text-md-on-surface hover:bg-md-surface-container-high/75'
                       }`}
                     >
-                      {active && (
+                      <div className="flex items-center justify-between gap-2">
                         <span
-                          aria-hidden="true"
-                          className="absolute inset-y-2 left-0 w-1 rounded-r-full bg-state-accent-solid"
-                        />
-                      )}
-                      <button
-                        type="button"
-                        disabled={busy}
-                        aria-label={`${row.name}（${row.id}）`}
-                        aria-current={active ? 'true' : undefined}
-                        onClick={() => {
-                          navigate(() => select(data, row.id))
-                        }}
-                        className="w-full cursor-pointer px-3 py-2.5 text-left disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`truncate system-sm-semibold ${
-                              active ? 'text-text-accent' : 'text-text-primary'
-                            }`}
-                          >
-                            {row.name}（{row.id}）
+                          className={`truncate md-label-large ${
+                            active ? 'text-md-on-secondary-container' : 'text-md-on-surface'
+                          }`}
+                        >
+                          {row.name}（{row.id}）
+                        </span>
+                        {envSummary?.is_control && (
+                          <span className="shrink-0 rounded-[6px] bg-md-primary-container px-1.5 py-0.5 md-label-small text-md-on-primary-container">
+                            控制面
                           </span>
-                          {envSummary?.is_control && (
-                            <span className="shrink-0 rounded bg-components-badge-bg-blue-light-soft px-1.5 py-0.5 text-[10px] font-medium text-text-accent">
-                              控制面
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-text-tertiary">
-                          <span className="inline-flex items-center gap-1.5">
-                            <StatusDot status={badgeToneStyles[envTone(status)].dot} size="small" />
-                            <span>{environmentStatusLabels[status] || status}</span>
-                          </span>
-                          <span className="tabular-nums">
-                            {envSummary
-                              ? `${enabledT}/${totalT} 租户`
-                              : `${row.tenants.length} 租户`}
-                          </span>
-                        </div>
-                        {totalT > 0 && envSummary && (
-                          <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-components-progress-bar-bg">
-                            <div
-                              className={`h-full rounded-full transition-all ${
-                                active ? 'bg-state-accent-solid' : 'bg-state-success-solid/75'
-                              }`}
-                              style={{ width: `${ratio}%` }}
-                            />
-                          </div>
                         )}
-                      </button>
-                    </div>
+                      </div>
+                      <div
+                        className={`mt-1.5 flex items-center justify-between gap-2 md-body-small ${
+                          active
+                            ? 'text-md-on-secondary-container/80'
+                            : 'text-md-on-surface-variant'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <StatusDot status={badgeToneStyles[envTone(status)].dot} size="small" />
+                          <span>{environmentStatusLabels[status] || status}</span>
+                        </span>
+                        <span className="tabular-nums">
+                          {envSummary
+                            ? `${enabledT}/${totalT} 租户`
+                            : `${row.tenants.length} 租户`}
+                        </span>
+                      </div>
+                      {totalT > 0 && envSummary && (
+                        <div
+                          className={`mt-2 h-1.5 w-full overflow-hidden rounded-full ${
+                            active
+                              ? 'bg-md-on-secondary-container/20'
+                              : 'bg-md-surface-container-highest'
+                          }`}
+                        >
+                          <div
+                            className="h-full rounded-full bg-md-primary transition-[width] duration-300"
+                            style={{ width: `${ratio}%` }}
+                          />
+                        </div>
+                      )}
+                    </button>
                   )
                 })}
                 {!rows.length && (
-                  <p className="col-span-full px-3 py-6 text-center system-xs-regular text-text-tertiary">
+                  <p className="px-3 py-8 text-center md-body-small text-md-on-surface-variant">
                     尚未登记环境
                   </p>
                 )}
                 {rows.length > 0 && filteredRows.length === 0 && (
-                  <p className="col-span-full px-3 py-5 text-center system-xs-regular text-text-tertiary">
+                  <p className="px-3 py-6 text-center md-body-small text-md-on-surface-variant">
                     无匹配环境
                   </p>
                 )}
               </nav>
-            </LiquidGlassSurface>
+            </Surface>
 
             {/* 右侧主工作台 */}
-            <div className="min-w-0 space-y-3">
-              {/* 工作区顶栏 + 4 个主 Tab */}
-              <LiquidGlassSurface variant="elevated" className="overflow-hidden rounded-2xl">
-                <div className="px-3 py-3 sm:px-5">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h2 className="hidden system-xl-semibold text-text-primary lg:block">
-                          {selected
-                            ? `${draft.name || selected}（${selected}）`
-                            : data.can_create
-                              ? '新建业务环境'
-                              : '暂无已分配环境'}
-                        </h2>
+            <div className="min-w-0 space-y-5">
+              {/* 工作区顶栏 + M3 Primary Tabs */}
+              <Surface
+                variant="lowest"
+                radius="2xl"
+                className="overflow-hidden border border-md-outline-variant/60"
+              >
+                <div className="px-4 pt-5 pb-4 sm:px-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h2 className="sr-only md-title-large text-md-on-surface lg:not-sr-only">
+                        {selected
+                          ? `${draft.name || selected}（${selected}）`
+                          : data.can_create
+                            ? '新建业务环境'
+                            : '暂无已分配环境'}
+                      </h2>
+                      <div className="relative max-w-full lg:hidden">
                         <select
                           aria-label="切换业务环境"
                           value={selected}
@@ -1058,7 +1103,7 @@ export default function EnvironmentManagement({
                             const id = event.target.value
                             navigate(() => select(data, id))
                           }}
-                          className="max-w-full rounded-lg border border-divider-subtle bg-components-panel-bg px-2 py-1.5 system-sm-semibold text-text-primary lg:hidden"
+                          className="w-full max-w-full cursor-pointer appearance-none rounded-[12px] border border-md-outline bg-md-surface-container-lowest py-2 pr-9 pl-3 md-title-small text-md-on-surface outline-none transition-[border-color,box-shadow] hover:border-md-on-surface focus:border-md-primary focus:ring-2 focus:ring-md-primary/25 disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           {!selected && (
                             <option value="">
@@ -1071,32 +1116,36 @@ export default function EnvironmentManagement({
                             </option>
                           ))}
                         </select>
-                        {selectedOverview && (
-                          <StatusPill tone={envTone(selectedOverview.status)}>
-                            {environmentStatusLabels[selectedOverview.status] ||
-                              selectedOverview.status}
-                          </StatusPill>
-                        )}
-                        {selectedOverview?.is_control && (
-                          <StatusPill tone="info" dot={false}>
-                            控制环境
-                          </StatusPill>
-                        )}
-                        {dirty && <StatusPill tone="warning">未保存修改</StatusPill>}
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-1/2 right-2.5 i-ri-arrow-down-s-line size-4 -translate-y-1/2 text-md-on-surface-variant"
+                        />
                       </div>
+                      {selectedOverview && (
+                        <StatusPill tone={envTone(selectedOverview.status)}>
+                          {environmentStatusLabels[selectedOverview.status] ||
+                            selectedOverview.status}
+                        </StatusPill>
+                      )}
+                      {selectedOverview?.is_control && (
+                        <StatusPill tone="info" dot={false}>
+                          控制环境
+                        </StatusPill>
+                      )}
+                      {dirty && <StatusPill tone="warning">未保存修改</StatusPill>}
                     </div>
                   </div>
 
                   {saved?.registry_changed && (
-                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-state-warning-active/40 bg-components-badge-bg-orange-soft px-3.5 py-2.5">
-                      <span className="flex items-center gap-2 system-xs-medium text-text-warning">
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-md-warning-container px-4 py-2.5 text-md-on-warning-container">
+                      <span className="flex items-center gap-2 md-body-small font-medium text-md-on-warning-container">
                         <StatusDot status="warning" size="small" />
                         生效目录已变化，请前往「连接配置」核对并重新保存草稿。
                       </span>
                       {activeTab !== 'config' && (
                         <Button
                           type="button"
-                          variant="ghost"
+                          variant="text"
                           size="small"
                           onClick={() => setActiveTab('config')}
                         >
@@ -1108,10 +1157,11 @@ export default function EnvironmentManagement({
                 </div>
 
                 {/* 主 Tab（客户环境只读视图仅显示本环境租户总览） */}
-                <div
+                <TabsList
+                  variant="primary"
                   role="tablist"
                   aria-label="工作区视图切换"
-                  className="flex flex-wrap gap-x-3 border-t border-divider-subtle px-3 sm:gap-x-5 sm:px-5"
+                  className="border-t border-md-outline-variant/50 border-b-0 px-3 sm:px-5"
                 >
                   {(
                     (isScopedReadonly
@@ -1137,93 +1187,100 @@ export default function EnvironmentManagement({
                   ).map(([tab, label, iconClass, badge, warnDot], idx, list) => {
                     const isCurrent = !showWizard && activeTab === tab
                     return (
-                      <button
+                      <TabButton
                         key={tab}
                         id={`aiops-tab-${tab}`}
-                        type="button"
                         role="tab"
                         aria-label={label}
                         aria-selected={isCurrent}
-                        aria-controls={`aiops-panel-${tab}`}
+                        aria-controls={isCurrent ? `aiops-panel-${tab}` : undefined}
                         tabIndex={isCurrent || (showWizard && idx === 0) ? 0 : -1}
+                        active={isCurrent}
+                        count={badge || undefined}
+                        warnDot={warnDot}
+                        icon={
+                          <span
+                            aria-hidden="true"
+                            className={`${iconClass} hidden size-4 shrink-0 sm:inline-block`}
+                          />
+                        }
                         onClick={() => {
                           setShowWizard(false)
                           setActiveTab(tab)
                         }}
                         onKeyDown={(event) => {
+                          let next: WorkspaceTab | undefined
                           if (event.key === 'ArrowRight') {
-                            event.preventDefault()
-                            const next = list[(idx + 1) % list.length]?.[0]
-                            if (next) {
-                              setShowWizard(false)
-                              setActiveTab(next)
-                            }
+                            next = list[(idx + 1) % list.length]?.[0]
                           } else if (event.key === 'ArrowLeft') {
+                            next = list[(idx - 1 + list.length) % list.length]?.[0]
+                          } else if (event.key === 'Home') {
+                            next = list[0]?.[0]
+                          } else if (event.key === 'End') {
+                            next = list[list.length - 1]?.[0]
+                          }
+                          if (next) {
                             event.preventDefault()
-                            const prev = list[(idx - 1 + list.length) % list.length]?.[0]
-                            if (prev) {
-                              setShowWizard(false)
-                              setActiveTab(prev)
-                            }
+                            setShowWizard(false)
+                            setActiveTab(next)
+                            document.getElementById(`aiops-tab-${next}`)?.focus()
                           }
                         }}
-                        className={`relative inline-flex cursor-pointer items-center gap-2 py-3 system-sm-medium transition-colors ${
-                          isCurrent
-                            ? 'text-text-accent'
-                            : 'text-text-tertiary hover:text-text-primary'
-                        }`}
                       >
-                        <span
-                          aria-hidden="true"
-                          className={`${iconClass} hidden size-4 sm:inline-block`}
-                        />
                         <span className="sm:hidden">
                           {{ onboard: '租户', releases: '版本', config: '连接', ops: '记录' }[tab]}
                         </span>
                         <span className="hidden sm:inline">{label}</span>
-                        {badge && (
-                          <span
-                            className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums ${
-                              isCurrent
-                                ? 'bg-state-accent-hover text-text-accent'
-                                : 'bg-background-section-burn text-text-tertiary'
-                            }`}
-                          >
-                            {badge}
-                          </span>
-                        )}
-                        {warnDot && <StatusDot status="warning" size="small" />}
-                        {isCurrent && (
-                          <span
-                            aria-hidden="true"
-                            className="absolute inset-x-0 bottom-0 h-[2.5px] rounded-t-full bg-state-accent-solid shadow-[0_0_12px_var(--aiops-glass-edge-glow)]"
-                          />
-                        )}
-                      </button>
+                      </TabButton>
                     )
                   })}
-                </div>
-              </LiquidGlassSurface>
+                </TabsList>
+              </Surface>
 
               {showWizard && (
-                <OnboardingWizard
-                  initialEnvironment={draft?.id || selected || ''}
-                  initialName={draft?.name || ''}
-                  initialApiDomain={
-                    draft?.company_gateway_url
-                      ? draft.company_gateway_url.replace(/^https?:\/\//, '')
-                      : ''
-                  }
-                  onClose={() => setShowWizard(false)}
-                  onOpenAdvancedConfig={() => {
-                    setShowWizard(false)
-                    setActiveTab('config')
-                  }}
-                  onOpenLegacyOnboard={() => {
-                    setShowWizard(false)
-                    setActiveTab('onboard')
-                  }}
-                />
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] bg-md-primary-container/60 px-4 py-3 text-md-on-primary-container">
+                    <div className="flex items-center gap-2.5">
+                      <span aria-hidden="true" className="i-ri-server-line size-4 shrink-0" />
+                      <span className="md-body-medium font-medium">
+                        当前处于「接入新服务器」自助向导模式；点击上方任意标签页或右侧按钮可随时返回常规工作区。
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="text"
+                      size="small"
+                      onClick={() => setShowWizard(false)}
+                    >
+                      返回工作区
+                    </Button>
+                  </div>
+                  <OnboardingWizard
+                    key={`${wizardStrictTarget ? 'strict' : 'resume'}:${draft?.id || selected || ''}`}
+                    initialEnvironment={draft?.id || selected || ''}
+                    initialName={draft?.name || ''}
+                    initialApiDomain={
+                      draft?.company_gateway_url
+                        ? draft.company_gateway_url.replace(/^https?:\/\//, '')
+                        : ''
+                    }
+                    strictTargetEnvironment={wizardStrictTarget}
+                    onClose={() => {
+                      setShowWizard(false)
+                      setWizardStrictTarget(false)
+                    }}
+                    onOpenAdvancedConfig={() => {
+                      setShowWizard(false)
+                      setWizardStrictTarget(false)
+                      setActiveTab('config')
+                    }}
+                    onOpenLegacyOnboard={() => {
+                      setShowWizard(false)
+                      setWizardStrictTarget(false)
+                      setActiveTab('onboard')
+                    }}
+                  />
+                </div>
               )}
 
               {/* ================================================================= */}
@@ -1287,13 +1344,49 @@ export default function EnvironmentManagement({
               {/* ================================================================= */}
               {/* TAB: 版本与发版（Day-2 已上线客户机无损升级、入口同步与安全回滚）   */}
               {/* ================================================================= */}
-              {!showWizard && activeTab === 'releases' && selected && (
-                <EnvironmentReleasesPanel
-                  environment={selected}
-                  environmentName={draft?.name || selected}
-                  isControl={Boolean(selectedOverview?.is_control || selected === '41')}
-                />
-              )}
+              {!showWizard &&
+                activeTab === 'releases' &&
+                (selected ? (
+                  <EnvironmentReleasesPanel
+                    environment={selected}
+                    environmentName={draft?.name || selected}
+                    isControl={Boolean(selectedOverview?.is_control || selected === '41')}
+                    onOpenWizard={() => {
+                      setWizardStrictTarget(true)
+                      setShowWizard(true)
+                    }}
+                  />
+                ) : (
+                  <div
+                    id="aiops-panel-releases"
+                    role="tabpanel"
+                    aria-labelledby="aiops-tab-releases"
+                  >
+                    <Surface
+                      as="section"
+                      variant="lowest"
+                      radius="2xl"
+                      aria-label="版本与发版状态"
+                      className="flex flex-wrap items-center justify-between gap-4 border border-dashed border-md-outline-variant px-6 py-6"
+                    >
+                      <p className="md-body-medium text-md-on-surface-variant">
+                        {data.can_create
+                          ? '当前处于新建环境草稿模式，保存环境后即可查看版本目录与发版状态。'
+                          : '当前暂无已分配环境，请联系管理员授权后刷新目录。'}
+                      </p>
+                      {data.can_create && (
+                        <Button
+                          type="button"
+                          variant="tonal"
+                          size="small"
+                          onClick={() => setActiveTab('config')}
+                        >
+                          前往连接配置
+                        </Button>
+                      )}
+                    </Surface>
+                  </div>
+                ))}
 
               {/* ================================================================= */}
               {/* TAB 2: 连接配置（专注表单编辑，仅此处包裹 <form onSubmit>）          */}

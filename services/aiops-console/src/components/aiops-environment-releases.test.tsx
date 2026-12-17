@@ -1,6 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import EnvironmentReleasesPanel from './aiops-environment-releases'
 import {
+  categoryBadgeClass,
   cleanReleaseSummary,
   hasUnconfirmedPostSwitchState,
   jobStatusMeta,
@@ -10,6 +12,7 @@ import {
   shortSemver,
   type ReleaseCatalogEntry,
   type ReleaseJob,
+  type ReleaseOverview,
 } from './aiops-environment-releases-shared'
 
 function makeEntry(overrides: Partial<ReleaseCatalogEntry> = {}): ReleaseCatalogEntry {
@@ -28,6 +31,10 @@ function makeEntry(overrides: Partial<ReleaseCatalogEntry> = {}): ReleaseCatalog
 }
 
 describe('aiops-environment-releases shared helpers', () => {
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+  })
   it('normalizes semver labels and strips build metadata', () => {
     expect(shortSemver('1.49.1+550a4c31')).toBe('v1.49.1')
     expect(shortSemver('v1.49.1')).toBe('v1.49.1')
@@ -147,5 +154,87 @@ describe('aiops-environment-releases shared helpers', () => {
       />,
     )
     expect(screen.getByText('条目 7')).toBeTruthy()
+  })
+
+  it('maps changelog categories to M3 tonal container classes without legacy indigo-soft token', () => {
+    const expectedByCategory: Array<[string, string]> = [
+      ['新增', 'bg-md-primary-container text-md-on-primary-container'],
+      ['修复', 'bg-md-success-container text-md-on-success-container'],
+      ['变更', 'bg-md-secondary-container text-md-on-secondary-container'],
+      ['注意事项', 'bg-md-warning-container text-md-on-warning-container'],
+      ['安全', 'bg-md-error-container text-md-on-error-container'],
+      ['移除', 'bg-md-error-container text-md-on-error-container'],
+      ['其他', 'bg-md-surface-container-high text-md-on-surface-variant'],
+    ]
+
+    for (const [category, expectedClasses] of expectedByCategory) {
+      const classes = categoryBadgeClass(category)
+      expect(classes).toBe(expectedClasses)
+      expect(classes).not.toContain('bg-components-badge-bg-indigo-soft')
+      expect(classes).not.toContain('bg-components-badge-')
+    }
+
+    const { container } = render(
+      <ReleaseChangelogBody
+        sections={expectedByCategory.map(([category]) => ({
+          category,
+          items: [`${category}变更示例`],
+        }))}
+        fallbackSummary="fallback"
+        expanded={true}
+        onToggleExpand={vi.fn()}
+      />,
+    )
+
+    for (const [category, expectedClasses] of expectedByCategory) {
+      const badge = screen.getByText(category)
+      for (const token of expectedClasses.split(' ')) {
+        expect(badge.className).toContain(token)
+      }
+    }
+    expect(container.innerHTML).not.toContain('bg-components-badge-bg-indigo-soft')
+  })
+
+  it('invokes onOpenWizard when clicking the unenrolled host wizard CTA in EnvironmentReleasesPanel', async () => {
+    const unenrolledOverview: ReleaseOverview = {
+      schema: '1',
+      environment: 'jiejia',
+      is_control: false,
+      control_version: '1.49.1',
+      enrolled: false,
+      gateway_url: 'https://api.example.test',
+      current_version: '',
+      current_revision: '',
+      python_minor: '3.12',
+      business_mutations: 'disabled',
+      health_ok: null,
+      last_probed_at: null,
+      current_ingress_routes: [],
+      rollback_target: null,
+      catalog_updated_at: null,
+      available_releases: [],
+      latest_release: null,
+      update_available: false,
+      history: [],
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify(unenrolledOverview), { status: 200 })),
+    )
+
+    const onOpenWizard = vi.fn()
+    render(
+      <EnvironmentReleasesPanel
+        environment="jiejia"
+        environmentName="捷佳四轮国内充电"
+        isControl={false}
+        onOpenWizard={onOpenWizard}
+      />,
+    )
+
+    expect(await screen.findByText('该客户主机尚未完成自助接入')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '打开 5 步自助开通向导' }))
+    expect(onOpenWizard).toHaveBeenCalledTimes(1)
   })
 })

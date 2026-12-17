@@ -1,3 +1,4 @@
+import type { KeyboardEvent } from 'react'
 import type {
   ConfirmDialogState,
   OperatorStudioDetail,
@@ -9,7 +10,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { entryLabels, manage } from '../lib/manage'
 import OperatorRunLogs, { operatorReasonLabel, operatorToolName } from './aiops-operator-run-logs'
 import { ShortcutsEditor } from './aiops-shortcuts-editor'
-import { LiquidGlassSurface } from './liquid-glass'
 import { VersionActionsMenu } from './studio-entry-cards'
 import {
   buildAppendedSopPrompt,
@@ -29,9 +29,18 @@ import {
 } from './studio-types'
 import { Button } from './ui/button'
 import { Checkbox } from './ui/checkbox'
+import { Chip } from './ui/chip'
 import { Input } from './ui/input'
 import { StatusDot } from './ui/status-dot'
+import { Surface } from './ui/surface'
+import { TabButton, TabsList } from './ui/tabs'
 import { Textarea } from './ui/textarea'
+
+const OPERATOR_TABS = [
+  { key: 'studio', label: '编排与预览', icon: 'i-ri-equalizer-line' },
+  { key: 'logs', label: '运行日志与步骤追踪', icon: 'i-ri-file-list-3-line' },
+  { key: 'shortcuts', label: '快捷指令', icon: 'i-ri-flashlight-line' },
+] as const
 
 export function OperatorStudioWorkspace({
   app,
@@ -191,26 +200,34 @@ export function OperatorStudioWorkspace({
 
   if (loading && !studio) {
     return (
-      <LiquidGlassSurface variant="elevated" className="rounded-2xl p-6">
-        <p role="status" className="system-sm-regular text-text-secondary">
+      <Surface
+        variant="lowest"
+        radius="2xl"
+        className="border border-md-outline-variant/60 p-6 shadow-md-1"
+      >
+        <p role="status" className="md-body-medium text-md-on-surface-variant">
           正在读取管家工作台配置…
         </p>
-      </LiquidGlassSurface>
+      </Surface>
     )
   }
 
   if (loadError && !studio) {
     return (
-      <LiquidGlassSurface variant="elevated" className="flex flex-col gap-3 rounded-2xl p-6">
-        <p role="alert" className="system-sm-medium text-text-destructive">
+      <Surface
+        variant="lowest"
+        radius="2xl"
+        className="flex flex-col gap-3 border border-md-outline-variant/60 p-6 shadow-md-1"
+      >
+        <p role="alert" className="md-body-medium font-medium text-md-error">
           {loadError}
         </p>
         <div>
-          <Button variant="secondary" size="small" onClick={() => void loadStudio()}>
+          <Button variant="outlined" size="small" onClick={() => void loadStudio()}>
             重试加载
           </Button>
         </div>
-      </LiquidGlassSurface>
+      </Surface>
     )
   }
 
@@ -413,66 +430,96 @@ export function OperatorStudioWorkspace({
     }
   }
 
+  const promptPercent = Math.min(100, Math.round((draftPrompt.length / MAX_PROMPT_LENGTH) * 100))
+  const hasToolCallouts =
+    unsupportedTools.length > 0 ||
+    Boolean(studio.environment_tool_sync_required) ||
+    missingPrereqs.length > 0 ||
+    unsyncedGuidanceTools.length > 0
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex = -1
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % OPERATOR_TABS.length
+    else if (event.key === 'ArrowLeft')
+      nextIndex = (index - 1 + OPERATOR_TABS.length) % OPERATOR_TABS.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = OPERATOR_TABS.length - 1
+    if (nextIndex === -1) return
+    event.preventDefault()
+    const nextTab = OPERATOR_TABS[nextIndex]
+    setSubTab(nextTab.key)
+    document.getElementById(`operator-tab-${nextTab.key}`)?.focus()
+  }
+
   return (
-    <div className="flex flex-col gap-4">
-      <LiquidGlassSurface
+    <div className="flex flex-col gap-5">
+      <Surface
         as="section"
-        variant="elevated"
+        variant="lowest"
+        radius="2xl"
         aria-label="管家端状态与发布栏"
         data-aiops-studio-entry="operator"
         data-aiops-app={studio.app_id}
         data-aiops-environment={studio.environment}
-        className="flex flex-col gap-3 rounded-2xl p-5"
+        className="flex flex-col gap-4 border border-md-outline-variant/60 px-6 pt-5 pb-0 shadow-md-1"
       >
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 flex-1 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
-              {envBadge && (
-                <span
-                  data-aiops-env-badge="true"
-                  className={
-                    studio.remote_managed
-                      ? 'inline-flex items-center rounded-full border border-state-warning-active/40 bg-components-badge-bg-orange-soft px-2.5 py-0.5 system-xs-medium text-text-warning'
-                      : 'inline-flex items-center rounded-full border border-divider-subtle bg-background-section-burn px-2.5 py-0.5 system-xs-medium text-text-secondary'
-                  }
-                >
-                  {studio.remote_managed ? `远端生产 · ${envBadge}` : envBadge}
-                </span>
-              )}
-              <h2 className="system-lg-semibold text-text-primary">
+              <h2 className="md-title-large text-md-on-surface">
                 {app?.agent_name || `${studio.tenant_name || studio.tenant_id} · 管家`}
               </h2>
+              {envBadge && (
+                <Chip
+                  data-aiops-env-badge="true"
+                  tone={studio.remote_managed ? 'warning' : 'neutral'}
+                  variant="tonal"
+                  size="sm"
+                  dot={studio.remote_managed}
+                >
+                  {studio.remote_managed ? `远端生产 · ${envBadge}` : envBadge}
+                </Chip>
+              )}
+              <Chip
+                tone={studio.published && studio.version_no ? 'success' : 'neutral'}
+                variant="tonal"
+                size="sm"
+                dot={Boolean(studio.published && studio.version_no)}
+              >
+                {studio.published && studio.version_no ? `正式 V${studio.version_no}` : '尚未发布'}
+              </Chip>
               {studio.native_managed && (
-                <span className="rounded-full bg-components-badge-bg-blue-light-soft px-2 py-0.5 text-[11px] font-medium text-text-accent">
-                  原生工作台托管
-                </span>
+                <Chip tone="primary" variant="tonal" size="sm">
+                  原生
+                </Chip>
               )}
               {dirty && (
-                <span
+                <Chip
                   role="status"
                   data-aiops-dirty="true"
-                  className="inline-flex items-center gap-1 rounded-full border border-state-warning-active/50 bg-components-badge-bg-orange-soft px-2.5 py-0.5 system-xs-medium text-text-warning"
+                  tone="warning"
+                  variant="tonal"
+                  size="sm"
+                  dot
                 >
-                  <StatusDot status="warning" size="small" />
                   有未发布修改
-                </span>
+                </Chip>
               )}
             </div>
-            <p className="system-xs-regular text-text-tertiary">
+            <p className="md-body-small text-md-on-surface-variant">
               {studio.model || '平台默认模型'} ·{' '}
               {studio.model_options?.max_tokens
                 ? `${studio.model_options.max_tokens} token`
                 : '输出上限：模型默认'}{' '}
-              · {studio.published && studio.version_no ? `正式 V${studio.version_no}` : '尚未发布'} ·
-              修订 #{studio.route_revision}
+              · 修订 #{studio.route_revision}
               {studio.readiness_reason ? ` · ${studio.readiness_reason}` : ''}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             {dirty && (
               <Button
-                variant="ghost"
+                variant="text"
                 size="small"
                 disabled={busy}
                 onClick={() => {
@@ -485,13 +532,12 @@ export function OperatorStudioWorkspace({
               </Button>
             )}
             <Button
-              variant="primary"
+              variant="filled"
               size="small"
-              className="rounded-full!"
               disabled={busy || promptEmpty || promptTooLong}
               onClick={requestPublish}
             >
-              <span aria-hidden="true" className="i-ri-rocket-2-line size-3.5" />
+              <span aria-hidden="true" className="i-ri-rocket-2-line size-4" />
               {busy ? '发布中…' : '发布到管家'}
             </Button>
             <VersionActionsMenu
@@ -509,409 +555,501 @@ export function OperatorStudioWorkspace({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-divider-subtle pt-3">
-          <div role="tablist" aria-label="管家工作台视图" className="flex items-center gap-1.5">
-            {([['studio', '编排与预览'], ['logs', '运行日志与步骤追踪'], ['shortcuts', '快捷指令']] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                aria-selected={subTab === key}
-                onClick={() => setSubTab(key)}
-                className={`cursor-pointer rounded-full px-3.5 py-1.5 system-xs-semibold transition-colors ${
-                  subTab === key
-                    ? 'bg-state-accent-hover text-text-accent'
-                    : 'text-text-secondary hover:bg-components-panel-on-panel-item-bg-hover hover:text-text-primary'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+        {statusMessage && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-[12px] bg-md-surface-container-low px-3.5 py-2 md-body-small text-md-on-surface-variant"
+          >
+            <span aria-hidden="true" className="i-ri-information-line size-4 shrink-0 text-md-primary" />
+            <span>{statusMessage}</span>
           </div>
-          {statusMessage && (
-            <span role="status" className="system-xs-medium text-text-secondary">
-              {statusMessage}
-            </span>
-          )}
-        </div>
-      </LiquidGlassSurface>
+        )}
 
-      {subTab === 'shortcuts' ? (
-        <LiquidGlassSurface className="rounded-2xl p-5">
-          <ShortcutsEditor key={studio.app_id} appId={studio.app_id} disabled={busy} />
-        </LiquidGlassSurface>
-      ) : subTab === 'logs' ? (
-        <OperatorRunLogs
-          appId={studio.app_id}
-          embedded
-          toolTitles={toolTitleMap}
-          platformView={platformView}
-          tenantId={studio.tenant_id || app?.tenant_id}
-          tenantName={studio.tenant_name || app?.tenant_name}
-          environmentName={studio.environment_name || app?.environment_name || studio.environment || app?.environment}
-        />
-      ) : (
-        <div className="grid gap-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] xl:items-start">
-          <div className="flex flex-col gap-4">
-            <LiquidGlassSurface variant="card" className="flex flex-col gap-3 rounded-2xl p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="system-md-semibold text-text-primary">管家 SOP 系统提示词</h3>
-                  <p className="system-xs-regular text-text-tertiary">
-                    编辑后可先在右侧使用当前草稿试运行预览，确认无误再一键发布冻结至生产节点清单。
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
+        <TabsList
+          variant="primary"
+          aria-label="管家工作台视图"
+          className="-mx-6 border-t border-b-0 border-md-outline-variant/60 px-4"
+        >
+          {OPERATOR_TABS.map((tab, index) => (
+            <TabButton
+              key={tab.key}
+              id={`operator-tab-${tab.key}`}
+              role="tab"
+              active={subTab === tab.key}
+              aria-selected={subTab === tab.key}
+              aria-controls={`operator-panel-${tab.key}`}
+              tabIndex={subTab === tab.key ? 0 : -1}
+              icon={tab.icon}
+              onClick={() => setSubTab(tab.key)}
+              onKeyDown={(e) => handleTabKeyDown(e, index)}
+            >
+              {tab.label}
+            </TabButton>
+          ))}
+        </TabsList>
+      </Surface>
+
+      <div
+        role="tabpanel"
+        id={`operator-panel-${subTab}`}
+        aria-labelledby={`operator-tab-${subTab}`}
+      >
+        {subTab === 'shortcuts' ? (
+          <Surface
+            variant="lowest"
+            radius="2xl"
+            className="border border-md-outline-variant/60 p-5 shadow-md-1"
+          >
+            <ShortcutsEditor key={studio.app_id} appId={studio.app_id} disabled={busy} />
+          </Surface>
+        ) : subTab === 'logs' ? (
+          <OperatorRunLogs
+            appId={studio.app_id}
+            embedded
+            toolTitles={toolTitleMap}
+            platformView={platformView}
+            tenantId={studio.tenant_id || app?.tenant_id}
+            tenantName={studio.tenant_name || app?.tenant_name}
+            environmentName={
+              studio.environment_name ||
+              app?.environment_name ||
+              studio.environment ||
+              app?.environment
+            }
+          />
+        ) : (
+          <div className="grid gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] xl:items-start">
+            <div className="flex flex-col gap-5">
+              <Surface
+                variant="lowest"
+                radius="xl"
+                className="flex flex-col gap-4 border border-md-outline-variant/60 p-5 shadow-md-1"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <h3 className="md-title-medium text-md-on-surface">管家 SOP 系统提示词</h3>
+                    <p className="md-body-small text-md-on-surface-variant">
+                      编辑后可先在右侧使用当前草稿试运行预览，确认无误再一键发布冻结至生产节点清单。
+                    </p>
+                  </div>
                   {studio.default_sop && (
                     <Button
-                      variant="secondary"
+                      variant="tonal"
                       size="small"
+                      className="shrink-0"
                       disabled={busy}
                       onClick={() => setShowDefaultSop(true)}
                     >
+                      <span aria-hidden="true" className="i-ri-book-open-line size-4" />
                       查看官方 SOP 基准
                     </Button>
                   )}
-                  <span
-                    className={`font-mono text-xs tabular-nums ${
-                      promptTooLong ? 'text-text-destructive' : 'text-text-tertiary'
-                    }`}
-                  >
-                    {draftPrompt.length} / {MAX_PROMPT_LENGTH}
-                  </span>
                 </div>
-              </div>
-              <Textarea
-                aria-label="管家 SOP 系统提示词"
-                value={draftPrompt}
-                onChange={(e) => setDraftPrompt(e.target.value)}
-                rows={12}
-                placeholder="输入管家诊断 SOP 与回答边界规则…"
-                className="font-mono text-[13px] leading-relaxed"
-              />
-              {promptEmpty && (
-                <p role="alert" className="system-xs-medium text-text-warning">
-                  系统提示词不能为空，请填写后再预览或发布。
-                </p>
-              )}
-              {promptTooLong && (
-                <p role="alert" className="system-xs-medium text-text-destructive">
-                  系统提示词已超过 {MAX_PROMPT_LENGTH} 字符上限，请精简后再保存发布。
-                </p>
-              )}
-            </LiquidGlassSurface>
 
-            <LiquidGlassSurface variant="card" className="flex flex-col gap-3 rounded-2xl p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="system-md-semibold text-text-primary">受控只读诊断工具</h3>
-                  <p className="system-xs-regular text-text-tertiary">
-                    来源为服务端权威工具声明，所有工具均在受控只读权限边界内运行。
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="system-xs-medium text-text-secondary tabular-nums">
-                    {unsupportedTools.length > 0
-                      ? `已启用 ${draftTools.length} / ${supportedTools.length} 可用（共 ${studio.available_tools.length} 项）`
-                      : `已启用 ${draftTools.length} / ${studio.available_tools.length}`}
-                  </span>
-                  <Button
-                    variant="ghost"
-                    size="small"
-                    disabled={busy || !supportedTools.length}
-                    onClick={() => setDraftTools(supportedTools.map((t) => t.name))}
+                <div className="flex items-center gap-3">
+                  <div
+                    aria-hidden="true"
+                    className="h-1.5 flex-1 overflow-hidden rounded-full bg-md-surface-container-highest"
                   >
-                    {unsupportedTools.length > 0 ? '全选可用' : '全选'}
+                    <div
+                      className={[
+                        'h-full rounded-full transition-[width,background-color] duration-200',
+                        promptTooLong
+                          ? 'bg-md-error'
+                          : promptPercent >= 85
+                            ? 'bg-md-warning'
+                            : 'bg-md-primary',
+                      ].join(' ')}
+                      style={{ width: `${promptPercent}%` }}
+                    />
+                  </div>
+                  <Chip
+                    tone={promptTooLong ? 'error' : promptPercent >= 85 ? 'warning' : 'neutral'}
+                    variant="tonal"
+                    size="sm"
+                    className="font-mono tabular-nums"
+                  >
+                    {draftPrompt.length.toLocaleString()} / {MAX_PROMPT_LENGTH.toLocaleString()}
+                  </Chip>
+                </div>
+
+                <Textarea
+                  aria-label="管家 SOP 系统提示词"
+                  value={draftPrompt}
+                  onChange={(e) => setDraftPrompt(e.target.value)}
+                  rows={13}
+                  placeholder="输入管家诊断 SOP 与回答边界规则…"
+                  aria-invalid={promptEmpty || promptTooLong || undefined}
+                  className="font-mono text-[13px] leading-[1.6]"
+                />
+                {promptEmpty && (
+                  <p
+                    role="alert"
+                    className="rounded-[12px] bg-md-warning-container/75 px-3.5 py-2.5 md-body-small font-medium text-md-on-warning-container"
+                  >
+                    系统提示词不能为空，请填写后再预览或发布。
+                  </p>
+                )}
+                {promptTooLong && (
+                  <p
+                    role="alert"
+                    className="rounded-[12px] bg-md-error-container px-3.5 py-2.5 md-body-small font-medium text-md-on-error-container"
+                  >
+                    系统提示词已超过 {MAX_PROMPT_LENGTH} 字符上限，请精简后再保存发布。
+                  </p>
+                )}
+              </Surface>
+
+              <Surface
+                variant="lowest"
+                radius="xl"
+                className="flex flex-col gap-4 border border-md-outline-variant/60 p-5 shadow-md-1"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <h3 className="md-title-medium text-md-on-surface">受控只读诊断工具</h3>
+                    <p className="md-body-small text-md-on-surface-variant">
+                      来源为服务端权威工具声明，所有工具均在受控只读权限边界内运行。
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <Chip tone="neutral" variant="tonal" size="sm" className="tabular-nums">
+                      {unsupportedTools.length > 0
+                        ? `已启用 ${draftTools.length} / ${supportedTools.length} 可用（共 ${studio.available_tools.length} 项）`
+                        : `已启用 ${draftTools.length} / ${studio.available_tools.length}`}
+                    </Chip>
+                    <Button
+                      variant="text"
+                      size="small"
+                      disabled={busy || !supportedTools.length}
+                      onClick={() => setDraftTools(supportedTools.map((t) => t.name))}
+                    >
+                      {unsupportedTools.length > 0 ? '全选可用' : '全选'}
+                    </Button>
+                  </div>
+                </div>
+
+                {hasToolCallouts && (
+                  <div className="flex flex-col gap-2">
+                    {(unsupportedTools.length > 0 || studio.environment_tool_sync_required) && (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2.5 rounded-[12px] bg-md-warning-container/70 px-3.5 py-2.5 md-body-small text-md-on-warning-container"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="i-ri-error-warning-line mt-0.5 size-4 shrink-0"
+                        />
+                        <span>
+                          {unsupportedTools.length > 0
+                            ? `当前环境执行节点模板尚未包含「${unsupportedTools
+                                .map((item) => item.title || operatorToolName(item.name, toolTitleMap))
+                                .join('、')}」（共 ${unsupportedTools.length} 项），已自动锁定勾选以免发布失败；请先前往「环境与租户 → 版本与发版」升级该环境并同步执行节点工具包。仍可点击「查看接口结构」查阅字段说明。`
+                            : '检测到当前环境执行节点工具包指纹与模板不一致，请先前往「环境与租户 → 版本与发版」同步升级该环境与执行节点后再发布。'}
+                        </span>
+                      </div>
+                    )}
+
+                    {missingPrereqs.length > 0 && (
+                      <div
+                        role="status"
+                        className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] bg-md-warning-container/70 px-3.5 py-2.5 md-body-small text-md-on-warning-container"
+                      >
+                        <span>
+                          当前已选工具缺少前置依赖：
+                          {missingPrereqs
+                            .map((name) => operatorToolName(name, toolTitleMap))
+                            .join('、')}
+                          （未启用时运行时将被拒绝）
+                        </span>
+                        {enableableMissingPrereqs.length > 0 && (
+                          <Button
+                            variant="tonal"
+                            size="small"
+                            disabled={busy}
+                            onClick={() => enableTools(enableableMissingPrereqs)}
+                          >
+                            一键补选前置工具
+                          </Button>
+                        )}
+                      </div>
+                    )}
+
+                    {unsyncedGuidanceTools.length > 0 && (
+                      <div
+                        role="status"
+                        className="rounded-[12px] bg-md-primary-container/50 px-3.5 py-2.5 md-body-small text-md-on-primary-container"
+                      >
+                        已启用「
+                        {unsyncedGuidanceTools
+                          .map((item) => item.title || operatorToolName(item.name, toolTitleMap))
+                          .join('、')}
+                        」，但当前 SOP 草稿尚未提及该工具指引；可点卡片「查看接口结构」核对字段并追加推荐要点，或对照「查看官方 SOP 基准」补充。
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!studio.available_tools.length ? (
+                  <p className="md-body-medium text-md-on-surface-variant">暂无可用工具声明</p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {studio.available_tools.map((tool) => {
+                      const checked = draftTools.includes(tool.name)
+                      const unsupported = tool.supported_by_environment === false
+                      const title = tool.title || operatorToolName(tool.name)
+                      const inputCount = tool.inputs?.length ?? 0
+                      const outputCount = tool.outputs?.length ?? 0
+                      const hasContract = Boolean(
+                        tool.summary ||
+                          tool.inputs?.length ||
+                          tool.outputs?.length ||
+                          tool.output_shape,
+                      )
+                      return (
+                        <div
+                          key={tool.name}
+                          className={[
+                            'flex flex-col justify-between gap-3 rounded-[14px] border p-3.5 transition-colors',
+                            checked
+                              ? 'border-md-primary/60 bg-md-primary-container/25'
+                              : unsupported
+                                ? 'border-md-outline-variant/50 bg-md-surface-container-low/75'
+                                : 'border-md-outline-variant/70 bg-md-surface-container-lowest hover:border-md-outline',
+                          ].join(' ')}
+                        >
+                          <label
+                            className={`flex items-start gap-3 ${
+                              unsupported && !checked
+                                ? 'cursor-not-allowed opacity-70'
+                                : 'cursor-pointer'
+                            }`}
+                          >
+                            <Checkbox
+                              aria-label={`启用工具：${title}`}
+                              checked={checked}
+                              disabled={busy || (unsupported && !checked)}
+                              onCheckedChange={(val) => toggleTool(tool.name, val)}
+                              className="mt-0.5"
+                            />
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="md-title-small text-md-on-surface">{title}</span>
+                                {tool.category && (
+                                  <Chip tone="neutral" variant="tonal" size="sm">
+                                    {tool.category}
+                                  </Chip>
+                                )}
+                                {unsupported && (
+                                  <Chip tone="warning" variant="tonal" size="sm">
+                                    需升级环境节点
+                                  </Chip>
+                                )}
+                              </div>
+                              <div className="truncate font-mono md-body-small text-md-on-surface-variant">
+                                {tool.name}
+                              </div>
+                              {(tool.summary || tool.description) && (
+                                <p className="line-clamp-2 md-body-small text-md-on-surface-variant">
+                                  {tool.summary || tool.description}
+                                </p>
+                              )}
+                            </div>
+                          </label>
+                          {hasContract && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-md-outline-variant/50 pt-2.5 pl-7">
+                              <span className="md-label-medium text-md-on-surface-variant tabular-nums">
+                                {inputCount} 入参 · {outputCount} 出参字段
+                              </span>
+                              <Button
+                                variant="text"
+                                size="small"
+                                className="!h-7 !px-2.5"
+                                onClick={() => setInspectingToolName(tool.name)}
+                                aria-label={`查看接口结构：${title}`}
+                              >
+                                查看接口结构
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </Surface>
+            </div>
+
+            <Surface
+              as="section"
+              variant="lowest"
+              radius="2xl"
+              aria-label="管家原生预览"
+              className="flex flex-col gap-4 border border-md-outline-variant/60 p-5 shadow-md-1 xl:sticky xl:top-20"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <span
+                    aria-hidden="true"
+                    className="flex size-9 shrink-0 items-center justify-center rounded-[12px] bg-md-primary-container text-md-on-primary-container"
+                  >
+                    <span className="i-ri-sparkling-2-line size-5" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="md-title-medium text-md-on-surface">管家原生预览</h3>
+                    <p className="md-body-small text-md-on-surface-variant">
+                      直接使用当前草稿 SOP 与已选工具发起只读试运行
+                    </p>
+                  </div>
+                </div>
+                {conversationId && (
+                  <Button
+                    variant="text"
+                    size="small"
+                    disabled={previewBusy || !!trialId}
+                    onClick={() => {
+                      setConversationId('')
+                      setPreviewSummary('')
+                      setPreviewTools([])
+                      setPreviewLimitations('')
+                      setPreviewError('')
+                      setPreviewStatus('')
+                    }}
+                  >
+                    <span aria-hidden="true" className="i-ri-chat-new-line size-4" />
+                    新对话
+                  </Button>
+                )}
+              </div>
+
+              {previewError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-[12px] bg-md-error-container px-3.5 py-2.5 md-body-small font-medium text-md-on-error-container"
+                >
+                  <span aria-hidden="true" className="i-ri-error-warning-line mt-0.5 size-4 shrink-0" />
+                  <span>{previewError}</span>
+                </div>
+              )}
+
+              <div
+                role="status"
+                aria-label="管家预览结果"
+                className="flex min-h-[260px] max-h-[420px] flex-col gap-3 overflow-y-auto rounded-[16px] bg-md-surface-container-low p-4 md-body-medium text-md-on-surface"
+              >
+                {previewSummary ? (
+                  <>
+                    <div className="whitespace-pre-wrap leading-relaxed text-md-on-surface">
+                      {previewSummary}
+                    </div>
+                    {previewTools.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-md-outline-variant/50 pt-3">
+                        <span className="md-label-medium text-md-on-surface-variant">证据工具：</span>
+                        {previewTools.map((tool) => (
+                          <Chip key={tool} tone="primary" variant="tonal" size="sm">
+                            {operatorToolName(tool, toolTitleMap)}
+                          </Chip>
+                        ))}
+                      </div>
+                    )}
+                    {previewLimitations && (
+                      <p className="rounded-[12px] bg-md-surface-container px-3.5 py-2.5 md-body-small text-md-on-surface-variant">
+                        限制说明：{previewLimitations}
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 py-8 text-center">
+                    <span
+                      aria-hidden="true"
+                      className="i-ri-sparkling-2-line size-7 text-md-on-surface-variant/50"
+                    />
+                    <p className="max-w-xs md-body-small text-md-on-surface-variant">
+                      {trialId
+                        ? '正在等待只读诊断节点返回预览结果…'
+                        : '输入测试问题后点击「开始预览」，将展示本次草稿生成的诊断摘要与证据来源。'}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-3 border-t border-md-outline-variant/50 pt-4">
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="operator-preview-order"
+                    className="md-label-medium text-md-on-surface-variant"
+                  >
+                    订单号（可选，查单时填写）
+                  </label>
+                  <Input
+                    id="operator-preview-order"
+                    aria-label="管家预览订单号"
+                    value={orderNo}
+                    onChange={(e) => setOrderNo(e.target.value)}
+                    disabled={previewBusy || !!trialId}
+                    maxLength={64}
+                    placeholder="输入当前账号可见的订单号"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="operator-preview-question"
+                    className="md-label-medium text-md-on-surface-variant"
+                  >
+                    测试问题
+                  </label>
+                  <Textarea
+                    id="operator-preview-question"
+                    aria-label="管家预览问题"
+                    value={question}
+                    onChange={(e) => setQuestion(e.target.value)}
+                    disabled={previewBusy || !!trialId}
+                    maxLength={4000}
+                    rows={3}
+                    placeholder="例如：帮我核对这笔充电订单的电费与服务费明细，看看有没有异常跳停"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="filled"
+                      tone={trialId ? 'destructive' : 'default'}
+                      size="medium"
+                      disabled={
+                        previewBusy ||
+                        (!trialId && (!question.trim() || promptEmpty || promptTooLong))
+                      }
+                      onClick={() => void (trialId ? cancelPreview() : startPreview())}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={
+                          trialId ? 'i-ri-stop-circle-line size-4' : 'i-ri-send-plane-line size-4'
+                        }
+                      />
+                      {trialId ? '停止预览' : previewBusy ? '提交中…' : '开始预览'}
+                    </Button>
+                    {trialId && (
+                      <span
+                        role="status"
+                        className="inline-flex items-center gap-1.5 md-label-medium text-md-primary"
+                      >
+                        <StatusDot status="normal" size="small" />
+                        预览进行中（{operatorReasonLabel(previewStatus || 'running')}）…
+                      </span>
+                    )}
+                  </div>
+                  <Button variant="text" size="small" onClick={() => setSubTab('logs')}>
+                    查看运行日志 →
                   </Button>
                 </div>
               </div>
-
-              {(unsupportedTools.length > 0 || studio.environment_tool_sync_required) && (
-                <div
-                  role="status"
-                  className="rounded-xl border border-state-warning-active/40 bg-components-badge-bg-orange-soft/75 px-3 py-2 system-xs-medium text-text-warning"
-                >
-                  {unsupportedTools.length > 0
-                    ? `当前环境执行节点模板尚未包含「${unsupportedTools
-                        .map((item) => item.title || operatorToolName(item.name, toolTitleMap))
-                        .join('、')}」（共 ${unsupportedTools.length} 项），已自动锁定勾选以免发布失败；请先前往「环境与租户 → 版本与发版」升级该环境并同步执行节点工具包。仍可点击「查看接口结构」查阅字段说明。`
-                    : '检测到当前环境执行节点工具包指纹与模板不一致，请先前往「环境与租户 → 版本与发版」同步升级该环境与执行节点后再发布。'}
-                </div>
-              )}
-
-              {missingPrereqs.length > 0 && (
-                <div
-                  role="status"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-state-warning-active/40 bg-components-badge-bg-orange-soft/75 px-3 py-2 system-xs-medium text-text-warning"
-                >
-                  <span>
-                    当前已选工具缺少前置依赖：
-                    {missingPrereqs.map((name) => operatorToolName(name, toolTitleMap)).join('、')}
-                    （未启用时运行时将被拒绝）
-                  </span>
-                  {enableableMissingPrereqs.length > 0 && (
-                    <Button
-                      variant="secondary"
-                      size="small"
-                      disabled={busy}
-                      onClick={() => enableTools(enableableMissingPrereqs)}
-                    >
-                      一键补选前置工具
-                    </Button>
-                  )}
-                </div>
-              )}
-
-              {unsyncedGuidanceTools.length > 0 && (
-                <div
-                  role="status"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-divider-accent/40 bg-state-accent-hover/35 px-3 py-2 system-xs-regular text-text-secondary"
-                >
-                  <span>
-                    已启用「
-                    {unsyncedGuidanceTools.map((item) => item.title || operatorToolName(item.name, toolTitleMap)).join('、')}
-                    」，但当前 SOP 草稿尚未提及该工具指引；可点卡片「查看接口结构」核对字段并追加推荐要点，或对照「查看官方 SOP 基准」补充。
-                  </span>
-                </div>
-              )}
-
-              {!studio.available_tools.length ? (
-                <p className="system-sm-regular text-text-tertiary">暂无可用工具声明</p>
-              ) : (
-                <div className="grid gap-2.5 sm:grid-cols-2">
-                  {studio.available_tools.map((tool) => {
-                    const checked = draftTools.includes(tool.name)
-                    const unsupported = tool.supported_by_environment === false
-                    const title = tool.title || operatorToolName(tool.name)
-                    const inputCount = tool.inputs?.length ?? 0
-                    const outputCount = tool.outputs?.length ?? 0
-                    const hasContract = Boolean(
-                      tool.summary || tool.inputs?.length || tool.outputs?.length || tool.output_shape,
-                    )
-                    return (
-                      <div
-                        key={tool.name}
-                        className={`flex flex-col justify-between gap-2 rounded-xl border p-3 transition-colors ${
-                          checked
-                            ? 'border-divider-accent bg-state-accent-hover/40'
-                            : unsupported
-                              ? 'border-divider-subtle bg-background-section-burn/45'
-                              : 'border-divider-regular bg-components-panel-bg/80 hover:border-divider-deep'
-                        }`}
-                      >
-                        <label
-                          className={`flex items-start gap-2.5 ${
-                            unsupported && !checked ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
-                          }`}
-                        >
-                          <Checkbox
-                            aria-label={`启用工具：${title}`}
-                            checked={checked}
-                            disabled={busy || (unsupported && !checked)}
-                            onCheckedChange={(val) => toggleTool(tool.name, val)}
-                            className="mt-0.5"
-                          />
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="system-sm-semibold text-text-primary">{title}</span>
-                              {tool.category && (
-                                <span className="rounded bg-background-section-burn px-1.5 py-0.5 text-[10px] font-medium text-text-tertiary">
-                                  {tool.category}
-                                </span>
-                              )}
-                              {unsupported && (
-                                <span className="rounded bg-components-badge-bg-orange-soft px-1.5 py-0.5 text-[10px] font-medium text-text-warning">
-                                  需升级环境节点
-                                </span>
-                              )}
-                            </div>
-                            <div className="truncate font-mono text-[11px] text-text-tertiary">
-                              {tool.name}
-                            </div>
-                            {(tool.summary || tool.description) && (
-                              <p className="line-clamp-2 text-[11px] leading-4 text-text-secondary">
-                                {tool.summary || tool.description}
-                              </p>
-                            )}
-                          </div>
-                        </label>
-                        {hasContract && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-divider-subtle/70 pt-2 pl-6">
-                            <span className="text-[11px] text-text-tertiary tabular-nums">
-                              {inputCount} 入参 · {outputCount} 出参字段
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setInspectingToolName(tool.name)}
-                              aria-label={`查看接口结构：${title}`}
-                              className="cursor-pointer text-[11px] font-medium text-text-accent hover:underline"
-                            >
-                              查看接口结构
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </LiquidGlassSurface>
+            </Surface>
           </div>
-
-          <LiquidGlassSurface
-            as="section"
-            variant="elevated"
-            aria-label="管家原生预览"
-            className="flex flex-col gap-3 rounded-2xl p-5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span
-                  aria-hidden="true"
-                  className="aiops-glass-pill flex size-8 items-center justify-center rounded-xl text-text-accent"
-                >
-                  <span className="i-ri-play-circle-line size-4" />
-                </span>
-                <div>
-                  <h3 className="system-md-semibold text-text-primary">原生管家预览</h3>
-                  <p className="system-xs-regular text-text-tertiary">
-                    直接使用当前草稿 SOP 与已选工具发起只读试运行
-                  </p>
-                </div>
-              </div>
-              {conversationId && (
-                <Button
-                  variant="ghost"
-                  size="small"
-                  disabled={previewBusy || !!trialId}
-                  onClick={() => {
-                    setConversationId('')
-                    setPreviewSummary('')
-                    setPreviewTools([])
-                    setPreviewLimitations('')
-                    setPreviewError('')
-                    setPreviewStatus('')
-                  }}
-                >
-                  新对话
-                </Button>
-              )}
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="operator-preview-question" className="system-xs-medium text-text-secondary">
-                测试问题
-              </label>
-              <Textarea
-                id="operator-preview-question"
-                aria-label="管家预览问题"
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                disabled={previewBusy || !!trialId}
-                maxLength={4000}
-                rows={4}
-                placeholder="例如：帮我核对这笔充电订单的电费与服务费明细，看看有没有异常跳停"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="operator-preview-order" className="system-xs-medium text-text-secondary">
-                订单号（可选，查单时填写）
-              </label>
-              <Input
-                id="operator-preview-order"
-                aria-label="管家预览订单号"
-                value={orderNo}
-                onChange={(e) => setOrderNo(e.target.value)}
-                disabled={previewBusy || !!trialId}
-                maxLength={64}
-                placeholder="输入当前账号可见的订单号"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant={trialId ? 'secondary' : 'primary'}
-                tone={trialId ? 'destructive' : 'default'}
-                size="medium"
-                className="rounded-full!"
-                disabled={
-                  previewBusy || (!trialId && (!question.trim() || promptEmpty || promptTooLong))
-                }
-                onClick={() => void (trialId ? cancelPreview() : startPreview())}
-              >
-                <span
-                  aria-hidden="true"
-                  className={trialId ? 'i-ri-stop-circle-line size-4' : 'i-ri-send-plane-line size-4'}
-                />
-                {trialId ? '停止预览' : previewBusy ? '提交中…' : '开始预览'}
-              </Button>
-              {trialId && (
-                <span role="status" className="inline-flex items-center gap-1.5 system-xs-medium text-text-accent">
-                  <StatusDot status="normal" size="small" />
-                  预览进行中（{operatorReasonLabel(previewStatus || 'running')}）…
-                </span>
-              )}
-            </div>
-
-            {previewError && (
-              <div
-                role="alert"
-                className="rounded-xl border border-state-destructive-border bg-state-destructive-hover/85 p-3 system-sm-medium text-text-destructive"
-              >
-                {previewError}
-              </div>
-            )}
-
-            <div
-              role="status"
-              aria-label="管家预览结果"
-              className="flex min-h-36 flex-col gap-3 rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3.5 system-sm-regular text-text-primary"
-            >
-              {previewSummary ? (
-                <>
-                  <div className="whitespace-pre-wrap leading-relaxed">{previewSummary}</div>
-                  {previewTools.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 border-t border-divider-subtle pt-2.5">
-                      <span className="system-xs-medium text-text-tertiary">证据工具：</span>
-                      {previewTools.map((tool) => (
-                        <span
-                          key={tool}
-                          className="rounded-md bg-components-badge-bg-blue-light-soft px-2 py-0.5 text-[11px] font-medium text-text-accent"
-                        >
-                          {operatorToolName(tool, toolTitleMap)}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {previewLimitations && (
-                    <p className="rounded-lg bg-components-panel-bg/80 p-2.5 system-xs-regular text-text-secondary">
-                      限制说明：{previewLimitations}
-                    </p>
-                  )}
-                </>
-              ) : (
-                <p className="system-xs-regular text-text-tertiary">
-                  {trialId
-                    ? '正在等待只读诊断节点返回预览结果…'
-                    : '输入测试问题后点击「开始预览」，将展示本次草稿生成的诊断摘要与证据来源。'}
-                </p>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between text-xs text-text-tertiary">
-              <span>完整工具调用耗时与步骤明细可在运行日志中核对</span>
-              <button
-                type="button"
-                onClick={() => setSubTab('logs')}
-                className="cursor-pointer font-medium text-text-accent hover:underline"
-              >
-                查看运行日志 →
-              </button>
-            </div>
-          </LiquidGlassSurface>
-        </div>
-      )}
+        )}
+      </div>
 
       {inspectingTool && (
         <ToolContractDialog

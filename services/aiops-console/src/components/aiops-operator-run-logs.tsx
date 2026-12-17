@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { manage } from '../lib/manage'
-import { LiquidGlassSurface } from './liquid-glass'
 import { Button } from './ui/button'
+import { Chip, type ChipTone } from './ui/chip'
+import { SegmentedControl, SegmentedOption } from './ui/segmented-control'
+import { Surface } from './ui/surface'
 
 export type OperatorRunEvent = {
   phase: string
@@ -258,31 +260,52 @@ const stateLabel = (run: OperatorRunRecord) =>
 
 type Tone = 'success' | 'warning' | 'danger' | 'accent' | 'neutral'
 
-const toneClasses: Record<Tone, { badge: string; dot: string; panel: string }> = {
+const TONE_TO_CHIP: Record<Tone, ChipTone> = {
+  success: 'success',
+  warning: 'warning',
+  danger: 'error',
+  accent: 'primary',
+  neutral: 'neutral',
+}
+
+const toneClasses: Record<
+  Tone,
+  { badge: string; dot: string; panel: string; node: string; icon: string }
+> = {
   success: {
-    badge: 'bg-components-badge-bg-green-soft text-text-success',
-    dot: 'bg-text-success',
-    panel: 'border-text-success/25 bg-components-badge-bg-green-soft/40 text-text-success',
+    badge: 'bg-md-success-container text-md-on-success-container',
+    dot: 'bg-md-success',
+    panel: 'bg-md-success-container text-md-on-success-container',
+    node: 'bg-md-success-container text-md-on-success-container',
+    icon: 'i-ri-check-line',
   },
   warning: {
-    badge: 'bg-state-warning-hover text-text-warning',
-    dot: 'bg-text-warning',
-    panel: 'border-state-warning-active bg-state-warning-hover/70 text-text-warning',
+    badge: 'bg-md-warning-container text-md-on-warning-container',
+    dot: 'bg-md-warning',
+    panel: 'bg-md-warning-container text-md-on-warning-container',
+    node: 'bg-md-warning-container text-md-on-warning-container',
+    icon: 'i-ri-error-warning-line',
   },
   danger: {
-    badge: 'bg-components-badge-bg-red-soft text-text-destructive',
-    dot: 'bg-text-destructive',
-    panel: 'border-state-destructive-border bg-state-destructive-hover/75 text-text-destructive',
+    badge: 'bg-md-error-container text-md-on-error-container',
+    dot: 'bg-md-error',
+    panel: 'bg-md-error-container text-md-on-error-container',
+    node: 'bg-md-error-container text-md-on-error-container',
+    icon: 'i-ri-close-circle-line',
   },
   accent: {
-    badge: 'bg-components-badge-bg-blue-light-soft text-text-accent',
-    dot: 'bg-state-accent-solid',
-    panel: 'border-divider-accent/40 bg-components-badge-bg-blue-light-soft/60 text-text-accent',
+    badge: 'bg-md-primary-container text-md-on-primary-container',
+    dot: 'bg-md-primary',
+    panel: 'bg-md-primary-container text-md-on-primary-container',
+    node: 'bg-md-primary-container text-md-on-primary-container',
+    icon: 'i-ri-play-circle-line',
   },
   neutral: {
-    badge: 'bg-background-section-burn text-text-secondary',
-    dot: 'bg-text-tertiary',
-    panel: 'border-divider-subtle bg-background-section-burn/70 text-text-secondary',
+    badge: 'bg-md-surface-container-high text-md-on-surface-variant',
+    dot: 'bg-md-outline',
+    panel: 'bg-md-surface-container text-md-on-surface-variant',
+    node: 'bg-md-surface-container-high text-md-on-surface-variant',
+    icon: 'i-ri-record-circle-line',
   },
 }
 
@@ -309,7 +332,7 @@ const sourceLabel = (source: string) => {
   return source || '未知'
 }
 
-const briefQuestion = (text: string | null | undefined, limit = 24) => {
+const briefQuestion = (text: string | null | undefined, limit = 60) => {
   if (!text) return '—'
   const clean = text.replace(REDACTED_TOKEN_RE, '[已脱敏单号]')
   return clean.length > limit ? `${clean.slice(0, limit)}…` : clean
@@ -338,7 +361,7 @@ function HighlightText({ text, query }: { text: string; query: string }) {
         part.match ? (
           <mark
             key={idx}
-            className="rounded bg-state-warning-active/75 px-0.5 text-text-primary"
+            className="rounded-[4px] bg-md-warning-container px-0.5 text-md-on-warning-container"
           >
             {part.chunk}
           </mark>
@@ -351,7 +374,7 @@ function HighlightText({ text, query }: { text: string; query: string }) {
 }
 
 function QuestionText({ text }: { text?: string | null }) {
-  if (!text) return <span className="text-text-tertiary">未关联问题</span>
+  if (!text) return <span className="text-md-on-surface-variant">未关联问题</span>
   const parts = text.split(REDACTED_TOKEN_RE)
   return (
     <>
@@ -360,7 +383,7 @@ function QuestionText({ text }: { text?: string | null }) {
           <span
             key={idx}
             title="问题文本中的长数字串在入库时已自动脱敏；如已绑定订单请在下方查看订单号"
-            className="mx-1 inline-flex items-center rounded-md bg-background-section-burn px-1.5 py-0.5 align-middle system-xs-medium text-text-tertiary"
+            className="mx-1 inline-flex items-center rounded-[6px] bg-md-surface-container-high px-2 py-0.5 align-middle md-label-small text-md-on-surface-variant"
           >
             已脱敏单号
           </span>
@@ -907,9 +930,9 @@ const buildDurationBreakdown = (run: OperatorRunRecord): BreakdownModel | null =
           totalMs: sum,
           segments: [
             ...(queueMs > 0
-              ? [{ label: '排队等待', ms: queueMs, colorClass: 'bg-text-tertiary/60' }]
+              ? [{ label: '排队等待', ms: queueMs, colorClass: 'bg-md-outline-variant' }]
               : []),
-            { label: '报告生成', ms: execMs, colorClass: 'bg-state-accent-solid' },
+            { label: '报告生成', ms: execMs, colorClass: 'bg-md-primary' },
           ],
         }
       }
@@ -945,13 +968,13 @@ const buildDurationBreakdown = (run: OperatorRunRecord): BreakdownModel | null =
       kind: 'exact',
       totalMs,
       segments: [
-        ...(toolMs > 0 ? [{ label: '工具取证', ms: toolMs, colorClass: 'bg-state-accent-solid' }] : []),
-        ...(reviewMs > 0 ? [{ label: '事实复核', ms: reviewMs, colorClass: 'bg-text-warning' }] : []),
+        ...(toolMs > 0 ? [{ label: '工具取证', ms: toolMs, colorClass: 'bg-md-primary' }] : []),
+        ...(reviewMs > 0 ? [{ label: '事实复核', ms: reviewMs, colorClass: 'bg-md-secondary' }] : []),
         ...(remainderMs > 0
           ? [{
               label: reviewFullyMeasured ? '模型推理与调度' : '其余耗时（未单独采集）',
               ms: remainderMs,
-              colorClass: reviewFullyMeasured ? 'bg-text-success/80' : 'bg-text-tertiary/60',
+              colorClass: reviewFullyMeasured ? 'bg-md-tertiary' : 'bg-md-outline-variant',
             }]
           : []),
       ],
@@ -967,10 +990,10 @@ const buildDurationBreakdown = (run: OperatorRunRecord): BreakdownModel | null =
     totalMs,
     segments: [
       ...(lastToolElapsed > 0
-        ? [{ label: '取证阶段跨度（含调度与工具）', ms: lastToolElapsed, colorClass: 'bg-state-accent-solid' }]
+        ? [{ label: '取证阶段跨度（含调度与工具）', ms: lastToolElapsed, colorClass: 'bg-md-primary' }]
         : []),
       ...(postToolMs > 0
-        ? [{ label: '末次工具后分析与生成', ms: postToolMs, colorClass: 'bg-text-success/80' }]
+        ? [{ label: '末次工具后分析与生成', ms: postToolMs, colorClass: 'bg-md-tertiary' }]
         : []),
     ],
     note: '历史记录未采集单步工具耗时，以上按累计里程碑展示阶段跨度。',
@@ -1003,9 +1026,12 @@ function CopyButton({ value, label }: { value: string; label: string }) {
       type="button"
       onClick={handleCopy}
       aria-label={label}
-      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 system-xs-medium text-text-tertiary transition-colors hover:bg-state-base-hover hover:text-text-primary"
+      className="md-state-layer md-focus-ring inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 md-label-small text-md-on-surface-variant transition-colors hover:bg-md-surface-container-high hover:text-md-on-surface"
     >
-      <span aria-hidden="true" className={copied ? 'i-ri-check-line size-3 text-text-success' : 'i-ri-file-copy-line size-3'} />
+      <span
+        aria-hidden="true"
+        className={copied ? 'i-ri-check-line size-3.5 text-md-success' : 'i-ri-file-copy-line size-3.5'}
+      />
       <span>{copied ? '已复制' : '复制'}</span>
     </button>
   )
@@ -1066,23 +1092,23 @@ function StructuredValueTree({
   depth?: number
 }) {
   if (value === null || value === undefined) {
-    return <span className="text-text-tertiary">—</span>
+    return <span className="md-body-small text-md-on-surface-variant/75">—</span>
   }
   if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
     return (
-      <span className="font-mono text-[11px] break-words text-text-primary">
+      <span className="font-mono md-body-small break-words text-md-on-surface">
         <HighlightText text={formatScalarValue(value)} query={query} />
       </span>
     )
   }
   if (Array.isArray(value)) {
-    if (!value.length) return <span className="text-text-tertiary">空列表</span>
+    if (!value.length) return <span className="md-body-small text-md-on-surface-variant/75">空列表</span>
     const allPrimitives = value.every(
       (v) => v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean',
     )
     if (allPrimitives) {
       return (
-        <ul className="list-disc space-y-0.5 pl-4 text-xs text-text-secondary">
+        <ul className="list-disc space-y-1 pl-4 md-body-small text-md-on-surface-variant">
           {value.map((item, idx) => (
             <li key={idx} className="leading-relaxed break-words">
               <HighlightText text={formatScalarValue(item)} query={query} />
@@ -1092,13 +1118,13 @@ function StructuredValueTree({
       )
     }
     return (
-      <div className="space-y-1.5">
+      <div className="space-y-2">
         {value.map((item, idx) => (
           <div
             key={idx}
-            className="rounded-md border border-divider-subtle/70 bg-components-panel-bg/65 p-2"
+            className="rounded-[10px] bg-md-surface-container-low p-3"
           >
-            <div className="mb-1 text-[10px] font-medium text-text-tertiary">#{idx + 1}</div>
+            <div className="mb-1.5 md-label-small text-md-on-surface-variant">#{idx + 1}</div>
             <StructuredValueTree value={item} query={query} depth={depth + 1} />
           </div>
         ))}
@@ -1107,16 +1133,16 @@ function StructuredValueTree({
   }
   if (isPlainObject(value)) {
     const entries = Object.entries(value)
-    if (!entries.length) return <span className="text-text-tertiary">空对象</span>
+    if (!entries.length) return <span className="md-body-small text-md-on-surface-variant/75">空对象</span>
     const scalarEntries = entries.filter(([, v]) => !isPlainObject(v) && !Array.isArray(v))
     const nestedEntries = entries.filter(([, v]) => isPlainObject(v) || Array.isArray(v))
     return (
-      <div className="space-y-2">
+      <div className="space-y-2.5">
         {scalarEntries.length > 0 && (
-          <div className="grid gap-x-4 gap-y-1 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-x-5 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-3">
             {scalarEntries.map(([k, v]) => (
-              <div key={k} className="flex flex-wrap items-baseline gap-1 text-xs">
-                <span className="font-mono text-[11px] text-text-tertiary">
+              <div key={k} className="flex flex-wrap items-baseline gap-1.5 md-body-small">
+                <span className="font-mono md-label-small text-md-on-surface-variant">
                   <HighlightText text={k} query={query} />:
                 </span>
                 <StructuredValueTree value={v} query={query} depth={depth + 1} />
@@ -1127,12 +1153,14 @@ function StructuredValueTree({
         {nestedEntries.map(([k, v]) => (
           <div
             key={k}
-            className={depth > 0 ? 'border-l border-divider-subtle pl-2.5' : 'space-y-1'}
+            className={depth > 0 ? 'border-l-2 border-md-outline-variant/60 pl-3' : 'space-y-1.5'}
           >
-            <div className="font-mono text-[11px] font-semibold text-text-secondary">
+            <div className="font-mono md-label-medium text-md-on-surface">
               <HighlightText text={k} query={query} />
               {Array.isArray(v) && (
-                <span className="ml-1 font-normal text-text-tertiary">({v.length} 项)</span>
+                <span className="ml-1.5 font-sans md-label-small text-md-on-surface-variant">
+                  ({v.length} 项)
+                </span>
               )}
             </div>
             <div className="mt-1">
@@ -1143,13 +1171,15 @@ function StructuredValueTree({
       </div>
     )
   }
-  return <span className="text-xs text-text-primary">{String(value)}</span>
+  return <span className="md-body-small text-md-on-surface">{String(value)}</span>
 }
 
 function StepDetailPanel({
+  id,
   detail,
   query,
 }: {
+  id: string
   detail: OperatorRunStepDetail
   query: string
 }) {
@@ -1180,59 +1210,52 @@ function StepDetailPanel({
 
   return (
     <div
+      id={id}
       data-aiops-step-detail-panel="true"
-      className="mt-2.5 space-y-3 rounded-xl border border-divider-subtle bg-components-panel-bg/85 p-3"
+      className="mt-3 space-y-4 rounded-[16px] bg-md-surface-container-low p-4"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-divider-subtle/70 pb-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setViewMode('structured')}
-            className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-              viewMode === 'structured'
-                ? 'bg-state-accent-hover text-text-accent'
-                : 'text-text-tertiary hover:text-text-primary'
-            }`}
-          >
-            结构化视图
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('json')}
-            className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-              viewMode === 'json'
-                ? 'bg-state-accent-hover text-text-accent'
-                : 'text-text-tertiary hover:text-text-primary'
-            }`}
-          >
-            原始 JSON
-          </button>
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-md-outline-variant/50 pb-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <SegmentedControl size="sm" aria-label="步骤详情视图切换">
+            <SegmentedOption
+              selected={viewMode === 'structured'}
+              onClick={() => setViewMode('structured')}
+            >
+              结构化视图
+            </SegmentedOption>
+            <SegmentedOption
+              selected={viewMode === 'json'}
+              onClick={() => setViewMode('json')}
+            >
+              原始 JSON
+            </SegmentedOption>
+          </SegmentedControl>
           {detail.truncated && (
-            <span className="rounded bg-state-warning-hover px-1.5 py-0.5 text-[10px] font-medium text-text-warning">
+            <Chip as="span" tone="warning" variant="tonal" size="sm" className="rounded-full">
               已按安全上限裁剪部分长数组/长文本
-            </span>
+            </Chip>
           )}
         </div>
         <CopyButton value={rawJson} label={`复制第 ${detail.index} 步 JSON`} />
       </div>
 
       {viewMode === 'json' ? (
-        <pre className="max-h-96 overflow-auto rounded-lg bg-background-section-burn/80 p-3 font-mono text-[11px] leading-relaxed text-text-primary">
+        <pre className="max-h-96 overflow-auto rounded-[12px] bg-md-surface-container-lowest p-3.5 font-mono md-body-small leading-relaxed text-md-on-surface">
           <HighlightText text={rawJson} query={query} />
         </pre>
       ) : (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {/* 调用入参 */}
           <div>
-            <div className="mb-1 text-[11px] font-semibold text-text-secondary">调用入参</div>
+            <div className="mb-1.5 md-label-medium text-md-on-surface-variant">调用入参</div>
             {argEntries.length > 0 ? (
               <div className="flex flex-wrap gap-1.5">
                 {argEntries.map(([k, v]) => (
                   <span
                     key={k}
-                    className="inline-flex items-center gap-1 rounded-md bg-background-section-burn px-2 py-0.5 font-mono text-[11px] text-text-primary"
+                    className="inline-flex items-center gap-1 rounded-[8px] bg-md-surface-container px-2.5 py-1 font-mono md-label-small text-md-on-surface"
                   >
-                    <span className="text-text-tertiary">
+                    <span className="text-md-on-surface-variant">
                       <HighlightText text={k} query={query} />=
                     </span>
                     <HighlightText text={formatScalarValue(v)} query={query} />
@@ -1240,18 +1263,23 @@ function StepDetailPanel({
                 ))}
               </div>
             ) : (
-              <p className="text-xs text-text-tertiary">无额外入参（沿用绑定订单上下文）</p>
+              <p className="md-body-small text-md-on-surface-variant/80">
+                无额外入参（沿用绑定订单上下文）
+              </p>
             )}
           </div>
 
           {/* 拒绝详情 */}
           {detail.refusal && (
-            <div className="rounded-lg border border-state-destructive-border bg-state-destructive-hover/65 p-2.5 text-xs text-text-destructive">
-              <div className="font-semibold">
-                拒绝码：{operatorReasonLabel(detail.refusal.code)}（{detail.refusal.code}）
+            <div className="rounded-[12px] bg-md-error-container p-3.5 text-md-on-error-container">
+              <div className="flex items-center gap-1.5 md-label-large font-medium">
+                <span aria-hidden="true" className="i-ri-close-circle-line size-4 shrink-0" />
+                <span>
+                  拒绝码：{operatorReasonLabel(detail.refusal.code)}（{detail.refusal.code}）
+                </span>
               </div>
               {detail.refusal.message && (
-                <p className="mt-1">
+                <p className="mt-1.5 md-body-small leading-relaxed">
                   <HighlightText text={detail.refusal.message} query={query} />
                 </p>
               )}
@@ -1260,8 +1288,8 @@ function StepDetailPanel({
 
           {/* 核验结论 */}
           {conclusion && (
-            <div className="rounded-lg bg-background-section-burn/70 p-2.5 text-xs text-text-primary">
-              <span className="font-semibold text-text-secondary">核验结论：</span>
+            <div className="rounded-[12px] bg-md-surface-container-lowest p-3 md-body-small leading-relaxed text-md-on-surface">
+              <span className="font-semibold text-md-on-surface-variant">核验结论：</span>
               <HighlightText text={conclusion} query={query} />
             </div>
           )}
@@ -1269,22 +1297,22 @@ function StepDetailPanel({
           {/* 核验项明细表（金额核算 / 商城结算核算） */}
           {checks && (
             <div>
-              <div className="mb-1.5 text-[11px] font-semibold text-text-secondary">
+              <div className="mb-2 md-label-medium text-md-on-surface-variant">
                 核验项明细（共 {checks.length} 项）
               </div>
-              <div className="overflow-x-auto rounded-lg border border-divider-subtle">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-divider-subtle bg-background-section-burn/65 text-[11px] text-text-tertiary">
+              <div className="overflow-x-auto rounded-[12px] bg-md-surface-container-lowest">
+                <table className="w-full border-collapse text-left">
+                  <thead className="bg-md-surface-container md-label-medium text-md-on-surface-variant">
                     <tr>
-                      <th className="px-2.5 py-1.5 whitespace-nowrap">核验项</th>
-                      <th className="px-2.5 py-1.5 whitespace-nowrap">状态</th>
-                      <th className="px-2.5 py-1.5 whitespace-nowrap">计算值</th>
-                      <th className="px-2.5 py-1.5 whitespace-nowrap">实记值</th>
-                      <th className="px-2.5 py-1.5 whitespace-nowrap">差额</th>
-                      <th className="px-2.5 py-1.5">公式与说明</th>
+                      <th className="px-3 py-2 whitespace-nowrap">核验项</th>
+                      <th className="px-3 py-2 whitespace-nowrap">状态</th>
+                      <th className="px-3 py-2 whitespace-nowrap">计算值</th>
+                      <th className="px-3 py-2 whitespace-nowrap">实记值</th>
+                      <th className="px-3 py-2 whitespace-nowrap">差额</th>
+                      <th className="px-3 py-2">公式与说明</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-divider-subtle/70">
+                  <tbody className="divide-y divide-md-outline-variant/50">
                     {checks.map((row, idx) => {
                       const statusText = formatScalarValue(row.status)
                       const tone = checkStatusTone(statusText)
@@ -1296,28 +1324,32 @@ function StepDetailPanel({
                       return (
                         <tr
                           key={idx}
-                          className={isMismatch ? 'bg-state-destructive-hover/40' : undefined}
+                          className={
+                            isMismatch
+                              ? 'bg-md-error-container/35'
+                              : 'transition-colors hover:bg-md-surface-container-low/60'
+                          }
                         >
-                          <td className="px-2.5 py-1.5 font-medium whitespace-nowrap text-text-primary">
+                          <td className="px-3 py-2.5 md-body-small font-medium whitespace-nowrap text-md-on-surface">
                             <HighlightText text={formatScalarValue(row.label)} query={query} />
                           </td>
-                          <td className="px-2.5 py-1.5 whitespace-nowrap">
+                          <td className="px-3 py-2.5 whitespace-nowrap">
                             <span
-                              className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${toneClasses[tone].badge}`}
+                              className={`inline-flex items-center rounded-full px-2.5 py-0.5 md-label-small ${toneClasses[tone].badge}`}
                             >
                               <HighlightText text={statusText} query={query} />
                             </span>
                           </td>
-                          <td className="px-2.5 py-1.5 font-mono text-[11px] whitespace-nowrap tabular-nums">
+                          <td className="px-3 py-2.5 font-mono md-body-small whitespace-nowrap text-md-on-surface tabular-nums">
                             <HighlightText text={formatScalarValue(row.calculated)} query={query} />
                           </td>
-                          <td className="px-2.5 py-1.5 font-mono text-[11px] whitespace-nowrap tabular-nums">
+                          <td className="px-3 py-2.5 font-mono md-body-small whitespace-nowrap text-md-on-surface tabular-nums">
                             <HighlightText text={formatScalarValue(row.recorded)} query={query} />
                           </td>
-                          <td className="px-2.5 py-1.5 font-mono text-[11px] whitespace-nowrap tabular-nums">
+                          <td className="px-3 py-2.5 font-mono md-body-small whitespace-nowrap text-md-on-surface tabular-nums">
                             <HighlightText text={formatScalarValue(row.difference)} query={query} />
                           </td>
-                          <td className="px-2.5 py-1.5 text-[11px] text-text-secondary">
+                          <td className="px-3 py-2.5 md-body-small text-md-on-surface-variant">
                             <HighlightText text={noteParts.join(' · ') || '—'} query={query} />
                           </td>
                         </tr>
@@ -1331,9 +1363,12 @@ function StepDetailPanel({
 
           {/* 完整限制说明 */}
           {limitations && limitations.length > 0 && (
-            <div className="rounded-lg border border-state-warning-active bg-state-warning-hover/65 p-2.5 text-xs text-text-secondary">
-              <div className="mb-1 text-[11px] font-semibold text-text-warning">核验口径与限制</div>
-              <ul className="list-disc space-y-0.5 pl-4">
+            <div className="rounded-[12px] bg-md-warning-container/75 p-3.5 text-md-on-warning-container">
+              <div className="mb-1 flex items-center gap-1.5 md-label-medium font-semibold">
+                <span aria-hidden="true" className="i-ri-information-line size-4 shrink-0" />
+                <span>核验口径与限制</span>
+              </div>
+              <ul className="list-disc space-y-1 pl-5 md-body-small">
                 {limitations.map((lim, idx) => (
                   <li key={idx} className="leading-relaxed">
                     <HighlightText text={lim} query={query} />
@@ -1346,17 +1381,19 @@ function StepDetailPanel({
           {/* 其余结构化返回字段 */}
           {restData !== null && restData !== undefined && (
             <div>
-              <div className="mb-1.5 text-[11px] font-semibold text-text-secondary">
+              <div className="mb-1.5 md-label-medium text-md-on-surface-variant">
                 结构化返回数据
               </div>
-              <div className="rounded-lg bg-background-section-burn/55 p-2.5">
+              <div className="rounded-[12px] bg-md-surface-container-lowest p-3.5">
                 <StructuredValueTree value={restData} query={query} />
               </div>
             </div>
           )}
 
           {!detail.refusal && detail.data == null && (
-            <p className="text-xs text-text-tertiary">该步骤未落盘结构化返回明细。</p>
+            <p className="md-body-small text-md-on-surface-variant/80">
+              该步骤未落盘结构化返回明细。
+            </p>
           )}
         </div>
       )}
@@ -1366,11 +1403,16 @@ function StepDetailPanel({
 
 function RunDetailView({
   run,
+  embedded = false,
   toolTitles,
+  onBack,
 }: {
   run: OperatorRunRecord
+  embedded?: boolean
   toolTitles?: Record<string, string>
+  onBack?: () => void
 }) {
+  const detailIdPrefix = useId()
   const isPeriodic = run.source === 'periodic_report'
   const trace = Array.isArray(run.trace) ? run.trace : []
   const resamples = trace.filter((e) => e.phase === 'resample').length
@@ -1399,7 +1441,7 @@ function RunDetailView({
 
   const indexedTimeline = useMemo(
     () =>
-      timeline.map((item) => {
+      timeline.map((item, origIndex) => {
         const chips = item.summary ? formatSummaryChips(item.tool, item.summary) : []
         const headText = [
           item.title,
@@ -1422,7 +1464,7 @@ function RunDetailView({
               data: item.stepDetail.data,
             }).toLowerCase()
           : ''
-        return { item, chips, headText, detailTextBlob }
+        return { item, origIndex, chips, headText, detailTextBlob }
       }),
     [timeline],
   )
@@ -1518,7 +1560,6 @@ function RunDetailView({
   }
 
   const tone = runTone(run)
-  const toneStyle = toneClasses[tone]
 
   const nodeMismatch = Boolean(
     !isPeriodic &&
@@ -1561,52 +1602,68 @@ function RunDetailView({
   }
 
   return (
-    <LiquidGlassSurface
-      variant="elevated"
-      className="flex flex-col gap-4 rounded-2xl p-5 sm:p-6"
-    >
-      {/* ① 结论与业务摘要卡 */}
-      <div className="aiops-glass-card flex flex-col gap-3 rounded-xl p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="sr-only">运行详情</h3>
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${toneStyle.badge}`}
-            >
-              <span aria-hidden="true" className={`size-1.5 rounded-full ${toneStyle.dot}`} />
-              {stateLabel(run)}
-            </span>
-            <span className="inline-flex items-center rounded-full bg-background-section-burn px-2.5 py-0.5 text-xs font-medium text-text-secondary">
-              {runKindLabel(run)}
-            </span>
-            {run.result_expired && (
-              <span className="inline-flex items-center rounded-full bg-background-section-burn/80 px-2 py-0.5 text-[11px] text-text-tertiary">
-                业务结果已过期 · 仅保留运行轨迹
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-3 text-xs text-text-secondary tabular-nums">
-            <time
-              dateTime={run.created_at}
-              title={`开始时间（UTC）：${run.created_at}`}
-              className="font-mono"
-            >
-              {formatLocalDateTime(run.created_at)}
-            </time>
-            <span className="font-semibold text-text-primary">
-              总耗时{' '}
-              {formatDuration(
-                breakdown?.kind === 'periodic' ? breakdown.totalMs : run.elapsed_ms,
-              )}
-            </span>
-          </div>
+    <div className="space-y-5">
+      {/* 顶部 Trace 工具栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onBack && (
+            <Button variant="outlined" size="small" onClick={onBack}>
+              <span aria-hidden="true" className="i-ri-arrow-left-line size-4" />
+              返回列表
+            </Button>
+          )}
+          {embedded ? (
+            <h3 className="md-title-large text-md-on-surface">运行详情</h3>
+          ) : (
+            <h2 className="md-title-large text-md-on-surface">运行详情</h2>
+          )}
+          <Chip
+            as="span"
+            tone={TONE_TO_CHIP[tone]}
+            variant="tonal"
+            size="sm"
+            dot
+            className="rounded-full"
+          >
+            {stateLabel(run)}
+          </Chip>
+          <Chip as="span" tone="secondary" variant="tonal" size="sm" className="rounded-full">
+            {runKindLabel(run)}
+          </Chip>
+          {run.result_expired && (
+            <Chip as="span" tone="neutral" variant="outlined" size="sm" className="rounded-full">
+              业务结果已过期 · 仅保留运行轨迹
+            </Chip>
+          )}
         </div>
+        <div className="flex flex-wrap items-center gap-3 md-body-small text-md-on-surface-variant tabular-nums">
+          <time
+            dateTime={run.created_at}
+            title={`开始时间（UTC）：${run.created_at}`}
+            className="inline-flex items-center gap-1.5 font-mono"
+          >
+            <span aria-hidden="true" className="i-ri-time-line size-3.5" />
+            {formatLocalDateTime(run.created_at)}
+          </time>
+          <span className="inline-flex items-center rounded-full bg-md-surface-container px-3 py-1 md-label-medium text-md-on-surface">
+            总耗时{' '}
+            {formatDuration(
+              breakdown?.kind === 'periodic' ? breakdown.totalMs : run.elapsed_ms,
+            )}
+          </span>
+        </div>
+      </div>
 
-        <p className="text-base leading-relaxed font-semibold text-text-primary">
+      {/* ① 结论摘要与耗时构成卡 */}
+      <Surface
+        variant="lowest"
+        className="space-y-4 rounded-[20px] border border-md-outline-variant/60 p-5"
+      >
+        <p className="md-body-large font-medium leading-relaxed text-md-on-surface">
           <QuestionText text={run.question} />
         </p>
 
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-divider-subtle/70 pt-2.5 system-xs-regular text-text-secondary">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-md-outline-variant/50 pt-3 md-body-small text-md-on-surface-variant">
           {isPeriodic ? (
             <>
               <span>来源：{labels.periodic_report}</span>
@@ -1614,17 +1671,17 @@ function RunDetailView({
             </>
           ) : (
             <>
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1.5">
                 <span>订单号：</span>
                 {run.order_no ? (
                   <>
-                    <code className="rounded bg-background-section-burn px-1.5 py-0.5 font-mono text-xs text-text-primary">
+                    <code className="rounded-[8px] bg-md-surface-container px-2 py-0.5 font-mono md-label-medium text-md-on-surface">
                       {run.order_no}
                     </code>
                     <CopyButton value={run.order_no} label="复制订单号" />
                   </>
                 ) : (
-                  <span className="text-text-tertiary">未绑定</span>
+                  <span className="text-md-on-surface-variant/75">未绑定</span>
                 )}
               </span>
               <span>工具调用：{toolCallCount} 次</span>
@@ -1638,15 +1695,21 @@ function RunDetailView({
         </div>
 
         {alerts.length > 0 && (
-          <div className="space-y-2 pt-1">
+          <div className="space-y-2">
             {alerts.map((alert, idx) => (
               <div
                 key={idx}
-                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 system-xs-medium ${toneClasses[alert.tone].panel}`}
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-[14px] px-4 py-2.5 md-body-small font-medium ${toneClasses[alert.tone].panel}`}
               >
-                <span>{alert.title}</span>
+                <span className="inline-flex items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className={`${toneClasses[alert.tone].icon} size-4 shrink-0`}
+                  />
+                  <span>{alert.title}</span>
+                </span>
                 {alert.detail && (
-                  <code className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[11px] opacity-80">
+                  <code className="rounded-[6px] bg-md-surface-container-lowest/60 px-2 py-0.5 font-mono md-label-small">
                     {alert.detail}
                   </code>
                 )}
@@ -1654,77 +1717,102 @@ function RunDetailView({
             ))}
           </div>
         )}
-      </div>
 
-      {/* ② 耗时构成条 */}
-      {breakdown && breakdown.segments.length > 0 && (
-        <div className="aiops-glass-card flex flex-col gap-2.5 rounded-xl p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="system-xs-semibold text-text-primary">耗时构成</h4>
-            <span className="system-xs-regular text-text-tertiary tabular-nums">
-              {breakdown.kind === 'periodic' ? '端到端总计（含排队）' : '总计'}{' '}
-              {formatDuration(breakdown.totalMs)}
-            </span>
+        {/* 耗时构成 */}
+        {breakdown && breakdown.segments.length > 0 && (
+          <div className="space-y-3 border-t border-md-outline-variant/50 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {embedded ? (
+                <h4 className="inline-flex items-center gap-1.5 md-title-small text-md-on-surface">
+                  <span aria-hidden="true" className="i-ri-timer-line size-4 text-md-primary" />
+                  <span>耗时构成</span>
+                </h4>
+              ) : (
+                <h3 className="inline-flex items-center gap-1.5 md-title-small text-md-on-surface">
+                  <span aria-hidden="true" className="i-ri-timer-line size-4 text-md-primary" />
+                  <span>耗时构成</span>
+                </h3>
+              )}
+              <span className="md-body-small text-md-on-surface-variant tabular-nums">
+                {breakdown.kind === 'periodic' ? '端到端总计（含排队）' : '总计'}{' '}
+                {formatDuration(breakdown.totalMs)}
+              </span>
+            </div>
+            <div
+              role="img"
+              aria-label={`耗时构成：${breakdown.segments
+                .map((s) => `${s.label} ${formatDuration(s.ms)}`)
+                .join('，')}`}
+              className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-md-surface-container-low"
+            >
+              {breakdown.segments.map((seg) => {
+                const rawPct = Math.round((seg.ms / breakdown.totalMs) * 100)
+                const widthPct = Math.max(2, rawPct)
+                return (
+                  <div
+                    key={seg.label}
+                    style={{ width: `${widthPct}%` }}
+                    title={`${seg.label}：${formatDuration(seg.ms)}（${rawPct}%）`}
+                    className={`${seg.colorClass} h-full transition-all first:rounded-l-full last:rounded-r-full`}
+                  />
+                )
+              })}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {breakdown.segments.map((seg) => {
+                const pct = Math.round((seg.ms / breakdown.totalMs) * 100)
+                return (
+                  <span
+                    key={seg.label}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-md-surface-container-low px-2.5 py-1 md-label-medium text-md-on-surface-variant tabular-nums"
+                  >
+                    <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${seg.colorClass}`} />
+                    <span>{seg.label}</span>
+                    <span className="font-mono text-md-on-surface">{formatDuration(seg.ms)}</span>
+                    <span className="text-md-on-surface-variant/80">({pct}%)</span>
+                  </span>
+                )
+              })}
+            </div>
+            {breakdown.note && (
+              <p className="flex items-center gap-1.5 md-body-small text-md-on-surface-variant">
+                <span aria-hidden="true" className="i-ri-information-line size-3.5 shrink-0" />
+                <span>{breakdown.note}</span>
+              </p>
+            )}
           </div>
-          <div
-            role="img"
-            aria-label={`耗时构成：${breakdown.segments
-              .map((s) => `${s.label} ${formatDuration(s.ms)}`)
-              .join('，')}`}
-            className="flex h-2.5 w-full overflow-hidden rounded-full bg-background-section-burn"
-          >
-            {breakdown.segments.map((seg) => {
-              const rawPct = Math.round((seg.ms / breakdown.totalMs) * 100)
-              const widthPct = Math.max(2, rawPct)
-              return (
-                <div
-                  key={seg.label}
-                  style={{ width: `${widthPct}%` }}
-                  title={`${seg.label}：${formatDuration(seg.ms)}（${rawPct}%）`}
-                  className={`${seg.colorClass} h-full transition-all first:rounded-l-full last:rounded-r-full`}
-                />
-              )
-            })}
-          </div>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 system-xs-regular text-text-secondary">
-            {breakdown.segments.map((seg) => {
-              const pct = Math.round((seg.ms / breakdown.totalMs) * 100)
-              return (
-                <span key={seg.label} className="inline-flex items-center gap-1.5 tabular-nums">
-                  <span aria-hidden="true" className={`size-2 rounded-full ${seg.colorClass}`} />
-                  <span>{seg.label}</span>
-                  <span className="font-mono text-text-primary">{formatDuration(seg.ms)}</span>
-                  <span className="text-text-tertiary">({pct}%)</span>
-                </span>
-              )
-            })}
-          </div>
-          {breakdown.note && (
-            <p className="text-[11px] text-text-tertiary">{breakdown.note}</p>
-          )}
-        </div>
-      )}
+        )}
+      </Surface>
 
-      {/* ③ 核心区：可搜索、可展开的步骤时间线 */}
-      <div className="aiops-glass-card flex flex-col gap-3 rounded-xl p-4 sm:p-5">
+      {/* ② 可搜索的执行步骤时间线 */}
+      <Surface
+        variant="lowest"
+        className="space-y-4 rounded-[20px] border border-md-outline-variant/60 p-5"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="system-sm-semibold text-text-primary">
-            {isPeriodic ? '执行进度记录' : '执行步骤与业务发现'}
-          </h4>
+          {embedded ? (
+            <h4 className="md-title-medium text-md-on-surface">
+              {isPeriodic ? '执行进度记录' : '执行步骤与业务发现'}
+            </h4>
+          ) : (
+            <h3 className="md-title-medium text-md-on-surface">
+              {isPeriodic ? '执行进度记录' : '执行步骤与业务发现'}
+            </h3>
+          )}
           {timeline.length > 0 && (
-            <span className="system-xs-regular text-text-tertiary">
+            <span className="md-body-small text-md-on-surface-variant">
               共 {timeline.length} 个阶段 · 左侧为距启动的相对耗时
             </span>
           )}
         </div>
 
-        {/* 步内搜索与批量展开工具栏 */}
+        {/* M3 搜索与批量展开工具栏 */}
         {timeline.length > 0 && !isPeriodic && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-background-section-burn/55 px-2.5 py-2">
-            <div className="relative flex min-w-[220px] flex-1 items-center">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative flex min-w-[240px] flex-1 items-center rounded-full bg-md-surface-container-high px-3.5 transition-shadow focus-within:ring-2 focus-within:ring-md-primary">
               <span
                 aria-hidden="true"
-                className="i-ri-search-line pointer-events-none absolute left-2.5 size-3.5 text-text-tertiary"
+                className="i-ri-search-line pointer-events-none size-4 shrink-0 text-md-on-surface-variant"
               />
               <input
                 type="search"
@@ -1735,71 +1823,79 @@ function RunDetailView({
                 }}
                 aria-label="搜索执行步骤与详情"
                 placeholder="搜索步骤名、核验项、字段名或数值（如：不一致、电费单结、3.53）…"
-                className="w-full rounded-lg border border-divider-subtle bg-components-panel-bg/90 py-1.5 pr-8 pl-8 text-xs text-text-primary placeholder:text-text-tertiary focus:border-state-accent-solid focus:outline-none [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
+                className="h-9 w-full bg-transparent px-2.5 md-body-medium text-md-on-surface placeholder:text-md-on-surface-variant/85 focus:outline-none [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
               />
               {trimmedQuery && (
                 <button
                   type="button"
                   onClick={() => setStepQuery('')}
                   aria-label="清空步骤搜索"
-                  className="absolute right-2 cursor-pointer text-text-tertiary hover:text-text-primary"
+                  className="md-state-layer md-focus-ring flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-md-on-surface-variant hover:text-md-on-surface"
                 >
-                  <span aria-hidden="true" className="i-ri-close-line size-3.5" />
+                  <span aria-hidden="true" className="i-ri-close-line size-4" />
                 </button>
               )}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {trimmedQuery && (
-                <span className="system-xs-medium text-text-secondary tabular-nums">
+                <Chip
+                  as="span"
+                  tone="secondary"
+                  variant="filter"
+                  selected
+                  size="sm"
+                  className="rounded-full tabular-nums"
+                >
                   命中 {visibleEntries.length} / {timeline.length} 步
-                </span>
+                </Chip>
               )}
               {visibleExpandableEntries.length > 0 && (
-                <button
-                  type="button"
-                  onClick={toggleAllSteps}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-divider-subtle bg-components-panel-bg/90 px-2.5 py-1 text-xs font-medium text-text-secondary transition-colors hover:border-divider-deep hover:text-text-primary"
-                >
+                <Button variant="outlined" size="small" onClick={toggleAllSteps}>
                   <span
                     aria-hidden="true"
                     className={
-                      allExpanded ? 'i-ri-contract-up-down-line size-3.5' : 'i-ri-expand-up-down-line size-3.5'
+                      allExpanded
+                        ? 'i-ri-contract-up-down-line size-4'
+                        : 'i-ri-expand-up-down-line size-4'
                     }
                   />
                   <span>{allExpanded ? '全部收起' : '全部展开'}</span>
-                </button>
+                </Button>
               )}
             </div>
           </div>
         )}
 
         {!timeline.length ? (
-          <p className="system-xs-regular text-text-tertiary">阶段耗时未采集</p>
+          <p className="md-body-small text-md-on-surface-variant">阶段耗时未采集</p>
         ) : !visibleEntries.length ? (
-          <div className="flex flex-col items-center gap-2 py-6 text-center">
-            <p className="system-xs-regular text-text-tertiary">
+          <div className="flex flex-col items-center gap-3 rounded-[16px] bg-md-surface-container-low px-4 py-8 text-center">
+            <span
+              aria-hidden="true"
+              className="i-ri-search-eye-line size-6 text-md-on-surface-variant/70"
+            />
+            <p className="md-body-medium text-md-on-surface-variant">
               未找到包含「{trimmedQuery}」的步骤或执行明细
             </p>
-            <button
-              type="button"
-              onClick={() => setStepQuery('')}
-              className="cursor-pointer rounded-full border border-divider-subtle px-3 py-1 text-xs font-medium text-text-accent hover:bg-state-base-hover"
-            >
+            <Button variant="tonal" size="small" onClick={() => setStepQuery('')}>
               清除搜索条件
-            </button>
+            </Button>
           </div>
         ) : (
-          <ol className="space-y-3">
-            {visibleEntries.map(({ item, chips, detailHit }) => {
+          <ol className="pt-1">
+            {visibleEntries.map(({ item, origIndex, chips, detailHit }, idx) => {
               const itemTone = toneClasses[item.tone]
               const compactChips = chips.filter((c) => !c.wide)
               const wideChips = chips.filter((c) => c.wide)
               const hasDetail = Boolean(item.stepDetail)
               const isExpanded = hasDetail && isEntryExpanded(item.id, detailHit)
+              const detailPanelId = `${detailIdPrefix}-step-${origIndex}`
+              const isRunning = item.badgeText.endsWith('…')
+              const isLast = idx === visibleEntries.length - 1
               return (
                 <li
                   key={item.id}
-                  className="grid grid-cols-[64px_minmax(0,1fr)] items-start gap-3"
+                  className="grid grid-cols-[68px_24px_minmax(0,1fr)] items-stretch gap-x-3"
                 >
                   <span
                     title={
@@ -1809,55 +1905,78 @@ function RunDetailView({
                           ? `累计耗时：${formatDuration(item.elapsedMs)}`
                           : '未记入耗时轨迹'
                     }
-                    className="pt-1 text-right font-mono text-[11px] text-text-tertiary tabular-nums"
+                    className="pt-1 text-right font-mono md-label-small text-md-on-surface-variant tabular-nums"
                   >
                     {formatOffset(item.elapsedMs)}
                   </span>
 
-                  <div className="relative border-l-2 border-divider-subtle pl-4 pb-1">
+                  {/* 垂直时间轴轨道与状态节点 */}
+                  <div className="flex flex-col items-center">
                     <span
                       aria-hidden="true"
-                      className={`absolute top-1.5 -left-[5px] size-2 rounded-full ring-2 ring-components-panel-bg ${itemTone.dot}`}
-                    />
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      className={`flex size-6 shrink-0 items-center justify-center rounded-full ${itemTone.node}`}
+                    >
+                      <span
+                        className={
+                          isRunning
+                            ? 'i-ri-loader-4-line size-3.5 animate-spin'
+                            : `${itemTone.icon} size-3.5`
+                        }
+                      />
+                    </span>
+                    {!isLast && (
+                      <span
+                        aria-hidden="true"
+                        className="my-1 w-[2px] flex-1 rounded-full bg-md-outline-variant/60"
+                      />
+                    )}
+                  </div>
+
+                  {/* 步骤正文 */}
+                  <div className={isLast ? 'min-w-0 pb-1' : 'min-w-0 pb-5'}>
+                    <div className="flex min-h-6 flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="system-xs-semibold text-text-primary">
+                        <span className="md-title-small text-md-on-surface">
                           <HighlightText text={item.title} query={trimmedQuery} />
                         </span>
                         <span
-                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${itemTone.badge}`}
+                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 md-label-small ${itemTone.badge}`}
                         >
                           <HighlightText text={item.badgeText} query={trimmedQuery} />
                         </span>
                         {hasDetail && (
-                          <button
-                            type="button"
+                          <Button
+                            variant={isExpanded ? 'tonal' : 'outlined'}
+                            size="small"
                             aria-expanded={isExpanded}
+                            aria-controls={detailPanelId}
                             onClick={() => toggleStep(item.id, isExpanded, detailHit)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-divider-subtle bg-components-panel-bg/85 px-2 py-0.5 text-[11px] font-medium text-text-accent transition-colors hover:border-state-accent-solid/50 hover:bg-state-accent-hover/50"
+                            className="!h-7 !px-2.5 md-label-medium"
                           >
                             <span
                               aria-hidden="true"
                               className={
-                                isExpanded ? 'i-ri-arrow-up-s-line size-3' : 'i-ri-arrow-down-s-line size-3'
+                                isExpanded
+                                  ? 'i-ri-arrow-up-s-line size-3.5'
+                                  : 'i-ri-arrow-down-s-line size-3.5'
                               }
                             />
                             <span>{isExpanded ? '收起详情' : '展开详情'}</span>
-                          </button>
+                          </Button>
                         )}
                       </div>
                       {item.phase === 'tool' || item.phase === 'review' ? (
-                        <span className="font-mono text-[11px] text-text-tertiary tabular-nums">
+                        <span className="inline-flex items-center rounded-[8px] bg-md-surface-container-low px-2 py-0.5 font-mono md-label-small text-md-on-surface-variant tabular-nums">
                           {item.durationMs !== null
                             ? `耗时 ${formatDuration(item.durationMs)}`
-                            : item.badgeText.endsWith('…')
+                            : isRunning
                               ? '进行中'
                               : '单步耗时未采集'}
                         </span>
                       ) : item.at ? (
                         <span
                           title={`UTC：${item.at}`}
-                          className="font-mono text-[11px] text-text-tertiary tabular-nums"
+                          className="font-mono md-label-small text-md-on-surface-variant tabular-nums"
                         >
                           {formatLocalDateTime(item.at, { compact: true })}
                         </span>
@@ -1865,26 +1984,26 @@ function RunDetailView({
                     </div>
 
                     {item.subtitle && (
-                      <p className="mt-1 system-xs-regular text-text-secondary">
+                      <p className="mt-1.5 md-body-small text-md-on-surface-variant">
                         <HighlightText text={item.subtitle} query={trimmedQuery} />
                       </p>
                     )}
 
                     {chips.length > 0 && (
-                      <div className="mt-2 space-y-1.5 rounded-lg bg-background-section-burn/65 p-2.5">
+                      <div className="mt-2.5 space-y-2 rounded-[14px] bg-md-surface-container-low p-3">
                         {compactChips.length > 0 && (
                           <div className="flex flex-wrap gap-1.5">
                             {compactChips.map((chip) => (
                               <span
                                 key={chip.key}
                                 title={`${chip.key}=${chip.rawValue}`}
-                                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs ${
+                                className={`inline-flex items-center gap-1.5 rounded-[8px] px-2.5 py-1 md-label-medium ${
                                   chip.tone === 'neutral'
-                                    ? 'bg-components-panel-bg/85 text-text-primary'
+                                    ? 'bg-md-surface-container-lowest text-md-on-surface'
                                     : toneClasses[chip.tone].badge
                                 }`}
                               >
-                                <span className="text-[11px] opacity-75">
+                                <span className="md-label-small opacity-75">
                                   <HighlightText text={chip.label} query={trimmedQuery} />
                                 </span>
                                 <span className="font-medium tabular-nums">
@@ -1895,22 +2014,22 @@ function RunDetailView({
                           </div>
                         )}
                         {wideChips.length > 0 && (
-                          <div className="space-y-1 text-xs text-text-secondary">
+                          <div className="space-y-1 md-body-small text-md-on-surface-variant">
                             {wideChips.map((chip) => (
                               <p
                                 key={chip.key}
                                 title={`${chip.key}=${chip.rawValue}`}
                                 className="leading-relaxed break-words"
                               >
-                                <span className="font-medium text-text-primary">
+                                <span className="font-medium text-md-on-surface">
                                   <HighlightText text={chip.label} query={trimmedQuery} />：
                                 </span>
                                 <span
                                   className={
                                     chip.tone === 'danger'
-                                      ? 'text-text-destructive'
+                                      ? 'text-md-error'
                                       : chip.tone === 'warning'
-                                        ? 'text-text-warning'
+                                        ? 'text-md-warning'
                                         : undefined
                                   }
                                 >
@@ -1924,7 +2043,11 @@ function RunDetailView({
                     )}
 
                     {isExpanded && item.stepDetail && (
-                      <StepDetailPanel detail={item.stepDetail} query={trimmedQuery} />
+                      <StepDetailPanel
+                        id={detailPanelId}
+                        detail={item.stepDetail}
+                        query={trimmedQuery}
+                      />
                     )}
                   </div>
                 </li>
@@ -1934,44 +2057,46 @@ function RunDetailView({
         )}
 
         {!isPeriodic && toolCallCount > 0 && expandableIds.length === 0 && (
-          <p className="text-[11px] text-text-tertiary">
+          <p className="md-body-small text-md-on-surface-variant">
             当前记录未附带完整步骤执行明细（可能为早期记录或目标边缘节点尚未升级至 v1.58.3+），仅展示已采集摘要。
           </p>
         )}
-      </div>
+      </Surface>
 
-      {/* ④ 折叠抽屉：技术元数据与核对信息（默认收起，不干扰日常排障） */}
-      <details className="aiops-glass-card group rounded-xl p-4">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 system-xs-semibold text-text-secondary select-none hover:text-text-primary">
-          <span className="inline-flex items-center gap-1.5">
+      {/* ③ 折叠抽屉：技术元数据与核对信息（默认收起，保留全部 UTC 时间戳） */}
+      <details className="group rounded-[16px] border border-md-outline-variant/60 bg-md-surface-container-low transition-colors open:bg-md-surface-container-lowest">
+        <summary className="md-focus-ring flex cursor-pointer list-none items-center justify-between gap-3 rounded-[16px] px-5 py-3.5 md-title-small text-md-on-surface-variant select-none hover:text-md-on-surface [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2">
             <span
               aria-hidden="true"
               className="i-ri-arrow-right-s-line size-4 transition-transform group-open:rotate-90"
             />
             <span>技术元数据与核对信息</span>
           </span>
-          <span className="font-mono text-[11px] font-normal text-text-tertiary">
+          <span className="font-mono md-label-small text-md-on-surface-variant">
             {shortenHash(run.run_id)}
             {!isPeriodic && run.gateway_version ? ` · Gateway ${run.gateway_version}` : ''}
           </span>
         </summary>
 
-        <div className="mt-3 grid gap-3 border-t border-divider-subtle/70 pt-3 system-xs-regular text-text-secondary md:grid-cols-2">
-          <dl className="space-y-1.5">
+        <div className="grid gap-4 border-t border-md-outline-variant/50 px-5 py-4 md-body-small text-md-on-surface-variant md:grid-cols-2">
+          <dl className="space-y-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              <dt className="text-text-tertiary">运行 ID：</dt>
-              <dd className="inline-flex items-center gap-1 font-mono text-[11px] text-text-primary">
+              <dt className="text-md-on-surface-variant">运行 ID：</dt>
+              <dd className="inline-flex items-center gap-1 font-mono md-label-small text-md-on-surface">
                 <span className="break-all">{run.run_id}</span>
                 <CopyButton value={run.run_id} label="复制运行 ID" />
               </dd>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <dt className="text-text-tertiary">QA 引用：</dt>
-              <dd className="font-mono text-[11px] text-text-primary">{run.qa_id || '未关联'}</dd>
+              <dt className="text-md-on-surface-variant">QA 引用：</dt>
+              <dd className="font-mono md-label-small text-md-on-surface">
+                {run.qa_id || '未关联'}
+              </dd>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <dt className="text-text-tertiary">执行来源：</dt>
-              <dd className="text-text-primary">
+              <dt className="text-md-on-surface-variant">执行来源：</dt>
+              <dd className="text-md-on-surface">
                 {sourceLabel(run.source)}
                 {run.node_build ? `（${run.node_build}）` : ''}
                 {run.trial ? ' · 试用' : ''}
@@ -1980,21 +2105,21 @@ function RunDetailView({
             {!isPeriodic && (
               <>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <dt className="text-text-tertiary">执行节点：</dt>
-                  <dd className="font-mono text-[11px] text-text-primary">
+                  <dt className="text-md-on-surface-variant">执行节点：</dt>
+                  <dd className="font-mono md-label-small text-md-on-surface">
                     {run.expected_node_id || '未记录'} → {run.actual_node_id || '未回报'}
                     {nodeMismatch ? '（不一致）' : ''}
                   </dd>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <dt className="text-text-tertiary">环境 / 语言：</dt>
-                  <dd className="text-text-primary">
+                  <dt className="text-md-on-surface-variant">环境 / 语言：</dt>
+                  <dd className="text-md-on-surface">
                     {run.environment || '未记录'} / {run.language || '未记录'}
                   </dd>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <dt className="text-text-tertiary">智能体版本：</dt>
-                  <dd className="inline-flex flex-wrap items-center gap-1 font-mono text-[11px] text-text-primary">
+                  <dt className="text-md-on-surface-variant">智能体版本：</dt>
+                  <dd className="inline-flex flex-wrap items-center gap-1 font-mono md-label-small text-md-on-surface">
                     <span title={run.agent_version || run.agent_version_observed || ''}>
                       {run.agent_version
                         ? `${shortenHash(run.agent_version)}（核对一致）`
@@ -2009,20 +2134,20 @@ function RunDetailView({
                   </dd>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <dt className="text-text-tertiary">Gateway：</dt>
-                  <dd className="font-mono text-[11px] text-text-primary">
+                  <dt className="text-md-on-surface-variant">Gateway：</dt>
+                  <dd className="font-mono md-label-small text-md-on-surface">
                     {run.gateway_version || '未记录'}
                   </dd>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <dt className="text-text-tertiary">结果指纹：</dt>
-                  <dd className="font-mono text-[11px] text-text-primary">
+                  <dt className="text-md-on-surface-variant">结果指纹：</dt>
+                  <dd className="font-mono md-label-small text-md-on-surface">
                     {run.result_sha256 ? run.result_sha256.slice(0, 16) : '无'}
                   </dd>
                 </div>
                 <div className="flex flex-wrap items-start gap-1.5">
-                  <dt className="shrink-0 text-text-tertiary">证据工具：</dt>
-                  <dd className="text-text-primary">
+                  <dt className="shrink-0 text-md-on-surface-variant">证据工具：</dt>
+                  <dd className="text-md-on-surface">
                     {run.evidence_tools?.length
                       ? run.evidence_tools.map((t) => operatorToolName(t, toolTitles)).join('、')
                       : '无'}
@@ -2032,35 +2157,35 @@ function RunDetailView({
             )}
           </dl>
 
-          <dl className="space-y-1.5 font-mono text-[11px]">
+          <dl className="space-y-2 font-mono md-label-small">
             {run.created_at && (
               <div>
-                <dt className="inline text-text-tertiary">开始时间（UTC）：</dt>
-                <dd className="inline text-text-primary">{run.created_at}</dd>
+                <dt className="inline text-md-on-surface-variant">开始时间（UTC）：</dt>
+                <dd className="inline text-md-on-surface">{run.created_at}</dd>
               </div>
             )}
             {run.claimed_at && (
               <div>
-                <dt className="inline text-text-tertiary">领取时间（UTC）：</dt>
-                <dd className="inline text-text-primary">{run.claimed_at}</dd>
+                <dt className="inline text-md-on-surface-variant">领取时间（UTC）：</dt>
+                <dd className="inline text-md-on-surface">{run.claimed_at}</dd>
               </div>
             )}
             {run.completed_at && (
               <div>
-                <dt className="inline text-text-tertiary">完成时间（UTC）：</dt>
-                <dd className="inline text-text-primary">{run.completed_at}</dd>
+                <dt className="inline text-md-on-surface-variant">完成时间（UTC）：</dt>
+                <dd className="inline text-md-on-surface">{run.completed_at}</dd>
               </div>
             )}
             {run.expires_at && (
               <div>
-                <dt className="inline text-text-tertiary">过期时间（UTC）：</dt>
-                <dd className="inline text-text-primary">{run.expires_at}</dd>
+                <dt className="inline text-md-on-surface-variant">过期时间（UTC）：</dt>
+                <dd className="inline text-md-on-surface">{run.expires_at}</dd>
               </div>
             )}
           </dl>
         </div>
       </details>
-    </LiquidGlassSurface>
+    </div>
   )
 }
 
@@ -2159,224 +2284,280 @@ export function OperatorRunLogs({
   const showTenantAttribution = Boolean(isTenantAdminView && tenantDisplay)
   const attribution = normalizedEnv ? `${normalizedEnv} · ${tenantDisplay}` : tenantDisplay
   const tenantBadge = showTenantAttribution && (
-    <span
+    <Chip
+      as="span"
+      tone="primary"
+      variant="tonal"
+      size="sm"
       data-aiops-run-logs-tenant-badge="true"
-      className="aiops-glass-pill inline-flex items-center rounded-full px-2.5 py-0.5 system-xs-medium text-text-accent"
+      className="rounded-full"
     >
       归属租户：{attribution}
-    </span>
+    </Chip>
   )
 
   return (
     <section
       aria-label="管家运行日志"
-      className={embedded ? 'flex flex-col gap-4' : 'flex h-full flex-col gap-5 overflow-auto p-6'}
+      className={
+        embedded
+          ? 'flex flex-col gap-5'
+          : 'flex h-full flex-col gap-5 overflow-auto bg-md-surface p-6'
+      }
     >
-      <LiquidGlassSurface
+      <Surface
         as="header"
-        variant={embedded ? 'card' : 'hero'}
-        interactive
-        className={`flex flex-wrap items-center justify-between gap-4 rounded-2xl ${embedded ? 'p-4' : 'p-5'}`}
+        variant="lowest"
+        radius="2xl"
+        className={`flex flex-wrap items-start justify-between gap-4 border border-md-outline-variant/60 ${embedded ? 'p-4 sm:p-5' : 'p-5 sm:p-6'}`}
       >
-        <div className="flex items-start gap-3">
+        <div className="flex min-w-0 flex-1 items-start gap-3.5">
           <span
             aria-hidden="true"
-            className="aiops-glass-pill flex size-9 shrink-0 items-center justify-center rounded-xl text-text-accent"
+            className="flex size-10 shrink-0 items-center justify-center rounded-[14px] bg-md-primary-container text-md-on-primary-container"
           >
-            <span className="i-ri-terminal-box-line size-4" />
+            <span className="i-ri-terminal-box-line size-5" />
           </span>
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="system-lg-semibold text-text-primary">管家运行日志</h2>
+              {embedded ? (
+                <h3 className="md-title-medium text-md-on-surface">管家运行日志</h3>
+              ) : (
+                <h2 className="md-title-large text-md-on-surface">管家运行日志</h2>
+              )}
               {tenantBadge}
+              {result && !query.run && (
+                <Chip
+                  as="span"
+                  tone="secondary"
+                  variant="tonal"
+                  size="sm"
+                  className="rounded-full tabular-nums"
+                >
+                  本页 {result.items.length} 条
+                </Chip>
+              )}
             </div>
-            <p className="mt-0.5 system-xs-regular text-text-secondary">
+            <p className="mt-1 md-body-small text-md-on-surface-variant">
               {isTenantAdminView
                 ? `平台排障视图：${tenantDisplay ? `仅只读展示 ${tenantDisplay} ` : '只读展示当前授权租户'}在此智能体下的脱敏运行轨迹与受控步骤明细（不含模型答复原文）。耗时截至最后已采集阶段，时间默认按本地时区显示。`
                 : '仅显示本人在当前应用、当前权限范围内的运行记录。耗时截至最后已采集阶段，时间默认按本地时区显示。'}
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
-            variant="secondary"
+            variant="outlined"
             size="small"
-            className="aiops-glass-pill-btn"
+            className="shrink-0"
             onClick={() => change(query.page, query.run)}
           >
-            <span aria-hidden="true" className="i-ri-refresh-line size-3.5" />
+            <span aria-hidden="true" className="i-ri-refresh-line size-4" />
             刷新日志
           </Button>
-          {query.run && (
-            <Button
-              variant="primary"
-              size="small"
-              className="rounded-full!"
-              onClick={() => change(query.page)}
-            >
-              <span aria-hidden="true" className="i-ri-arrow-left-line size-3.5" />
+          {query.run && !result && (
+            <Button variant="text" size="small" onClick={() => change(query.page)}>
+              <span aria-hidden="true" className="i-ri-arrow-left-line size-4" />
               返回列表
             </Button>
           )}
         </div>
-      </LiquidGlassSurface>
+      </Surface>
 
       {error && (
         <p
           role="alert"
-          className="aiops-glass-card rounded-xl border-state-destructive-border bg-state-destructive-hover/85 px-4 py-3 system-sm-medium text-text-destructive"
+          className="flex items-center gap-2.5 rounded-[16px] bg-md-error-container px-4 py-3 md-body-medium text-md-on-error-container"
         >
-          {error}
+          <span aria-hidden="true" className="i-ri-error-warning-line size-4 shrink-0" />
+          <span>{error}</span>
         </p>
       )}
       {!result && !error && (
         <p
           role="status"
-          className="aiops-glass-card rounded-xl px-4 py-3 system-sm-regular text-text-secondary"
+          className="flex items-center gap-2.5 rounded-[16px] border border-md-outline-variant/60 bg-md-surface-container-low px-4 py-3 md-body-medium text-md-on-surface-variant"
         >
-          正在读取日志…
+          <span aria-hidden="true" className="i-ri-loader-4-line size-4 shrink-0 animate-spin" />
+          <span>正在读取日志…</span>
         </p>
       )}
       {result && !query.run && (
-        <>
-          <LiquidGlassSurface variant="elevated" className="overflow-hidden rounded-2xl">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="border-b border-divider-subtle bg-background-section-burn/55 text-xs font-medium text-text-tertiary">
-                  <tr>
-                    {showTenantAttribution && <th className="px-2.5 py-2.5 whitespace-nowrap">所属租户</th>}
-                    <th
-                      className="px-2.5 py-2.5 whitespace-nowrap"
-                      title="默认按浏览器本地时间显示，悬停单元格查看完整 UTC"
+        <Surface
+          variant="lowest"
+          radius="2xl"
+          className="overflow-hidden border border-md-outline-variant/60"
+        >
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left">
+              <thead className="sticky top-0 z-10 border-b border-md-outline-variant/60 bg-md-surface-container-low md-label-medium text-md-on-surface-variant">
+                <tr>
+                  {showTenantAttribution && (
+                    <th className="px-4 py-3 whitespace-nowrap">所属租户</th>
+                  )}
+                  <th
+                    className="px-4 py-3 whitespace-nowrap"
+                    title="默认按浏览器本地时间显示，悬停单元格查看完整 UTC"
+                  >
+                    开始时间
+                  </th>
+                  <th className="px-4 py-3">问题</th>
+                  <th className="px-4 py-3 whitespace-nowrap">订单号</th>
+                  <th className="px-4 py-3 whitespace-nowrap">状态</th>
+                  <th className="px-4 py-3 whitespace-nowrap">耗时</th>
+                  <th className="px-4 py-3 text-right whitespace-nowrap">详情</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-md-outline-variant/50">
+                {result.items.map((run) => {
+                  const chipTone = TONE_TO_CHIP[runTone(run)]
+                  return (
+                    <tr
+                      key={run.run_id}
+                      className="transition-colors hover:bg-md-surface-container-low/70"
                     >
-                      开始时间
-                    </th>
-                    <th className="px-2.5 py-2.5">问题</th>
-                    <th className="px-2.5 py-2.5 whitespace-nowrap">订单号</th>
-                    <th className="px-2.5 py-2.5 whitespace-nowrap">状态</th>
-                    <th className="px-2.5 py-2.5 whitespace-nowrap">耗时</th>
-                    <th className="px-2.5 py-2.5 text-right whitespace-nowrap">详情</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-divider-subtle/70">
-                  {result.items.map((run) => {
-                    const style = toneClasses[runTone(run)]
-                    return (
-                      <tr key={run.run_id} className="transition-colors hover:bg-state-base-hover/60">
-                        {showTenantAttribution && (
-                          <td className="max-w-[144px] px-2.5 py-2.5" title={tenantDisplay}>
-                            <div className="truncate text-xs font-medium text-text-primary">
-                              {normalizedTenantName || normalizedTenantId}
-                            </div>
-                            {distinctTenantId && (
-                              <div className="truncate font-mono text-[11px] text-text-tertiary">
-                                {normalizedTenantId}
-                              </div>
-                            )}
-                          </td>
-                        )}
-                        <td
-                          title={run.created_at}
-                          className="px-2.5 py-2.5 font-mono text-xs whitespace-nowrap text-text-secondary tabular-nums"
-                        >
-                          {formatLocalDateTime(run.created_at)}
-                        </td>
-                        <td
-                          className={`${showTenantAttribution ? 'w-[200px] max-w-[200px]' : 'w-[240px] max-w-[240px]'} truncate px-2.5 py-2.5 text-text-primary`}
-                          title={run.question || ''}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            {run.source === 'periodic_report' && (
-                              <span className="shrink-0 rounded bg-background-section-burn px-1.5 py-0.5 text-[10px] font-medium text-text-secondary">
-                                周期报告
-                              </span>
-                            )}
-                            {run.trial && (
-                              <span className="shrink-0 rounded bg-components-badge-bg-blue-light-soft px-1.5 py-0.5 text-[10px] font-medium text-text-accent">
-                                试用
-                              </span>
-                            )}
-                            <span className="block min-w-0 flex-1 truncate [contain:inline-size]">
-                              {briefQuestion(run.question, showTenantAttribution ? 18 : 22)}
-                            </span>
+                      {showTenantAttribution && (
+                        <td className="max-w-[172px] px-4 py-3.5 align-middle" title={tenantDisplay}>
+                          <div className="truncate md-body-small font-medium text-md-on-surface">
+                            {normalizedTenantName || normalizedTenantId}
                           </div>
-                        </td>
-                        <td className="px-2.5 py-2.5 whitespace-nowrap">
-                          {run.order_no ? (
-                            <span className="inline-flex rounded-md bg-background-section-burn/75 px-2 py-0.5 font-mono text-xs text-text-secondary">
-                              {run.order_no}
-                            </span>
-                          ) : (
-                            <span className="text-xs text-text-tertiary">
-                              {run.source === 'periodic_report' ? '—' : '未绑定'}
-                            </span>
+                          {distinctTenantId && (
+                            <div className="mt-0.5 truncate font-mono md-label-small text-md-on-surface-variant">
+                              {normalizedTenantId}
+                            </div>
                           )}
                         </td>
-                        <td className="px-2.5 py-2.5 whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${style.badge}`}
-                          >
-                            <span aria-hidden="true" className={`size-1.5 rounded-full ${style.dot}`} />
-                            {stateLabel(run)}
-                            {run.result_expired && '（已过期）'}
+                      )}
+                      <td
+                        title={run.created_at}
+                        className="px-4 py-3.5 align-middle font-mono md-body-small whitespace-nowrap text-md-on-surface-variant tabular-nums"
+                      >
+                        {formatLocalDateTime(run.created_at)}
+                      </td>
+                      <td
+                        className="min-w-[260px] max-w-[420px] px-4 py-3.5 align-middle text-md-on-surface"
+                        title={run.question || ''}
+                      >
+                        <div className="flex items-center gap-2">
+                          {run.source === 'periodic_report' && (
+                            <Chip
+                              as="span"
+                              tone="neutral"
+                              variant="tonal"
+                              size="sm"
+                              className="rounded-full"
+                            >
+                              周期报告
+                            </Chip>
+                          )}
+                          {run.trial && (
+                            <Chip
+                              as="span"
+                              tone="primary"
+                              variant="tonal"
+                              size="sm"
+                              className="rounded-full"
+                            >
+                              试用
+                            </Chip>
+                          )}
+                          <span className="block min-w-0 flex-1 truncate md-body-medium text-md-on-surface [contain:inline-size]">
+                            {briefQuestion(run.question, showTenantAttribution ? 48 : 64)}
                           </span>
-                        </td>
-                        <td className="px-2.5 py-2.5 font-mono text-xs whitespace-nowrap text-text-tertiary tabular-nums">
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 align-middle whitespace-nowrap">
+                        {run.order_no ? (
+                          <span className="inline-flex items-center rounded-[8px] bg-md-surface-container px-2.5 py-1 font-mono md-label-medium text-md-on-surface-variant">
+                            {run.order_no}
+                          </span>
+                        ) : (
+                          <span className="md-body-small text-md-on-surface-variant/75">
+                            {run.source === 'periodic_report' ? '—' : '未绑定'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3.5 align-middle whitespace-nowrap">
+                        <Chip
+                          as="span"
+                          tone={chipTone}
+                          variant="tonal"
+                          size="sm"
+                          dot
+                          className="rounded-full"
+                        >
+                          {stateLabel(run)}
+                          {run.result_expired && '（已过期）'}
+                        </Chip>
+                      </td>
+                      <td className="px-4 py-3.5 align-middle whitespace-nowrap">
+                        <span className="inline-flex items-center rounded-[8px] bg-md-surface-container-low px-2 py-0.5 font-mono md-label-medium text-md-on-surface-variant tabular-nums">
                           {formatDuration(run.elapsed_ms)}
-                        </td>
-                        <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
-                          <Button
-                            variant="secondary"
-                            size="small"
-                            className="aiops-glass-pill-btn"
-                            onClick={() => change(query.page, run.run_id)}
-                          >
-                            查看运行
-                          </Button>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-            {!result.items.length && (
-              <p className="px-4 py-8 text-center system-sm-regular text-text-tertiary">
+                        </span>
+                      </td>
+                      <td className="px-4 py-3.5 align-middle text-right whitespace-nowrap">
+                        <Button
+                          variant="tonal"
+                          size="small"
+                          onClick={() => change(query.page, run.run_id)}
+                        >
+                          查看运行
+                        </Button>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+          {!result.items.length && (
+            <div className="flex flex-col items-center gap-2 px-4 py-12 text-center">
+              <span
+                aria-hidden="true"
+                className="i-ri-file-list-3-line size-7 text-md-on-surface-variant/60"
+              />
+              <p className="md-body-medium text-md-on-surface-variant">
                 {isTenantAdminView
                   ? `${tenantDisplay || '当前租户'}在此智能体下暂无运行记录。`
                   : '当前没有可见运行记录'}
               </p>
-            )}
-          </LiquidGlassSurface>
-          <div className="aiops-glass-card flex items-center justify-between gap-3 rounded-2xl px-4 py-2.5">
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-3 border-t border-md-outline-variant/60 bg-md-surface-container-low/50 px-4 py-3">
             <Button
-              variant="secondary"
+              variant="outlined"
               size="small"
-              className="aiops-glass-pill-btn"
               disabled={query.page === 1}
               onClick={() => change(query.page - 1)}
             >
+              <span aria-hidden="true" className="i-ri-arrow-left-s-line size-4" />
               上一页
             </Button>
-            <span className="system-xs-medium text-text-secondary tabular-nums">
+            <span className="md-label-medium text-md-on-surface-variant tabular-nums">
               第 {query.page} 页
             </span>
             <Button
-              variant="secondary"
+              variant="outlined"
               size="small"
-              className="aiops-glass-pill-btn"
               disabled={!result.has_more || query.page >= 1000}
               onClick={() => change(query.page + 1)}
             >
               下一页
+              <span aria-hidden="true" className="i-ri-arrow-right-s-line size-4" />
             </Button>
           </div>
-        </>
+        </Surface>
       )}
       {result &&
         query.run &&
         result.items.map((run) => (
-          <RunDetailView key={run.run_id} run={run} toolTitles={toolTitles} />
+          <RunDetailView
+            key={run.run_id}
+            run={run}
+            embedded={embedded}
+            toolTitles={toolTitles}
+            onBack={() => change(query.page)}
+          />
         ))}
     </section>
   )

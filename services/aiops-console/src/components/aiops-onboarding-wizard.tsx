@@ -1,10 +1,12 @@
 import { Button } from './ui/button'
 import { Checkbox } from './ui/checkbox'
+import { Chip } from './ui/chip'
 import { Input } from './ui/input'
+import { SegmentedControl, SegmentedOption } from './ui/segmented-control'
 import { StatusDot } from './ui/status-dot'
+import { Surface } from './ui/surface'
 import { useEffect, useState } from 'react'
 import { manage } from '../lib/manage'
-import { LiquidGlassSurface } from './liquid-glass'
 
 type WizardStep = 1 | 2 | 3 | 4 | 5
 type HostEnrollMode = 'ephemeral_password' | 'bootstrap_script'
@@ -230,6 +232,7 @@ export type OnboardingWizardProps = {
   initialEnvironment?: string
   initialName?: string
   initialApiDomain?: string
+  strictTargetEnvironment?: boolean
   onClose?: () => void
   onOpenAdvancedConfig?: () => void
   onOpenLegacyOnboard?: () => void
@@ -247,11 +250,19 @@ export default function OnboardingWizard({
   initialEnvironment = '',
   initialName = '',
   initialApiDomain = '',
+  strictTargetEnvironment = false,
   onClose,
   onOpenAdvancedConfig,
   onOpenLegacyOnboard,
 }: OnboardingWizardProps) {
-  const [savedDraft] = useState<Partial<WizardNonSecretDraft> | null>(() => readSavedDraft())
+  const [savedDraft] = useState<Partial<WizardNonSecretDraft> | null>(() => {
+    const draft = readSavedDraft()
+    if (!draft) return null
+    if (strictTargetEnvironment && initialEnvironment) {
+      return draft.envId?.trim() === initialEnvironment.trim() ? draft : null
+    }
+    return draft
+  })
 
   const [step, setStep] = useState<WizardStep>(
     savedDraft?.step && [1, 2, 3, 4, 5].includes(savedDraft.step) ? savedDraft.step : 1,
@@ -926,26 +937,27 @@ export default function OnboardingWizard({
   }
 
   return (
-    <LiquidGlassSurface
+    <Surface
       as="section"
-      variant="elevated"
+      variant="lowest"
+      radius="2xl"
       aria-label="新客户 5 步自助开通向导"
-      className="space-y-5 overflow-hidden rounded-2xl p-6"
+      className="space-y-6 overflow-hidden border border-md-outline-variant/60 p-6 shadow-md-1 sm:p-7"
     >
       {/* 顶栏 */}
-      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-divider-subtle pb-4">
-        <div className="flex min-w-0 flex-1 items-start gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-md-outline-variant/60 pb-5">
+        <div className="flex min-w-[280px] flex-1 items-start gap-3">
           <span
             aria-hidden="true"
-            className="aiops-glass-pill flex size-10 shrink-0 items-center justify-center rounded-xl text-text-accent"
+            className="flex size-10 shrink-0 items-center justify-center rounded-[12px] bg-md-primary-container text-md-on-primary-container"
           >
             <span className="i-ri-magic-line size-5" />
           </span>
-          <div className="min-w-0">
-            <h3 className="system-lg-semibold text-text-primary">
+          <div className="min-w-0 flex-1 space-y-1">
+            <h3 className="md-title-large text-md-on-surface">
               新客户自助开通向导（5 步零命令行）
             </h3>
-            <p className="mt-0.5 system-xs-regular text-text-tertiary">
+            <p className="md-body-medium text-md-on-surface-variant">
               只需录入 5
               项客户基础信息即可完成安全引导、数据面体检、基建配套、三能力自验与公网终验；底层参数折叠于高级工程视图。
             </p>
@@ -959,7 +971,7 @@ export default function OnboardingWizard({
             disabled={busy || !cleanEnv}
             onClick={() => void hydrateFromServer(cleanEnv)}
           >
-            <span aria-hidden="true" className="mr-1 i-ri-restart-line size-3.5" />
+            <span aria-hidden="true" className="i-ri-restart-line size-4" />
             恢复服务端进度
           </Button>
           <Button
@@ -977,87 +989,136 @@ export default function OnboardingWizard({
             </Button>
           )}
           {onClose && (
-            <Button type="button" variant="secondary" size="small" onClick={onClose}>
+            <Button type="button" variant="outlined" size="small" onClick={onClose}>
               返回总览
             </Button>
           )}
         </div>
       </div>
 
-      {/* 5 步进度条 */}
-      <nav aria-label="开通步骤" className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
-        {STEP_LABELS.map((item) => {
-          const active = step === item.id
-          const done = step > item.id
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setStep(item.id)}
-              className={`aiops-glass-interactive group relative flex cursor-pointer items-start gap-2 rounded-xl border px-2.5 py-2.5 text-left transition-all ${
-                active
-                  ? 'aiops-glass-pill border-state-accent-solid/70 shadow-sm'
-                  : done
-                    ? 'border-state-success-active/45 bg-components-badge-bg-green-soft/65 hover:bg-components-badge-bg-green-soft'
-                    : 'aiops-glass-card hover:border-divider-regular'
-              }`}
-            >
-              <span
-                aria-hidden="true"
-                className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
-                  active
-                    ? 'bg-state-accent-solid text-text-primary-on-surface ring-2 ring-state-accent-hover'
-                    : done
-                      ? 'bg-state-success-solid text-text-primary-on-surface'
-                      : 'bg-components-badge-bg-gray-soft text-text-tertiary'
-                }`}
-              >
-                {done ? <span className="i-ri-check-line size-3" /> : item.id}
-              </span>
-              <div className="min-w-0">
-                <div
-                  className={`system-xs-semibold ${
-                    active ? 'text-text-accent' : 'text-text-primary'
+      {/* M3 连接式 5 步水平进度条 */}
+      <nav
+        aria-label="开通步骤"
+        className="rounded-[20px] bg-md-surface-container-low p-3 sm:p-4"
+      >
+        <ol className="grid gap-2 sm:grid-cols-2 lg:flex lg:items-stretch lg:gap-0">
+          {STEP_LABELS.map((item, idx) => {
+            const active = step === item.id
+            const done = step > item.id
+            const isLast = idx === STEP_LABELS.length - 1
+            return (
+              <li key={item.id} className="flex min-w-0 items-center lg:flex-1">
+                <button
+                  type="button"
+                  aria-current={active ? 'step' : undefined}
+                  onClick={() => setStep(item.id)}
+                  className={`md-state-layer md-focus-ring flex w-full cursor-pointer items-center gap-3 rounded-[16px] px-3 py-2.5 text-left transition-colors ${
+                    active
+                      ? 'bg-md-primary-container/60 text-md-on-primary-container ring-1 ring-md-primary/35'
+                      : done
+                        ? 'bg-md-surface-container-lowest/80 text-md-on-surface hover:bg-md-surface-container'
+                        : 'text-md-on-surface-variant hover:bg-md-surface-container'
                   }`}
                 >
-                  {item.title}
-                </div>
-                <div className="mt-0.5 text-[10.5px] leading-snug text-text-tertiary">
-                  {item.subtitle}
-                </div>
-              </div>
-            </button>
-          )
-        })}
+                  <span
+                    aria-hidden="true"
+                    className={`flex size-7 shrink-0 items-center justify-center rounded-full md-label-large transition-colors ${
+                      active
+                        ? 'bg-md-primary text-md-on-primary shadow-md-1'
+                        : done
+                          ? 'bg-md-success-container text-md-on-success-container'
+                          : 'bg-md-surface-container-highest text-md-on-surface-variant'
+                    }`}
+                  >
+                    {done ? <span className="i-ri-check-line size-4" /> : item.id}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span
+                      className={`block truncate md-label-large ${
+                        active
+                          ? 'text-md-on-primary-container'
+                          : done
+                            ? 'text-md-on-surface'
+                            : 'text-md-on-surface'
+                      }`}
+                    >
+                      {item.title}
+                    </span>
+                    <span
+                      className={`mt-0.5 block truncate md-body-small ${
+                        active
+                          ? 'text-md-on-primary-container/80'
+                          : 'text-md-on-surface-variant'
+                      }`}
+                    >
+                      {item.subtitle}
+                    </span>
+                  </span>
+                </button>
+                {!isLast && (
+                  <span
+                    aria-hidden="true"
+                    className="hidden w-5 shrink-0 items-center justify-center px-1 lg:flex"
+                  >
+                    <span
+                      className={`h-[2px] w-full rounded-full transition-colors ${
+                        done ? 'bg-md-success/65' : 'bg-md-outline-variant'
+                      }`}
+                    />
+                  </span>
+                )}
+              </li>
+            )
+          })}
+        </ol>
       </nav>
 
       {error && (
         <div
           role="alert"
-          className="flex items-center gap-2.5 rounded-xl border border-state-destructive-border bg-state-destructive-hover px-4 py-3 system-xs-medium text-text-destructive"
+          className="flex items-start gap-3 rounded-[16px] border border-md-error/30 bg-md-error-container px-4 py-3.5 md-body-medium text-md-on-error-container"
         >
-          <span aria-hidden="true" className="i-ri-error-warning-fill size-4 shrink-0" />
+          <span
+            aria-hidden="true"
+            className="mt-0.5 i-ri-error-warning-fill size-5 shrink-0 text-md-error"
+          />
           <span>{error}</span>
         </div>
       )}
       {notice && (
-        <div className="flex items-center gap-2.5 rounded-xl border border-state-success-active/60 bg-state-success-hover px-4 py-3 system-xs-medium text-text-success">
-          <span aria-hidden="true" className="i-ri-checkbox-circle-fill size-4 shrink-0" />
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-[16px] border border-md-success/30 bg-md-success-container px-4 py-3.5 md-body-medium text-md-on-success-container"
+        >
+          <span
+            aria-hidden="true"
+            className="mt-0.5 i-ri-checkbox-circle-fill size-5 shrink-0 text-md-success"
+          />
           <span>{notice}</span>
         </div>
       )}
 
       {/* STEP 1 */}
       {step === 1 && (
-        <div className="space-y-4">
-          <div className="space-y-3 rounded-xl border border-divider-subtle bg-background-section-burn/35 p-4">
-            <div className="flex items-center gap-2 system-xs-semibold text-text-primary">
-              <span aria-hidden="true" className="i-ri-information-line size-4 text-text-accent" />
-              <span>客户环境基础信息</span>
+        <div className="space-y-5">
+          <Surface variant="low" radius="lg" className="space-y-4 p-5">
+            <div className="flex items-center gap-2.5">
+              <span
+                aria-hidden="true"
+                className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-md-primary-container text-md-on-primary-container"
+              >
+                <span className="i-ri-information-line size-4" />
+              </span>
+              <div>
+                <h4 className="md-title-medium text-md-on-surface">客户环境基础信息</h4>
+                <p className="md-body-small text-md-on-surface-variant">
+                  填写客户识别信息与网络地址，系统将自动推导后续配置路径。
+                </p>
+              </div>
             </div>
-            <div className="grid gap-3.5 sm:grid-cols-2">
-              <label className="space-y-1.5">
-                <span className="system-xs-medium text-text-secondary">客户名称</span>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">客户名称</span>
                 <Input
                   aria-label="客户名称"
                   placeholder="如：示例充电运营客户"
@@ -1065,8 +1126,8 @@ export default function OnboardingWizard({
                   onChange={(e) => setCustomerName(e.target.value)}
                 />
               </label>
-              <label className="space-y-1.5">
-                <span className="system-xs-medium text-text-secondary">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
                   环境代号（小写字母/数字）
                 </span>
                 <Input
@@ -1076,8 +1137,10 @@ export default function OnboardingWizard({
                   onChange={(e) => setEnvId(e.target.value)}
                 />
               </label>
-              <label className="space-y-1.5">
-                <span className="system-xs-medium text-text-secondary">服务器公网 IP</span>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  服务器公网 IP
+                </span>
                 <Input
                   aria-label="服务器公网 IP"
                   placeholder="如：203.0.113.10"
@@ -1085,8 +1148,10 @@ export default function OnboardingWizard({
                   onChange={(e) => setServerIp(e.target.value)}
                 />
               </label>
-              <label className="space-y-1.5">
-                <span className="system-xs-medium text-text-secondary">客户 API 域名</span>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  客户 API 域名
+                </span>
                 <Input
                   aria-label="客户 API 域名"
                   placeholder="如：api.customer.example.com"
@@ -1094,8 +1159,8 @@ export default function OnboardingWizard({
                   onChange={(e) => setApiDomain(e.target.value)}
                 />
               </label>
-              <label className="space-y-1.5">
-                <span className="system-xs-medium text-text-secondary">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
                   客户管理后台域名（可选）
                 </span>
                 <Input
@@ -1105,8 +1170,10 @@ export default function OnboardingWizard({
                   onChange={(e) => setAdminDomain(e.target.value)}
                 />
               </label>
-              <label className="space-y-1.5">
-                <span className="system-xs-medium text-text-secondary">网关内网地址</span>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  网关内网地址
+                </span>
                 <Input
                   aria-label="网关内网地址"
                   placeholder="如：10.0.0.10:30899"
@@ -1115,54 +1182,63 @@ export default function OnboardingWizard({
                 />
               </label>
             </div>
-          </div>
+          </Surface>
 
-          <div className="space-y-3.5 rounded-xl border border-divider-subtle bg-background-section-burn/50 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 system-xs-semibold text-text-primary">
+          <Surface variant="low" radius="lg" className="space-y-4 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
                 <span
                   aria-hidden="true"
-                  className="i-ri-shield-keyhole-line size-4 text-text-accent"
-                />
-                <span>主机安全引导模式</span>
+                  className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-md-secondary-container text-md-on-secondary-container"
+                >
+                  <span className="i-ri-shield-keyhole-line size-4" />
+                </span>
+                <div>
+                  <h4 className="md-title-medium text-md-on-surface">主机安全引导模式</h4>
+                  <p className="md-body-small text-md-on-surface-variant">
+                    选择适合客户安全合规策略的 SSH 钉扎与免密引导方式。
+                  </p>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  size="small"
-                  variant={enrollMode === 'ephemeral_password' ? 'primary' : 'secondary'}
+              <SegmentedControl aria-label="主机安全引导模式" className="max-w-full overflow-x-auto">
+                <SegmentedOption
+                  selected={enrollMode === 'ephemeral_password'}
                   onClick={() => setEnrollMode('ephemeral_password')}
                 >
-                  模式 A：一次性 root 密码（内存即用即毁）
-                </Button>
-                <Button
-                  type="button"
-                  size="small"
-                  variant={enrollMode === 'bootstrap_script' ? 'primary' : 'secondary'}
+                  模式 A · 一次性 root 密码
+                </SegmentedOption>
+                <SegmentedOption
+                  selected={enrollMode === 'bootstrap_script'}
                   onClick={() => setEnrollMode('bootstrap_script')}
                 >
-                  模式 B：客户侧单行引导脚本（零密码）
-                </Button>
-              </div>
+                  模式 B · 客户侧零密码脚本
+                </SegmentedOption>
+              </SegmentedControl>
             </div>
 
             {enrollMode === 'ephemeral_password' ? (
-              <div className="space-y-3 rounded-xl bg-components-panel-bg/85 p-4">
-                <p className="system-xs-regular text-text-tertiary">
+              <div className="space-y-4 rounded-[16px] bg-md-surface-container-lowest p-5">
+                <p className="md-body-medium text-md-on-surface-variant">
                   口令仅在服务端内存瞬时用于钉扎主机指纹、下发专属 Ed25519 公钥及补齐
                   aiops/venv，随即清空丢弃，绝不落盘或入库。
                 </p>
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <label className="space-y-1">
-                    <span className="system-xs-medium text-text-secondary">SSH 用户</span>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <label className="block space-y-1.5">
+                    <span className="block md-label-medium text-md-on-surface-variant">
+                      SSH 用户
+                    </span>
                     <Input value={sshUser} onChange={(e) => setSshUser(e.target.value)} />
                   </label>
-                  <label className="space-y-1">
-                    <span className="system-xs-medium text-text-secondary">SSH 端口</span>
+                  <label className="block space-y-1.5">
+                    <span className="block md-label-medium text-md-on-surface-variant">
+                      SSH 端口
+                    </span>
                     <Input value={sshPort} onChange={(e) => setSshPort(e.target.value)} />
                   </label>
-                  <label className="space-y-1">
-                    <span className="system-xs-medium text-text-secondary">一次性 SSH 口令</span>
+                  <label className="block space-y-1.5">
+                    <span className="block md-label-medium text-md-on-surface-variant">
+                      一次性 SSH 口令
+                    </span>
                     <Input
                       aria-label="一次性 SSH 口令"
                       type="password"
@@ -1173,23 +1249,26 @@ export default function OnboardingWizard({
                     />
                   </label>
                 </div>
-                <Button
-                  type="button"
-                  variant="primary"
-                  disabled={busy}
-                  onClick={handleEnrollPassword}
-                >
-                  {busy ? '正在引导并钉扎指纹…' : '立即安全引导并进入下一步'}
-                </Button>
+                <div>
+                  <Button
+                    type="button"
+                    variant="filled"
+                    size="large"
+                    disabled={busy}
+                    onClick={handleEnrollPassword}
+                  >
+                    {busy ? '正在引导并钉扎指纹…' : '立即安全引导并进入下一步'}
+                  </Button>
+                </div>
               </div>
             ) : (
-              <div className="space-y-3 rounded-xl bg-components-panel-bg/85 p-4">
-                <p className="system-xs-regular text-text-tertiary">
+              <div className="space-y-4 rounded-[16px] bg-md-surface-container-lowest p-5">
+                <p className="md-body-medium text-md-on-surface-variant">
                   面向高安全客户：无需提供 root 密码。生成 15
                   分钟单次消费引导命令交客户运维本机执行。
                 </p>
-                <label className="block space-y-1">
-                  <span className="system-xs-medium text-text-secondary">
+                <label className="block space-y-1.5">
+                  <span className="block md-label-medium text-md-on-surface-variant">
                     控制面回调 HTTPS 基地址
                   </span>
                   <Input
@@ -1198,10 +1277,10 @@ export default function OnboardingWizard({
                     onChange={(e) => setCallbackBaseUrl(e.target.value)}
                   />
                 </label>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <Button
                     type="button"
-                    variant="primary"
+                    variant="filled"
                     disabled={busy}
                     onClick={handleGenerateScript}
                   >
@@ -1209,7 +1288,7 @@ export default function OnboardingWizard({
                   </Button>
                   <Button
                     type="button"
-                    variant="secondary"
+                    variant="outlined"
                     disabled={busy}
                     onClick={handleRefreshHostStatus}
                   >
@@ -1217,43 +1296,43 @@ export default function OnboardingWizard({
                   </Button>
                 </div>
                 {bootstrapOneLiner && (
-                  <div className="overflow-hidden rounded-xl border border-divider-subtle bg-background-section-burn">
-                    <div className="flex items-center justify-between border-b border-divider-subtle px-3 py-1.5 text-[11px] text-text-tertiary">
-                      <span className="flex items-center gap-1.5">
-                        <span aria-hidden="true" className="i-ri-terminal-box-line size-3.5" />
+                  <div className="overflow-hidden rounded-[14px] border border-md-outline-variant/60 bg-md-surface-container text-md-on-surface">
+                    <div className="flex items-center justify-between gap-3 border-b border-md-outline-variant/60 bg-md-surface-container-high/60 px-4 py-2.5">
+                      <span className="flex items-center gap-2 md-label-medium text-md-on-surface-variant">
+                        <span aria-hidden="true" className="i-ri-terminal-box-line size-4" />
                         <span>单次引导命令（15 分钟有效）</span>
                       </span>
                       <button
                         type="button"
                         onClick={() => copySnippet('bootstrap', bootstrapOneLiner)}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-text-accent hover:bg-components-panel-bg"
+                        className="md-state-layer md-focus-ring inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-md-outline-variant/70 bg-md-surface-container-lowest px-3 py-1 md-label-medium text-md-on-surface transition-colors hover:border-md-outline hover:bg-md-surface-container"
                       >
                         <span
                           aria-hidden="true"
-                          className={`size-3 ${copiedKey === 'bootstrap' ? 'i-ri-check-line' : 'i-ri-file-copy-line'}`}
+                          className={`size-3.5 ${copiedKey === 'bootstrap' ? 'i-ri-check-line text-md-success' : 'i-ri-file-copy-line'}`}
                         />
                         <span>{copiedKey === 'bootstrap' ? '已复制' : '复制命令'}</span>
                       </button>
                     </div>
-                    <pre className="overflow-x-auto p-3 font-mono text-xs text-text-primary">
+                    <pre className="overflow-x-auto bg-md-surface-container p-4 font-mono text-[13px] leading-relaxed text-md-on-surface">
                       {bootstrapOneLiner}
                     </pre>
                   </div>
                 )}
               </div>
             )}
-          </div>
+          </Surface>
 
           {enrolledHost && (
-            <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-state-success-active/40 bg-components-badge-bg-green-soft/45 px-4 py-3 system-xs-regular text-text-secondary">
+            <div className="flex flex-wrap items-center gap-3 rounded-[16px] border border-md-success/30 bg-md-success-container/45 px-4 py-3.5 md-body-medium text-md-on-success-container">
               <span
                 aria-hidden="true"
-                className="i-ri-shield-check-line size-4 shrink-0 text-text-success"
+                className="i-ri-shield-check-line size-5 shrink-0 text-md-success"
               />
               <span>
-                已登记主机：<strong className="text-text-primary">{enrolledHost.host_alias}</strong>
+                已登记主机：<strong className="font-semibold">{enrolledHost.host_alias}</strong>
                 （状态：{enrolledHost.status}，指纹：
-                <code className="font-mono">
+                <code className="rounded-[6px] bg-md-surface-container-lowest/75 px-1.5 py-0.5 font-mono md-body-small text-md-on-surface">
                   {enrolledHost.host_fingerprint_sha256 || '待回调'}
                 </code>
                 ，Python {enrolledHost.python_minor || '待探测'}，Nginx：
@@ -1266,198 +1345,286 @@ export default function OnboardingWizard({
 
       {/* STEP 2 */}
       {step === 2 && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-divider-subtle bg-background-section-burn/40 p-4">
-            <p className="max-w-3xl system-xs-regular text-text-secondary">
+        <div className="space-y-5">
+          <Surface
+            variant="low"
+            radius="lg"
+            className="flex flex-wrap items-center justify-between gap-4 p-5"
+          >
+            <p className="max-w-3xl md-body-medium text-md-on-surface-variant">
               自动探测客户租户、MySQL 最小只读权限（含{' '}
-              <code className="font-mono">qumall_upms</code>{' '}
+              <code className="rounded-[6px] bg-md-surface-container-high px-1.5 py-0.5 font-mono md-body-small text-md-on-surface">
+                qumall_upms
+              </code>{' '}
               三张平台表）、必选无锁索引与本机直连时序服务端口（可选传入瞬时只读与管理员 DB
               凭据，仅用于当前隧道体检与二次确认修复，用完即焚）。
             </p>
-            <Button type="button" variant="primary" disabled={busy} onClick={handleRunDiscovery}>
-              <span aria-hidden="true" className="mr-1.5 i-ri-pulse-line size-4" />
+            <Button
+              type="button"
+              variant="filled"
+              size="large"
+              disabled={busy}
+              onClick={handleRunDiscovery}
+            >
+              <span aria-hidden="true" className="i-ri-pulse-line size-4" />
               {busy ? '正在探测体检…' : '运行自动环境探测与体检'}
             </Button>
-          </div>
+          </Surface>
 
-          <div className="grid gap-3.5 rounded-xl border border-divider-subtle bg-background-section-burn/30 p-4 sm:grid-cols-3">
-            <label className="space-y-1">
-              <span className="system-xs-medium text-text-secondary">
-                目标租户 ID（可由体检自动识别）
-              </span>
-              <Input
-                aria-label="目标租户 ID"
-                placeholder="如 1000000000000000001"
-                value={selectedTenantId}
-                onChange={(e) => setSelectedTenantId(e.target.value)}
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="system-xs-medium text-text-secondary">目标租户名称</span>
-              <Input
-                aria-label="目标租户名称"
-                placeholder="如 示例租户"
-                value={selectedTenantName}
-                onChange={(e) => setSelectedTenantName(e.target.value)}
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="system-xs-medium text-text-secondary">MySQL 主机（可选）</span>
-              <Input
-                aria-label="MySQL 主机"
-                placeholder="如 127.0.0.1 或内网 DB IP"
-                value={mysqlHost}
-                onChange={(e) => setMysqlHost(e.target.value)}
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="system-xs-medium text-text-secondary">MySQL 端口 / 只读账号</span>
-              <div className="flex gap-2">
+          {/* 目标租户信息 */}
+          <Surface variant="low" radius="lg" className="space-y-3.5 p-5">
+            <div>
+              <h4 className="md-title-small text-md-on-surface">目标租户</h4>
+              <p className="mt-0.5 md-body-small text-md-on-surface-variant">
+                可由自动体检识别后一键点选，也可提前手动指定。
+              </p>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  目标租户 ID（可由体检自动识别）
+                </span>
+                <Input
+                  aria-label="目标租户 ID"
+                  placeholder="如 1000000000000000001"
+                  value={selectedTenantId}
+                  onChange={(e) => setSelectedTenantId(e.target.value)}
+                />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  目标租户名称
+                </span>
+                <Input
+                  aria-label="目标租户名称"
+                  placeholder="如 示例租户"
+                  value={selectedTenantName}
+                  onChange={(e) => setSelectedTenantName(e.target.value)}
+                />
+              </label>
+            </div>
+          </Surface>
+
+          {/* 可选 MySQL 瞬时只读凭据 */}
+          <div className="space-y-3.5 rounded-[16px] bg-md-surface-container-low p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="i-ri-database-2-line size-4 text-md-primary"
+                />
+                <h4 className="md-title-small text-md-on-surface">MySQL 瞬时只读凭据</h4>
+              </div>
+              <Chip size="sm" tone="neutral">
+                可选 · 仅服务端 0600 模板
+              </Chip>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  MySQL 主机
+                </span>
+                <Input
+                  aria-label="MySQL 主机"
+                  placeholder="如 127.0.0.1 或内网 DB IP"
+                  value={mysqlHost}
+                  onChange={(e) => setMysqlHost(e.target.value)}
+                />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  MySQL 端口
+                </span>
                 <Input
                   aria-label="MySQL 端口"
+                  placeholder="3306"
                   value={mysqlPort}
                   onChange={(e) => setMysqlPort(e.target.value)}
                 />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  MySQL 只读账号
+                </span>
                 <Input
                   aria-label="MySQL 只读账号"
+                  placeholder="aiops_ro"
                   value={mysqlUser}
                   onChange={(e) => setMysqlUser(e.target.value)}
                 />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  MySQL 只读口令
+                </span>
+                <Input
+                  aria-label="MySQL 只读口令"
+                  type="password"
+                  placeholder="用完即清空"
+                  value={mysqlPassword}
+                  onChange={(e) => setMysqlPassword(e.target.value)}
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* 可选 Redis 瞬时凭据 */}
+          <div className="space-y-3.5 rounded-[16px] bg-md-surface-container-low p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span aria-hidden="true" className="i-ri-server-line size-4 text-md-tertiary" />
+                <h4 className="md-title-small text-md-on-surface">Redis 瞬时连接信息</h4>
               </div>
-            </label>
-            <label className="space-y-1">
-              <span className="system-xs-medium text-text-secondary">
-                MySQL 只读口令（仅服务端 0600 模板）
-              </span>
-              <Input
-                aria-label="MySQL 只读口令"
-                type="password"
-                value={mysqlPassword}
-                onChange={(e) => setMysqlPassword(e.target.value)}
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="system-xs-medium text-text-secondary">
-                Redis 主机 / 端口 / 口令（可选）
-              </span>
-              <div className="flex gap-1.5">
+              <Chip size="sm" tone="neutral">
+                可选 · 用完即焚
+              </Chip>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  Redis 主机
+                </span>
                 <Input
                   aria-label="Redis 主机"
                   placeholder="127.0.0.1"
                   value={redisHost}
                   onChange={(e) => setRedisHost(e.target.value)}
                 />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  Redis 端口
+                </span>
                 <Input
                   aria-label="Redis 端口"
+                  placeholder="6379"
                   value={redisPort}
                   onChange={(e) => setRedisPort(e.target.value)}
                 />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  Redis 口令
+                </span>
                 <Input
                   aria-label="Redis 口令"
                   type="password"
-                  placeholder="口令"
+                  placeholder="口令（可选）"
                   value={redisPassword}
                   onChange={(e) => setRedisPassword(e.target.value)}
                 />
-              </div>
-            </label>
+              </label>
+            </div>
           </div>
 
           {discovery && (
             <div className="space-y-4">
               {discovery.discovered.tenants.length > 0 && (
-                <div className="rounded-xl border border-divider-subtle bg-background-section-burn/35 p-4">
-                  <div className="mb-2.5 system-xs-semibold text-text-primary">
-                    自动发现的客户租户
-                  </div>
+                <Surface variant="low" radius="lg" className="space-y-3 p-5">
+                  <div className="md-title-small text-md-on-surface">自动发现的客户租户</div>
                   <div className="flex flex-wrap gap-2">
                     {discovery.discovered.tenants.map((t) => {
                       const picked = selectedTenantId === t.id
                       return (
-                        <button
+                        <Chip
                           key={t.id}
-                          type="button"
-                          onClick={() => setSelectedTenantId(t.id)}
-                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 system-xs-medium transition-colors ${
-                            picked
-                              ? 'border-state-accent-solid bg-components-badge-bg-blue-light-soft text-text-accent'
-                              : 'border-divider-subtle bg-components-panel-bg text-text-secondary hover:border-divider-regular'
-                          }`}
+                          as="button"
+                          variant="filter"
+                          tone="primary"
+                          size="md"
+                          selected={picked}
+                          onClick={() => {
+                            setSelectedTenantId(t.id)
+                            if (t.name && (!picked || !selectedTenantName.trim())) {
+                              setSelectedTenantName(t.name)
+                            }
+                          }}
                         >
-                          {picked && (
-                            <span aria-hidden="true" className="i-ri-check-line size-3.5" />
-                          )}
-                          <span>
-                            {t.name}（{t.id}）
-                          </span>
-                        </button>
+                          {t.name}（{t.id}）
+                        </Chip>
                       )
                     })}
                   </div>
-                </div>
+                </Surface>
               )}
 
-              <div className="space-y-2 rounded-xl border border-divider-subtle p-4">
-                <div className="mb-2 system-xs-semibold text-text-primary">
-                  数据面与基础设施体检单
+              <Surface
+                variant="lowest"
+                radius="lg"
+                className="overflow-hidden border border-md-outline-variant/60"
+              >
+                <div className="border-b border-md-outline-variant/60 bg-md-surface-container-low/60 px-5 py-3.5">
+                  <h4 className="md-title-small text-md-on-surface">数据面与基础设施体检单</h4>
                 </div>
-                {discovery.checks.map((c) => (
-                  <div
-                    key={c.id}
-                    className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
-                      c.state === 'passed'
-                        ? 'border-state-success-active/35 bg-components-badge-bg-green-soft/45'
-                        : c.state === 'blocked'
-                          ? 'border-state-destructive-border bg-components-badge-bg-red-soft/50'
-                          : 'border-state-warning-active/35 bg-components-badge-bg-orange-soft/50'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 text-text-primary">
-                      <StatusDot
-                        status={
+                <div className="divide-y divide-md-outline-variant/50">
+                  {discovery.checks.map((c) => (
+                    <div
+                      key={c.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
+                    >
+                      <span className="flex items-center gap-2.5 md-body-medium text-md-on-surface">
+                        <StatusDot
+                          status={
+                            c.state === 'passed'
+                              ? 'success'
+                              : c.state === 'blocked'
+                                ? 'error'
+                                : 'warning'
+                          }
+                          size="medium"
+                        />
+                        <span>{c.summary}</span>
+                      </span>
+                      <Chip
+                        size="sm"
+                        tone={
                           c.state === 'passed'
                             ? 'success'
                             : c.state === 'blocked'
                               ? 'error'
                               : 'warning'
                         }
-                        size="small"
-                      />
-                      <span>{c.summary}</span>
-                    </span>
-                    <span className="font-mono text-[11px] text-text-tertiary">{c.state}</span>
-                  </div>
-                ))}
-              </div>
+                        className="font-mono"
+                      >
+                        {c.state}
+                      </Chip>
+                    </div>
+                  ))}
+                </div>
+              </Surface>
 
               {discovery.db_remediation_plan.has_auto_fixable_db_gaps && (
-                <div className="space-y-3.5 rounded-xl border border-state-warning-active/50 bg-components-badge-bg-orange-soft p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 system-xs-semibold text-text-warning">
-                      <span aria-hidden="true" className="i-ri-error-warning-line size-4" />
+                <div className="space-y-4 rounded-[16px] border border-md-warning/35 bg-md-warning-container/60 p-4 sm:p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 md-title-small text-md-on-warning-container">
+                      <span
+                        aria-hidden="true"
+                        className="i-ri-error-warning-line size-5 shrink-0 text-md-warning"
+                      />
                       <span>
                         引导期受限白名单修复预览（仅最小 SELECT 授权与 ALGORITHM=INPLACE, LOCK=NONE
                         无锁索引）
                       </span>
                     </div>
-                    <button
+                    <Button
                       type="button"
+                      variant="outlined"
+                      size="small"
                       onClick={() =>
                         copySnippet('sql', discovery.db_remediation_plan.sql_statements.join('\n'))
                       }
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-components-panel-bg/80 px-2 py-1 text-[11px] font-medium text-text-primary hover:bg-components-panel-bg"
                     >
                       <span
                         aria-hidden="true"
-                        className={`size-3 ${copiedKey === 'sql' ? 'i-ri-check-line text-text-success' : 'i-ri-file-copy-line'}`}
+                        className={`size-3.5 ${copiedKey === 'sql' ? 'i-ri-check-line text-md-success' : 'i-ri-file-copy-line'}`}
                       />
                       <span>{copiedKey === 'sql' ? '已复制' : '复制 SQL'}</span>
-                    </button>
+                    </Button>
                   </div>
-                  <pre className="overflow-x-auto rounded-lg border border-divider-subtle bg-components-panel-bg p-3 font-mono text-xs text-text-primary">
+                  <pre className="overflow-x-auto rounded-[14px] border border-md-outline-variant/60 bg-md-surface-container p-4 font-mono text-[13px] leading-relaxed text-md-on-surface">
                     {discovery.db_remediation_plan.sql_statements.join('\n')}
                   </pre>
-                  <div className="grid gap-3 sm:grid-cols-4">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                     <Input
                       aria-label="管理员 DB 主机"
                       placeholder="管理员 DB 主机（同上可留空）"
@@ -1484,7 +1651,7 @@ export default function OnboardingWizard({
                       onChange={(e) => setAdminMysqlPassword(e.target.value)}
                     />
                   </div>
-                  <label className="flex cursor-pointer items-center gap-2.5 rounded-lg bg-components-panel-bg/85 px-3 py-2.5 system-xs-medium text-text-primary">
+                  <label className="flex cursor-pointer items-center gap-3 rounded-[12px] bg-md-surface-container-lowest/90 px-4 py-3 md-body-medium text-md-on-surface">
                     <Checkbox
                       aria-label="二次确认受限白名单 SQL"
                       checked={confirmDbFix}
@@ -1492,21 +1659,25 @@ export default function OnboardingWizard({
                     />
                     <span>我已核对以上受限白名单 SQL，二次确认授权在引导期自动代执行并复验</span>
                   </label>
-                  <Button
-                    type="button"
-                    variant="primary"
-                    disabled={busy || !confirmDbFix}
-                    onClick={handleConfirmDbRemediation}
-                  >
-                    {busy ? '正在执行并复验…' : '二次确认：自动代执行并复验'}
-                  </Button>
+                  <div>
+                    <Button
+                      type="button"
+                      variant="filled"
+                      disabled={busy || !confirmDbFix}
+                      onClick={handleConfirmDbRemediation}
+                    >
+                      {busy ? '正在执行并复验…' : '二次确认：自动代执行并复验'}
+                    </Button>
+                  </div>
                 </div>
               )}
 
               {(discovery.ready || dbFixed) && (
-                <Button type="button" variant="primary" onClick={() => setStep(3)}>
-                  体检全绿 · 进入第 3 步基建与一键部署
-                </Button>
+                <div>
+                  <Button type="button" variant="filled" size="large" onClick={() => setStep(3)}>
+                    体检全绿 · 进入第 3 步基建与一键部署
+                  </Button>
+                </div>
               )}
             </div>
           )}
@@ -1515,154 +1686,292 @@ export default function OnboardingWizard({
 
       {/* STEP 3 */}
       {step === 3 && (
-        <div className="space-y-4">
-          <div className="space-y-3 rounded-xl border border-divider-subtle bg-background-section-burn/40 p-4">
-            <p className="system-xs-regular text-text-secondary">
-              自动拉取阿里云 ACR 对应 OCI 容器镜像完成客户机冷装，并顺序完成：36/41 白名单放行 → 41
-              专属执行节点 → 客户机双 Nginx 扩展（含 nginx -t 回滚门）→ 公网即刻探活。
-            </p>
-            <div className="flex flex-wrap items-center gap-2.5">
+        <div className="space-y-5">
+          <Surface variant="low" radius="lg" className="space-y-4 p-5">
+            <div className="flex items-start gap-3">
+              <span
+                aria-hidden="true"
+                className="flex size-10 shrink-0 items-center justify-center rounded-[12px] bg-md-primary-container text-md-on-primary-container"
+              >
+                <span className="i-ri-rocket-2-line size-5" />
+              </span>
+              <div className="space-y-1">
+                <h4 className="md-title-medium text-md-on-surface">一键基建编排与 OCI 冷装</h4>
+                <p className="md-body-medium text-md-on-surface-variant">
+                  自动拉取阿里云 ACR 对应 OCI 容器镜像完成客户机冷装，并顺序完成：36/41 白名单放行 →
+                  41 专属执行节点 → 客户机双 Nginx 扩展（含 nginx -t 回滚门）→ 公网即刻探活。
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 pt-1">
               <Button
                 type="button"
-                variant="primary"
+                variant="filled"
+                size="large"
                 disabled={busy}
                 onClick={handleProvisionInfra}
               >
-                <span aria-hidden="true" className="mr-1.5 i-ri-rocket-2-line size-4" />
+                <span
+                  aria-hidden="true"
+                  className={`size-4 ${busy ? 'i-ri-loader-2-line animate-spin' : 'i-ri-rocket-2-line'}`}
+                />
                 {busy ? '正在编排周边基建…' : '一键配套周边基建并探活'}
               </Button>
               {onOpenLegacyOnboard && (
-                <Button type="button" variant="secondary" onClick={onOpenLegacyOnboard}>
+                <Button type="button" variant="outlined" onClick={onOpenLegacyOnboard}>
                   查看 11 阶段冷装/一键开通任务明细
                 </Button>
               )}
             </div>
-          </div>
+          </Surface>
+
           {infraResult && (
-            <div className="space-y-2.5 rounded-xl border border-divider-subtle p-4">
-              {infraResult.steps.map((s) => (
-                <div
-                  key={s.step}
-                  className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs ${
-                    s.state === 'passed'
-                      ? 'border-state-success-active/35 bg-components-badge-bg-green-soft/45'
-                      : s.state === 'failed'
-                        ? 'border-state-destructive-border bg-components-badge-bg-red-soft/50'
-                        : 'border-divider-subtle bg-background-section-burn/50'
-                  }`}
+            <Surface
+              variant="lowest"
+              radius="lg"
+              className="overflow-hidden border border-md-outline-variant/60"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-md-outline-variant/60 bg-md-surface-container-low/60 px-5 py-3.5">
+                <h4 className="md-title-small text-md-on-surface">基建执行流水线</h4>
+                <Chip
+                  size="sm"
+                  tone={
+                    infraResult.passed
+                      ? 'success'
+                      : infraResult.state === 'running' || infraResult.state === 'queued'
+                        ? 'primary'
+                        : 'error'
+                  }
                 >
-                  <span className="flex items-center gap-2 font-medium text-text-primary">
+                  {infraResult.passed
+                    ? '全部通过'
+                    : infraResult.state === 'running'
+                      ? '编排执行中'
+                      : infraResult.state === 'queued'
+                        ? '排队中'
+                        : '存在阻断'}
+                </Chip>
+              </div>
+              <div className="divide-y divide-md-outline-variant/50">
+                {infraResult.steps.map((s) => (
+                  <div
+                    key={s.step}
+                    className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
+                  >
+                    <span className="flex items-center gap-2.5 md-label-large text-md-on-surface">
+                      <span
+                        aria-hidden="true"
+                        className={`size-4 shrink-0 ${
+                          s.state === 'passed'
+                            ? 'i-ri-checkbox-circle-fill text-md-success'
+                            : s.state === 'failed'
+                              ? 'i-ri-close-circle-fill text-md-error'
+                              : s.state === 'running'
+                                ? 'i-ri-loader-2-line animate-spin text-md-primary'
+                                : 'i-ri-time-line text-md-on-surface-variant'
+                        }`}
+                      />
+                      <span className="font-mono">{s.step}</span>
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {s.anon_assistant_status ? (
+                        <span className="md-body-small font-mono text-md-on-surface-variant">
+                          (匿名={s.anon_assistant_status}, 原路由={s.upms_tenant_list_status})
+                        </span>
+                      ) : null}
+                      <Chip
+                        size="sm"
+                        tone={
+                          s.state === 'passed'
+                            ? 'success'
+                            : s.state === 'failed'
+                              ? 'error'
+                              : s.state === 'running'
+                                ? 'primary'
+                                : 'neutral'
+                        }
+                        className="font-mono"
+                      >
+                        {s.state}
+                      </Chip>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {infraResult.passed && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-md-success/25 bg-md-success-container/35 px-5 py-4">
+                  <div className="flex items-center gap-2.5 md-body-medium text-md-on-success-container">
                     <span
                       aria-hidden="true"
-                      className={`size-3.5 ${
-                        s.state === 'passed'
-                          ? 'i-ri-checkbox-circle-fill text-text-success'
-                          : s.state === 'failed'
-                            ? 'i-ri-close-circle-fill text-text-destructive'
-                            : 'i-ri-time-line text-text-tertiary'
-                      }`}
+                      className="i-ri-checkbox-circle-fill size-5 shrink-0 text-md-success"
                     />
-                    <span>{s.step}</span>
-                  </span>
-                  <span className="text-text-secondary">
-                    {s.state}
-                    {s.anon_assistant_status
-                      ? ` (匿名=${s.anon_assistant_status}, 原路由=${s.upms_tenant_list_status})`
-                      : ''}
-                  </span>
-                </div>
-              ))}
-              {infraResult.passed && (
-                <div className="pt-2">
-                  <Button type="button" variant="primary" onClick={() => setStep(4)}>
+                    <span>周边基建编排与公网首次探活已全部完成，可继续下一步。</span>
+                  </div>
+                  <Button type="button" variant="filled" onClick={() => setStep(4)}>
                     基建全绿 · 进入第 4 步知识库与三能力自验
                   </Button>
                 </div>
               )}
-            </div>
+            </Surface>
           )}
         </div>
       )}
 
       {/* STEP 4 */}
       {step === 4 && (
-        <div className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-3 rounded-xl border border-divider-subtle bg-background-section-burn/35 p-4">
-              <div className="flex items-center gap-2 system-xs-semibold text-text-primary">
-                <span aria-hidden="true" className="i-ri-book-open-line size-4 text-text-accent" />
-                <span>对客知识库（隔离）</span>
-              </div>
-              <Input
-                placeholder="对客知识库 ID（默认自动匹配）"
-                value={consumerKbId}
-                onChange={(e) => setConsumerKbId(e.target.value)}
-              />
-              <div className="space-y-2.5 rounded-lg border border-dashed border-divider-regular bg-components-panel-bg/80 p-3">
+        <div className="space-y-5">
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Surface
+              variant="lowest"
+              radius="lg"
+              className="flex flex-col space-y-4 border border-md-outline-variant/60 p-5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-md-primary-container text-md-on-primary-container"
+                  >
+                    <span className="i-ri-book-open-line size-4" />
+                  </span>
+                  <h4 className="md-title-medium text-md-on-surface">对客知识库（隔离）</h4>
+                </div>
                 <Button
                   type="button"
                   size="small"
-                  variant="secondary"
+                  variant="tonal"
                   disabled={busy}
                   onClick={handleInstallStarterFaq}
                 >
                   一键装入默认充电试跑 FAQ 模板
                 </Button>
-                <div className="flex items-center gap-2.5 text-xs text-text-tertiary">
-                  <span aria-hidden="true" className="i-ri-upload-cloud-2-line size-4 shrink-0" />
-                  <input
-                    aria-label="上传对客知识库文档"
-                    type="file"
-                    accept=".md,.txt,.docx,.pdf"
-                    className="block w-full cursor-pointer text-xs text-text-secondary file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-divider-regular file:bg-components-button-secondary-bg file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-text-secondary file:transition-colors hover:file:bg-components-button-secondary-bg-hover"
-                    onChange={(e) => handleUploadDoc('consumer', e.target.files?.[0] || null)}
-                  />
+              </div>
+              <Input
+                aria-label="对客知识库 ID"
+                placeholder="对客知识库 ID（默认自动匹配）"
+                value={consumerKbId}
+                onChange={(e) => setConsumerKbId(e.target.value)}
+              />
+              <div className="rounded-[16px] border border-dashed border-md-outline bg-md-surface-container-low p-4 transition-colors hover:border-md-primary hover:bg-md-primary-container/15">
+                <div className="flex items-start gap-3">
+                  <span
+                    aria-hidden="true"
+                    className="flex size-9 shrink-0 items-center justify-center rounded-full bg-md-primary-container/70 text-md-on-primary-container"
+                  >
+                    <span className="i-ri-upload-cloud-2-line size-4" />
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div>
+                      <div className="md-label-large text-md-on-surface">上传对客 FAQ / 业务文档</div>
+                      <p className="md-body-small text-md-on-surface-variant">
+                        支持 .md、.txt、.docx、.pdf，自动切片写入客户隔离知识库
+                      </p>
+                    </div>
+                    <input
+                      aria-label="上传对客知识库文档"
+                      type="file"
+                      accept=".md,.txt,.docx,.pdf"
+                      className="md-focus-ring block w-full cursor-pointer rounded-[10px] md-body-small text-md-on-surface-variant file:mr-3 file:cursor-pointer file:rounded-full file:border file:border-md-outline file:bg-md-surface-container-lowest file:px-3.5 file:py-1.5 file:md-label-medium file:text-md-on-surface file:transition-colors hover:file:bg-md-surface-container"
+                      onChange={(e) => handleUploadDoc('consumer', e.target.files?.[0] || null)}
+                    />
+                  </div>
                 </div>
               </div>
               {consumerDocStatus && (
-                <div className="text-xs font-medium text-text-success">{consumerDocStatus}</div>
+                <div className="flex items-center gap-2 rounded-[12px] bg-md-success-container/50 px-3.5 py-2 md-label-medium text-md-on-success-container">
+                  <span
+                    aria-hidden="true"
+                    className="i-ri-checkbox-circle-fill size-4 shrink-0 text-md-success"
+                  />
+                  <span>{consumerDocStatus}</span>
+                </div>
               )}
-            </div>
+            </Surface>
 
-            <div className="space-y-3 rounded-xl border border-divider-subtle bg-background-section-burn/35 p-4">
-              <div className="flex items-center gap-2 system-xs-semibold text-text-primary">
-                <span aria-hidden="true" className="i-ri-settings-4-line size-4 text-text-accent" />
-                <span>管家运维知识库（隔离）</span>
+            <Surface
+              variant="lowest"
+              radius="lg"
+              className="flex flex-col space-y-4 border border-md-outline-variant/60 p-5"
+            >
+              <div className="flex items-center gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-md-secondary-container text-md-on-secondary-container"
+                >
+                  <span className="i-ri-settings-4-line size-4" />
+                </span>
+                <h4 className="md-title-medium text-md-on-surface">管家运维知识库（隔离）</h4>
               </div>
               <Input
+                aria-label="管家运维知识库 ID"
                 placeholder="管家知识库 ID（默认自动匹配）"
                 value={operatorKbId}
                 onChange={(e) => setOperatorKbId(e.target.value)}
               />
-              <div className="flex items-center gap-2.5 rounded-lg border border-dashed border-divider-regular bg-components-panel-bg/80 p-3 text-xs text-text-tertiary">
-                <span aria-hidden="true" className="i-ri-upload-cloud-2-line size-4 shrink-0" />
-                <input
-                  aria-label="上传管家运维知识库文档"
-                  type="file"
-                  accept=".md,.txt,.docx,.pdf"
-                  className="block w-full cursor-pointer text-xs text-text-secondary file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-divider-regular file:bg-components-button-secondary-bg file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-text-secondary file:transition-colors hover:file:bg-components-button-secondary-bg-hover"
-                  onChange={(e) => handleUploadDoc('operator', e.target.files?.[0] || null)}
-                />
+              <div className="rounded-[16px] border border-dashed border-md-outline bg-md-surface-container-low p-4 transition-colors hover:border-md-primary hover:bg-md-primary-container/15">
+                <div className="flex items-start gap-3">
+                  <span
+                    aria-hidden="true"
+                    className="flex size-9 shrink-0 items-center justify-center rounded-full bg-md-secondary-container text-md-on-secondary-container"
+                  >
+                    <span className="i-ri-upload-cloud-2-line size-4" />
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div>
+                      <div className="md-label-large text-md-on-surface">上传管家运维 SOP 文档</div>
+                      <p className="md-body-small text-md-on-surface-variant">
+                        支持 .md、.txt、.docx、.pdf，仅对运维管家诊断检索可见
+                      </p>
+                    </div>
+                    <input
+                      aria-label="上传管家运维知识库文档"
+                      type="file"
+                      accept=".md,.txt,.docx,.pdf"
+                      className="md-focus-ring block w-full cursor-pointer rounded-[10px] md-body-small text-md-on-surface-variant file:mr-3 file:cursor-pointer file:rounded-full file:border file:border-md-outline file:bg-md-surface-container-lowest file:px-3.5 file:py-1.5 file:md-label-medium file:text-md-on-surface file:transition-colors hover:file:bg-md-surface-container"
+                      onChange={(e) => handleUploadDoc('operator', e.target.files?.[0] || null)}
+                    />
+                  </div>
+                </div>
               </div>
               {operatorDocStatus && (
-                <div className="text-xs font-medium text-text-success">{operatorDocStatus}</div>
+                <div className="flex items-center gap-2 rounded-[12px] bg-md-success-container/50 px-3.5 py-2 md-label-medium text-md-on-success-container">
+                  <span
+                    aria-hidden="true"
+                    className="i-ri-checkbox-circle-fill size-4 shrink-0 text-md-success"
+                  />
+                  <span>{operatorDocStatus}</span>
+                </div>
               )}
-            </div>
+            </Surface>
           </div>
 
-          <div className="space-y-3.5 rounded-xl border border-divider-subtle bg-background-section-burn/35 p-4">
-            <div className="flex items-center gap-2 system-xs-semibold text-text-primary">
-              <span aria-hidden="true" className="i-ri-shield-check-line size-4 text-text-accent" />
-              <span>免 JSON 瞬时三能力自验（凭证用完即自动吊销销毁）</span>
+          <Surface variant="low" radius="lg" className="space-y-4 p-5">
+            <div className="flex items-center gap-2.5">
+              <span
+                aria-hidden="true"
+                className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-md-tertiary-container text-md-on-tertiary-container"
+              >
+                <span className="i-ri-shield-check-line size-4" />
+              </span>
+              <h4 className="md-title-medium text-md-on-surface">
+                免 JSON 瞬时三能力自验（凭证用完即自动吊销销毁）
+              </h4>
             </div>
-            <p className="rounded-lg bg-components-panel-bg/80 px-3 py-2 text-[11px] text-text-tertiary">
-              临时管家令牌须在客户后台用<strong>目标业务租户账号</strong>（勿用超管{' '}
-              <code className="font-mono">system</code>，其 JWT{' '}
-              <code className="font-mono">tenant_id=-1</code>）完成验证码登录后提取。
+            <p className="rounded-[12px] bg-md-secondary-container/60 px-4 py-2.5 md-body-small text-md-on-secondary-container">
+              临时管家令牌须在客户后台用<strong className="font-semibold">目标业务租户账号</strong>
+              （勿用超管{' '}
+              <code className="rounded-[6px] bg-md-surface-container-lowest/80 px-1.5 py-0.5 font-mono text-md-on-surface">
+                system
+              </code>
+              ，其 JWT{' '}
+              <code className="rounded-[6px] bg-md-surface-container-lowest/80 px-1.5 py-0.5 font-mono text-md-on-surface">
+                tenant_id=-1
+              </code>
+              ）完成验证码登录后提取。
             </p>
-            <div className="grid gap-3 sm:grid-cols-3">
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
                   验收订单号（含过程统计）
                 </span>
                 <Input
@@ -1671,24 +1980,26 @@ export default function OnboardingWizard({
                   onChange={(e) => setOrderNo(e.target.value)}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">离线设备号</span>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">离线设备号</span>
                 <Input
                   aria-label="离线设备号"
                   value={deviceId}
                   onChange={(e) => setDeviceId(e.target.value)}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">C 端验收订单号</span>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  C 端验收订单号
+                </span>
                 <Input
                   aria-label="C 端验收订单号"
                   value={consumerOrderNo}
                   onChange={(e) => setConsumerOrderNo(e.target.value)}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
                   C 端测试手机号（仅内存换会话）
                 </span>
                 <Input
@@ -1697,16 +2008,16 @@ export default function OnboardingWizard({
                   onChange={(e) => setConsumerPhone(e.target.value)}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">验证码</span>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">验证码</span>
                 <Input
                   aria-label="验证码"
                   value={consumerCode}
                   onChange={(e) => setConsumerCode(e.target.value)}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
                   临时管家令牌（验完自动吊销）
                 </span>
                 <Input
@@ -1717,36 +2028,56 @@ export default function OnboardingWizard({
                 />
               </label>
             </div>
-            <Button type="button" variant="primary" disabled={busy} onClick={handleSelfValidate}>
-              {busy ? '正在执行三能力自验…' : '一键执行三能力自验（免写 JSON）'}
-            </Button>
+            <div>
+              <Button
+                type="button"
+                variant="filled"
+                size="large"
+                disabled={busy}
+                onClick={handleSelfValidate}
+              >
+                {busy ? '正在执行三能力自验…' : '一键执行三能力自验（免写 JSON）'}
+              </Button>
+            </div>
             {selfValidation && (
-              <div className="rounded-lg border border-divider-subtle bg-components-panel-bg px-3.5 py-2.5 text-xs text-text-secondary">
+              <div
+                className={`rounded-[14px] border px-4 py-3 md-body-medium ${
+                  selfValidation.passed
+                    ? 'border-md-success/30 bg-md-success-container/45 text-md-on-success-container'
+                    : 'border-md-warning/35 bg-md-warning-container/50 text-md-on-warning-container'
+                }`}
+              >
                 自验结论：{selfValidation.passed ? '三能力全绿通过' : '存在未通过项'} ·
                 临时管家会话已吊销：
                 {selfValidation.operator_session_revoked ? '是' : '否'} · 凭据落盘：
                 {selfValidation.credentials_persisted ? '是' : '零落盘'}
               </div>
             )}
-          </div>
+          </Surface>
         </div>
       )}
 
       {/* STEP 5 */}
       {step === 5 && (
-        <div className="space-y-4">
-          <div className="space-y-3.5 rounded-xl border border-divider-subtle bg-background-section-burn/35 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="max-w-3xl system-xs-regular text-text-secondary">
-                先点击正式发布启用 41 主目录及客户机活跃路由，再向公网域名{' '}
-                <code className="font-mono">{gatewayHttpsUrl || 'https://<api_domain>'}</code>{' '}
-                发起公网终验冒烟（默认执行匿名 401 + 原路由 200 基础 2
-                项；可选填入下方瞬时测试凭证跑满发布后 4 项真问答，用完立即清零吊销）。
-              </p>
-              <div className="flex flex-wrap gap-2">
+        <div className="space-y-5">
+          <Surface variant="low" radius="lg" className="space-y-5 p-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="max-w-3xl space-y-1">
+                <h4 className="md-title-medium text-md-on-surface">正式发布与公网 HTTPS 终验</h4>
+                <p className="md-body-medium text-md-on-surface-variant">
+                  先点击正式发布启用 41 主目录及客户机活跃路由，再向公网域名{' '}
+                  <code className="rounded-[6px] bg-md-surface-container-high px-1.5 py-0.5 font-mono md-body-small text-md-on-surface">
+                    {gatewayHttpsUrl || 'https://<api_domain>'}
+                  </code>{' '}
+                  发起公网终验冒烟（默认执行匿名 401 + 原路由 200 基础 2
+                  项；可选填入下方瞬时测试凭证跑满发布后 4 项真问答，用完立即清零吊销）。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
                 <Button
                   type="button"
-                  variant="primary"
+                  variant="filled"
+                  size="large"
                   disabled={busy}
                   onClick={handlePublishEnvironment}
                 >
@@ -1754,7 +2085,8 @@ export default function OnboardingWizard({
                 </Button>
                 <Button
                   type="button"
-                  variant="secondary"
+                  variant="tonal"
+                  size="large"
                   disabled={busy}
                   onClick={handlePostPublishSmoke}
                 >
@@ -1763,9 +2095,9 @@ export default function OnboardingWizard({
               </div>
             </div>
 
-            <div className="grid gap-3 border-t border-divider-subtle pt-3 sm:grid-cols-3">
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">
+            <div className="grid gap-4 border-t border-md-outline-variant/60 pt-4 sm:grid-cols-3">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
                   发布后 C 端测试手机号（可选）
                 </span>
                 <Input
@@ -1775,16 +2107,18 @@ export default function OnboardingWizard({
                   onChange={(e) => setSmokeConsumerPhone(e.target.value)}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">发布后验证码（可选）</span>
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
+                  发布后验证码（可选）
+                </span>
                 <Input
                   aria-label="发布后验证码"
                   value={smokeConsumerCode}
                   onChange={(e) => setSmokeConsumerCode(e.target.value)}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="system-xs-medium text-text-secondary">
+              <label className="block space-y-1.5">
+                <span className="block md-label-medium text-md-on-surface-variant">
                   发布后临时管家令牌（可选，自动吊销）
                 </span>
                 <Input
@@ -1796,69 +2130,113 @@ export default function OnboardingWizard({
                 />
               </label>
             </div>
-          </div>
+          </Surface>
 
           {publishResult && (
-            <div className="space-y-2 rounded-xl border border-divider-subtle bg-components-panel-bg p-4 text-xs text-text-secondary">
-              <div className="font-medium text-text-primary">
-                发布状态：
-                {publishResult.passed || publishResult.published
-                  ? '已正式启用'
-                  : publishResult.state || '处理中'}
-              </div>
-              {publishResult.steps?.map((s) => (
-                <div
-                  key={s.step}
-                  className="flex justify-between rounded bg-background-section-burn/60 px-2.5 py-1"
+            <Surface
+              variant="lowest"
+              radius="lg"
+              className="overflow-hidden border border-md-outline-variant/60"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-md-outline-variant/60 bg-md-surface-container-low/60 px-5 py-3.5">
+                <h4 className="md-title-small text-md-on-surface">
+                  发布状态：
+                  {publishResult.passed || publishResult.published
+                    ? '已正式启用'
+                    : publishResult.state || '处理中'}
+                </h4>
+                <Chip
+                  size="sm"
+                  tone={
+                    publishResult.passed || publishResult.published
+                      ? 'success'
+                      : publishResult.state === 'failed'
+                        ? 'error'
+                        : 'primary'
+                  }
                 >
-                  <span>{s.step}</span>
-                  <span>{s.state}</span>
+                  {publishResult.passed || publishResult.published
+                    ? '已启用'
+                    : publishResult.state || '处理中'}
+                </Chip>
+              </div>
+              {publishResult.steps && publishResult.steps.length > 0 && (
+                <div className="divide-y divide-md-outline-variant/50">
+                  {publishResult.steps.map((s) => (
+                    <div
+                      key={s.step}
+                      className="flex items-center justify-between gap-3 px-5 py-3 md-body-medium"
+                    >
+                      <span className="font-mono text-md-on-surface">{s.step}</span>
+                      <Chip
+                        size="sm"
+                        tone={
+                          s.state === 'passed'
+                            ? 'success'
+                            : s.state === 'failed'
+                              ? 'error'
+                              : 'neutral'
+                        }
+                        className="font-mono"
+                      >
+                        {s.state}
+                      </Chip>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
+              )}
+            </Surface>
           )}
 
           {smokeResult && (
-            <div className="space-y-3.5 overflow-hidden rounded-2xl border border-state-success-active/45 bg-background-section-burn/45 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-divider-subtle pb-3">
-                <div className="flex items-center gap-2 system-sm-semibold text-text-primary">
+            <div
+              className={`space-y-4 overflow-hidden rounded-[20px] border p-5 ${
+                smokeResult.passed
+                  ? 'border-md-success/30 bg-md-success-container/40'
+                  : 'border-md-warning/35 bg-md-warning-container/45'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-md-outline-variant/50 pb-3.5">
+                <div className="flex items-center gap-2.5 md-title-medium text-md-on-surface">
                   <span
                     aria-hidden="true"
-                    className={`size-5 ${smokeResult.passed ? 'i-ri-checkbox-circle-fill text-text-success' : 'i-ri-error-warning-fill text-text-warning'}`}
+                    className={`size-5 shrink-0 ${
+                      smokeResult.passed
+                        ? 'i-ri-checkbox-circle-fill text-md-success'
+                        : 'i-ri-error-warning-fill text-md-warning'
+                    }`}
                   />
                   <span>
                     交付回执卡片 · {customerName || cleanEnv}（
                     {smokeResult.passed ? '公网终验通过' : '待排查'}）
                   </span>
                 </div>
-                <span className="rounded-full bg-components-badge-bg-green-soft px-3 py-0.5 text-[11px] font-medium text-text-success">
+                <Chip size="sm" tone={smokeResult.passed ? 'success' : 'warning'}>
                   {smokeResult.checks.length >= 4
                     ? `全量 ${smokeResult.checks.length} 项通过`
                     : `基础 ${smokeResult.checks.length} 项已测（未填测试会话，真实问答见第 4 步）`}
-                </span>
+                </Chip>
               </div>
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 {smokeResult.checks.map((c) => (
                   <div
                     key={c.id}
-                    className="flex items-center justify-between rounded-lg border border-divider-subtle bg-components-panel-bg px-3 py-2 text-xs"
+                    className="flex items-center justify-between gap-3 rounded-[12px] bg-md-surface-container-lowest px-4 py-2.5 md-body-medium"
                   >
-                    <span className="font-mono text-text-primary">{c.id}</span>
-                    <span
-                      className={
-                        c.passed
-                          ? 'font-medium text-text-success'
-                          : 'font-medium text-text-destructive'
-                      }
-                    >
-                      {c.passed ? '通过' : '失败'} {c.actual_http ? `(HTTP ${c.actual_http})` : ''}
-                    </span>
+                    <span className="font-mono text-md-on-surface">{c.id}</span>
+                    <Chip size="sm" tone={c.passed ? 'success' : 'error'}>
+                      {c.passed ? '通过' : '失败'}
+                      {c.actual_http ? ` (HTTP ${c.actual_http})` : ''}
+                    </Chip>
                   </div>
                 ))}
               </div>
-              <ul className="list-disc space-y-1 rounded-xl border border-divider-subtle bg-components-panel-bg/85 py-3 pr-4 pl-8 text-xs text-text-tertiary">
+              <ul className="list-disc space-y-1.5 rounded-[14px] bg-md-surface-container-lowest/90 py-3.5 pr-4 pl-8 md-body-small text-md-on-surface-variant">
                 <li>
-                  诚实边界：业务语义准确率当前为 <strong>{smokeResult.business_accuracy}</strong>
+                  诚实边界：业务语义准确率当前为{' '}
+                  <strong className="font-semibold text-md-on-surface">
+                    {smokeResult.business_accuracy}
+                  </strong>
                   （待工程师/业务方结合真实故障人工签收）。
                 </li>
                 {typeof smokeResult.operator_session_revoked === 'boolean' && (
@@ -1882,6 +2260,6 @@ export default function OnboardingWizard({
           )}
         </div>
       )}
-    </LiquidGlassSurface>
+    </Surface>
   )
 }

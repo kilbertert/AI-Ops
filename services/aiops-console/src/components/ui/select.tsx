@@ -1,14 +1,18 @@
-import type { ReactNode } from 'react'
+import type { ButtonHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react'
 import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+
+type FocusTarget = 'first' | 'last' | 'selected' | null
 
 type SelectCtxValue = {
   value: string | null
   open: boolean
-  setOpen: (open: boolean) => void
+  setOpen: (open: boolean, focusTarget?: FocusTarget) => void
   onValueChange?: (value: string) => void
   labels: Map<string, string>
   registerLabel: (val: string, label: string) => void
   listboxId: string
+  triggerRef: RefObject<HTMLButtonElement | null>
+  listboxRef: RefObject<HTMLDivElement | null>
 }
 
 const SelectCtx = createContext<SelectCtxValue | null>(null)
@@ -23,6 +27,11 @@ function extractText(node: ReactNode): string {
   return ''
 }
 
+function getOptionElements(listbox: HTMLDivElement | null): HTMLButtonElement[] {
+  if (!listbox) return []
+  return Array.from(listbox.querySelectorAll<HTMLButtonElement>('button[role="option"]:not(:disabled)'))
+}
+
 export function Select({
   value,
   onValueChange,
@@ -32,26 +41,58 @@ export function Select({
   onValueChange?: (value: string) => void
   children: ReactNode
 }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpenState] = useState(false)
   const [labels, setLabels] = useState<Map<string, string>>(() => new Map())
   const containerRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const listboxRef = useRef<HTMLDivElement>(null)
+  const pendingFocusRef = useRef<FocusTarget>(null)
   const listboxId = useId()
+
+  const setOpen = useCallback((next: boolean, focusTarget: FocusTarget = null) => {
+    pendingFocusRef.current = next ? focusTarget : null
+    setOpenState(next)
+  }, [])
 
   useEffect(() => {
     if (!open) return
+    const focusTarget = pendingFocusRef.current
+    pendingFocusRef.current = null
+    if (focusTarget) {
+      const options = getOptionElements(listboxRef.current)
+      if (options.length > 0) {
+        if (focusTarget === 'last') {
+          options[options.length - 1]?.focus()
+        } else if (focusTarget === 'selected') {
+          const current = options.find((el) => el.getAttribute('aria-selected') === 'true')
+          ;(current ?? options[0])?.focus()
+        } else {
+          options[0]?.focus()
+        }
+      }
+    }
+
     const onPointerDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false)
+        setOpenState(false)
       }
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        setOpenState(false)
+        triggerRef.current?.focus()
+      } else if (e.key === 'Tab') {
+        setOpenState(false)
+      }
     }
     document.addEventListener('mousedown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('keydown', onKeyDown, true)
     return () => {
       document.removeEventListener('mousedown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('keydown', onKeyDown, true)
     }
   }, [open])
 
@@ -66,8 +107,18 @@ export function Select({
   }, [])
 
   const ctxValue = useMemo<SelectCtxValue>(
-    () => ({ value, open, setOpen, onValueChange, labels, registerLabel, listboxId }),
-    [value, open, onValueChange, labels, registerLabel, listboxId],
+    () => ({
+      value,
+      open,
+      setOpen,
+      onValueChange,
+      labels,
+      registerLabel,
+      listboxId,
+      triggerRef,
+      listboxRef,
+    }),
+    [value, open, setOpen, onValueChange, labels, registerLabel, listboxId],
   )
 
   return (
@@ -79,29 +130,82 @@ export function Select({
   )
 }
 
-export function SelectTrigger({
-  size = 'medium',
-  className = '',
-  children,
-  ...rest
-}: {
+export type SelectTriggerProps = Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'children'> & {
   size?: 'small' | 'medium' | 'large'
   className?: string
   'aria-label'?: string
   children: ReactNode
-}) {
+}
+
+const TRIGGER_SIZE_CLASSES: Record<NonNullable<SelectTriggerProps['size']>, string> = {
+  small: 'h-8 px-3 md-body-small',
+  medium: 'h-10 px-3.5 md-body-medium',
+  large: 'h-11 px-4 md-body-large',
+}
+
+export function SelectTrigger({
+  size = 'medium',
+  className = '',
+  children,
+  onClick,
+  onKeyDown,
+  ...rest
+}: SelectTriggerProps) {
   const ctx = useContext(SelectCtx)
-  const hClass = size === 'large' ? 'h-9 px-3' : size === 'small' ? 'h-7 px-2.5' : 'h-8 px-3'
+  const isOpen = ctx?.open ?? false
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      if (!isOpen) {
+        ctx?.setOpen(true, 'selected')
+      } else {
+        const options = getOptionElements(ctx?.listboxRef.current ?? null)
+        options[0]?.focus()
+      }
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (!isOpen) {
+        ctx?.setOpen(true, 'last')
+      } else {
+        const options = getOptionElements(ctx?.listboxRef.current ?? null)
+        options[options.length - 1]?.focus()
+      }
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      if (!isOpen) {
+        ctx?.setOpen(true, 'selected')
+      } else {
+        ctx?.setOpen(false)
+      }
+    } else if (event.key === 'Tab' && isOpen) {
+      ctx?.setOpen(false)
+    } else if (event.key === 'Escape' && isOpen) {
+      event.preventDefault()
+      event.stopPropagation()
+      event.nativeEvent.stopImmediatePropagation()
+      ctx?.setOpen(false)
+    }
+    onKeyDown?.(event)
+  }
+
   return (
     <button
+      ref={ctx?.triggerRef}
       type="button"
       role="combobox"
-      aria-expanded={ctx?.open ?? false}
+      aria-expanded={isOpen}
+      aria-haspopup="listbox"
       aria-controls={ctx?.listboxId}
-      onClick={() => ctx?.setOpen(!ctx.open)}
+      onClick={(event) => {
+        ctx?.setOpen(!isOpen)
+        onClick?.(event)
+      }}
+      onKeyDown={handleKeyDown}
       className={[
-        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-divider-regular bg-components-panel-bg system-sm-regular text-text-primary transition-colors hover:border-components-input-border-hover',
-        hClass,
+        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[12px] border bg-md-surface-container-lowest text-md-on-surface outline-none transition-[border-color,box-shadow,background-color] duration-150 hover:border-md-on-surface focus-visible:border-md-primary focus-visible:ring-2 focus-visible:ring-md-primary/25 disabled:cursor-not-allowed disabled:border-md-outline-variant disabled:bg-md-surface-container disabled:opacity-60',
+        isOpen ? 'border-md-primary ring-2 ring-md-primary/20' : 'border-md-outline',
+        TRIGGER_SIZE_CLASSES[size],
         className,
       ]
         .filter(Boolean)
@@ -109,7 +213,15 @@ export function SelectTrigger({
       {...rest}
     >
       <span className="min-w-0 flex-1 truncate text-left">{children}</span>
-      <span aria-hidden className="shrink-0 text-text-tertiary">▾</span>
+      <span
+        aria-hidden="true"
+        className={[
+          'i-ri-arrow-down-s-line size-4 shrink-0 text-md-on-surface-variant transition-transform duration-150',
+          isOpen ? 'rotate-180 text-md-primary' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      />
     </button>
   )
 }
@@ -123,7 +235,7 @@ export function SelectValue({
 }) {
   const ctx = useContext(SelectCtx)
   if (!ctx || !ctx.value) {
-    return <span className="text-text-quaternary">{placeholder}</span>
+    return <span className="text-md-on-surface-variant/85">{placeholder}</span>
   }
   return <span>{children ?? ctx.labels.get(ctx.value) ?? ctx.value}</span>
 }
@@ -136,14 +248,47 @@ export function SelectContent({
   children: ReactNode
 }) {
   const ctx = useContext(SelectCtx)
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const options = getOptionElements(ctx?.listboxRef.current ?? null)
+    if (!options.length) return
+    const currentIdx = options.indexOf(document.activeElement as HTMLButtonElement)
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % options.length
+      options[nextIdx]?.focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      const prevIdx = currentIdx <= 0 ? options.length - 1 : currentIdx - 1
+      options[prevIdx]?.focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      options[0]?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      options[options.length - 1]?.focus()
+    } else if (event.key === 'Tab') {
+      ctx?.setOpen(false)
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      event.nativeEvent.stopImmediatePropagation()
+      ctx?.setOpen(false)
+      ctx?.triggerRef.current?.focus()
+    }
+  }
+
   return (
     <div
+      ref={ctx?.listboxRef}
       id={ctx?.listboxId}
       role="listbox"
       hidden={!ctx?.open}
+      onKeyDown={handleKeyDown}
       className={[
         ctx?.open ? '' : 'hidden',
-        'absolute left-0 top-full z-40 mt-1 max-h-60 min-w-full overflow-y-auto rounded-xl border border-components-panel-border bg-components-panel-bg p-1 shadow-lg',
+        'absolute left-0 top-full z-40 mt-1.5 max-h-64 min-w-full overflow-y-auto rounded-[12px] border border-md-outline-variant/50 bg-md-surface-container-high p-1.5 text-md-on-surface shadow-md-3',
         className,
       ]
         .filter(Boolean)
@@ -158,29 +303,34 @@ export function SelectItem({ value, children }: { value: string; children: React
   const ctx = useContext(SelectCtx)
   const selected = ctx?.value === value
   const textLabel = extractText(children).trim()
+  const registerLabel = ctx?.registerLabel
   useEffect(() => {
-    if (textLabel) ctx?.registerLabel(value, textLabel)
-  }, [ctx, value, textLabel])
+    if (textLabel) registerLabel?.(value, textLabel)
+  }, [registerLabel, value, textLabel])
 
   return (
     <button
       type="button"
       role="option"
+      tabIndex={-1}
       aria-selected={selected}
       data-value={value}
       onClick={() => {
         ctx?.onValueChange?.(value)
         ctx?.setOpen(false)
+        ctx?.triggerRef.current?.focus()
       }}
       className={[
-        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left system-sm-regular transition-colors',
+        'md-state-layer flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] px-3 py-2 text-left md-body-medium transition-colors focus-visible:bg-md-surface-container-highest focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-md-primary',
         selected
-          ? 'bg-state-accent-hover text-text-accent system-sm-medium'
-          : 'text-text-primary hover:bg-components-panel-on-panel-item-bg-hover',
+          ? 'bg-md-secondary-container font-medium text-md-on-secondary-container'
+          : 'text-md-on-surface hover:bg-md-surface-container-highest/70',
       ].join(' ')}
     >
       <span className="min-w-0 flex-1 truncate">{children}</span>
-      {selected ? <span aria-hidden className="shrink-0 text-text-accent">✓</span> : null}
+      {selected ? (
+        <span aria-hidden="true" className="i-ri-check-line size-4 shrink-0 text-md-on-secondary-container" />
+      ) : null}
     </button>
   )
 }
