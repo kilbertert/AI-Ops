@@ -8,7 +8,6 @@ import type {
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { entryLabels, manage } from '../lib/manage'
 import { ShortcutsEditor } from './aiops-shortcuts-editor'
-import { LiquidGlassSurface } from './liquid-glass'
 import { VersionActionsMenu } from './studio-entry-cards'
 import {
   extractPreviewSummary,
@@ -18,7 +17,9 @@ import {
 } from './studio-types'
 import { Button } from './ui/button'
 import { Checkbox } from './ui/checkbox'
+import { Chip } from './ui/chip'
 import { Input } from './ui/input'
+import { Surface } from './ui/surface'
 import { Textarea } from './ui/textarea'
 
 export function ConsumerStudioWorkspace({
@@ -211,66 +212,68 @@ export function ConsumerStudioWorkspace({
     }
   }
 
+  const allowedLibraryCount = libraries.filter((row) => row.allowed).length
+
   return (
-    <div className="flex flex-col gap-4">
-      <LiquidGlassSurface
+    <div className="flex flex-col gap-5">
+      <Surface
         as="section"
-        variant="elevated"
+        variant="lowest"
+        radius="2xl"
         aria-label="客户端客服状态与发布栏"
         data-aiops-studio-entry="consumer"
         data-aiops-app={app.app_id}
         data-aiops-environment={app.environment}
-        className="flex flex-col gap-3 rounded-2xl p-5"
+        className="flex flex-col gap-3 border border-md-outline-variant/60 px-6 py-5 shadow-md-1"
       >
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 flex-1 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
-              {envBadge && (
-                <span
-                  data-aiops-env-badge="true"
-                  className={
-                    remoteManaged
-                      ? 'inline-flex items-center rounded-full border border-state-warning-active/40 bg-components-badge-bg-orange-soft px-2.5 py-0.5 system-xs-medium text-text-warning'
-                      : 'inline-flex items-center rounded-full border border-divider-subtle bg-background-section-burn px-2.5 py-0.5 system-xs-medium text-text-secondary'
-                  }
-                >
-                  {remoteManaged ? `远端生产 · ${envBadge}` : envBadge}
-                </span>
-              )}
-              <h2 className="system-lg-semibold text-text-primary">
+              <h2 className="md-title-large text-md-on-surface">
                 {app.agent_name || `${app.tenant_name || app.tenant_id} · 客户端客服`}
               </h2>
-              <span
-                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                  channel === 'connected'
-                    ? 'bg-components-badge-bg-green-soft text-text-success'
-                    : 'bg-components-badge-bg-orange-soft text-text-warning'
-                }`}
+              {envBadge && (
+                <Chip
+                  data-aiops-env-badge="true"
+                  tone={remoteManaged ? 'warning' : 'neutral'}
+                  variant="tonal"
+                  size="sm"
+                  dot={remoteManaged}
+                >
+                  {remoteManaged ? `远端生产 · ${envBadge}` : envBadge}
+                </Chip>
+              )}
+              <Chip
+                tone={channel === 'connected' ? 'success' : 'warning'}
+                variant="tonal"
+                size="sm"
+                dot
               >
                 {channel === 'connected' ? '渠道已接入' : channelNote || 'AI 已准备，渠道待接入'}
-              </span>
+              </Chip>
+              <Chip
+                tone={published && versionNo ? 'success' : 'neutral'}
+                variant="tonal"
+                size="sm"
+              >
+                {published && versionNo ? `正式 V${versionNo}` : '尚未发布'}
+              </Chip>
             </div>
-            <p className="system-xs-regular text-text-tertiary">
-              {model || '平台默认模型'} · {published && versionNo ? `正式 V${versionNo}` : '尚未发布'} ·
-              修订 #{routeRevision}
+            <p className="md-body-small text-md-on-surface-variant">
+              {model || '平台默认模型'} · 修订 #{routeRevision}
             </p>
             {!published && status?.live_app_id && (
-              <p className="system-xs-medium text-text-warning">
+              <p className="rounded-[12px] bg-md-warning-container/70 px-3.5 py-2 md-body-small text-md-on-warning-container">
                 当前客户端仍使用另一应用的正式 V{status.live_version_no}；发布成功后才切换到本应用。
               </p>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={openWorkflowCanvas}
-              className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-full border border-divider-accent bg-state-accent-hover px-3 text-[12px] font-medium text-text-accent transition-opacity hover:opacity-90"
-            >
-              <span aria-hidden="true" className="i-ri-flow-chart size-3.5" />
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button variant="tonal" size="small" onClick={openWorkflowCanvas}>
+              <span aria-hidden="true" className="i-ri-flow-chart size-4" />
               打开工作流画布
-            </button>
-            {canvasError && <span role="alert" className="system-xs-medium text-text-destructive">{canvasError}</span>}
+            </Button>
             <VersionActionsMenu
               appId={app.app_id}
               revision={routeRevision}
@@ -286,150 +289,223 @@ export function ConsumerStudioWorkspace({
           </div>
         </div>
 
+        {canvasError && (
+          <p
+            role="alert"
+            className="rounded-[12px] bg-md-error-container px-3.5 py-2 md-body-small font-medium text-md-on-error-container"
+          >
+            {canvasError}
+          </p>
+        )}
+
         {versionMessage && (
-          <p role="status" className="border-t border-divider-subtle pt-2.5 system-xs-medium text-text-secondary">
+          <p
+            role="status"
+            className="rounded-[12px] bg-md-surface-container-low px-3.5 py-2 md-body-small text-md-on-surface-variant"
+          >
             {versionMessage}
           </p>
         )}
-      </LiquidGlassSurface>
+      </Surface>
 
-      <div className="grid gap-4 xl:grid-cols-2 xl:items-start">
-        <div className="grid min-w-0 gap-4">
-          <LiquidGlassSurface variant="card" className="flex flex-col gap-3 rounded-2xl p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="system-md-semibold text-text-primary">租户知识库对客授权</h3>
-                <p className="system-xs-regular text-text-tertiary">
-                  关闭会立即停止客户端检索该库；如需调整客服提示词或应用选库，请点击上方「打开工作流画布」。
-                </p>
+      <div className="grid gap-5 xl:grid-cols-2 xl:items-stretch">
+        <Surface
+          variant="lowest"
+          radius="2xl"
+          className="flex flex-col gap-4 border border-md-outline-variant/60 p-5 shadow-md-1"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="md-title-medium text-md-on-surface">租户知识库对客授权</h3>
+                {!loadingKb && libraries.length > 0 && (
+                  <Chip tone="neutral" variant="tonal" size="sm" className="tabular-nums">
+                    已授权 {allowedLibraryCount} / {libraries.length}
+                  </Chip>
+                )}
               </div>
-              <Button
-                variant="secondary"
-                size="small"
-                disabled={loadingKb || kbBusy}
-                onClick={() => void loadConsumerState()}
-              >
-                刷新列表
-              </Button>
+              <p className="md-body-small text-md-on-surface-variant">
+                关闭会立即停止客户端检索该库；如需调整客服提示词或应用选库，请点击上方「打开工作流画布」。
+              </p>
             </div>
+            <Button
+              variant="outlined"
+              size="small"
+              className="shrink-0"
+              disabled={loadingKb || kbBusy}
+              onClick={() => void loadConsumerState()}
+            >
+              <span aria-hidden="true" className="i-ri-refresh-line size-4" />
+              刷新列表
+            </Button>
+          </div>
 
-            {loadingKb ? (
-              <p role="status" className="system-sm-regular text-text-tertiary">
-                正在读取知识库授权…
-              </p>
-            ) : !libraries.length ? (
-              <p className="system-sm-regular text-text-tertiary">当前客户暂无知识库</p>
-            ) : (
-              <div className="flex flex-col gap-2">
-                {libraries.map((row) => (
-                  <label
-                    key={row.id}
-                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-divider-regular bg-components-panel-bg/80 px-3.5 py-2.5 transition-colors hover:border-divider-deep"
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <Checkbox
-                        aria-label={`允许对客：${row.name}`}
-                        checked={row.allowed}
-                        disabled={kbBusy}
-                        onCheckedChange={(checked) => void toggleKnowledgeAccess(row.id, checked)}
-                      />
-                      <span className="system-sm-medium text-text-primary">{row.name}</span>
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                        row.allowed
-                          ? 'bg-components-badge-bg-green-soft text-text-success'
-                          : 'bg-components-badge-bg-gray-soft text-text-tertiary'
-                      }`}
-                    >
-                      {row.allowed ? '已允许对客' : '未授权'}
-                    </span>
-                  </label>
-                ))}
-              </div>
-            )}
-
-            {kbMessage && (
-              <p role="status" aria-label="知识授权结果" className="system-xs-medium text-text-secondary">
-                {kbMessage}
-              </p>
-            )}
-          </LiquidGlassSurface>
-          <LiquidGlassSurface className="rounded-2xl p-5">
-            <ShortcutsEditor key={app.app_id} appId={app.app_id} />
-          </LiquidGlassSurface>
-        </div>
-
-        <LiquidGlassSurface variant="elevated" className="flex flex-col gap-3 rounded-2xl p-5">
-          <div>
-            <h3 className="system-md-semibold text-text-primary">客户端客服预览</h3>
-            <p className="system-xs-regular text-text-tertiary">
-              使用当前草稿或正式版本验证客服问答与知识检索效果
+          {loadingKb ? (
+            <p role="status" className="md-body-medium text-md-on-surface-variant">
+              正在读取知识库授权…
             </p>
+          ) : !libraries.length ? (
+            <div className="flex flex-1 items-center justify-center rounded-[16px] bg-md-surface-container-low p-6 text-center">
+              <p className="md-body-medium text-md-on-surface-variant">当前客户暂无知识库</p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2.5">
+              {libraries.map((row) => (
+                <label
+                  key={row.id}
+                  className={[
+                    'flex cursor-pointer items-center justify-between gap-3 rounded-[14px] border px-4 py-3 transition-colors',
+                    row.allowed
+                      ? 'border-md-success/40 bg-md-success-container/20'
+                      : 'border-md-outline-variant/70 bg-md-surface-container-low/60 hover:border-md-outline',
+                  ].join(' ')}
+                >
+                  <span className="flex min-w-0 items-center gap-3">
+                    <Checkbox
+                      aria-label={`允许对客：${row.name}`}
+                      checked={row.allowed}
+                      disabled={kbBusy}
+                      onCheckedChange={(checked) => void toggleKnowledgeAccess(row.id, checked)}
+                    />
+                    <span className="truncate md-body-medium font-medium text-md-on-surface">
+                      {row.name}
+                    </span>
+                  </span>
+                  <Chip
+                    tone={row.allowed ? 'success' : 'neutral'}
+                    variant="tonal"
+                    size="sm"
+                    dot={row.allowed}
+                  >
+                    {row.allowed ? '已允许对客' : '未授权'}
+                  </Chip>
+                </label>
+              ))}
+            </div>
+          )}
+
+          {kbMessage && (
+            <p
+              role="status"
+              aria-label="知识授权结果"
+              className="rounded-[12px] bg-md-surface-container-low px-3.5 py-2 md-body-small text-md-on-surface-variant"
+            >
+              {kbMessage}
+            </p>
+          )}
+        </Surface>
+
+        <Surface
+          as="section"
+          variant="lowest"
+          radius="2xl"
+          aria-label="客户端客服预览"
+          className="flex flex-col gap-4 border border-md-outline-variant/60 p-5 shadow-md-1"
+        >
+          <div className="flex items-center gap-3">
+            <span
+              aria-hidden="true"
+              className="flex size-9 shrink-0 items-center justify-center rounded-[12px] bg-md-tertiary-container text-md-on-tertiary-container"
+            >
+              <span className="i-ri-customer-service-2-line size-5" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="md-title-medium text-md-on-surface">客户端客服预览</h3>
+              <p className="md-body-small text-md-on-surface-variant">
+                使用当前草稿或正式版本验证客服问答与知识检索效果
+              </p>
+            </div>
           </div>
 
           {remoteManaged ? (
             <div
               role="status"
               aria-label="客服预览结果"
-              className="rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3.5 system-sm-regular text-text-secondary"
+              className="rounded-[16px] bg-md-surface-container-low p-4 md-body-medium text-md-on-surface-variant"
             >
               跨环境管理模式：支持管理知识库授权及撤回/恢复至 {envBadge || app.environment}{' '}
               生产；带真实业务订单的预览验证请在该业务环境内或「环境与租户 → 验证」中执行。
             </div>
           ) : (
             <>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="consumer-preview-question" className="system-xs-medium text-text-secondary">
-                  问题
-                </label>
-                <Textarea
-                  id="consumer-preview-question"
-                  aria-label="客服预览问题"
-                  value={question}
-                  onChange={(e) => setQuestion(e.target.value)}
-                  disabled={trialBusy || !!trialId}
-                  maxLength={4000}
-                  rows={3}
-                  placeholder="输入客户常见咨询问题…"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="consumer-preview-order" className="system-xs-medium text-text-secondary">
-                  订单号（查单时填写）
-                </label>
-                <Input
-                  id="consumer-preview-order"
-                  aria-label="客服预览订单号"
-                  value={orderNo}
-                  onChange={(e) => setOrderNo(e.target.value)}
-                  disabled={trialBusy || !!trialId}
-                  maxLength={64}
-                />
-              </div>
-              <div>
-                <Button
-                  variant={trialId ? 'secondary' : 'primary'}
-                  tone={trialId ? 'destructive' : 'default'}
-                  size="small"
-                  className="rounded-full!"
-                  disabled={trialBusy || (!trialId && !question.trim())}
-                  onClick={() => void (trialId ? cancelConsumerTrial() : startConsumerTrial())}
-                >
-                  {trialId ? '停止预览' : '开始预览'}
-                </Button>
-              </div>
               <div
                 role="status"
                 aria-label="客服预览结果"
-                className="min-h-28 max-h-72 overflow-y-auto rounded-xl border border-divider-subtle bg-background-section-burn/55 p-3 system-sm-regular whitespace-pre-wrap text-text-secondary"
+                className="min-h-[168px] max-h-72 flex-1 overflow-y-auto rounded-[16px] bg-md-surface-container-low p-4 md-body-medium whitespace-pre-wrap text-md-on-surface"
               >
-                {trialResultText || '输入问题后点击「开始预览」查看客户端客服回复。'}
+                {trialResultText || (
+                  <span className="md-body-small text-md-on-surface-variant">
+                    输入问题后点击「开始预览」查看客户端客服回复。
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-3 border-t border-md-outline-variant/50 pt-4">
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="consumer-preview-order"
+                    className="md-label-medium text-md-on-surface-variant"
+                  >
+                    订单号（查单时填写）
+                  </label>
+                  <Input
+                    id="consumer-preview-order"
+                    aria-label="客服预览订单号"
+                    value={orderNo}
+                    onChange={(e) => setOrderNo(e.target.value)}
+                    disabled={trialBusy || !!trialId}
+                    maxLength={64}
+                    placeholder="可选，查单咨询时填写订单号"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="consumer-preview-question"
+                    className="md-label-medium text-md-on-surface-variant"
+                  >
+                    问题
+                  </label>
+                  <Textarea
+                    id="consumer-preview-question"
+                    aria-label="客服预览问题"
+                    value={question}
+                    onChange={(e) => setQuestion(e.target.value)}
+                    disabled={trialBusy || !!trialId}
+                    maxLength={4000}
+                    rows={3}
+                    placeholder="输入客户常见咨询问题…"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="filled"
+                    tone={trialId ? 'destructive' : 'default'}
+                    size="medium"
+                    disabled={trialBusy || (!trialId && !question.trim())}
+                    onClick={() => void (trialId ? cancelConsumerTrial() : startConsumerTrial())}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={
+                        trialId ? 'i-ri-stop-circle-line size-4' : 'i-ri-send-plane-line size-4'
+                      }
+                    />
+                    {trialId ? '停止预览' : '开始预览'}
+                  </Button>
+                </div>
               </div>
             </>
           )}
-        </LiquidGlassSurface>
+        </Surface>
       </div>
+
+      <Surface
+        variant="lowest"
+        radius="2xl"
+        className="border border-md-outline-variant/60 p-5 shadow-md-1"
+      >
+        <ShortcutsEditor key={app.app_id} appId={app.app_id} />
+      </Surface>
     </div>
   )
 }
