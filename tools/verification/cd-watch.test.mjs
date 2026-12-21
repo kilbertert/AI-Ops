@@ -1,5 +1,6 @@
 /** cd-watch 的判定分支自检（不联网）：用第 407 号票记录的真实形态驱动。 */
 import { readFileSync } from "node:fs";
+import { attachApprovedAt } from "./cd-watch.mjs";
 import {
   assess,
   classifyRun,
@@ -309,6 +310,38 @@ for (const [label, input, want] of [
   ["取数失败 → 不关", { fetchedOk: false, alarms: [], openNumbers: [792] }, "unknown-keep-open"],
 ]) {
   cases.push([`recoveryOutcome · ${label}`, recoveryOutcome(input).kind, want]);
+}
+
+// 同一次排队发布：审批账本临时不可读，不等于告警已经恢复。
+{
+  const headSha = "synthetic-release";
+  const queued = {
+    headSha,
+    status: "queued",
+    createdAt: "2026-09-30T15:00:00Z",
+    totalCount: 1,
+    pendingCount: 0,
+  };
+  const recent = [{ status: "completed", conclusion: "success", createdAt: "2026-09-30T14:30:00Z" }];
+  const readFailed = () => { throw new Error("synthetic ledger read failure"); };
+  const stamps = (time) => () => new Map(time ? [[headSha, time]] : []);
+  for (const [label, runs, readStamps, wantAlarm, wantRecovery] of [
+    ["获批后排队 20 分钟", [queued], stamps("2026-09-30T15:10:00Z"), "queued-too-long", "still-alarmed"],
+    ["同一 run 的账本读取失败", [queued], readFailed, "indeterminate", "still-alarmed"],
+    ["账本读取成功但没有时刻", [queued], stamps(null), null, "close"],
+    ["刚获批 1 分钟", [queued], stamps("2026-09-30T15:29:00Z"), null, "close"],
+    ["已经开始部署", [{ ...queued, status: "in_progress" }], readFailed, null, "close"],
+    ["没有待处理的发布", [], readFailed, null, "close"],
+  ]) {
+    const unfinishedRuns = attachApprovedAt(runs, {}, readStamps);
+    const { alarms } = assess({ runs: recent, unfinishedRuns, fetchedOk: true, now });
+    cases.push([`审批账本 · ${label} · 告警`, alarms[0]?.kind ?? null, wantAlarm]);
+    cases.push([
+      `审批账本 · ${label} · 恢复`,
+      recoveryOutcome({ fetchedOk: true, alarms, openNumbers: [792] }).kind,
+      wantRecovery,
+    ]);
+  }
 }
 
 // 关闭评论必须陈述**实际成立的判据**。

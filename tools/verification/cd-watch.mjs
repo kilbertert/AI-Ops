@@ -135,13 +135,13 @@ export function approvedStamps({ repo, environment = "production-41", limit = 20
  * 这个状态下拿不到任何时间锚，只能退回**创建时刻**，而创建时刻在"等批准等了很久
  * 才获批"的 run 上会给出假阳性（评审三次指出，见 `classifyRun` 的注释）。
  */
-export function attachApprovedAt(runs, options = {}) {
+export function attachApprovedAt(runs, options = {}, readStamps = approvedStamps) {
   let stamps;
   try {
-    stamps = approvedStamps(options);
+    stamps = readStamps(options);
   } catch {
-    // 账本取不到 ⇒ 全部为未知，判定侧据此**不判**（宁可漏报，也不凭创建时刻开假票）。
-    return runs.map((run) => ({ ...run, approvedAt: null }));
+    // 读取失败与成功读取但没有时间戳不同：需要账本的排队判据不能确认恢复。
+    return runs.map((run) => ({ ...run, approvedAt: null, approvalLedgerReadFailed: true }));
   }
   return runs.map((run) => ({ ...run, approvedAt: stamps.get(run.headSha) ?? null }));
 }

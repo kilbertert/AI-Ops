@@ -871,6 +871,8 @@ gh run list --status in_progress --limit 3 --json name,headBranch,createdAt   # 
   run 的报错），这时才按本节应急路径处理。
 - 想让某个具体 job 先跑，**没有**优先级开关；可以做的只有等，或者（经该 job 的
   归属会话同意后）取消它的 run。取消别人会话的自动化 run 不是部署手段，不得当成快捷键。
+- CD Watch 判断获批后排队多久时，若审批账本读取失败，状态记为未知，不自动关闭既有告警；
+  不用工作流创建时间推算获批后的排队时长。
 
 `conclusion: cancelled`不说明生产内容：当前发布取输入的`target_sha`，旧push流程才使用`GITHUB_SHA`。
 当前整轮发布由`aiops-production-release`串行，部署job还沿用`cd-41-deploy`，避免切换时与旧run并行。
