@@ -33,7 +33,8 @@ const ALARMING = new Set(["stuck", "deadlocked", "indeterminate", "queued-too-lo
  * 一个 run 的形态。字段全部来自 GitHub API，本函数不做取数。
  *
  * @param {{status?: string, conclusion?: string|null, createdAt?: string,
- *          totalCount?: number|null, pendingCount?: number|null}} run
+ *          totalCount?: number|null, pendingCount?: number|null,
+ *          approvalLedgerReadFailed?: boolean}} run
  * @param {{now?: Date, stuckMinutes?: number}} [options]
  * @returns {{kind: string, ageMinutes: number|null, reason: string}}
  */
@@ -126,7 +127,14 @@ export function classifyRun(run, options = {}) {
   // ⇒ 关键不是"看时长"还是"不看"，而是**从哪个时刻算**：这里要用**获批时刻**，
   //   因为"排队"是从那一刻才开始的。`pending_deployments` 一旦为空就查不到获批时间了，
   //   但**部署账本**记着它 —— `approvedAt`（见 `emitUnfinishedStatuses`）。
-  //   没有它（旧 run 或取数失败）就**不判**：宁可漏报，也不要凭创建时刻开一张假票。
+  //   账本读取失败时不能确认恢复；成功读取但没有时间戳时也不能用创建时刻推算。
+  if (run.approvalLedgerReadFailed) {
+    return {
+      kind: "indeterminate",
+      ageMinutes: ageMinutesWait,
+      reason: "审批账本读取失败，无法判断排队时长 —— **状态未知**，不能确认恢复",
+    };
+  }
   const approved = run.approvedAt ? Date.parse(run.approvedAt) : Number.NaN;
   const queueMinutes = Number.isFinite(approved) ? (now.getTime() - approved) / 60000 : null;
   if (queueMinutes === null) {
