@@ -2,7 +2,7 @@
   "schema_version": 1,
   "diagram_type": "architecture",
   "meta": {
-    "title": "AI-Ops 分层：向下为主，六条向上依赖真实存在",
+    "title": "AI-Ops：只读诊断的职责与证据关系",
     "locale": "zh-CN",
     "quality_profile": "showcase",
     "legend": {
@@ -10,16 +10,16 @@
     },
     "repository": {
       "url": "https://github.com/kilbertert/AI-Ops",
-      "revision": "96ee54d25d964ddee3937d34396ab9f60b48ebc4"
+      "revision": "79113aa3e9f295a814e6edec648d0e9d8f729599"
     },
-    "note": "纵向是层序，箭头向下表示依赖。本包实测无环，但不是严格单向栈：README 第三章逐条列出了六条真实向上依赖并给出理由，本图只画其中最承重的两条——L3 证据层依赖 L2 身份层（范围必须作为参数绑定谓词下推进 SQL，而不是取出数据再过滤），以及 L2 身份层依赖 L1 规则层（租户可见性是业务规则，不是技术细节）。其余四条向上依赖（qa_rag / agent_manifest / agent_debug / shortcut_migration 指向 L5）画出来会让图变成线团，它们记在 [[l5-persistence]] 与 [[l4-inference]] 的正文里。图不画分层本身没陈述的关系：L6 到各层的实际引用由其正文陈述，这里只画相邻层的依赖序。"
+    "note": "L0–L6 为规格树的职责分组；箭头选取现役业务的职责关联，不是完整 Python import 拓扑或执行时序。README 第三章及架构测试维护当前无环分层契约。网关装配业务执行和持久化，原生执行读取受控证据；数据源复用范围与可见性规则，身份范围使用共享配置和有界传输。"
   },
   "components": [
     {
       "id": "l6-boundary",
       "type": "frontend",
       "label": "L6 服务边界与入口",
-      "sublabel": "四条独立进程 · 65 条路由",
+      "sublabel": "现役入口 · 分域路由",
       "sources": [
         {
           "path": ".spec/ai-ops/l6-boundary/spec.md",
@@ -43,7 +43,7 @@
       "id": "l5-persistence",
       "type": "database",
       "label": "L5 持久化",
-      "sublabel": "一个 SQLite 文件 · 五个 store",
+      "sublabel": "SQLite · 分域状态与账本",
       "sources": [
         {
           "path": ".spec/ai-ops/l5-persistence/spec.md",
@@ -67,7 +67,7 @@
       "id": "l4-inference",
       "type": "cloud",
       "label": "L4 推理与产品能力",
-      "sublabel": "业务执行 · 各回答面",
+      "sublabel": "原生执行 · 业务回答面",
       "sources": [
         {
           "path": ".spec/ai-ops/l4-inference/spec.md",
@@ -91,7 +91,7 @@
       "id": "l3-evidence",
       "type": "backend",
       "label": "L3 证据与诊断内核",
-      "sublabel": "有界只读查询 · 工具白名单",
+      "sublabel": "有界只读查询 · 证据交付",
       "sources": [
         {
           "path": ".spec/ai-ops/l3-evidence/spec.md",
@@ -151,11 +151,11 @@
         }
       ],
       "pos": [
-        200,
-        640
+        600,
+        490
       ],
       "size": [
-        300,
+        240,
         64
       ]
     },
@@ -163,7 +163,7 @@
       "id": "l0-contracts",
       "type": "backend",
       "label": "L0 基础设施与契约",
-      "sublabel": "共享词汇 · 入度最高",
+      "sublabel": "共享配置 · 有界传输",
       "sources": [
         {
           "path": ".spec/ai-ops/l0-contracts/spec.md",
@@ -176,7 +176,7 @@
       ],
       "pos": [
         200,
-        790
+        640
       ],
       "size": [
         300,
@@ -188,7 +188,7 @@
     {
       "from": "l6-boundary",
       "to": "l4-inference",
-      "label": "提交运行",
+      "label": "业务执行装配",
       "fromSide": "bottom",
       "toSide": "top",
       "labelAt": [
@@ -199,7 +199,7 @@
     {
       "from": "l6-boundary",
       "to": "l5-persistence",
-      "label": "落库",
+      "label": "持久化业务状态",
       "fromSide": "right",
       "toSide": "left",
       "labelAt": [
@@ -210,7 +210,7 @@
     {
       "from": "l4-inference",
       "to": "l3-evidence",
-      "label": "索取证据",
+      "label": "读取受控证据",
       "fromSide": "bottom",
       "toSide": "top",
       "labelAt": [
@@ -231,45 +231,45 @@
       ]
     },
     {
-      "from": "l2-identity",
+      "from": "l3-evidence",
       "to": "l1-domain",
       "label": "可见性规则",
       "variant": "emphasis",
+      "fromSide": "right",
+      "toSide": "top",
+      "labelAt": [
+        620,
+        416
+      ]
+    },
+    {
+      "from": "l2-identity",
+      "to": "l0-contracts",
+      "label": "共享配置与传输",
       "fromSide": "bottom",
       "toSide": "top",
       "labelAt": [
         350,
         597
       ]
-    },
-    {
-      "from": "l1-domain",
-      "to": "l0-contracts",
-      "label": "共享词汇",
-      "fromSide": "bottom",
-      "toSide": "top",
-      "labelAt": [
-        350,
-        747
-      ]
     }
   ],
   "cards": [
     {
       "dot": "amber",
-      "title": "两条加粗的边是向上依赖",
+      "title": "证据读取共同遵守两类约束",
       "items": [
-        "L3 → L2：范围必须下推进 SQL，不能取出再过滤",
-        "L2 → L1：可见性是业务规则，不是技术细节"
+        "L3 → L2：已冻结的范围约束下推到查询",
+        "L3 → L1：可见性规则在证据读取中统一复用"
       ]
     },
     {
       "dot": "cyan",
-      "title": "为什么 L0 在最底",
+      "title": "共享原语与业务分工",
       "items": [
-        "入度 12，被所有层导入",
-        "契约是共享词汇，编排是流程",
-        "放错层会让向上依赖从 6 条变 8 条"
+        "L0：配置、有界传输、私有文件与脱敏",
+        "L4：现役业务执行和原生运行器",
+        "完整导入拓扑与架构验证见 README 第三章"
       ]
     }
   ]
